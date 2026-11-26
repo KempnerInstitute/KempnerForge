@@ -15,6 +15,7 @@ from datetime import timedelta
 
 import torch
 import torch.distributed as dist
+from torch.distributed.constants import default_pg_timeout
 from torch.distributed.tensor import DTensor
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,19 @@ class NaNDetector:
     :attr:`rollback_recommended` turns True. Nothing rolls back on its own: the
     training loop stops on it, and a rollback to an earlier checkpoint is manual.
 
+    When running distributed, each check all-reduces a flag. With CUDA the flag
+    is on the current device, and NCCL reduces it over the default process group.
+    Without CUDA it is on the CPU, where ``dcp.async_save`` runs gloo collectives
+    on the default group from a background thread, so a check made while a save
+    is in flight could pair with one of them on another rank and deadlock. There
+    the flag is reduced over a gloo group of the detector's own instead, made
+    once with ``new_control_group``: when the detector is constructed, or at its
+    first check if the process group starts later. Making a group is collective,
+    so without CUDA every rank must construct the detector, or make its first
+    check when the process group starts later, in the same order relative to the
+    other groups the ranks create. The group is left to process-group teardown,
+    as ``CheckpointManager``'s is.
+
     Args:
         action: What to do when NaN is detected.
         max_consecutive: Consecutive NaN steps before recommending rollback.
@@ -67,6 +81,23 @@ class NaNDetector:
         self.max_consecutive = max_consecutive
         self.max_history = max_history
         self.state = NaNState()
+        self._group: dist.ProcessGroup | None = None
+        self._vote_group()
+
+    def _vote_group(self) -> dist.ProcessGroup | None:
+        """The group the checks reduce their flag over, ``None`` for the default group.
+
+        ``None`` with CUDA or without a process group; otherwise the detector's own gloo
+        group, made by the first call that needs it with PyTorch's default timeout (see the
+        class docstring). ``new_control_group`` is imported only then, so importing
+        ``kempnerforge.resilience``, as the data loader does, does not import
+        ``kempnerforge.distributed`` and the model code it pulls in.
+        """
+        if self._group is None and dist.is_initialized() and not torch.cuda.is_available():
+            from kempnerforge.distributed.utils import new_control_group
+
+            self._group = new_control_group(default_pg_timeout.total_seconds())
+        return self._group
 
     def check_loss(self, loss: float, step: int, grad_norm: float | None = None) -> bool:
         """Check a step's loss, and its gradient norm when given, for NaN/Inf.
@@ -75,7 +106,8 @@ class NaNDetector:
         on whether to skip. Prevents rank desync where one rank sees NaN and
         skips its optimizer step while others proceed normally. The flag is on
         the current CUDA device, or on the CPU when CUDA is unavailable, so a
-        gloo process group without CUDA reduces it as well.
+        gloo process group without CUDA reduces it as well, over the detector's
+        own gloo group (see the class docstring).
 
         A finite loss does not guarantee finite gradients: a micro-batch whose
         labels are all masked has an exact zero cross-entropy loss whatever its
@@ -99,7 +131,7 @@ class NaNDetector:
         bad_loss = not _is_finite(loss)
         bad_grad_norm = grad_norm is not None and not _is_finite(grad_norm)
         local_nan = bad_loss or bad_grad_norm
-        any_nan = _any_rank_flagged(local_nan)
+        any_nan = _any_rank_flagged(local_nan, self._vote_group())
 
         if not any_nan:
             self.state.consecutive_nans = 0
@@ -165,7 +197,7 @@ class NaNDetector:
             if not torch.isfinite(local).all():
                 bad_name = name
                 break
-        if not _any_rank_flagged(bad_name is not None):
+        if not _any_rank_flagged(bad_name is not None, self._vote_group()):
             return True
         if bad_name is not None:
             msg = f"NaN/Inf gradient in {bad_name} at step {step}"
@@ -311,18 +343,19 @@ def check_nccl_health(timeout_sec: float = 10.0) -> bool:
         return False
 
 
-def _any_rank_flagged(flag: bool) -> bool:
-    """Whether ``flag`` is True on any rank of the default process group.
+def _any_rank_flagged(flag: bool, group: dist.ProcessGroup | None) -> bool:
+    """Whether ``flag`` is True on any rank of ``group``, the default process group if None.
 
     When running distributed this is one all-reduce of a one-element flag, so
     every rank must call it. The flag is on the current CUDA device when CUDA
-    is available, for NCCL, and on the CPU otherwise, for gloo.
+    is available, for NCCL, and on the CPU otherwise, for gloo. ``NaNDetector``
+    passes ``None`` with CUDA and its own gloo group without.
     """
     if not dist.is_initialized():
         return flag
     device = "cuda" if torch.cuda.is_available() else "cpu"
     reduced = torch.tensor([1.0 if flag else 0.0], device=device)
-    dist.all_reduce(reduced)
+    dist.all_reduce(reduced, group=group)
     return reduced.item() > 0
 
 

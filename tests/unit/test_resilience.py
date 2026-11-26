@@ -8,9 +8,11 @@ import signal
 import subprocess
 import sys
 import threading
+from datetime import timedelta
 
 import pytest
 import torch
+from torch.distributed.constants import default_pg_timeout
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 
@@ -32,7 +34,12 @@ from kempnerforge.resilience.signal_handler import (
     ShutdownHandler,
     ignore_shutdown_signals_in_worker,
 )
-from tests.gloo_ranks import gloo_group, spawn
+from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, spawn, write_outcome
+
+VOTE_TIMEOUT_S = 10
+SAVE_ROUNDS = 10
+CHECKS_PER_SAVE = 100
+DEADLINE_S = 45
 
 
 def _check_ranks_agree(rank: int, world: int, port: int, nan_rank: int | None) -> None:
@@ -80,6 +87,38 @@ def _check_gradients_across_ranks(rank: int, world: int, port: int) -> None:
         grad[2] = float("nan")
         sharded.weight.grad = distribute_tensor(grad, mesh, [Shard(0)])
         assert det.check_gradients(sharded, step=4) is False
+
+
+def _check_loss_beside_async_saves(
+    rank: int, world: int, port: int, root: str, out_dir: str
+) -> None:
+    """Make NaN checks while each of a run of async saves is in flight; write how many were wrong.
+
+    ``dcp.async_save`` runs gloo collectives on the default group from a background thread,
+    so a check that voted on that group too could pair with one of them on another rank and
+    deadlock. The default group times out a collective after ``VOTE_TIMEOUT_S``, so such a
+    check fails fast. Rank 1's loss is NaN in the last check of each round, which must fail on
+    every rank; every other check must pass.
+    """
+    import torch.distributed.checkpoint as dcp
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=VOTE_TIMEOUT_S)):
+        try:
+            det = NaNDetector(action="warn")
+            state = {f"w{k}": torch.full((256, 256), float(k)) for k in range(64)}
+            mark(out_dir, rank)
+            wrong = 0
+            for i in range(SAVE_ROUNDS):
+                future = dcp.async_save(state, checkpoint_id=f"{root}/save_{i}")
+                for j in range(CHECKS_PER_SAVE):
+                    bad = j == CHECKS_PER_SAVE - 1
+                    loss = float("nan") if bad and rank == 1 else 1.0
+                    wrong += det.check_loss(loss, step=i * CHECKS_PER_SAVE + j) is bad
+                future.result()
+            outcome = f"rounds={SAVE_ROUNDS} wrong={wrong} nans={det.state.total_nans}"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
 
 
 _TRITON_COMPILE_CHILD = """
@@ -456,7 +495,7 @@ class TestNaNDetector:
         """Run check_loss as one rank of a world whose other rank is bad or not.
 
         all_reduce adds the other rank's flag; returns the local flag seen by each
-        all_reduce call.
+        all_reduce call. The gloo group a detector makes without CUDA is a stand-in.
         """
         import kempnerforge.resilience.health as health
 
@@ -468,6 +507,7 @@ class TestNaNDetector:
 
         monkeypatch.setattr(health.dist, "is_initialized", lambda: True)
         monkeypatch.setattr(health.dist, "all_reduce", all_reduce)
+        monkeypatch.setattr(health.dist, "new_group", lambda **kwargs: "own group")
         return seen
 
     def test_a_bad_grad_norm_on_another_rank_fails_the_check_here(self, monkeypatch):
@@ -493,12 +533,20 @@ class TestNaNDetector:
             det.check_loss(1.0, step=1, grad_norm=float("inf"))
         assert seen == [1.0]
 
-    @pytest.mark.parametrize(("cuda", "device"), [(True, "cuda"), (False, "cpu")])
-    def test_the_flag_goes_on_cuda_only_when_cuda_is_available(self, monkeypatch, cuda, device):
-        """The flag is asked for on the device NCCL or gloo reduces, then made on the CPU."""
+    @pytest.mark.parametrize(
+        ("cuda", "device", "group"), [(True, "cuda", None), (False, "cpu", "own group")]
+    )
+    def test_the_flag_goes_on_cuda_only_when_cuda_is_available(
+        self, monkeypatch, cuda, device, group
+    ):
+        """The flag is asked for on the device NCCL or gloo reduces, then made on the CPU.
+
+        On CUDA it is reduced over the default group, and on the CPU over the detector's own.
+        """
         import kempnerforge.resilience.health as health
 
         devices: list[str] = []
+        groups: list = []
 
         class _RecordingTorch:
             def __getattr__(self, name):
@@ -510,10 +558,37 @@ class TestNaNDetector:
                 return torch.tensor(data, **kwargs)
 
         self._fake_world(monkeypatch, remote_bad=False)
+        monkeypatch.setattr(
+            health.dist, "all_reduce", lambda flag, group=None: groups.append(group)
+        )
         monkeypatch.setattr(health, "torch", _RecordingTorch())
         monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
         assert NaNDetector(action="warn").check_loss(1.0, step=1) is True
         assert devices == [device]
+        assert groups == [group]
+
+    @pytest.mark.parametrize("started", ["before", "after"])
+    def test_without_cuda_every_check_votes_over_one_group_of_its_own(self, monkeypatch, started):
+        """The detector makes one gloo group, when it is constructed or, if the process group
+        starts after that, at its first check, and both checks vote over it."""
+        import kempnerforge.resilience.health as health
+
+        made: list[dict] = []
+        groups: list = []
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(health.dist, "is_initialized", lambda: started == "before")
+        monkeypatch.setattr(health.dist, "new_group", lambda **kw: made.append(kw) or "own group")
+        monkeypatch.setattr(
+            health.dist, "all_reduce", lambda flag, group=None: groups.append(group)
+        )
+        det = NaNDetector(action="warn")
+        assert len(made) == (1 if started == "before" else 0)
+        monkeypatch.setattr(health.dist, "is_initialized", lambda: True)
+        assert det.check_loss(1.0, step=1) is True
+        assert det.check_gradients(torch.nn.Linear(2, 2), step=1) is True
+        assert det.check_loss(1.0, step=2) is True
+        assert made == [{"backend": "gloo", "timeout": default_pg_timeout}]
+        assert groups == ["own group"] * 3
 
     def test_last_good_loss_tracked(self):
         det = NaNDetector(action="warn")
@@ -579,6 +654,24 @@ class TestNaNDetectorAcrossRanks:
     def test_check_gradients_gives_every_rank_the_same_verdict(self):
         """Rank 0's own gradients are finite, so only the all-reduce can fail its check."""
         spawn(_check_gradients_across_ranks, 2)
+
+    @pytest.mark.timeout(360)
+    def test_checks_stay_right_while_async_saves_run(self, tmp_path):
+        """The checks do not vote on the default group that ``dcp.async_save`` also uses.
+
+        The ranks get 240 s to start, ``DEADLINE_S`` for the checks and 60 s to exit, so a
+        deadlock fails the test rather than hanging it; the 360 s timeout covers all three.
+        """
+        outcomes = run_to_outcomes(
+            _check_loss_beside_async_saves,
+            2,
+            (str(tmp_path / "ckpt"),),
+            tmp_path / "outcomes",
+            part="the NaN checks beside async saves",
+            part_s=DEADLINE_S,
+        )
+        expected = f"rounds={SAVE_ROUNDS} wrong=0 nans={SAVE_ROUNDS}"
+        assert outcomes == {rank: expected for rank in range(2)}
 
 
 class TestParamsAreFinite:
