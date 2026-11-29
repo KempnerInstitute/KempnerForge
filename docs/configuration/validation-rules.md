@@ -45,12 +45,16 @@ File:
 - `sdpa_backend ∈ {"auto", "flash", "efficient", "cudnn", "math"}`.
 - `attention_backend ∈ {"sdpa", "flex"}`.
 - `attention_backend = "flex"` requires `dim // n_heads ≥ 16` (below that the
-  Triton template fails to lower), and warns that `sdpa_backend` is ignored when
-  set. There is no upper bound — head_dim 256/320/384/512 are all verified
-  working. Note the usable set is not an interval: head_dim 192 fails to compile
-  on H200 / torch 2.11 while 128 and 256 are fine. That surfaces as a loud
-  compile-time error, not silent corruption, so it is documented rather than
-  guarded.
+  Triton template fails to lower). There is no upper bound: head_dim
+  256/320/384/512 are all verified working. Note the usable set is not an
+  interval: head_dim 192 fails to compile on H200 / torch 2.11 while 128 and 256
+  are fine. That surfaces as a loud compile-time error, not silent corruption,
+  so it is documented rather than guarded.
+- `attention_backend = "flex"` with an `sdpa_backend` other than `"auto"` logs a
+  warning: only a forward given a `BlockMask` (document or attention-group ids
+  without a key padding mask) runs FlexAttention, which ignores `sdpa_backend`.
+  Every other forward runs exactly as with `attention_backend = "sdpa"`, and
+  `sdpa_backend` applies to it as it does there.
 - `attention_backend = "flex"` requires `train.seq_len ≥ 128`, checked by
   `JobConfig` since it reads `[train]`. Below that an
   Inductor-compiled model silently leaks attention across document boundaries.
@@ -211,6 +215,20 @@ File:
 [`kempnerforge/config/profiling.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/profiling.py).
 
 - `end_step > start_step`.
+
+### `VLMConfig` freeze specs
+
+File:
+[`kempnerforge/config/vlm.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/vlm.py).
+
+- `freeze_schedule` start steps are strictly increasing.
+- Every `module` in `freeze` and in each `FreezeStage` is a module alias, a key of
+  `module_patterns`, or a parameter pattern, which holds a dot or one of `*?[`; a key
+  resolves as its alias first, dot or not. A bare word that is neither, such as a typo of
+  an alias, fails when the config loads. The check runs once the TOML is applied and again
+  once the CLI overrides land, so a name the TOML gets wrong must be fixed in the TOML.
+- The VLM build refuses a pattern in `freeze` or in a `FreezeStage` that matches no
+  parameter of the built model, and names it.
 
 ### `AdapterConfig`
 

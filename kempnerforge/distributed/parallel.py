@@ -493,7 +493,10 @@ def apply_fsdp2(
         reshard_after_forward: Whether to free gathered params after forward.
             True = always reshard (saves memory, default).
             False = keep gathered (useful when PP needs params across microbatches).
-            int = rate-limit the number of concurrent all-gathers.
+            int = the world size to reshard to after forward, a divisor of the
+            ``dp_shard`` size: each unit stays sharded over groups of that many
+            ranks, so the backward all-gather runs within a group, at more memory
+            than True.
     """
     if not has_dp_mesh(device_mesh):
         logger.info("No DP dimensions in mesh; skipping FSDP2")
@@ -697,7 +700,9 @@ def _build_vlm(
          parameters stay in its HF dtype (D16) to avoid ViT LayerNorm
          numerical drift; with ``vision_config.mixed_precision`` set,
          ``_set_encoder_precision`` makes it compute in that dtype.
-      7. Freeze specs are applied via ``apply_freeze_specs``, and ``wrapper.train()``
+      7. Every parameter pattern in ``vlm.freeze`` and ``vlm.freeze_schedule``
+         must match a parameter (``ValueError`` names those that match none).
+         Freeze specs are applied via ``apply_freeze_specs``, and ``wrapper.train()``
          sets the modes training runs in, which keeps an encoder whose parameters
          are all frozen in ``eval()`` (``VLMWrapper.train``), one that a later stage
          unfreezes included. An encoder treated as frozen in step 5 is switched to
@@ -708,7 +713,11 @@ def _build_vlm(
     from kempnerforge.model.adapter import build_adapter
     from kempnerforge.model.transformer import Transformer
     from kempnerforge.model.vlm import VLMWrapper, _is_encoder_frozen, build_modality_strategy
-    from kempnerforge.training.freeze import apply_freeze_specs, trainable_during_run
+    from kempnerforge.training.freeze import (
+        apply_freeze_specs,
+        trainable_during_run,
+        unmatched_patterns,
+    )
 
     assert vlm_config is not None, "_build_vlm requires vlm_config to be set"
     assert vision_config is not None, "_build_vlm requires vision_config to be set"
@@ -788,6 +797,18 @@ def _build_vlm(
     transformer.to(dtype=param_dtype)
     adapter.to(dtype=param_dtype)
 
+    every_spec = [
+        *vlm_config.freeze,
+        *(spec for stage in vlm_config.freeze_schedule for spec in stage.specs),
+    ]
+    unmatched = unmatched_patterns(wrapper, every_spec, vlm_config.module_patterns)
+    if unmatched:
+        example = next(name for name, _ in wrapper.named_parameters())
+        raise ValueError(
+            f"vlm.freeze and vlm.freeze_schedule name parameter patterns that match no "
+            f"parameter: {unmatched}. A pattern matches the names the built model gives its "
+            f"parameters, such as {example!r}."
+        )
     apply_freeze_specs(wrapper, vlm_config.freeze, vlm_config.module_patterns)
     wrapper.train()
     if encoder_frozen:
