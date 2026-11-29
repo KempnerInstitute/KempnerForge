@@ -156,6 +156,12 @@ members. `model.activation` also rejects core's own `mlp` keys
 and `relu`, and rejects a plugin's MLP when `num_experts > 0`, since the
 MoE expert kernels compute core's MLPs from the expert weights.
 
+`model.model_type` is a string that selects a `model` builder, so
+`--model.model_type` must name `transformer` (core's `Transformer`) or a
+model registered under `model`, such as one a module in `plugins`
+registers; any other name raises a `ValueError` that lists the
+registered names.
+
 ## Unknown keys
 
 `_apply_dict_to_dataclass` rejects keys not declared on the dataclass.

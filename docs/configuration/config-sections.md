@@ -65,7 +65,7 @@ Architecture hyperparameters and MoE knobs.
 | `tie_embeddings` | `bool` | `False` | share embedding and output-head weight |
 | `qk_norm` | `bool` | `False` | RMSNorm over Q/K per head before RoPE |
 | `init_std` | `float` | `0.02` | weight-init std (GPT-2 / Llama convention) |
-| `model_type` | `str` | `"transformer"` | `model` registry key |
+| `model_type` | `str` | `"transformer"` | `model` registry key: core's `Transformer` or a model a plugin registered, checked when the config loads; only a text run without pipeline parallelism builds the model it names, so a VLM or pipeline-parallel run refuses any other name (see [Validation rules](validation-rules.md#model-type-on-vlm-and-pipeline-parallel-runs)) |
 | `sdpa_backend` | `str` | `"auto"` | one of `"auto"`, `"flash"`, `"efficient"`, `"cudnn"`, `"math"`; `"flash"` takes no attention mask on CUDA, so training runs that build one are refused (see [Validation rules](validation-rules.md#flash-attention-and-masked-runs)) |
 | `attention_backend` | `str` | `"sdpa"` | `"sdpa"` or `"flex"`; `"flex"` routes packed batches (`data.pack_sequences`) through FlexAttention's block-sparse mask. Requires `train.seq_len ≥ 128` and `head_dim ≥ 16` |
 

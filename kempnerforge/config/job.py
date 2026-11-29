@@ -10,7 +10,7 @@ from kempnerforge.config.data import DataConfig
 from kempnerforge.config.distributed import DistributedConfig
 from kempnerforge.config.eval import EvalConfig
 from kempnerforge.config.metrics import MetricsConfig
-from kempnerforge.config.model import FLEX_BLOCK_SIZE, ModelConfig
+from kempnerforge.config.model import CORE_MODEL_TYPE, FLEX_BLOCK_SIZE, ModelConfig
 from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.profiling import ProfilingConfig
 from kempnerforge.config.scheduler import SchedulerConfig
@@ -276,6 +276,24 @@ class JobConfig:
     def validate(self, world_size: int = 1) -> None:
         """Run cross-config validations that depend on the world size."""
         self.distributed.validate_world_size(world_size)
+
+        if self.model.model_type != CORE_MODEL_TYPE and (self.is_vlm or self.distributed.pp > 1):
+            if self.is_vlm:
+                run = "[vlm]: a VLM run builds the built-in Transformer inside the VLM wrapper"
+                instead = "without [vlm]"
+            else:
+                run = (
+                    f"pipeline parallelism (distributed.pp = {self.distributed.pp}): a "
+                    "pipeline-parallel run builds each stage from the built-in Transformer's blocks"
+                )
+                instead = "with distributed.pp = 1"
+            raise ValueError(
+                f"model.model_type = {self.model.model_type!r} is not supported with {run} and "
+                "never looks model.model_type up, so it would train another model than the one "
+                "named. Only a text run without pipeline parallelism builds the model that "
+                f"model.model_type names. Set model.model_type = {CORE_MODEL_TYPE!r}, or train "
+                f"the named model {instead}."
+            )
 
         if self.train.seq_len > self.model.max_seq_len:
             raise ValueError(

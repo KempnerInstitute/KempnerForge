@@ -18,6 +18,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from kempnerforge.config.model import CORE_MODEL_TYPE
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.config.vlm import CrossAttentionConfig, MoMaConfig, MoTConfig, VLMConfig
@@ -821,6 +822,6 @@ def _argument_or_context(
     return argument if argument is not None else from_context
 
 
-@registry.register_model("transformer")
+@registry.register_model(CORE_MODEL_TYPE)
 def _build_transformer(model_config: ModelConfig) -> Transformer:
     return Transformer(model_config)

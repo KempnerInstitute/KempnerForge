@@ -22,7 +22,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
-from kempnerforge.config.model import CORE_MLP_KEY_ACTIVATIONS, Activation, NormType
+from kempnerforge.config.model import (
+    CORE_MLP_KEY_ACTIVATIONS,
+    CORE_MODEL_TYPE,
+    Activation,
+    ModelConfig,
+    NormType,
+)
 from kempnerforge.config.registry import registry
 from kempnerforge.config.scheduler import SchedulerType
 from kempnerforge.config.schema import JobConfig
@@ -65,6 +71,26 @@ def _coerce_registry_enum(enum_type: type[Enum], category: str, value: Any) -> A
             f"{category!r} names: {sorted(registered)}. Modules listed in 'plugins' "
             "register their names before this check."
         ) from None
+
+
+def _check_model_type(value: Any) -> Any:
+    """Return ``value`` when it names a builder registered under ``model``.
+
+    Core's ``Transformer`` registers as ``CORE_MODEL_TYPE`` when its module is
+    imported, so that name passes whatever was imported; a plugin's model passes once
+    the module that registers it is imported, as ``load_config`` does for ``plugins``.
+
+    Raises:
+        ValueError: ``value`` names no registered model; the message lists those
+            that are.
+    """
+    registered = sorted({CORE_MODEL_TYPE, *registry.list("model")})
+    if isinstance(value, str) and value in registered:
+        return value
+    raise ValueError(
+        f"{value!r} is not registered under 'model'. Registered 'model' names: "
+        f"{registered}. Modules listed in 'plugins' register their names before this check."
+    )
 
 
 def _coerce_value(field_type: Any, value: Any) -> Any:
@@ -186,9 +212,15 @@ def _coerce_number(field_type: type[int] | type[float], value: Any) -> int | flo
 
 
 def _coerce_field(dc_type: type, name: str, hint: Any, raw: Any) -> Any:
-    """``_coerce_value`` for the field ``name`` of ``dc_type``, whose errors name it."""
+    """``_coerce_value`` for the field ``name`` of ``dc_type``, whose errors name it.
+
+    ``ModelConfig.model_type`` must also pass ``_check_model_type``.
+    """
     try:
-        return _coerce_value(hint, raw)
+        value = _coerce_value(hint, raw)
+        if dc_type is ModelConfig and name == "model_type":
+            return _check_model_type(value)
+        return value
     except ValueError as e:
         raise ValueError(f"{dc_type.__name__}.{name}: {e}") from None
 

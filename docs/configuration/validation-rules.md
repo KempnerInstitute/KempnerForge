@@ -315,6 +315,22 @@ with `dp_shard=-1` resolving to `world_size / (dp_replicate·tp·pp·cp·ep)`
 (must be an integer). Any mismatch raises `ValueError` naming all six
 factors and the resolved `dp_shard`.
 
+### Model type on VLM and pipeline-parallel runs
+
+```
+model.model_type != "transformer" && (vlm set || distributed.pp > 1)  →  ValueError
+```
+
+Only a text run without pipeline parallelism looks `model.model_type` up
+in the `model` registry. A VLM run builds core's `Transformer` inside the
+VLM wrapper, and a pipeline-parallel run builds each stage from the
+`Transformer`'s blocks, so either would train another model than the one
+named. The error names the setting, the run that ignores it and the run
+that honors it: set `model.model_type = "transformer"`, or train the named
+model on a text run with `distributed.pp = 1`. A name that nothing
+registers fails earlier, when the config loads (see
+[Registry](registry.md)).
+
 ### Sequence length
 
 ```
