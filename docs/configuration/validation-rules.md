@@ -147,6 +147,10 @@ the fields a VLM run never reads
 ([`[data]` fields a VLM run never reads](#data-fields-a-vlm-run-never-reads)),
 `mix_temperature` on a text run without a mixture
 ([Mixture temperature without a mixture](#mixture-temperature-without-a-mixture)),
+`hf_streaming` on a text run that does not read `hf_dataset_name` alone
+([`hf_streaming` on a text run that does not stream](#hf_streaming-on-a-text-run-that-does-not-stream)),
+`file_pattern` and `token_dtype` on a text run that reads no token shards
+([Token-shard fields without token shards](#token-shard-fields-without-token-shards)),
 and one field of the annealing shortcut without the other
 ([One annealing shortcut field without the other](#one-annealing-shortcut-field-without-the-other)).
 
@@ -451,6 +455,37 @@ run reads instead, `data.dataset_path`, else `data.hf_dataset_name`, else
 random tokens, and asks for the sources as `[[data.datasets]]` tables or the
 temperature back at 1.0. A VLM run refuses it with the other fields it never
 reads.
+
+### `hf_streaming` on a text run that does not stream
+
+```
+vlm unset && data.hf_streaming && (data.datasets is nonempty || data.dataset_path)  →  ValueError
+```
+
+Only a text run on `data.hf_dataset_name` alone streams. A `[[data.datasets]]`
+mixture loads each `hf_name` source whole into a map-style dataset, and a run
+on `data.dataset_path` reads its token shards, so the setting would be dropped
+silently, and a mixture source meant to be streamed would be downloaded and
+tokenized in full. The error names what the run reads instead. A run with no
+data source, which trains on random tokens, is left alone. An image VLM run
+refuses the field with the other fields it never reads, and `[video]` with the
+other Hugging Face fields.
+
+### Token-shard fields without token shards
+
+```
+vlm unset && (data.file_pattern or data.token_dtype differs from its default)
+&& the run reads data.hf_dataset_name, or a mixture whose sources are all hf_name  →  ValueError
+```
+
+`file_pattern` and `token_dtype` describe the token shards of
+`data.dataset_path` and of a `[[data.datasets]]` source with a `path`. A run on
+`data.hf_dataset_name`, or a mixture of `hf_name` sources only, reads none, so
+the fields would be dropped silently. The error lists each such field with its
+value, says what the run reads, and gives the defaults to put back. A run with
+no data source is left alone, so a config can clear its `data.dataset_path` on
+the command line to train on random tokens and keep its shard settings. A VLM
+run refuses them with the other fields it never reads.
 
 ### One annealing shortcut field without the other
 

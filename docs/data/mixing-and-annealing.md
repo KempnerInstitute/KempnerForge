@@ -55,6 +55,13 @@ Only a text run builds the mixture. A VLM run reads its data from
 `[[data.datasets]]` there (see
 [Validation rules](../configuration/validation-rules.md#a-mixture-on-a-vlm-run)).
 
+A mixture loads each `hf_name` source whole into a map-style dataset, so
+`JobConfig.validate` refuses `data.hf_streaming = true` with
+`[[data.datasets]]`, and a mixture without a `path` source reads neither
+`data.file_pattern` nor `data.token_dtype`, which it refuses away from their
+defaults (see
+[Validation rules](../configuration/validation-rules.md#token-shard-fields-without-token-shards)).
+
 Every mmap source globs the same `data.file_pattern`, and each matched
 file is read by its own suffix, so one pattern can cover a `.bin` source
 and an `.npy` source. The `.bin` dtype is resolved per source: its own

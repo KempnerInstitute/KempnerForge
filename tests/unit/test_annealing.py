@@ -1200,3 +1200,143 @@ class TestVlmRunsNeverReadTokenShards:
             load_config(str(toml), cli_args=[cleared, "--data.hf_streaming=true"]).validate(
                 world_size=1
             )
+
+
+class TestHfStreamingNeedsAHubSourceAlone:
+    """Only a text run on ``data.hf_dataset_name`` alone streams: a ``[[data.datasets]]`` mixture
+    loads each ``hf_name`` source whole, and a run on ``data.dataset_path`` reads its token
+    shards, so ``JobConfig.validate`` refuses ``data.hf_streaming = true`` on both, naming what
+    the run reads instead. A run with no data source, on random tokens, is left alone."""
+
+    MIXTURE = (
+        r"^data\.hf_streaming = True streams only a run on data\.hf_dataset_name alone, but this "
+        r"run builds a \[\[data\.datasets\]\] mixture, which loads each hf_name source whole, so "
+        r"it would be ignored\. Leave data\.hf_streaming at False\.$"
+    )
+    SHARDS = (
+        r"^data\.hf_streaming = True streams only a run on data\.hf_dataset_name alone, but this "
+        r"run reads data\.dataset_path, so it would be ignored\. Leave data\.hf_streaming at "
+        r"False\.$"
+    )
+
+    def test_the_issue_reproduction(self):
+        """A mixture with one ``hf_name`` source and a run on ``data.dataset_path``, each with
+        ``data.hf_streaming = true``, validated and loaded their data whole; both are refused.
+        The same corpus as ``data.hf_dataset_name`` alone streams and validates."""
+        mixture = DataConfig(
+            hf_streaming=True,
+            tokenizer_path="/data/tokenizer",
+            datasets=[DatasetSource(name="web", hf_name="/data/corpus")],
+        )
+        with pytest.raises(ValueError, match=self.MIXTURE):
+            JobConfig(data=mixture).validate(world_size=1)
+        shards = DataConfig(hf_streaming=True, dataset_path="/data/tokens")
+        with pytest.raises(ValueError, match=self.SHARDS):
+            JobConfig(data=shards).validate(world_size=1)
+        alone = DataConfig(
+            hf_streaming=True, hf_dataset_name="/data/corpus", tokenizer_path="/data/tokenizer"
+        )
+        JobConfig(data=alone).validate(world_size=1)
+
+    def test_a_mixture_of_token_shards_refuses_it_too(self):
+        sources = [DatasetSource(name="web", path="/data/web"), DatasetSource(path="/data/code")]
+        with pytest.raises(ValueError, match=self.MIXTURE):
+            JobConfig(data=DataConfig(hf_streaming=True, datasets=sources)).validate(world_size=1)
+
+    def test_a_run_without_a_data_source_is_left_alone(self):
+        JobConfig(data=DataConfig(hf_streaming=True)).validate(world_size=1)
+
+    def test_the_setting_and_the_sources_may_come_from_the_command_line(self, tmp_path):
+        """The check reads the config after the overrides: a streaming TOML on
+        ``data.hf_dataset_name`` validates, is refused once the command line adds token shards
+        or mixture sources, and passes again with streaming turned off there."""
+        toml = tmp_path / "streaming.toml"
+        toml.write_text(
+            '[data]\nhf_dataset_name = "org/corpus"\nhf_streaming = true\n'
+            'tokenizer_path = "org/tokenizer"\n'
+        )
+        load_config(str(toml), cli_args=[]).validate(world_size=1)
+        shards = ["--data.hf_dataset_name=", "--data.dataset_path=/data/tokens"]
+        with pytest.raises(ValueError, match=self.SHARDS):
+            load_config(str(toml), cli_args=shards).validate(world_size=1)
+        sources = "--data.datasets=[{'hf_name': 'org/corpus', 'name': 'web'}]"
+        with pytest.raises(ValueError, match=self.MIXTURE):
+            load_config(str(toml), cli_args=[sources]).validate(world_size=1)
+        off = [sources, "--data.hf_streaming=false"]
+        load_config(str(toml), cli_args=off).validate(world_size=1)
+
+
+class TestShardFieldsNeedTokenShards:
+    """``data.file_pattern`` and ``data.token_dtype`` describe token shards, which only
+    ``data.dataset_path`` and a ``[[data.datasets]]`` source with a ``path`` hold, so
+    ``JobConfig.validate`` refuses either away from its default on a text run that reads
+    Hugging Face data and no token shards, naming what the run reads and the defaults to put
+    back. A run with no data source, on random tokens, is left alone."""
+
+    FIELDS = (
+        r", so they would be ignored: data\.file_pattern = '\*\.bin', data\.token_dtype = "
+        r"'uint32'\. Leave them at their defaults \(file_pattern = '\*\.npy', token_dtype = ''\)\.$"
+    )
+
+    def test_the_issue_reproduction(self):
+        """A run on ``data.hf_dataset_name`` and a mixture of one ``hf_name`` source, each with
+        ``data.file_pattern = "*.bin"`` and ``data.token_dtype = "uint32"``, validated and
+        trained on the tokenized corpus; both are refused. Runs that read token shards keep
+        the two fields."""
+        shard_fields = {"file_pattern": "*.bin", "token_dtype": "uint32"}
+        alone = DataConfig(hf_dataset_name="/data/corpus", **shard_fields)
+        refusal = (
+            r"^These \[data\] fields describe token shards, but this run reads "
+            r"data\.hf_dataset_name" + self.FIELDS
+        )
+        with pytest.raises(ValueError, match=refusal):
+            JobConfig(data=alone).validate(world_size=1)
+        hub_only = DataConfig(
+            datasets=[DatasetSource(name="web", hf_name="/data/corpus")], **shard_fields
+        )
+        refusal = (
+            r"^These \[data\] fields describe token shards, but this run builds a "
+            r"\[\[data\.datasets\]\] mixture of hf_name sources only" + self.FIELDS
+        )
+        with pytest.raises(ValueError, match=refusal):
+            JobConfig(data=hub_only).validate(world_size=1)
+
+        on_shards = DataConfig(dataset_path="/data/tokens", **shard_fields)
+        JobConfig(data=on_shards).validate(world_size=1)
+        sources = [DatasetSource(name="web", hf_name="/data/corpus"), DatasetSource(path="/d/a")]
+        JobConfig(data=DataConfig(datasets=sources, **shard_fields)).validate(world_size=1)
+
+    def test_one_field_is_named_alone(self):
+        refusal = (
+            r"^These \[data\] fields describe token shards, but this run reads "
+            r"data\.hf_dataset_name, so they would be ignored: data\.token_dtype = 'uint16'\. "
+            r"Leave them at their defaults \(token_dtype = ''\)\.$"
+        )
+        data = DataConfig(hf_dataset_name="/data/corpus", token_dtype="uint16")
+        with pytest.raises(ValueError, match=refusal):
+            JobConfig(data=data).validate(world_size=1)
+
+    def test_a_run_without_a_data_source_is_left_alone(self, tmp_path):
+        """A shipped config's token-shard settings stay valid when the command line clears its
+        ``data.dataset_path`` to train on random tokens."""
+        toml = tmp_path / "shards.toml"
+        toml.write_text('[data]\ndataset_path = "/data/tokens"\nfile_pattern = "tokenized_*.bin"\n')
+        load_config(str(toml), cli_args=["--data.dataset_path="]).validate(world_size=1)
+
+    def test_the_fields_and_the_source_may_come_from_the_command_line(self, tmp_path):
+        """The check reads the config after the overrides: a TOML on token shards that the
+        command line switches to ``data.hf_dataset_name`` is refused for its ``file_pattern``,
+        and passes once the command line puts it back at its default."""
+        toml = tmp_path / "shards.toml"
+        toml.write_text('[data]\ndataset_path = "/data/tokens"\nfile_pattern = "tokenized_*.bin"\n')
+        load_config(str(toml), cli_args=[]).validate(world_size=1)
+        switched = ["--data.dataset_path=", "--data.hf_dataset_name=org/corpus"]
+        refusal = (
+            r"^These \[data\] fields describe token shards, but this run reads "
+            r"data\.hf_dataset_name, so they would be ignored: data\.file_pattern = "
+            r"'tokenized_\*\.bin'\. "
+        )
+        with pytest.raises(ValueError, match=refusal):
+            load_config(str(toml), cli_args=switched).validate(world_size=1)
+        reset = [*switched, "--data.file_pattern=*.npy"]
+        load_config(str(toml), cli_args=reset).validate(world_size=1)

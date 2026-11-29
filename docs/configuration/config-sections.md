@@ -170,8 +170,8 @@ Single dataset, HuggingFace source, or mixture; optional phase schedule.
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
 | `dataset_path` | `str` | `""` | directory of pre-tokenized shards (text runs only) |
-| `file_pattern` | `str` | `"*.npy"` | glob inside `dataset_path`; each match is read by its own suffix, `.bin` or `.npy` (text runs only) |
-| `token_dtype` | `str` | `""` | dtype of raw `.bin` shards, `"uint16"` or `"uint32"`; `""` takes `tokenized_info.dtype` from the `metadata.yaml` beside them (see [Memory-mapped dataset](../data/memory-mapped.md)); text runs only |
+| `file_pattern` | `str` | `"*.npy"` | glob inside `dataset_path`; each match is read by its own suffix, `.bin` or `.npy`; read only with token shards |
+| `token_dtype` | `str` | `""` | dtype of raw `.bin` shards, `"uint16"` or `"uint32"`; `""` takes `tokenized_info.dtype` from the `metadata.yaml` beside them (see [Memory-mapped dataset](../data/memory-mapped.md)); read only with token shards |
 | `tokenizer_path` | `str` | `""` | path or HF id for the tokenizer |
 | `num_workers` | `int` | `4` | DataLoader workers |
 | `pin_memory` | `bool` | `True` | DataLoader pin memory |
@@ -184,7 +184,7 @@ Single dataset, HuggingFace source, or mixture; optional phase schedule.
 | `hf_dataset_prompt_field` | `str` | `""` | VLM only: prompt column (`""` = no prompt mask) |
 | `hf_image_size` | `int` | `224` | VLM only: target square image size |
 | `hf_max_images` | `int` | `1` | VLM only: images a document may hold; rows holding more are skipped when the dataset is loaded, and one warning counts them. `n ≥ 2` places a document's images' tokens before its text and, without packing, lays each document out on its own row of `train.seq_len` (Joint-Decoder only, not with `train.mixed_precision = "fp8"` or, under `attention_backend = "sdpa"`, `model.sdpa_backend = "flash"`) |
-| `hf_streaming` | `bool` | `False` | stream `hf_dataset_name` as an `IterableDataset` on a text run, for large corpora; an image VLM run loads its whole split |
+| `hf_streaming` | `bool` | `False` | stream `hf_dataset_name` as an `IterableDataset`, for large corpora; only a text run on `hf_dataset_name` alone streams |
 | `pack_sequences` | `bool` | `False` | document-aware packing with cross-doc isolation (feeds `doc_ids` to attention); on a Joint-Decoder VLM run, packs `train.batch_size` image-text documents per micro-batch into rows of `train.seq_len`, each document's image tokens before its text, positions restarting per document |
 | `datasets` | `list[DatasetSource]` | `[]` | multi-dataset mixture of a text run (overrides `dataset_path`/`hf_dataset_name` when non-empty); refused on a VLM run |
 | `mix_temperature` | `float` | `1.0` | scaling of a `datasets` mixture's weights; `1.0` → as-is, larger → more uniform; any other value needs a mixture |
@@ -200,6 +200,10 @@ A VLM run reads no token shards and builds no mixture, so `dataset_path`,
 there, as does `hf_streaming` on an image VLM run, which loads its whole
 split; see
 [Validation rules](validation-rules.md#data-fields-a-vlm-run-never-reads).
+On a text run, `hf_streaming` needs `hf_dataset_name` alone, and
+`file_pattern` and `token_dtype` need token shards (`dataset_path` or a
+`datasets` source's `path`) unless the run has no data source; see
+[Validation rules](validation-rules.md#hf_streaming-on-a-text-run-that-does-not-stream).
 
 ### `DatasetSource`
 

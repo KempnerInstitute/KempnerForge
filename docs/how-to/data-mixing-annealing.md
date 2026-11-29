@@ -59,7 +59,8 @@ At least one of `path` / `hf_name` must be set per source, enforced by
 `DataConfig.__post_init__`. `JobConfig.validate` refuses two sources that
 go by one name, since a phase would give them one weight and their
 metrics would share one label; two configs of one `hf_name` need a `name`
-each.
+each. A mixture loads each `hf_name` source whole: `data.hf_streaming` does
+not apply to it, and `JobConfig.validate` refuses it.
 
 When any `[[data.datasets]]` is present, `build_data_pipeline` builds a
 [`MixtureDataset`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/dataset.py)

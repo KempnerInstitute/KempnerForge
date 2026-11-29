@@ -32,14 +32,31 @@ _VIDEO_INSTEAD_OF_DATA_HF_FIELDS = {
     "hf_streaming": "no [video] counterpart",
 }
 
-_VLM_UNREAD_DATA_FIELDS = frozenset(
-    {"dataset_path", "file_pattern", "token_dtype", "mix_temperature"}
-)
+_TOKEN_SHARD_FIELDS = frozenset({"file_pattern", "token_dtype"})
+
+_VLM_UNREAD_DATA_FIELDS = _TOKEN_SHARD_FIELDS | {"dataset_path", "mix_temperature"}
 
 
 def _set_away_from_default(value: object, default: object) -> bool:
     """Whether ``value`` departs from ``default``; ``""`` is unset where the default is ``None``."""
     return bool(value) if default is None else value != default
+
+
+def _unread_data_settings(data: DataConfig, names: frozenset[str]) -> tuple[str, str]:
+    """The fields of ``data`` named in ``names`` that depart from their defaults, for an error.
+
+    Returns them as ``"data.<name> = <value>"`` and their defaults as ``"<name> = <default>"``,
+    each joined with ``", "`` in the order ``DataConfig`` declares them; two empty strings when
+    every such field keeps its default.
+    """
+    changed = [
+        spec
+        for spec in fields(DataConfig)
+        if spec.name in names and _set_away_from_default(getattr(data, spec.name), spec.default)
+    ]
+    settings = ", ".join(f"data.{spec.name} = {getattr(data, spec.name)!r}" for spec in changed)
+    defaults = ", ".join(f"{spec.name} = {spec.default!r}" for spec in changed)
+    return settings, defaults
 
 
 def _arch_of(vlm: VLMConfig) -> str:
@@ -360,40 +377,57 @@ class JobConfig:
                 if self.is_video
                 else _VLM_UNREAD_DATA_FIELDS | {"hf_streaming"}
             )
-            ignored = [
-                spec
-                for spec in fields(DataConfig)
-                if spec.name in unread
-                and _set_away_from_default(getattr(self.data, spec.name), spec.default)
-            ]
-            if ignored:
+            settings, reset = _unread_data_settings(self.data, unread)
+            if settings:
                 reads = (
                     "A [video] run reads its data from [video]"
                     if self.is_video
                     else "An image VLM run loads the whole data.hf_dataset_name split into a "
                     "map-style dataset"
                 )
-                settings = ", ".join(
-                    f"data.{spec.name} = {getattr(self.data, spec.name)!r}" for spec in ignored
-                )
-                reset = ", ".join(f"{spec.name} = {spec.default!r}" for spec in ignored)
                 raise ValueError(
                     f"{reads} and builds no [[data.datasets]] mixture, so these [data] fields "
                     f"would be ignored: {settings}. Leave them at their defaults ({reset})."
                 )
-        elif not self.data.datasets and self.data.mix_temperature != 1.0:
-            if self.data.dataset_path:
-                reads = "reads data.dataset_path"
-            elif self.data.hf_dataset_name:
-                reads = "reads data.hf_dataset_name"
-            else:
-                reads = "trains on random tokens, with no data source,"
-            raise ValueError(
-                f"data.mix_temperature = {self.data.mix_temperature!r} would scale the weights of "
-                f"a [[data.datasets]] mixture, but this run {reads} and builds none, so it would "
-                "be ignored. List the sources as [[data.datasets]] tables or leave "
-                "data.mix_temperature at 1.0."
+        else:
+            if not self.data.datasets and self.data.mix_temperature != 1.0:
+                if self.data.dataset_path:
+                    reads = "reads data.dataset_path"
+                elif self.data.hf_dataset_name:
+                    reads = "reads data.hf_dataset_name"
+                else:
+                    reads = "trains on random tokens, with no data source,"
+                raise ValueError(
+                    f"data.mix_temperature = {self.data.mix_temperature!r} would scale the "
+                    f"weights of a [[data.datasets]] mixture, but this run {reads} and builds "
+                    "none, so it would be ignored. List the sources as [[data.datasets]] tables "
+                    "or leave data.mix_temperature at 1.0."
+                )
+            if self.data.hf_streaming and (self.data.datasets or self.data.dataset_path):
+                reads = (
+                    "builds a [[data.datasets]] mixture, which loads each hf_name source whole"
+                    if self.data.datasets
+                    else "reads data.dataset_path"
+                )
+                raise ValueError(
+                    "data.hf_streaming = True streams only a run on data.hf_dataset_name alone, "
+                    f"but this run {reads}, so it would be ignored. Leave data.hf_streaming at "
+                    "False."
+                )
+            shards = any(source.path for source in self.data.datasets) or (
+                not self.data.datasets and bool(self.data.dataset_path)
             )
+            settings, reset = _unread_data_settings(self.data, _TOKEN_SHARD_FIELDS)
+            if settings and not shards and (self.data.datasets or self.data.hf_dataset_name):
+                reads = (
+                    "builds a [[data.datasets]] mixture of hf_name sources only"
+                    if self.data.datasets
+                    else "reads data.hf_dataset_name"
+                )
+                raise ValueError(
+                    f"These [data] fields describe token shards, but this run {reads}, so they "
+                    f"would be ignored: {settings}. Leave them at their defaults ({reset})."
+                )
         if self.data.anneal_weights and self.data.phases:
             raise ValueError(
                 "data.anneal_weights would be ignored: data.phases take the place of the "

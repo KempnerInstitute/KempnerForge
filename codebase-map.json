@@ -210,6 +210,8 @@
         "tests/unit/test_annealing.py::TestAnnealingShortcutNeedsBothFields",
         "tests/unit/test_annealing.py::TestMixTemperatureNeedsAMixture",
         "tests/unit/test_annealing.py::TestVlmRunsNeverReadTokenShards",
+        "tests/unit/test_annealing.py::TestHfStreamingNeedsAHubSourceAlone",
+        "tests/unit/test_annealing.py::TestShardFieldsNeedTokenShards",
         "tests/unit/test_fp8.py::TestFP8Config",
         "tests/unit/test_vision_config.py::TestHFEncoderPath",
         "tests/unit/test_video_config.py::TestJobConfigVideoWiring"
@@ -2091,9 +2093,11 @@
           "TestVlmRunsBuildNoMixture(4)",
           "TestAnnealingShortcutNeedsBothFields(4)",
           "TestMixTemperatureNeedsAMixture(3)",
-          "TestVlmRunsNeverReadTokenShards(5)"
+          "TestVlmRunsNeverReadTokenShards(5)",
+          "TestHfStreamingNeedsAHubSourceAlone(4)",
+          "TestShardFieldsNeedTokenShards(4)"
         ],
-        "count": 66
+        "count": 74
       },
       "tests/unit/test_hooks.py": {
         "classes": [
