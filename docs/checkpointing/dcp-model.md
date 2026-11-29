@@ -280,7 +280,9 @@ size. Every rank sends rank 0 the index it reads and the shape of each
 model tensor it loads, keyed as DCP flattens the state, with the names
 of every expert-parallel rank's experts; rank 0 reads each index once and
 broadcasts one verdict, so every rank refuses alike a checkpoint that
-holds a model tensor none of them loads, or one of another size. See
+holds a model tensor none of them loads, or one of another size, or that
+lacks one a rank loads, before any rank's `dcp.load` could fail on it
+alone. See
 [Resharding § What to check if resharding fails](resharding.md#what-to-check-if-resharding-fails).
 
 A Muon checkpoint saved before the inner AdamW was checkpointed is the

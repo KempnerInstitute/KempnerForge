@@ -512,7 +512,7 @@ def _held_model_entries(
 
 def _model_misfit(
     held: Mapping[str, tuple[int, ...] | None], saved: Mapping[str, Any]
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str]]:
     """Compare the model entries a load reads from a DCP index with what the index holds.
 
     ``held`` maps each key the entries can be held under to its global shape, None for an
@@ -520,22 +520,38 @@ def _model_misfit(
     ``state_dict_metadata``.
 
     Returns:
-        The model keys of the index that no held entry takes, sorted, and a description of each
-        held tensor the index holds at another size, in key order.
+        The model keys of the index that no held entry takes, sorted; a description of each
+        held tensor the index holds at another size, in key order; and the keys of the held
+        tensors the index does not hold, sorted.
     """
     extra = sorted(key for key in saved if key.startswith(_MODEL_PREFIX) and key not in held)
     resized = []
+    missing = []
     for key, shape in sorted(held.items()):
-        meta = saved.get(key)
-        if shape is None or not isinstance(meta, TensorStorageMetadata):
+        if shape is None:
             continue
-        if tuple(meta.size) != shape:
+        if key not in saved:
+            missing.append(key)
+            continue
+        meta = saved[key]
+        if isinstance(meta, TensorStorageMetadata) and tuple(meta.size) != shape:
             resized.append(f"{key} (saved {list(meta.size)}, this run {list(shape)})")
-    return extra, resized
+    return extra, resized, missing
 
 
-def _misfit_message(where: Path, extra: Sequence[str], resized: Sequence[str]) -> str:
-    """Why the DCP index in ``where`` does not fit the model a load would read into it."""
+def _misfit_message(
+    where: Path,
+    extra: Sequence[str],
+    resized: Sequence[str],
+    missing: Sequence[str],
+    offer_override: bool,
+) -> str:
+    """Why the DCP index in ``where`` does not fit the model a load would read into it.
+
+    ``offer_override`` names ``checkpoint.ignore_extra_model_tensors`` as the way to load the
+    tensors the model shares with the checkpoint, for a load whose indexes hold every tensor
+    it reads, each at its size.
+    """
     found = []
     if extra:
         found.append(
@@ -544,14 +560,19 @@ def _misfit_message(where: Path, extra: Sequence[str], resized: Sequence[str]) -
     if resized:
         examples = ", ".join(resized[:5])
         found.append(f"{len(resized)} model tensors of another size, such as {examples}")
+    clauses = [f"holds {' and '.join(found)}"] if found else []
+    if missing:
+        clauses.append(
+            f"lacks {len(missing)} model tensors this run loads, such as {list(missing[:5])}"
+        )
     route = ""
-    if not resized:
+    if offer_override:
         route = (
             ", or, to start this model from the tensors it shares with the checkpoint and leave "
             "the others unread, set checkpoint.ignore_extra_model_tensors = true"
         )
     return (
-        f"{where} holds {' and '.join(found)}, so it was saved from another model than this run "
+        f"{where} {' and '.join(clauses)}, so it was saved from another model than this run "
         "builds (another model config, plugins list or component), and nothing is loaded. Resume "
         f"or warm start it with the model it was saved from{route}."
     )
@@ -1531,12 +1552,16 @@ class CheckpointManager:
         takes ``saved_keys``, its own read of ``dcp_dir``, and compares it with what the ranks
         that read it load together: every expert-parallel rank's experts and, when
         ``restaged``, every pipeline stage's layers. A model tensor the index holds that none
-        of them loads, as a deeper model's layer, or a tensor of another size refuses the
-        load, and rank 0 broadcasts the verdict, so every rank raises the same error or goes
-        on. A pipeline stage that loads a checkpoint saved without pipeline parallelism outside
-        a process group holds only its own layers, so only their sizes are compared. With
+        of them loads, as a deeper model's layer, a tensor of another size, or a tensor a rank
+        loads that the index lacks, as the router of an MoE layer that the checkpoint holds as
+        a dense one, refuses the load, and rank 0 broadcasts the verdict, so every rank raises
+        the same error or goes on. A pipeline stage that loads a checkpoint saved without
+        pipeline parallelism outside a process group holds only its own layers, so the tensors
+        the index holds beyond them are not counted. With
         ``checkpoint.ignore_extra_model_tensors``, rank 0 warns of the tensors no rank loads,
-        which stay unread, and only a size change refuses.
+        which stay unread, and only a size change or a tensor an index lacks refuses. A refusal
+        names that flag only when the indexes hold every tensor the ranks load, each at its
+        size, so the flag would let the load through.
 
         A rank that cannot list its entries still enters every collective, sending why in
         their place, and rank 0 still broadcasts a verdict when comparing them fails, with why
@@ -1608,7 +1633,7 @@ class CheckpointManager:
             for key, shape in held.items():
                 if merged.get(key) is None:
                     merged[key] = shape
-        refusals: list[str] = []
+        verdicts: list[tuple[str, list[str], list[str], list[str]]] = []
         for index, held in held_by_index.items():
             try:
                 saved = known.get(index) or _dcp_keys(Path(index))
@@ -1617,18 +1642,24 @@ class CheckpointManager:
                     f"Rank 0 could not read the DCP index in {index} to compare it with this "
                     f"run's model: {type(e).__name__}: {_error_text(e)}"
                 )
-            extra, resized = _model_misfit(held, saved)
-            if lone_stage:
-                extra = []
-            elif extra and self.config.ignore_extra_model_tensors:
-                logger.warning(
-                    f"{index} holds {len(extra)} model tensors this run's model does not have, "
-                    f"such as {extra[:5]}; they are left unread, since "
-                    "checkpoint.ignore_extra_model_tensors is set"
-                )
-                extra = []
-            if extra or resized:
-                refusals.append(_misfit_message(Path(index), extra, resized))
+            extra, resized, missing = _model_misfit(held, saved)
+            verdicts.append((index, [] if lone_stage else extra, resized, missing))
+        complete = not any(resized or missing for _, _, resized, missing in verdicts)
+        ignore_extra = self.config.ignore_extra_model_tensors
+        if complete and ignore_extra:
+            for index, extra, _, _ in verdicts:
+                if extra:
+                    logger.warning(
+                        f"{index} holds {len(extra)} model tensors this run's model does not "
+                        f"have, such as {extra[:5]}; they are left unread, since "
+                        "checkpoint.ignore_extra_model_tensors is set"
+                    )
+            return None
+        refusals = [
+            _misfit_message(Path(index), [] if ignore_extra else extra, resized, missing, complete)
+            for index, extra, resized, missing in verdicts
+            if (extra and not ignore_extra) or resized or missing
+        ]
         return ValueError(" ".join(refusals)) if refusals else None
 
     def set_tracking_source(self, source: TrackingSource | None) -> None:
@@ -2258,8 +2289,9 @@ class CheckpointManager:
                 the way to carry the weights over. And, for a load that reads the model,
                 before any tensor is read: the checkpoint holds model tensors this run's
                 model does not have, unless ``checkpoint.ignore_extra_model_tensors`` is
-                set, or one of another size (see ``_check_model_fits``). It also records
-                another VLM freeze (see ``vlm_freeze_expected``).
+                set, or one of another size, or lacks one this run loads (see
+                ``_check_model_fits``). It also records another VLM freeze (see
+                ``vlm_freeze_expected``).
             RuntimeError: The saved optimizer state does not fit this run's optimizers, as
                 when a name in ``fresh_if_unheld`` with neither saved state nor a
                 never-stepped record is listed in the saved param groups, or no saved

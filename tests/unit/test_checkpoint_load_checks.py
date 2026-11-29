@@ -3,10 +3,11 @@ VLM freeze against the checkpoint the load settles on.
 
 A checkpoint's DCP index lists every model tensor it holds with its global size. A load refuses,
 on every rank and before any tensor is read, a checkpoint that holds model tensors the run's
-model does not have, or one of another size, unless ``checkpoint.ignore_extra_model_tensors``
-lets it leave the extra ones unread. A VLM resume compares the freeze the checkpoint records with
-the run's freeze at the step it records, both from rank 0's one read of its ``metadata.json``.
-The cases run in one process, and across gloo ranks on CPU under FSDP2.
+model does not have, unless ``checkpoint.ignore_extra_model_tensors`` lets it leave the extra
+ones unread, or one of another size, or that lacks one the model loads, which the flag does not
+cover, so that refusal does not offer it. A VLM resume compares the freeze the checkpoint
+records with the run's freeze at the step it records, both from rank 0's one read of its
+``metadata.json``. The cases run in one process, and across gloo ranks on CPU under FSDP2.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from kempnerforge.training.freeze import freeze_meta_at_step
 from tests.gloo_ranks import gloo_group, spawn
 
 MODEL = ModelConfig(dim=32, n_layers=4, n_heads=4, vocab_size=64, max_seq_len=16)
+MOE = replace(MODEL, num_experts=4, moe_top_k=2)
 FP32 = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
 STEP = 3
 TOKENS = 96
@@ -153,9 +155,50 @@ class TestModelAgainstTheCheckpoint:
         with pytest.raises(ValueError, match="model tensors of another size"):
             manager.load()
 
-    def test_the_model_it_was_saved_from_loads_every_tensor(self, tmp_path):
+    @pytest.mark.parametrize("ignore", [False, True], ids=["refused", "override-set"])
+    def test_an_moe_warm_start_from_a_dense_checkpoint_names_the_tensors_it_lacks(
+        self, tmp_path, ignore
+    ):
+        """The checkpoint holds dense MLPs the MoE model does not have and lacks the routers
+        and experts it loads. The refusal used to offer the override, and with it set the load
+        failed inside DCP on the first router. It names what the checkpoint lacks instead, and
+        with the override set it is still refused, before any tensor is read."""
+        _save(tmp_path / "dense")
+        model, _, manager = _run(
+            tmp_path / "moe",
+            MOE,
+            load_path=str(tmp_path / "dense" / f"step_{STEP}"),
+            exclude_from_loading=["optimizer"],
+            ignore_extra_model_tensors=ignore,
+        )
+        before = _snapshot(model)
+        lacks = r"lacks \d+ model tensors this run loads, such as \['model\.layers\.0\.mlp\."
+        with pytest.raises(ValueError, match=lacks) as caught:
+            manager.load(exclude_keys=["optimizer"], warm_start=True)
+        message = str(caught.value)
+        assert "ignore_extra_model_tensors" not in message
+        assert ("this run's model does not have" in message) is not ignore
+        assert _holds(model, before)
+
+    def test_a_model_with_more_layers_is_refused_naming_the_layers_the_checkpoint_lacks(
+        self, tmp_path
+    ):
+        """It used to pass the check and fail inside DCP's read plan on the first one."""
+        _save(tmp_path, replace(MODEL, n_layers=2))
+        model, _, manager = _run(tmp_path)
+        before = _snapshot(model)
+        lacks = (
+            rf"step_{STEP} lacks \d+ model tensors this run loads, such as \['model\.layers\.2\."
+        )
+        with pytest.raises(ValueError, match=lacks) as caught:
+            manager.load(exclude_keys=["optimizer"])
+        assert "ignore_extra_model_tensors" not in str(caught.value)
+        assert _holds(model, before)
+
+    @pytest.mark.parametrize("ignore", [False, True], ids=["default", "override-set"])
+    def test_the_model_it_was_saved_from_loads_every_tensor(self, tmp_path, ignore):
         saved = _save(tmp_path)
-        model, optimizer, manager = _run(tmp_path)
+        model, optimizer, manager = _run(tmp_path, ignore_extra_model_tensors=ignore)
         (step, _, _), warnings = _manager_warnings(manager.load)
         assert step == STEP
         assert _holds(model, saved)

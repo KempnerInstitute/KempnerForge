@@ -93,9 +93,14 @@ class _FakeScheduler:
 
 def _mock_dcp_reads(monkeypatch) -> None:
     """Mock out ``dcp.load`` and the reads of the DCP index before it, which a mocked save
-    never wrote."""
+    never wrote: the index of the ``torch.nn.Linear`` the mocked managers hold, with optimizer
+    state."""
     reader = MagicMock()
-    reader.read_metadata.return_value.state_dict_metadata = {"optimizer": None}
+    reader.read_metadata.return_value.state_dict_metadata = {
+        "optimizer": None,
+        "model.weight": None,
+        "model.bias": None,
+    }
     monkeypatch.setattr(
         "kempnerforge.checkpoint.manager.dcp.FileSystemReader", MagicMock(return_value=reader)
     )

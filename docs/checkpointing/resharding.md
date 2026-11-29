@@ -29,9 +29,10 @@ shards. On load:
 
 The catch: **parameter names must match**. The load is strict: every
 tensor the model holds must be in the checkpoint under the same name.
-Rename a layer or add one between save and load, and DCP finds no
-saved shard for it and the load fails with `Missing key in checkpoint
-state_dict`, naming the tensor.
+Rename a layer or add one between save and load, and the checkpoint
+holds no shard for it: before it reads any tensor, the load refuses the
+checkpoint on every rank, naming the tensors it lacks (see
+[Missing tensors](#what-to-check-if-resharding-fails)).
 
 ## What it lets you change
 
@@ -44,7 +45,7 @@ state_dict`, naming the tensor.
 | World size | yes | Pure rebalance across fewer/more ranks |
 | **`pp` stage count** | **no** | Per-stage `pp{N}/` subdirs; changing `pp` reassigns layers and moves the embedding/output to different stages. The weights move by conversion, and a PP run loads a checkpoint saved without PP; see [PP](#pp-the-one-special-case) |
 | Precision (bf16 → fp32) | yes | DCP upcasts on load |
-| Add a new parameter | no | Not in `.metadata` → `Missing key in checkpoint state_dict`; see Missing parameter below |
+| Add a new parameter | no | Not in `.metadata` → `... lacks N model tensors this run loads`; see Missing tensors below |
 | Rename a parameter | no | Old name not in `.metadata` → error (or you patch the state dict keys before `load_state_dict`) |
 
 The table is about model and optimizer state, which is all DCP reshards. The
@@ -125,10 +126,19 @@ checkpoint loads into an EP run. Packed experts under FSDP need torch
   tensor, the load compares each model tensor with the size the
   checkpoint's DCP index lists, and every rank refuses with the first
   few keys and both sizes. Diff the configs.
-- **Missing parameter** (`Missing key in checkpoint state_dict:
-  model.layers.42.mlp.some_new_module.weight`): the saver never wrote
-  that tensor because the module wasn't in the model yet. Neither a
-  resume nor a `checkpoint.load_path` warm start can add it:
+- **Missing tensors** (`... lacks N model tensors this run loads, such
+  as ['model.layers.42.mlp.some_new_module.weight', ...]`): the saver
+  never wrote those tensors because their modules weren't in the model
+  yet, as with more layers, a new module, or an MoE layer where the
+  checkpoint holds a dense MLP. Under PP, a model with fewer layers
+  than its stage checkpoint can be one too: when the stages split the
+  layers at other boundaries, a stage directory lacks a layer its stage
+  now holds.
+  The load refuses the checkpoint on every rank before it reads any
+  tensor. `checkpoint.ignore_extra_model_tensors` leaves extra tensors
+  unread but cannot supply missing ones, so it does not change this
+  refusal, which does not offer it. Neither a resume nor a
+  `checkpoint.load_path` warm start can add them:
   `exclude_from_loading` skips the whole model or the whole optimizer,
   not single tensors. For a change `ModelConfig` can express that adds
   tensors without resizing existing ones (more layers, for example),
@@ -155,7 +165,9 @@ checkpoint loads into an EP run. Packed experts under FSDP need torch
   without pipeline parallelism with the layers of every stage. To start
   a smaller model from the tensors it shares with the checkpoint, set
   `checkpoint.ignore_extra_model_tensors = true`: rank 0 then names
-  the tensors left unread, and a size mismatch is still refused.
+  the tensors left unread, and a size mismatch or a missing tensor is
+  still refused. The refusal offers the flag only when the checkpoint
+  holds every tensor the run loads, each at its size.
 - **A `pp{i}/` subdir without its own `.metadata`**: each stage saves
   over its own process group and indexes only its own shards, so the
   stages' indexes differ by design. A save coordinated over every rank

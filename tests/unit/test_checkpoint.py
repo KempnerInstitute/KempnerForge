@@ -690,11 +690,16 @@ class TestAsyncCheckpointer:
 
 
 def _mock_dcp_load(monkeypatch):
-    """Mock out ``dcp.load`` and the metadata read before it, for a checkpoint with an optimizer."""
+    """Mock out ``dcp.load`` and the metadata read before it, for a checkpoint with an optimizer
+    of the ``torch.nn.Linear`` the mocked managers hold, whose weights it lists."""
     from unittest.mock import MagicMock
 
     reader = MagicMock()
-    reader.read_metadata.return_value.state_dict_metadata = {"optimizer": None}
+    reader.read_metadata.return_value.state_dict_metadata = {
+        "optimizer": None,
+        "model.weight": None,
+        "model.bias": None,
+    }
     monkeypatch.setattr(
         "kempnerforge.checkpoint.manager.dcp.FileSystemReader", MagicMock(return_value=reader)
     )
@@ -5364,8 +5369,8 @@ class TestComponentSwapOnResume:
             entry.restore_checkpoint(config, small, None, resumed)
 
     def test_resume_into_a_superset_component_is_refused_before_dcp_reads_it(self, tmp_path):
-        """DCP fails on a parameter the checkpoint lacks, so the plugins list is compared
-        first and the refusal names the lists instead of a missing key."""
+        """The model check refuses a parameter the checkpoint lacks, but the plugins list is
+        compared first, so the refusal names the lists instead of the missing tensors."""
         import kempnerforge.training.entry as entry
         from kempnerforge.checkpoint.manager import CheckpointManager
         from kempnerforge.config.schema import JobConfig
