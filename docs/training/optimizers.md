@@ -159,7 +159,10 @@ Direct wrapper of `torch.optim.AdamW`. `fused = true`, the default,
 runs the fused CUDA kernel when a GPU is available. Without one, or
 with `fused = false`, the builder passes `fused=False` and no
 `foreach`, and AdamW runs its single-tensor loop: torch picks the
-foreach kernel on its own only when neither is given.
+foreach kernel on its own only when neither is given. A resume
+restores the `fused` flag each param group was saved with, so a
+checkpoint saved with the fused kernel resumes with it even under
+`fused = false`.
 
 Memory: 2 optimizer-state tensors per parameter, exp_avg and
 exp_avg_sq, in the parameter's dtype, plus a scalar step count. That
@@ -272,7 +275,8 @@ momentum buffer of each hidden weight matrix before stepping; every
 other parameter falls through to an internal AdamW with the same
 hyperparameters. `fused` reaches it as it reaches the `adamw`
 optimizer: the fused CUDA kernel when a GPU is available, and AdamW's
-single-tensor loop without one or with `fused = false`.
+single-tensor loop without one or with `fused = false`. A resume
+restores the internal AdamW's saved flag the same way.
 
 How it decides which path each parameter takes (`_muon_matrices`), by
 the module that owns it rather than by its shape:
