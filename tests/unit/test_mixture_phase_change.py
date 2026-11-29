@@ -405,10 +405,12 @@ def test_the_state_records_a_change_until_the_next_epoch():
     list(sampler)
     applied = sampler.state_dict()
     sampler.set_epoch(1)
+    before_pass = sampler.state_dict()
     list(sampler)
 
     assert pending["epoch_weights"] == [[0, [0.5, 0.5]]]
     assert applied["epoch_weights"] == [[0, [0.5, 0.5]], [40, [0.75, 0.25]]]
+    assert set(before_pass) == BASE_KEYS
     assert sampler.state_dict()["epoch_weights"] == [[0, [0.75, 0.25]]]
 
 
