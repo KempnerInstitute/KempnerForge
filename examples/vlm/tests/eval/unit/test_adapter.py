@@ -77,7 +77,7 @@ def _vlm_wrapper(arch: str, frames_per_clip: int = 1) -> VLMWrapper:
     vc = VisionEncoderConfig(type="random", feature_dim=96, num_tokens=8)
     lc = VLMConfig.for_arch(arch, max_text_len=32, **_ARCH_BUILD_KWARGS.get(arch, {}))
     with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(0)
+        torch.default_generator.manual_seed(0)
         model = build_vlm_wrapper(mc, vc, AdapterConfig(), lc, frames_per_clip).eval()
         _fill_zero_parameters(model, std=mc.init_std)
     return model
@@ -436,8 +436,7 @@ class TestResolveGenKwargs:
 
 
 def _pixels(batch: int = 1) -> torch.Tensor:
-    torch.manual_seed(0)
-    return torch.randn(batch, 3, 16, 16)
+    return torch.randn(batch, 3, 16, 16, generator=torch.Generator().manual_seed(0))
 
 
 @torch.no_grad()
