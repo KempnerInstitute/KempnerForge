@@ -51,6 +51,17 @@ uv run pytest tests/unit/ -v --timeout=60
 
 If all four pass, your environment is ready.
 
+## Dependency floors
+
+`uv sync` installs the exact versions in `uv.lock`. For an install that does
+not go through the lock, `pyproject.toml` gives every runtime dependency a
+lower bound, the oldest release KempnerForge supports. CI tests those bounds:
+its `unit-tests (dependency floors)` job installs every runtime dependency at
+its lower bound on Python 3.12 and runs the unit tests. The commands are in
+`.github/workflows/ci.yml`. The floors are tested on Python 3.12 only: some of
+the oldest releases, such as Pillow 10.0.0 and PyYAML 6.0.1, publish no wheels
+for Python 3.13 or newer.
+
 ## Optional: docs dependencies
 
 If you plan to preview docs locally, add the `docs` dependency group:
