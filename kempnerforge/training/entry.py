@@ -42,7 +42,7 @@ from kempnerforge.model.vlm import inner_transformer, packed_tokens_per_image
 from kempnerforge.profiling.profiler import build_profiler
 from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.resilience.health import NaNDetector
-from kempnerforge.resilience.signal_handler import ShutdownHandler
+from kempnerforge.resilience.signal_handler import ShutdownHandler, resolve_shutdown_timeouts
 from kempnerforge.training.data_pipeline import (
     build_data_pipeline,
     build_eval_dataloader,
@@ -482,12 +482,19 @@ def run_training(
     The shutdown handler stays registered, and its forced-exit timer armed,
     until the process group is destroyed, so a second signal cannot cut the
     emergency checkpoint's flush or the teardown short. On the exception path
-    nothing retires it, so the timer still bounds the exit.
+    nothing retires it, so the timer still bounds the exit. The timer's timeouts
+    come from ``resolve_shutdown_timeouts``, which fits a ``SIGTERM``'s to the
+    launch script's signal lead unless ``train.shutdown_timeout_sec`` is set;
+    they are resolved before the process group starts, so a malformed lead
+    fails first.
     """
+    timeout_sec, sigterm_timeout_sec = resolve_shutdown_timeouts(config.train.shutdown_timeout_sec)
     runtime = setup_distributed(config)
     tracker: MetricsTracker | None = None
     ckpt_mgr: CheckpointManager | None = None
-    shutdown_handler = ShutdownHandler(timeout_sec=config.train.shutdown_timeout_sec)
+    shutdown_handler = ShutdownHandler(
+        timeout_sec=timeout_sec, sigterm_timeout_sec=sigterm_timeout_sec
+    )
     finished = False
     try:
         shutdown_handler.register()

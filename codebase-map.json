@@ -82,13 +82,16 @@
       ],
       "classes": {
         "TrainConfig": {
-          "purpose": "Training hyperparameters (steps, batch, seq_len, precision, loss, grad accum, NaN detector action and threshold)",
+          "purpose": "Training hyperparameters (steps, batch, seq_len, precision, loss, grad accum, NaN detector action and threshold, forced-exit timeout, unset to fit the launch script's signal lead)",
           "properties": [
             "param_dtype",
             "is_fp8"
           ]
         }
-      }
+      },
+      "tested_by": [
+        "tests/unit/test_shutdown_timeout.py::TestShutdownTimeoutConfig"
+      ]
     },
     "kempnerforge/config/optimizer.py": {
       "classes": {
@@ -1022,7 +1025,9 @@
         "tests/unit/test_train_entry.py::TestNanCountAcrossResume",
         "tests/unit/test_schedule_state.py",
         "tests/e2e/test_training_e2e.py",
-        "tests/smoke/test_smoke.py"
+        "tests/smoke/test_smoke.py",
+        "tests/unit/test_slurm_scripts.py",
+        "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts"
       ]
     },
     "kempnerforge/data/dataset.py": {
@@ -1663,7 +1668,7 @@
     "kempnerforge/resilience/signal_handler.py": {
       "classes": {
         "ShutdownHandler": {
-          "purpose": "Cooperative shutdown for SIGTERM/SIGUSR1 (SLURM preemption)",
+          "purpose": "Cooperative shutdown for SIGTERM/SIGUSR1 (SLURM preemption): a SIGTERM arms sigterm_timeout_sec, a SIGUSR1 or request() timeout_sec, and a later SIGTERM brings a longer deadline forward; timeout_sec=None resolves both as training does; the signal and forced-exit lines are logged on every rank",
           "properties": [
             "shutdown_requested",
             "signal_received"
@@ -1680,7 +1685,15 @@
         }
       },
       "tested_by": [
-        "tests/unit/test_resilience.py::TestShutdownHandler"
+        "tests/unit/test_resilience.py::TestShutdownHandler",
+        "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts",
+        "tests/unit/test_shutdown_timeout.py::TestEachSignalsTimeout",
+        "tests/unit/test_shutdown_timeout.py::TestShutdownLinesOnEveryRank",
+        "tests/unit/test_slurm_scripts.py"
+      ],
+      "functions": [
+        "resolve_shutdown_timeouts(configured) -> (timeout_sec, sigterm_timeout_sec) (set, train.shutdown_timeout_sec is both, with a warning when it is not below KEMPNERFORGE_SHUTDOWN_LEAD_SEC; unset, a SIGUSR1 gets 600 s and a SIGTERM 3/4 of that lead, or 600 s without it; refuses a lead that is not a positive number of seconds)",
+        "ignore_shutdown_signals_in_worker(worker_id) (DataLoader worker_init_fn: workers ignore SIGTERM and SIGUSR1, so the step in flight can finish)"
       ]
     },
     "kempnerforge/resilience/elastic.py": {
@@ -1914,6 +1927,19 @@
           "TestAFinishedAsyncSaveIsPublished(3)"
         ],
         "count": 3
+      },
+      "tests/unit/test_shutdown_timeout.py": {
+        "classes": [
+          "TestResolveShutdownTimeouts(9)",
+          "TestEachSignalsTimeout(7)",
+          "TestShutdownLinesOnEveryRank(1)",
+          "TestShutdownTimeoutConfig(3)"
+        ],
+        "count": 20
+      },
+      "tests/unit/test_slurm_scripts.py": {
+        "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, and under each the default forced-exit timer fires before the launcher can kill the ranks",
+        "count": 8
       },
       "tests/unit/test_checkpoint_per_rank.py": {
         "classes": [

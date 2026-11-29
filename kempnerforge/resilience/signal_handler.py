@@ -11,13 +11,73 @@ stalls (e.g., stuck in NCCL collective).
 from __future__ import annotations
 
 import logging
+import math
+import os
 import signal
 import threading
+import time
 from types import FrameType
 
 logger = logging.getLogger(__name__)
 
 _SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGUSR1)
+
+SHUTDOWN_LEAD_ENV = "KEMPNERFORGE_SHUTDOWN_LEAD_SEC"
+"""Seconds a launch script gives its ranks from the shutdown SIGTERM until they may be killed."""
+
+SHUTDOWN_LEAD_FRACTION = 0.75
+"""Share of that lead the forced-exit timer of a SIGTERM defaults to, so it fires first."""
+
+DEFAULT_SHUTDOWN_TIMEOUT_SEC = 600.0
+"""The forced-exit timeout when neither the config nor the launch script sets one."""
+
+_EVERY_RANK = {"every_rank": True}
+
+
+def resolve_shutdown_timeouts(configured: float | None) -> tuple[float, float]:
+    """The forced-exit timeouts, in seconds, for ``train.shutdown_timeout_sec``.
+
+    The launch scripts under ``scripts/slurm`` export ``KEMPNERFORGE_SHUTDOWN_LEAD_SEC``, the
+    seconds their ranks have from the shutdown ``SIGTERM`` until they may be killed: the
+    ``--signal`` lead of the scripts that launch the ranks with ``srun``, since at the time
+    limit SLURM's ``SIGTERM`` can make ``srun`` kill them at once, and the 30 s that
+    ``torchrun`` gives its workers by default in ``singlenode.sh``. Left unset, a ``SIGTERM``
+    gets three quarters of that lead, so a rank whose emergency save, flush or teardown hangs
+    exits through the timer, which logs ``Graceful shutdown timed out``, before the launcher
+    kills it; without the variable it gets 600 s. A ``SIGUSR1``, the manual stop, which no
+    kill follows, and a shutdown another rank started get 600 s. ``0`` disables the timer.
+    Any other value applies to both, with a warning when it is not below the lead, since
+    the launcher can then kill the rank before the timer fires.
+
+    Returns:
+        ``(timeout_sec, sigterm_timeout_sec)``, as ``ShutdownHandler`` takes them.
+
+    Raises:
+        ValueError: ``KEMPNERFORGE_SHUTDOWN_LEAD_SEC`` is set to something other than a
+            positive number of seconds.
+    """
+    raw = os.environ.get(SHUTDOWN_LEAD_ENV, "").strip()
+    lead: float | None = None
+    if raw:
+        try:
+            lead = float(raw)
+        except ValueError:
+            lead = math.nan
+        if not 0 < lead < math.inf:
+            raise ValueError(
+                f"{SHUTDOWN_LEAD_ENV} must be a positive number of seconds, got {raw!r}"
+            )
+    if configured is None:
+        sigterm = DEFAULT_SHUTDOWN_TIMEOUT_SEC if lead is None else SHUTDOWN_LEAD_FRACTION * lead
+        return DEFAULT_SHUTDOWN_TIMEOUT_SEC, sigterm
+    if lead is not None and configured >= lead:
+        logger.warning(
+            f"train.shutdown_timeout_sec={configured:g} is not below the {lead:g} s that "
+            f"{SHUTDOWN_LEAD_ENV} gives the ranks from the shutdown SIGTERM until they may be "
+            f"killed, so a rank whose emergency save hangs can be killed before its forced exit "
+            f"fires and logs why; leave it unset for {SHUTDOWN_LEAD_FRACTION:g} of the lead"
+        )
+    return configured, configured
 
 
 def ignore_shutdown_signals_in_worker(worker_id: int) -> None:
@@ -54,7 +114,7 @@ class ShutdownHandler:
     checks ``should_shutdown()`` after each step and takes appropriate
     action (save checkpoint, clean up, exit).
 
-    If the graceful shutdown exceeds ``timeout_sec``, a forced exit is
+    If the graceful shutdown exceeds its timeout, a forced exit is
     triggered via ``os._exit`` to avoid hanging on stuck collectives.
 
     Usage::
@@ -72,15 +132,32 @@ class ShutdownHandler:
         handler.finish()
 
     Args:
-        timeout_sec: Maximum seconds allowed for graceful shutdown before
-            forced exit. Set to 0 to disable the timeout.
+        timeout_sec: Seconds a shutdown that a ``SIGUSR1`` or ``request()`` starts may
+            take before the forced exit; 0 disables it. ``None`` resolves it, and
+            ``sigterm_timeout_sec`` with it, as training does for an unset
+            ``train.shutdown_timeout_sec`` (see ``resolve_shutdown_timeouts``).
+        sigterm_timeout_sec: The same for a ``SIGTERM``, which the launcher may follow
+            with a kill; ``None`` takes ``timeout_sec``, or the resolved value. A
+            ``SIGTERM`` that arrives once a longer timer is running brings the forced
+            exit forward to its own timeout.
     """
 
-    def __init__(self, timeout_sec: float = 600.0) -> None:
+    def __init__(
+        self, timeout_sec: float | None = None, sigterm_timeout_sec: float | None = None
+    ) -> None:
+        if timeout_sec is None:
+            timeout_sec, resolved_sigterm = resolve_shutdown_timeouts(None)
+            if sigterm_timeout_sec is None:
+                sigterm_timeout_sec = resolved_sigterm
         self._shutdown_requested = False
         self._signal_received: signal.Signals | None = None
         self._timeout_sec = timeout_sec
+        self._sigterm_timeout_sec = (
+            timeout_sec if sigterm_timeout_sec is None else sigterm_timeout_sec
+        )
         self._timer: threading.Timer | None = None
+        self._deadline = math.inf
+        self._armed_sec = 0.0
         self._original_handlers: dict[signal.Signals, signal._HANDLER] = {}
 
     @property
@@ -103,12 +180,13 @@ class ShutdownHandler:
     def request(self) -> None:
         """Request a shutdown without a signal, as when another rank received one.
 
-        Sets the flag and starts the forced-exit timer as a signal does, so a
-        rank that stops because another rank was signaled is bounded by its own
-        timer too. Calling it again changes nothing.
+        Sets the flag and starts the forced-exit timer with ``timeout_sec``, as a
+        ``SIGUSR1`` does, so a rank that stops because another rank was signaled is
+        bounded by its own timer too; its own ``SIGTERM``, if one follows, brings the
+        exit forward. Calling it again changes nothing.
         """
         self._shutdown_requested = True
-        self._start_timer()
+        self._start_timer(self._timeout_sec)
 
     def register(self) -> None:
         """Register signal handlers for SIGTERM and SIGUSR1.
@@ -157,26 +235,44 @@ class ShutdownHandler:
             logger.info("Graceful shutdown complete")
 
     def _handle_signal(self, signum: int, frame: FrameType | None) -> None:
-        """Signal handler — sets the shutdown flag and starts the timeout."""
+        """Signal handler: sets the shutdown flag and starts the signal's timeout.
+
+        Its log lines, like the timer's, go out on every rank, since the rank whose
+        timer fires first may be the one whose exit ends the job.
+        """
         sig = signal.Signals(signum)
         self._shutdown_requested = True
         self._signal_received = sig
-        logger.warning(f"Received {sig.name}; requesting graceful shutdown")
-        self._start_timer()
+        logger.warning(f"Received {sig.name}; requesting graceful shutdown", extra=_EVERY_RANK)
+        sigterm = sig == signal.SIGTERM
+        self._start_timer(self._sigterm_timeout_sec if sigterm else self._timeout_sec)
 
-    def _start_timer(self) -> None:
-        """Start the forced-exit timer, once, unless the timeout is 0."""
-        if self._timeout_sec > 0 and self._timer is None:
-            self._timer = threading.Timer(self._timeout_sec, self._force_exit)
-            self._timer.daemon = True
-            self._timer.start()
-            logger.info(f"Forced exit in {self._timeout_sec}s if shutdown not complete")
+    def _start_timer(self, timeout_sec: float) -> None:
+        """Arm the forced exit ``timeout_sec`` from now, unless that is no earlier than one armed.
+
+        A timeout of 0 arms nothing. A running timer due later is replaced, so the
+        earliest deadline a shutdown has been given is the one that holds.
+        """
+        if timeout_sec <= 0:
+            return
+        deadline = time.monotonic() + timeout_sec
+        if self._timer is not None:
+            if self._deadline <= deadline:
+                return
+            self._timer.cancel()
+        self._timer = threading.Timer(timeout_sec, self._force_exit)
+        self._timer.daemon = True
+        self._deadline = deadline
+        self._armed_sec = timeout_sec
+        self._timer.start()
+        logger.info(f"Forced exit in {timeout_sec:g}s if shutdown not complete", extra=_EVERY_RANK)
 
     def _force_exit(self) -> None:
         """Force-exit the process if graceful shutdown takes too long."""
-        import os
-
-        logger.error(f"Graceful shutdown timed out after {self._timeout_sec}s; forcing exit")
+        logger.error(
+            f"Graceful shutdown timed out after {self._armed_sec:g}s; forcing exit",
+            extra=_EVERY_RANK,
+        )
         os._exit(1)
 
     def _cancel_timer(self) -> None:
@@ -184,3 +280,4 @@ class ShutdownHandler:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+            self._deadline = math.inf
