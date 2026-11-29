@@ -46,6 +46,7 @@ state_dict`, naming the tensor.
 | Precision (bf16 → fp32) | yes | DCP upcasts on load |
 | Add a new parameter | no | Not in `.metadata` → `Missing key in checkpoint state_dict`; see Missing parameter below |
 | Rename a parameter | no | Old name not in `.metadata` → error (or you patch the state dict keys before `load_state_dict`) |
+| MoE expert packing (`moe_packed_experts`) | no | Packed experts are saved as `up_w` and `down_w`, with `gate_w` for SwiGLU experts, and unpacked ones as `experts.{i}.*`, so neither checkpoint holds the other's names. The load refuses the other layout before it reads a tensor, naming the setting it was saved with. `dcp-to-hf` under that setting, then `hf-to-dcp` under the new one, carries the weights over with a fresh optimizer |
 
 The table is about model and optimizer state, which is all DCP reshards. The
 dataloader position and the RNG streams live outside DCP and are saved per

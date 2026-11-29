@@ -1516,12 +1516,13 @@
         "state_dict_name(name) -> str (a module name without the AC and torch.compile wrappers, as get_model_state_dict names entries)",
         "moe_layers(model) -> Iterator[(state-dict name, MoEMLP)]",
         "expert_layout(model) -> ExpertLayout | None (None without expert parallelism)",
-        "check_saved_experts(model, saved, where) (refuses a checkpoint holding fewer experts than the model, as one saved with ep > 1 before #202 does)"
+        "check_saved_experts(model, saved, where) (refuses a checkpoint holding fewer experts than the model, as one saved with ep > 1 before #202 does, or holding them in the other layout, packed or one tensor per expert, naming the moe_packed_experts it was saved with and the dcp-to-hf, hf-to-dcp route)"
       ],
       "tested_by": [
         "tests/unit/test_expert_layout.py",
         "tests/unit/test_ep_checkpoint.py",
-        "tests/distributed/test_ep.py::TestEPCheckpoint"
+        "tests/distributed/test_ep.py::TestEPCheckpoint",
+        "tests/unit/test_convert_checkpoint.py::TestMixtralExport"
       ]
     },
     "kempnerforge/checkpoint/ownership.py": {
@@ -2043,10 +2044,11 @@
           "TestMoEKFtoHFKeyMapping(5)",
           "TestMoEHFtoKFKeyMapping(5)",
           "TestMoERoundTrip(1)",
+          "TestMixtralExport(20)",
           "TestSigmoidRouterMasters(3)",
           "TestPipelineParallelExport(14)"
         ],
-        "count": 46
+        "count": 66
       },
       "tests/unit/test_checkpoint_layout.py": {
         "classes": [
@@ -2092,10 +2094,10 @@
           "TestUnpackedNames(9)",
           "TestPackedWithoutMesh(3)",
           "TestOlderTorch(1)",
-          "TestCheckSavedExperts(6)",
+          "TestCheckSavedExperts(8)",
           "TestRootLayer(5)"
         ],
-        "count": 26
+        "count": 28
       },
       "tests/unit/test_fp8.py": {
         "classes": [

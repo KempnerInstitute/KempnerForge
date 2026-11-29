@@ -1352,9 +1352,10 @@ class CheckpointManager:
         Under expert parallelism each rank's experts are placed among all of them (see
         ``ExpertLayout``); otherwise ``dcp_state`` comes back with ``None``. Before a load
         from ``load_from``, a checkpoint whose MoE layers hold fewer experts than the
-        model's is refused (see ``check_saved_experts``), reading its DCP index unless
-        ``saved_keys`` holds it. Every rank must call this: they agree on the outcome
-        before DCP's collectives, so a rank that fails raises on every rank.
+        model's, or hold them in the other expert layout, packed or not, is refused (see
+        ``check_saved_experts``), reading its DCP index unless ``saved_keys`` holds it. Every
+        rank must call this: they agree on the outcome before DCP's collectives, so a rank
+        that fails raises on every rank.
         """
         layout = expert_layout(self.model)
         check = load_from is not None and any(True for _ in moe_layers(self.model))
