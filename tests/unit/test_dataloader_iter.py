@@ -259,25 +259,21 @@ def test_a_resume_through_the_idioms_goes_on_as_the_uninterrupted_pass(corpus, k
     CPU RNG where that run leaves it.
     """
     _skip_without_worker_sockets(workers)
-    loaders = [_loader(kind, workers, corpus) for _ in range(3)]
-    uninterrupted, saving, resumed = loaders
+    uninterrupted, resumed = _loader(kind, workers, corpus), _loader(kind, workers, corpus)
     try:
         torch.manual_seed(0)
         batches = iter(uninterrupted)
         _take(batches, 3)
+        rng, state = torch.random.get_rng_state(), uninterrupted.state_dict()
         expected = list(batches)
         expected_rng = torch.random.get_rng_state()
-        torch.manual_seed(0)
-        _take(iter(saving), 3)
-        rng, state = torch.random.get_rng_state(), saving.state_dict()
-        saving.close()
         torch.random.set_rng_state(rng)
         resumed.load_state_dict(state)
         got = list(iter(resumed))
         got_rng = torch.random.get_rng_state()
     finally:
-        for loader in loaders:
-            loader.close()
+        uninterrupted.close()
+        resumed.close()
     assert torch.equal(got_rng, expected_rng), "the resume left the CPU RNG elsewhere"
     _assert_same_batches(got, expected)
 
