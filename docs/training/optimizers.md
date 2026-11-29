@@ -264,12 +264,15 @@ muon_router = false
 weight_decay = 0.1
 betas = [0.9, 0.95]                     # used by the internal AdamW
 eps = 1e-8
+fused = true
 ```
 
 Keller Jordan's Muon. Applies Newton-Schulz orthogonalization to the
 momentum buffer of each hidden weight matrix before stepping; every
 other parameter falls through to an internal AdamW with the same
-hyperparameters.
+hyperparameters. `fused` reaches it as it reaches the `adamw`
+optimizer: the fused CUDA kernel when a GPU is available, and AdamW's
+single-tensor loop without one or with `fused = false`.
 
 How it decides which path each parameter takes (`_muon_matrices`), by
 the module that owns it rather than by its shape:

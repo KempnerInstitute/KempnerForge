@@ -134,7 +134,7 @@ are shared (AdamW/Lion) or optimizer-specific.
 | `weight_decay` | `float` | `0.1` | decoupled weight decay, applied to the group `weight_decay_scope` selects |
 | `betas` | `tuple[float, float]` | `(0.9, 0.95)` | AdamW / Lion momenta |
 | `eps` | `float` | `1e-8` | numerical safety (AdamW) |
-| `fused` | `bool` | `True` | use fused AdamW when available |
+| `fused` | `bool` | `True` | run AdamW, and Muon's AdamW fallback, with the fused kernel when a GPU is available |
 | `muon_momentum` | `float` | `0.95` | Muon momentum coefficient |
 | `muon_ns_steps` | `int` | `5` | Newton–Schulz iterations for Muon |
 | `muon_adam_lr` | `float \| None` | `None` | LR for the parameters Muon leaves to its AdamW fallback; `None` → same as `lr` |

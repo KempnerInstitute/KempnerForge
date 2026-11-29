@@ -431,6 +431,8 @@ class Muon(torch.optim.Optimizer):
             0.2 * sqrt(max(rows, cols)), or "spectral_unclamped" sqrt(rows/cols).
         orthogonalize: "local" runs Newton-Schulz on each rank's shard, "exact" on the full
             matrix.
+        adam_fused: Whether the AdamW fallback runs PyTorch's fused kernel; False runs its
+            single-tensor loop. None fuses it when CUDA is available.
     """
 
     LEGACY_GROUP_DEFAULTS: ClassVar[dict[str, Any]] = {
@@ -453,6 +455,7 @@ class Muon(torch.optim.Optimizer):
         nesterov: bool = False,
         adjust_lr: str = "original",
         orthogonalize: str = "local",
+        adam_fused: bool | None = None,
     ):
         if adjust_lr not in MUON_ADJUST_LR_MODES:
             raise ValueError(f"adjust_lr must be one of {MUON_ADJUST_LR_MODES}, got {adjust_lr!r}")
@@ -474,7 +477,7 @@ class Muon(torch.optim.Optimizer):
                 betas=adam_betas,
                 eps=adam_eps,
                 weight_decay=weight_decay,
-                fused=torch.cuda.is_available(),
+                fused=torch.cuda.is_available() if adam_fused is None else adam_fused,
             )
             if any(len(g["params"]) > 0 for g in adam_params)
             else None
@@ -695,6 +698,7 @@ def _build_muon(
         nesterov=config.muon_nesterov,
         adjust_lr=config.muon_adjust_lr,
         orthogonalize=config.muon_orthogonalize,
+        adam_fused=config.fused and torch.cuda.is_available(),
     )
 
 
