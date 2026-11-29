@@ -60,19 +60,33 @@ NON_GENERATIVE_ARCHES = tuple(a for a in _ALL_VLM_ARCHS if not VLMConfig.for_arc
 _ARCH_BUILD_KWARGS = {"cross_attention": {"cross_attention_every_n_layers": 2}}
 
 
-def _vlm_wrapper(arch: str) -> VLMWrapper:
+def _vlm_wrapper(arch: str, frames_per_clip: int = 1) -> VLMWrapper:
     """Build a tiny CPU ``VLMWrapper`` for a generative arch (no checkpoint).
 
     Uniform ``n_layers=4`` (so CA has at least one cross-attention block) and
     ``ffn_hidden_dim=128`` (so MoT's per-modality FFN stays tiny) are valid for every
-    arch; ``num_image_tokens`` (8) + ``max_text_len`` (32) fits ``max_seq_len`` (64).
+    arch; ``frames_per_clip`` x 8 image tokens + ``max_text_len`` (32) must fit
+    ``max_seq_len`` (64). The weights a fresh model leaves at zero, such as the
+    cross-attention and MoT residual projections, are drawn from a seeded generator, so
+    every arch's logits depend on its image, its frame mask and its whole prompt.
     """
     mc = ModelConfig(
         dim=64, n_layers=4, n_heads=4, vocab_size=256, max_seq_len=64, ffn_hidden_dim=128
     )
     vc = VisionEncoderConfig(type="random", feature_dim=96, num_tokens=8)
     lc = VLMConfig.for_arch(arch, max_text_len=32, **_ARCH_BUILD_KWARGS.get(arch, {}))
-    return build_vlm_wrapper(mc, vc, AdapterConfig(), lc).eval()
+    model = build_vlm_wrapper(mc, vc, AdapterConfig(), lc, frames_per_clip).eval()
+    _fill_zero_parameters(model, std=mc.init_std)
+    return model
+
+
+def _fill_zero_parameters(model: torch.nn.Module, std: float) -> None:
+    """Redraw every all-zero parameter of ``model`` from ``N(0, std)`` with a fixed seed."""
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for param in model.parameters():
+            if not param.any():
+                param.normal_(0.0, std, generator=generator)
 
 
 @pytest.fixture
@@ -422,6 +436,47 @@ class TestResolveGenKwargs:
 def _pixels(batch: int = 1) -> torch.Tensor:
     torch.manual_seed(0)
     return torch.randn(batch, 3, 16, 16)
+
+
+@torch.no_grad()
+def _last_logits(
+    model: VLMWrapper,
+    pixel_values: torch.Tensor,
+    input_ids: torch.Tensor,
+    frame_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return model(pixel_values, input_ids, frame_mask=frame_mask)[0][:, -1]
+
+
+@pytest.mark.parametrize("arch", GENERATIVE_ARCHES)
+class TestVLMWrapperReadsItsInputs:
+    """The model the decode tests run on reads each row's image, frame mask and whole
+    prompt (every generative arch), so they catch a row decoded with another row's inputs."""
+
+    def _prompts(self) -> torch.Tensor:
+        return torch.tensor([[5, 9, 12, 3], [7, 2, 4, 6]])
+
+    def test_each_rows_logits_change_with_its_image(self, arch):
+        model, images, prompts = _vlm_wrapper(arch), _pixels(2), self._prompts()
+        logits = _last_logits(model, images, prompts)
+        swapped = _last_logits(model, images.flip(0), prompts)
+        assert (logits != swapped).any(dim=-1).all()
+
+    def test_a_masked_frame_changes_its_rows_logits(self, arch):
+        model = _vlm_wrapper(arch, frames_per_clip=2)
+        clips, prompts = _pixels(4).view(2, 2, 3, 16, 16), self._prompts()
+        frame_mask = torch.tensor([[True, True], [True, False]])
+        masked = _last_logits(model, clips, prompts, frame_mask)
+        unmasked = _last_logits(model, clips, prompts)
+        assert not torch.equal(masked[1], unmasked[1])
+
+    def test_each_rows_logits_change_with_its_first_prompt_token(self, arch):
+        model, images, prompts = _vlm_wrapper(arch), _pixels(2), self._prompts()
+        other_first_token = prompts.clone()
+        other_first_token[:, 0] = 1
+        logits = _last_logits(model, images, prompts)
+        changed = _last_logits(model, images, other_first_token)
+        assert (logits != changed).any(dim=-1).all()
 
 
 @pytest.mark.parametrize("arch", GENERATIVE_ARCHES)
