@@ -382,10 +382,16 @@ class JobConfig:
                     f"would be ignored: {settings}. Leave them at their defaults ({reset})."
                 )
         elif not self.data.datasets and self.data.mix_temperature != 1.0:
+            if self.data.dataset_path:
+                reads = "reads data.dataset_path"
+            elif self.data.hf_dataset_name:
+                reads = "reads data.hf_dataset_name"
+            else:
+                reads = "trains on random tokens, with no data source,"
             raise ValueError(
                 f"data.mix_temperature = {self.data.mix_temperature!r} would scale the weights of "
-                "a [[data.datasets]] mixture, but this run has none (data.datasets is empty), so "
-                "it would be ignored. List the sources as [[data.datasets]] tables or leave "
+                f"a [[data.datasets]] mixture, but this run {reads} and builds none, so it would "
+                "be ignored. List the sources as [[data.datasets]] tables or leave "
                 "data.mix_temperature at 1.0."
             )
         if self.data.anneal_weights and self.data.phases:

@@ -2090,10 +2090,10 @@
           "TestMixtureSourcesHaveDistinctNames(4)",
           "TestVlmRunsBuildNoMixture(4)",
           "TestAnnealingShortcutNeedsBothFields(4)",
-          "TestMixTemperatureNeedsAMixture(2)",
+          "TestMixTemperatureNeedsAMixture(3)",
           "TestVlmRunsNeverReadTokenShards(5)"
         ],
-        "count": 65
+        "count": 66
       },
       "tests/unit/test_hooks.py": {
         "classes": [

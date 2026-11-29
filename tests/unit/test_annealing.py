@@ -978,15 +978,14 @@ class TestAnnealingShortcutNeedsBothFields:
 class TestMixTemperatureNeedsAMixture:
     """``data.mix_temperature`` scales the weights of a ``[[data.datasets]]`` mixture and nothing
     else, so ``JobConfig.validate`` refuses a value other than 1.0 on a text run without one,
-    worded like the refusal of mixture weights there (see ``TestMixtureWeightsNeedAMixture``). A
-    VLM run refuses it with the other ``[data]`` fields it never reads (see
-    ``TestVlmRunsNeverReadTokenShards``)."""
+    naming what the run reads instead. A VLM run refuses it with the other ``[data]`` fields it
+    never reads (see ``TestVlmRunsNeverReadTokenShards``)."""
 
     REFUSAL = (
         r"^data\.mix_temperature = 3\.0 would scale the weights of a \[\[data\.datasets\]\] "
-        r"mixture, but this run has none \(data\.datasets is empty\), so it would be ignored\. "
-        r"List the sources as \[\[data\.datasets\]\] tables or leave data\.mix_temperature at "
-        r"1\.0\.$"
+        r"mixture, but this run reads data\.dataset_path and builds none, so it would be "
+        r"ignored\. List the sources as \[\[data\.datasets\]\] tables or leave "
+        r"data\.mix_temperature at 1\.0\.$"
     )
 
     def test_the_issue_reproduction(self, tmp_path):
@@ -1020,6 +1019,25 @@ class TestMixTemperatureNeedsAMixture:
         assert _share(build_data_pipeline(mixture, _cpu_runtime()), 1) == pytest.approx(
             flattened, abs=0.01
         )
+
+    def test_the_error_names_what_the_run_reads(self):
+        """A run on ``data.hf_dataset_name`` is named by it, and a run without a data source
+        trains on random tokens."""
+        runs = [
+            (
+                DataConfig(hf_dataset_name="org/corpus", mix_temperature=0.5),
+                r"reads data\.hf_dataset_name",
+            ),
+            (DataConfig(mix_temperature=0.5), r"trains on random tokens, with no data source,"),
+        ]
+        for data, reads in runs:
+            refusal = (
+                r"^data\.mix_temperature = 0\.5 would scale the weights of a "
+                rf"\[\[data\.datasets\]\] mixture, but this run {reads} and builds none, so it "
+                r"would be ignored\. "
+            )
+            with pytest.raises(ValueError, match=refusal):
+                JobConfig(data=data).validate(world_size=1)
 
     def test_the_temperature_and_the_sources_may_come_from_the_command_line(self, tmp_path):
         """The check reads the config after the overrides: a TOML temperature on one source is

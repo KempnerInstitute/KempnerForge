@@ -446,9 +446,11 @@ vlm unset && data.datasets is empty && data.mix_temperature != 1.0  →  ValueEr
 
 `mix_temperature` scales the weights of a `[[data.datasets]]` mixture and
 nothing else. A run on `data.dataset_path` or `data.hf_dataset_name` builds
-none, so the temperature would be dropped silently. The error asks for the
-sources as `[[data.datasets]]` tables or the temperature back at 1.0. A VLM
-run refuses it with the other fields it never reads.
+none, so the temperature would be dropped silently. The error names what the
+run reads instead, `data.dataset_path`, else `data.hf_dataset_name`, else
+random tokens, and asks for the sources as `[[data.datasets]]` tables or the
+temperature back at 1.0. A VLM run refuses it with the other fields it never
+reads.
 
 ### One annealing shortcut field without the other
 
