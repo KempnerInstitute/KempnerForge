@@ -122,6 +122,16 @@ In `__init__` (and re-run by `update_weights`):
    a rounding-fix pass that adds or subtracts 1 from datasets in
    probability order until the total matches exactly.
 
+With `drop_last=True`, the training pipeline's setting, a rank's share of
+a sub-dataset is `size // num_replicas` samples, so a sub-dataset with
+fewer samples than ranks gives no rank anything to draw. `__init__` and
+`update_weights` refuse a positive weight on one with a `ValueError` that
+names it (the pipeline passes each `[[data.datasets]]` source's name as
+`names`) and lists the fixes: as many samples as ranks, no more ranks
+than samples, leaving it out or giving it weight 0, or `drop_last=False`,
+which repeats it to give every rank a share. A zero-weight sub-dataset
+of any size is allowed.
+
 Each `__iter__()` then does:
 
 4. **Shuffled indexes** — per sub-dataset, `torch.randperm(size)`

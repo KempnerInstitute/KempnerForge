@@ -242,6 +242,12 @@ class MixtureSampler(Sampler[int]):
     position, so a resume draws what the uninterrupted run draws, and weights
     that differ at a resume apply from the saved position.
 
+    With ``drop_last`` a rank draws from ``size // num_replicas`` samples of a
+    sub-dataset, none of one with fewer samples than ranks, so a positive
+    weight on such a sub-dataset raises ``ValueError``, at construction and in
+    ``update_weights``, naming it. Without ``drop_last`` a short sub-dataset is
+    repeated to give every rank a share.
+
     Args:
         cumulative_sizes: ``[0, len(ds0), len(ds0)+len(ds1), ...]``
             from ``MixtureDataset.cumulative_sizes``.
@@ -252,6 +258,7 @@ class MixtureSampler(Sampler[int]):
         seed: Base random seed.
         drop_last: Drop samples that don't divide evenly across ranks.
         temperature: Weight temperature (1.0 = as-is, >1 → more uniform).
+        names: Name of each sub-dataset in error messages (default: its index).
     """
 
     def __init__(
@@ -264,6 +271,7 @@ class MixtureSampler(Sampler[int]):
         seed: int = 0,
         drop_last: bool = True,
         temperature: float = 1.0,
+        names: list[str] | None = None,
     ) -> None:
         if num_replicas is None:
             num_replicas = dist.get_world_size() if dist.is_initialized() else 1
@@ -275,12 +283,16 @@ class MixtureSampler(Sampler[int]):
         self._offsets = list(cumulative_sizes[:n])
 
         _validate_weights(weights, "MixtureSampler(weights=...)")
+        if names is not None and len(names) != n:
+            raise ValueError(f"Expected {n} names, got {len(names)}")
 
         self.num_replicas = num_replicas
         self.rank = rank
         self.shuffle = shuffle
         self.seed = seed
         self.drop_last = drop_last
+        self._names = list(names) if names is not None else None
+        self._refuse_undrawable(weights)
 
         self._total_per_rank = sum(
             size // num_replicas if drop_last else math.ceil(size / num_replicas)
@@ -291,6 +303,29 @@ class MixtureSampler(Sampler[int]):
         self._skip = 0
         self._epoch_weights: list[tuple[int, list[float]]] = []
         self._weights_epoch: int | None = None
+
+    def _refuse_undrawable(self, weights: list[float]) -> None:
+        """Refuse a weighted sub-dataset of which ``drop_last`` leaves no rank a sample."""
+        if not self.drop_last:
+            return
+        for i, (size, weight) in enumerate(zip(self._dataset_sizes, weights, strict=True)):
+            if weight <= 0 or size >= self.num_replicas:
+                continue
+            name = f"Sub-dataset {i}" if self._names is None else f"Sub-dataset {self._names[i]!r}"
+            if size == 0:
+                raise ValueError(
+                    f"{name} has no samples, so no rank would draw from it and its weight "
+                    f"{weight:g} would be ignored. Give it samples, leave it out of the mixture, "
+                    f"or give it weight 0."
+                )
+            raise ValueError(
+                f"{name} has fewer samples ({size}) than data-parallel ranks "
+                f"({self.num_replicas}), so with drop_last=True no rank would draw from it and "
+                f"its weight {weight:g} would be ignored. Give it as many samples as there are "
+                f"ranks, use no more ranks than it has samples, leave it out of the mixture or "
+                f"give it weight 0, or build the sampler with drop_last=False, which repeats a "
+                f"short sub-dataset so that every rank draws from it."
+            )
 
     def _set_probs(self, weights: list[float], temperature: float) -> None:
         self._probs = _mixture_probs(weights, temperature)
@@ -439,12 +474,15 @@ class MixtureSampler(Sampler[int]):
         Takes effect on the next ``__iter__()`` call: a pass at the start of an
         epoch draws the epoch with the new weights, and a pass that starts
         inside the epoch draws the rest of it with them (see the class).
+        Weights the constructor would refuse raise ``ValueError`` and leave the
+        sampler unchanged.
         """
         n = len(self._dataset_sizes)
         if len(weights) != n:
             raise ValueError(f"Expected {n} weights, got {len(weights)}")
 
         _validate_weights(weights, "MixtureSampler.update_weights")
+        self._refuse_undrawable(weights)
         self._set_probs(weights, temperature)
 
     def load_state_dict(self, state: dict) -> None:

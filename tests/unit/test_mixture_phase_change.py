@@ -264,8 +264,12 @@ def _reference(
 @pytest.mark.parametrize("drop_last", [True, False])
 @pytest.mark.parametrize("replicas", [1, 3])
 def test_weights_that_change_only_between_epochs_draw_the_same_lists(shuffle, drop_last, replicas):
-    """No change, a change at an epoch's first sample, and a skip: the fixed-weight lists."""
-    cumulative = [0, 1, 41, 41, 101]
+    """No change, a change at an epoch's first sample, and a skip: the fixed-weight lists.
+
+    With drop_last every weighted dataset has a sample for each rank, which the
+    sampler requires; without it, one of 1 sample and an empty one take weight.
+    """
+    cumulative = [0, 3, 43, 46, 106] if drop_last else [0, 1, 41, 41, 101]
     before, after = [1.0, 3.0, 1.0, 0.5], [0.0, 1.0, 2.0, 4.0]
     for rank in range(replicas):
         sampler = MixtureSampler(

@@ -389,6 +389,81 @@ class TestMixtureSampler:
             assert len(epoch) == len(sampler) == 41
             assert list(resumed) == epoch[20:]
 
+    def test_a_weighted_dataset_smaller_than_the_ranks_is_refused_with_drop_last(self):
+        """2 and 60 samples with equal weights on 3 ranks, drop_last left at its default."""
+        for rank in range(3):
+            with pytest.raises(ValueError) as refused:
+                MixtureSampler([0, 2, 62], [1.0, 1.0], num_replicas=3, rank=rank, seed=5)
+
+            assert str(refused.value) == (
+                "Sub-dataset 0 has fewer samples (2) than data-parallel ranks (3), so with "
+                "drop_last=True no rank would draw from it and its weight 1 would be ignored. "
+                "Give it as many samples as there are ranks, use no more ranks than it has "
+                "samples, leave it out of the mixture or give it weight 0, or build the sampler "
+                "with drop_last=False, which repeats a short sub-dataset so that every rank "
+                "draws from it."
+            )
+
+    def test_an_empty_weighted_dataset_is_refused_by_name_with_drop_last(self):
+        with pytest.raises(ValueError) as refused:
+            MixtureSampler([0, 0, 60], [1.0, 1.0], 1, 0, names=["empty", "web"])
+
+        assert str(refused.value) == (
+            "Sub-dataset 'empty' has no samples, so no rank would draw from it and its weight "
+            "1 would be ignored. Give it samples, leave it out of the mixture, or give it "
+            "weight 0."
+        )
+
+    def test_names_must_cover_every_dataset(self):
+        with pytest.raises(ValueError, match="Expected 2 names, got 1"):
+            MixtureSampler([0, 10, 20], [1.0, 1.0], 1, 0, names=["web"])
+
+    def test_update_weights_refuses_a_weight_on_a_dataset_smaller_than_the_ranks(self):
+        """A zero-weight 2-sample dataset on 3 ranks builds; weighting it later is refused.
+
+        The refused update leaves the sampler drawing what it drew before.
+        """
+        sampler = MixtureSampler([0, 2, 62], [0.0, 1.0], 3, 0, seed=5, names=["tiny", "web"])
+        before = list(sampler)
+
+        with pytest.raises(ValueError, match=r"^Sub-dataset 'tiny' has fewer samples \(2\)"):
+            sampler.update_weights([1.0, 1.0])
+        assert len(sampler) == len(before) == 20
+        assert list(sampler) == before
+
+    @pytest.mark.parametrize("shuffle", [True, False])
+    @pytest.mark.parametrize("num_replicas", [2, 3, 4, 5, 8, 16])
+    def test_with_drop_last_every_rank_yields_len_samples_or_the_sampler_refuses(
+        self, num_replicas, shuffle
+    ):
+        """Datasets of 0, 1, 2, 3 and 7 samples beside one of 50, with drop_last.
+
+        A positive weight on a dataset with fewer samples than ranks is refused.
+        Under any other weighting every rank yields ``len()`` samples, as many
+        from each dataset as every other rank, and none from a zero-weight one.
+        """
+        sizes, cumulative = [0, 1, 2, 3, 7, 50], [0, 0, 1, 3, 6, 13, 63]
+        for weights in (
+            [1.0] * 6,
+            [0.0, 0.0, 3.0, 0.5, 2.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0, 2.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        ):
+            short = any(w > 0 and n < num_replicas for w, n in zip(weights, sizes, strict=True))
+            counts = []
+            for rank in range(num_replicas):
+                if short:
+                    with pytest.raises(ValueError, match="would be ignored"):
+                        MixtureSampler(cumulative, weights, num_replicas, rank, shuffle=shuffle)
+                    continue
+                sampler = MixtureSampler(cumulative, weights, num_replicas, rank, shuffle=shuffle)
+                drawn = list(sampler)
+                count = Counter(bisect_right(cumulative, i) - 1 for i in drawn)
+                assert len(drawn) == len(sampler)
+                assert not any(count[d] for d, w in enumerate(weights) if w == 0)
+                counts.append(count)
+            assert all(count == counts[0] for count in counts)
+
 
 class TestTemperatureScaling:
     def test_temperature_1_unchanged(self):

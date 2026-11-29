@@ -269,6 +269,7 @@ def _build_mixture_pipeline(
         shuffle=True,
         seed=tc.effective_data_seed,
         temperature=config.data.mix_temperature,
+        names=names,
     )
     dataloader = StatefulDataLoader(
         mixture_dataset,

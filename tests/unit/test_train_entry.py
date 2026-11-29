@@ -1935,6 +1935,31 @@ class TestBuildDataPipeline:
         assert data.mixture_sampler is not None
         assert data.mixture_weights == {"a": 1.0, "b": 3.0}
 
+    def test_a_mixture_source_smaller_than_the_data_parallel_size_is_refused_by_name(
+        self, monkeypatch, tmp_path
+    ):
+        """A [[data.datasets]] source of 2 samples beside one of 58, on 4 data-parallel ranks."""
+        import numpy as np
+
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.config.data import DatasetSource
+
+        for name, tokens in (("tiny", 2 * 17), ("web", 1000)):
+            (tmp_path / name).mkdir()
+            np.save(tmp_path / name / "shard_0.npy", np.arange(tokens, dtype=np.uint16))
+        monkeypatch.setattr(dp, "get_dp_info", lambda _mesh: (1, 4))
+        config = make_config(seq_len=16)
+        config.data = DataConfig(
+            datasets=[
+                DatasetSource(name="tiny", path=str(tmp_path / "tiny"), weight=1.0),
+                DatasetSource(name="web", path=str(tmp_path / "web"), weight=3.0),
+            ],
+            num_workers=0,
+        )
+
+        with pytest.raises(ValueError, match=r"^Sub-dataset 'tiny' has fewer samples \(2\) than"):
+            dp.build_data_pipeline(config, _runtime())
+
 
 class TestTokenDtypeReachesTheDatasets:
     """``data.token_dtype``, a source's own ``token_dtype`` and ``eval.token_dtype``
