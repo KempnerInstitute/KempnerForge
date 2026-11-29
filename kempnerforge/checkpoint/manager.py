@@ -1888,14 +1888,26 @@ class CheckpointManager:
         """
         return self._async_ckpt.is_pending or self._pending_finalize is not None
 
+    @property
+    def flushing(self) -> bool:
+        """Whether this rank's background write of the pending async save is still running.
+
+        Never blocks. False with synchronous saves, and once the write has ended, whether
+        it succeeded or failed. The training loop reduces it over every rank at each step
+        and, once no rank's write is still running, calls ``wait()``, which moves
+        ``latest`` to the save then rather than at the next save.
+        """
+        return self._async_ckpt.is_flushing
+
     def wait(self) -> None:
         """Block until any pending async checkpoint save completes.
 
         Once the flush is durable, commit its deferred `latest` symlink +
-        cleanup. The training loop calls this after the loop exits, so the
-        final checkpoint's `latest` is committed before process teardown.
-        A flush that failed on any rank raises on every rank, and nothing is
-        committed.
+        cleanup. The training loop calls this at the first step boundary at
+        which no rank's write is still running (see ``flushing``), and after
+        the loop exits, so the final checkpoint's `latest` is committed before
+        process teardown. A flush that failed on any rank raises on every
+        rank, and nothing is committed.
         """
         error = _attempt(self._async_ckpt.wait)
         self.agree(self._drain_pending_finalize(error=error))

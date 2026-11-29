@@ -47,7 +47,10 @@ ckpt_mgr.wait()
 # training/loop.py::_shutdown_if_requested
 session.shutdown_handler.reinstall()
 requested_here = session.shutdown_handler.should_shutdown()
-if not any_rank(requested_here, session.control_group):
+requested, flushing = any_rank_each([requested_here, ckpt_mgr.flushing], session.control_group)
+if not requested:
+    if ckpt_mgr.has_pending_save and not flushing:
+        ckpt_mgr.wait()
     return False
 if not requested_here:
     session.shutdown_handler.request()
@@ -114,13 +117,21 @@ The flag is per rank, though, and a signal can reach the ranks at
 different times, or only some of them. A rank that acted on its own
 flag would enter the checkpoint's collectives while the others went on
 to the next step's, and the job would hang without a checkpoint. So the
-ranks vote first: `any_rank` all-reduces their flags over
+ranks vote first: `any_rank_each` all-reduces their flags over
 `session.control_group`, and every rank stops if any rank was signaled.
 A rank that learns of the shutdown this way logs `Shutdown requested on
 another rank at step N`, so rank 0's log shows the shutdown even when
 only another rank was signaled. Then a checkpoint can be written
 safely, `ckpt_mgr.wait()` can flush the async writer, and the process
 group can be destroyed cleanly.
+
+The same all-reduce carries each rank's `ckpt_mgr.flushing`, whether its
+write of a pending async checkpoint is still running. When no rank was
+signaled and none is still writing, every rank calls `ckpt_mgr.wait()`,
+which no longer blocks on the write and moves `latest` to that
+checkpoint, so it is the one a crash resumes from without waiting for
+the next save (see
+[Auto-resume § Symlink updates](../checkpointing/auto-resume.md#symlink-updates)).
 
 `session.control_group` is a gloo group that `run_training_loop` makes
 when it starts, unless the caller passed one in, and destroys when it
