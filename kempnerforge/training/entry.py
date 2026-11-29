@@ -77,7 +77,11 @@ def build_model(
 
     With ``distributed.pp > 1`` this builds this rank's pipeline stage plus
     its schedule (which is why ``loss_fn`` is needed here); otherwise it
-    delegates to ``build_parallel_model`` and returns no pipeline.
+    delegates to ``build_parallel_model`` and returns no pipeline. A stage
+    is wrapped with FSDP2's ``reshard_after_forward=False``: the schedule
+    sends every microbatch of a step through it, and its parameters stay
+    gathered after each forward, so the next forward or backward through it
+    does not all-gather them again.
     """
     tc = config.train
     device = runtime.device
@@ -122,7 +126,7 @@ def build_model(
         if tc.is_fp8:
             apply_float8(stage_mod)
         apply_ac(stage_mod, tc.activation_checkpointing)
-        apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy)
+        apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
         stage_mod.to_empty(device=device)
         stage_mod.init_weights_and_freqs()
         stage_mod.to(dtype=tc.master_dtype)
@@ -136,7 +140,7 @@ def build_model(
         if tc.is_fp8:
             apply_float8(stage_mod)
         apply_ac(stage_mod, tc.activation_checkpointing)
-        apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy)
+        apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
 
     model: torch.nn.Module = stage_mod
     if tc.compile_model:
@@ -182,16 +186,19 @@ def build_checkpoint_manager(
     With PP, each stage has different parameters — DCP needs a group scoped
     to ranks within the same PP stage (all non-PP mesh dimensions), and each
     stage saves DCP shards to its own subdirectory to avoid file collisions.
-    The manager records each rank's data-parallel coordinates, the partition
+    The manager records the pipeline degree with every save and compares it on
+    load. It records each rank's data-parallel coordinates, the partition
     ``build_data_pipeline`` reads, with the per-rank loader/RNG state.
     """
     ckpt_pg = None
     ckpt_pp_rank = None
+    ckpt_pp_size = None
     device_mesh = runtime.device_mesh
     if pipeline is not None and device_mesh is not None:
         from kempnerforge.distributed.pipeline_parallel import build_stage_group
 
         ckpt_pp_rank = pipeline.rank
+        ckpt_pp_size = pipeline.size
         ckpt_pg = build_stage_group(device_mesh, config.distributed.nccl_timeout_sec)
     return CheckpointManager(
         config.checkpoint,
@@ -199,6 +206,7 @@ def build_checkpoint_manager(
         optimizer,
         process_group=ckpt_pg,
         pp_rank=ckpt_pp_rank,
+        pp_size=ckpt_pp_size,
         dp_info=get_dp_info(device_mesh),
         weight_decay_scope=config.optimizer.weight_decay_scope,
         lr_multipliers=config.optimizer.lr_multipliers,
@@ -524,6 +532,7 @@ def run_training(
 
         eval_dataloader = build_eval_dataloader(config, runtime)
         phases = build_phase_state(config, data, step)
+        nan_detector.state.consecutive_nans = ckpt_mgr.restored_extra.get("consecutive_nans", 0)
 
         session = TrainingSession(
             config=config,
