@@ -49,9 +49,11 @@ registry
 - **[Validation rules](validation-rules.md)** — per-dataclass
   `__post_init__` checks plus the cross-section rules of
   `JobConfig.__post_init__` and `JobConfig.validate(world_size)`.
-- **[Registry](registry.md)** — the seven component categories
-  (`model`, `optimizer`, `scheduler`, `loss`, `norm`, `router`,
-  `mlp`) and how to plug a new builder in.
+- **[Registry](registry.md)**: the fourteen component categories
+  (`model`, `optimizer`, `scheduler`, `loss`, `norm`, `router`, `mlp`,
+  `adapter`, `vision_encoder`, `vlm_config`, `modality_strategy`,
+  `video_dataset`, `sampling_policy`, `dyn_ckpt_strategy`) and how to
+  plug a new builder in.
 
 ## See also
 

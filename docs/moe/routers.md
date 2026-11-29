@@ -201,6 +201,6 @@ pattern (DeepSeek-V2-Lite uses 2); `0` (the default) is Mixtral-style
 - [MoE + FP8](moe-fp8.md) — why `router.gate` is excluded from
   Float8 conversion.
 - [Registry](../configuration/registry.md) — how the `"router"`
-  category fits with the other 6 registry categories.
+  category fits with the other registry categories.
 - [MoE experiments](../how-to/moe-experiments.md) — end-to-end
   workflow using one or both routers.
