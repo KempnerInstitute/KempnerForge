@@ -46,12 +46,16 @@ File:
 - `sdpa_backend ∈ {"auto", "flash", "efficient", "cudnn", "math"}`.
 - `attention_backend ∈ {"sdpa", "flex"}`.
 - `attention_backend = "flex"` requires `dim // n_heads ≥ 16` (below that the
-  Triton template fails to lower), and warns that `sdpa_backend` is ignored when
-  set. There is no upper bound — head_dim 256/320/384/512 are all verified
-  working. Note the usable set is not an interval: head_dim 192 fails to compile
-  on H200 / torch 2.11 while 128 and 256 are fine. That surfaces as a loud
-  compile-time error, not silent corruption, so it is documented rather than
-  guarded.
+  Triton template fails to lower). There is no upper bound: head_dim
+  256/320/384/512 are all verified working. Note the usable set is not an
+  interval: head_dim 192 fails to compile on H200 / torch 2.11 while 128 and 256
+  are fine. That surfaces as a loud compile-time error, not silent corruption,
+  so it is documented rather than guarded.
+- `attention_backend = "flex"` with an `sdpa_backend` other than `"auto"` logs a
+  warning: only a forward given a `BlockMask` (document or attention-group ids
+  without a key padding mask) runs FlexAttention, which ignores `sdpa_backend`.
+  Every other forward runs exactly as with `attention_backend = "sdpa"`, and
+  `sdpa_backend` applies to it as it does there.
 - `attention_backend = "flex"` requires `train.seq_len ≥ 128`, checked by
   `JobConfig` since it reads `[train]`. Below that an
   Inductor-compiled model silently leaks attention across document boundaries.
@@ -82,8 +86,10 @@ File:
   first, through the field's `Literal`.
 - `mixed_precision = "fp16"` is rejected, since there is no loss scaling; use `"bf16"`,
   or `"fp32"` on GPUs without bf16. A TOML that sets it fails to load everywhere,
-  including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, and a CLI
-  override cannot fix it, so edit the TOML.
+  including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, unless an
+  override replaces it. The check reads the TOML with the CLI overrides laid over it, so
+  `--train.mixed_precision=bf16` loads it on any command line that takes config
+  overrides; `convert_checkpoint.py` takes none, so edit the TOML for it.
 
 ### `OptimizerConfig`
 
