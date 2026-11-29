@@ -64,7 +64,7 @@ def __iter__(self):
     elif consumed > 0:
         self.sampler.set_skip(consumed)
     self._iterator = iter(self._dataloader)
-    return self
+    return _SizedLoaderIterator(self)
 
 def __next__(self):
     batch = next(self._iterator)
@@ -77,6 +77,16 @@ samples with a `DistributedSampler`, this rank's samples otherwise. On
 `StopIteration`, `_epoch` increments, the position resets, and the next
 `__iter__` call rebuilds the underlying iterator (and reseeds the
 sampler via `set_epoch`).
+
+`iter(loader)` returns an iterator over the pass it starts, and that
+iterator's own `iter()` returns it, as a `DataLoader` iterator's does, so
+`list(iter(loader))`, `for batch in iter(loader)` and
+`zip(iter(loader), ...)` start one pass, as `list(loader)` does. The
+loader holds one pass and its position, so the iterator's `next()` is the
+loader's: `next(loader)` and every iterator the loader returned take the
+pass's next batch, and a later `iter(loader)` starts the pass again at the
+position reached. The iterator's `len()` is the loader's. The streaming
+loader's iterator works the same way, without a `len()`.
 
 ## State capture
 

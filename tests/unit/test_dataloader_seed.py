@@ -332,8 +332,7 @@ def _record_passes(loader, restart) -> list[tuple[torch.Tensor, dict[int, int]]]
 
     Two whole passes, a pass started again after 2 batches, and one more after
     ``restart(loader)`` stops the workers. Each pass calls ``iter()`` once, as
-    training does: ``StatefulDataLoader.__iter__`` returns the loader, so
-    ``list(iter(loader))`` would start a second iterator.
+    training does.
     """
     torch.manual_seed(0)
     records = []

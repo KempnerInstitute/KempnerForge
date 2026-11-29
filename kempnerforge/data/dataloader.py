@@ -20,7 +20,7 @@ import time
 import weakref
 from collections.abc import Callable, Iterator, Sized
 from multiprocessing.util import Finalize
-from typing import Any
+from typing import Any, Self
 
 import torch
 from torch.utils.data import DataLoader, Dataset
@@ -123,6 +123,35 @@ def _close_open_loaders() -> None:
     for loader, owner in list(_loaders_with_workers.items()):
         if owner == pid:
             loader.close()
+
+
+class _LoaderIterator:
+    """The iterator ``iter()`` of a loader returns, over the pass that ``iter()`` started.
+
+    Its own ``iter()`` returns it, as a ``DataLoader`` iterator's does, so
+    ``list``, ``zip`` and a ``for`` loop over it go on with that pass rather than
+    start another. The loader holds one pass and its position, so this iterator,
+    any other one the loader returned and ``next(loader)`` all take the pass's
+    next batch.
+    """
+
+    def __init__(self, loader: StatefulDataLoader | StreamingDataLoader) -> None:
+        self._loader = loader
+
+    def __iter__(self) -> Self:
+        return self
+
+    def __next__(self) -> dict[str, torch.Tensor]:
+        return next(self._loader)
+
+
+class _SizedLoaderIterator(_LoaderIterator):
+    """A ``StatefulDataLoader``'s iterator; its ``len()`` is the loader's batches per pass."""
+
+    _loader: StatefulDataLoader
+
+    def __len__(self) -> int:
+        return len(self._loader)
 
 
 class _BaseSeed:
@@ -309,7 +338,12 @@ class StatefulDataLoader:
             per_batch = self.batch_size
         return self._start + self._batches_yielded * per_batch
 
-    def __iter__(self):
+    def __iter__(self) -> _SizedLoaderIterator:
+        """Start a pass at the loader's position and return an iterator over it.
+
+        Each call starts the pass again, at the position reached so far. The
+        iterator's own ``iter()`` returns it, so iterating it starts no other pass.
+        """
         self.sampler.set_epoch(self._epoch)
         consumed = self._consumed()
         if consumed > 0 and isinstance(self.sampler, DistributedSampler):
@@ -319,7 +353,7 @@ class StatefulDataLoader:
         self._iterator = self._base_seed.iterate(self._dataloader)
         if self._dataloader.num_workers > 0:
             _close_at_exit(self)
-        return self
+        return _SizedLoaderIterator(self)
 
     def __next__(self) -> dict[str, torch.Tensor]:
         if self._iterator is None:
@@ -633,7 +667,12 @@ class StreamingDataLoader:
             "num_workers": self._num_workers,
         }
 
-    def __iter__(self):
+    def __iter__(self) -> _LoaderIterator:
+        """Start a pass, replayed to the loader's position, and return an iterator over it.
+
+        As ``StatefulDataLoader.__iter__``: each call starts the pass again, and
+        iterating the iterator starts no other pass.
+        """
         if self._iterator is not None and self._num_workers > 0:
             self._restart_workers()
         self.dataset.set_epoch(self._epoch)
@@ -642,7 +681,7 @@ class StreamingDataLoader:
             _close_at_exit(self)
         if self._batches_yielded:
             self._replay()
-        return self
+        return _LoaderIterator(self)
 
     def _restart_workers(self) -> None:
         """Replace the persistent workers before a pass restarts midway.
