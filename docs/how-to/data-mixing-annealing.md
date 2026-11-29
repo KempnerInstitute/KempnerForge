@@ -125,6 +125,10 @@ a small, high-quality source isn't drowned out. A typical value is in
 the 1.3–2.0 range; the right number depends on the relative size of
 your corpora.
 
+The temperature needs a mixture: on a run without `[[data.datasets]]`,
+including every VLM run, `JobConfig.validate` refuses a value other than
+1.0.
+
 ## Phase transitions
 
 A `[[data.phases]]` entry is a
@@ -236,6 +240,10 @@ TrainingPhase(
 Default `lr_scale` is **1.0** — the LR curve doesn't change unless you
 say so. If you want both weight annealing **and** an LR drop on
 transition, use `[[data.phases]]` explicitly.
+
+Set both fields: `JobConfig.validate` refuses either one alone, which
+would make no phase, and `anneal_weights` beside `[[data.phases]]`, which
+run instead of the shortcut.
 
 ## Sanity checks
 

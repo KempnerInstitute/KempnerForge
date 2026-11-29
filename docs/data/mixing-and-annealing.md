@@ -136,6 +136,11 @@ This is standard practice for upsampling small curated sources
 alongside a large crawl; just know that the same physical sample
 will reappear within one epoch.
 
+The temperature acts on a mixture's weights and nothing else, so
+`JobConfig.validate` refuses a `mix_temperature` other than 1.0 on a run
+without `[[data.datasets]]` (see
+[Validation rules](../configuration/validation-rules.md#mixture-temperature-without-a-mixture)).
+
 ## Phase scheduling (annealing)
 
 Two equivalent ways to express step-triggered weight changes:
@@ -183,6 +188,12 @@ anneal_weights    = { books = 1.0 }    # everything else drops to its default
 This is just syntactic sugar that the training loop compiles into a
 single-phase list at startup. Using both `data.phases` and
 `data.anneal_start_step` is rejected.
+
+The phase needs both fields, so `JobConfig.validate` refuses
+`anneal_weights` without `anneal_start_step > 0`, `anneal_start_step > 0`
+without `anneal_weights`, and `anneal_weights` beside `data.phases`, which
+run instead of the shortcut (see
+[Validation rules](../configuration/validation-rules.md#one-annealing-shortcut-field-without-the-other)).
 
 ## How phases execute
 

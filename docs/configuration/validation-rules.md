@@ -141,8 +141,14 @@ the run does not build
 ([Mixture weights without a mixture](#mixture-weights-without-a-mixture)),
 sources that go by one name
 ([Mixture sources that share a name](#mixture-sources-that-share-a-name)),
-and a weight for a source the mixture does not have
-([Mixture weights for unknown sources](#mixture-weights-for-unknown-sources)).
+a weight for a source the mixture does not have
+([Mixture weights for unknown sources](#mixture-weights-for-unknown-sources)),
+the fields a VLM run never reads
+([`[data]` fields a VLM run never reads](#data-fields-a-vlm-run-never-reads)),
+`mix_temperature` on a text run without a mixture
+([Mixture temperature without a mixture](#mixture-temperature-without-a-mixture)),
+and one field of the annealing shortcut without the other
+([One annealing shortcut field without the other](#one-annealing-shortcut-field-without-the-other)).
 
 `DatasetSource`:
 
@@ -412,9 +418,59 @@ name, so a key that matches none would be ignored and the source would keep
 its declared weight. The error names each field with its unknown keys and
 lists the sources' names. `DataConfig.unknown_mixture_weight_keys` finds them.
 
-These four checks run here, on the config after the CLI overrides, so a
-TOML can leave the sources to `--data.datasets` or the weights to
-`--data.anneal_weights`.
+### `[data]` fields a VLM run never reads
+
+```
+vlm set && (data.dataset_path, data.file_pattern, data.token_dtype or
+            data.mix_temperature differs from its default
+            || video unset && data.hf_streaming)  →  ValueError
+```
+
+An image VLM run loads the whole `data.hf_dataset_name` split into a
+map-style dataset, and a `[video]` run reads its data from `[video]`. Neither
+reads the token shards that `dataset_path`, `file_pattern` and `token_dtype`
+describe or builds a mixture whose weights `mix_temperature` would scale, and
+an image VLM run never streams, so these fields would be dropped silently.
+One error lists each such field with its value, says where the run reads its
+data, and gives the defaults to put back. The fields are compared with their
+defaults, so `file_pattern = "*.npy"` or `mix_temperature = 1.0` passes.
+Under `[video]`, `data.hf_streaming` is refused with the other Hugging Face
+fields (see
+[`[video]` and the `[data]` Hugging Face fields](#video-and-the-data-hugging-face-fields)).
+
+### Mixture temperature without a mixture
+
+```
+vlm unset && data.datasets is empty && data.mix_temperature != 1.0  →  ValueError
+```
+
+`mix_temperature` scales the weights of a `[[data.datasets]]` mixture and
+nothing else. A run on `data.dataset_path` or `data.hf_dataset_name` builds
+none, so the temperature would be dropped silently. The error asks for the
+sources as `[[data.datasets]]` tables or the temperature back at 1.0. A VLM
+run refuses it with the other fields it never reads.
+
+### One annealing shortcut field without the other
+
+```
+data.anneal_weights is nonempty && data.phases is nonempty
+|| data.anneal_weights is nonempty && data.anneal_start_step == 0
+|| data.anneal_start_step > 0 && data.anneal_weights is empty  →  ValueError
+```
+
+The annealing shortcut makes its phase only from `anneal_start_step > 0`
+together with `anneal_weights`, and `data.phases` run instead of it, so either
+field alone, or the weights beside `data.phases`, would be dropped silently.
+The error names both fields and asks for the missing one or the removal of
+the other; beside `data.phases`, it asks for the weights in a phase's
+`dataset_weights`. `data.phases` with `anneal_start_step > 0` is refused when
+`DataConfig` is built (see [`DataConfig`](#dataconfig-and-nested-types)).
+
+These checks run here, on the config after the CLI overrides, so a TOML
+can leave the sources to `--data.datasets`, the weights to
+`--data.anneal_weights` or the step to `--data.anneal_start_step`, and the
+command line can put a field back at its default, as
+`--data.dataset_path=` does.
 
 ### VLM architectures under tensor parallelism
 

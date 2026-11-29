@@ -874,3 +874,311 @@ class TestVlmRunsBuildNoMixture:
         sources = "--data.datasets=[{'path': '/data/text', 'name': 'text'}]"
         with pytest.raises(ValueError, match=self.IMAGE_REFUSAL):
             load_config(str(toml), cli_args=[sources]).validate(world_size=1)
+
+
+class TestAnnealingShortcutNeedsBothFields:
+    """The annealing shortcut makes its phase only from ``data.anneal_start_step > 0`` together
+    with ``data.anneal_weights``, and ``data.phases`` take its place, so ``JobConfig.validate``
+    refuses either field without the other, and ``data.anneal_weights`` next to
+    ``data.phases``, naming both fields and how to fix the config."""
+
+    WEIGHTS_ALONE = (
+        r"^data\.anneal_weights would be ignored: data\.anneal_start_step is 0, and the annealing "
+        r"shortcut makes its phase only from both fields\. Set data\.anneal_start_step to the "
+        r"step the weights apply from, or remove data\.anneal_weights\.$"
+    )
+    BESIDE_PHASES = (
+        r"^data\.anneal_weights would be ignored: data\.phases take the place of the annealing "
+        r"shortcut\. Give the weights to a phase's dataset_weights, or remove "
+        r"data\.anneal_weights\.$"
+    )
+
+    @staticmethod
+    def _step_alone(step: int) -> str:
+        return (
+            rf"^data\.anneal_start_step = {step} would be ignored: data\.anneal_weights is empty, "
+            r"and the annealing shortcut makes its phase only from both fields\. Set "
+            r"data\.anneal_weights to the weights that apply from that step, or leave "
+            r"data\.anneal_start_step at 0\.$"
+        )
+
+    def test_the_issue_reproduction(self, tmp_path):
+        """Two sources of one size at equal weights, and the shortcut setting ``code`` to 9.0 from
+        step 2: with both fields the config validates, makes one phase, and ``code`` takes 0.90 of
+        the draws at step 4. Each field alone validated, made no phase and left ``code`` at 0.50;
+        each is refused."""
+        sources = [DatasetSource(name=name, path=str(tmp_path / name)) for name in ("web", "code")]
+        config = _text_mixture(sources, anneal_start_step=2, anneal_weights={"code": 9.0})
+        config.validate(world_size=1)
+        data = build_data_pipeline(config, _cpu_runtime())
+        state = build_phase_state(config, data, step=0)
+        advance_phases(state, data, step=4)
+        assert len(state.phases) == 1
+        assert _share(data, 1) == pytest.approx(0.9, abs=0.01)
+
+        with pytest.raises(ValueError, match=self.WEIGHTS_ALONE):
+            _text_mixture(sources, anneal_weights={"code": 9.0}).validate(world_size=1)
+        with pytest.raises(ValueError, match=self._step_alone(2)):
+            _text_mixture(sources, anneal_start_step=2).validate(world_size=1)
+
+    def test_the_weights_beside_phases_are_refused(self):
+        """The phases run instead of the shortcut, so its weights would never apply, even beside
+        phases that set only ``lr_scale``."""
+        sources = [DatasetSource(name="web", path="/data/web"), DatasetSource(path="/data/code")]
+        data = DataConfig(
+            datasets=sources,
+            phases=[TrainingPhase(start_step=5, lr_scale=0.5)],
+            anneal_weights={"/data/code": 9.0},
+        )
+        with pytest.raises(ValueError, match=self.BESIDE_PHASES):
+            JobConfig(data=data).validate(world_size=1)
+
+    def test_a_run_without_a_mixture_refuses_one_field_alone_too(self, tiny_vlm_configs):
+        """A run on one source and a VLM run refuse the whole shortcut as mixture weights (see
+        ``TestMixtureWeightsNeedAMixture``), and either field alone as on a mixture."""
+        model, vision, adapter, vlm = tiny_vlm_configs
+        halves = [
+            ({"anneal_weights": {"a": 2.0}}, self.WEIGHTS_ALONE),
+            ({"anneal_start_step": 7}, self._step_alone(7)),
+        ]
+        for half, refusal in halves:
+            single = JobConfig(data=DataConfig(dataset_path="/data/tokens", **half))
+            with pytest.raises(ValueError, match=refusal):
+                single.validate(world_size=1)
+            vlm_run = JobConfig(
+                model=model,
+                train=TrainConfig(batch_size=1, seq_len=64),
+                data=DataConfig(**half),
+                vision_encoder=vision,
+                adapter=adapter,
+                vlm=vlm,
+            )
+            with pytest.raises(ValueError, match=refusal):
+                vlm_run.validate(world_size=1)
+
+    def test_the_fields_may_come_from_the_command_line(self, tmp_path):
+        """The check reads the config after the overrides: TOML weights are refused alone and
+        pass with the step given on the command line, and that step is refused once the command
+        line also empties the weights."""
+        toml = tmp_path / "anneal.toml"
+        toml.write_text(
+            "[data]\nanneal_weights = { code = 9.0 }\n\n"
+            '[[data.datasets]]\nname = "web"\npath = "/data/web"\n\n'
+            '[[data.datasets]]\nname = "code"\npath = "/data/code"\n'
+        )
+        with pytest.raises(ValueError, match=self.WEIGHTS_ALONE):
+            load_config(str(toml), cli_args=[]).validate(world_size=1)
+        step = "--data.anneal_start_step=5"
+        load_config(str(toml), cli_args=[step]).validate(world_size=1)
+        emptied = [step, "--data.anneal_weights={}"]
+        with pytest.raises(ValueError, match=self._step_alone(5)):
+            load_config(str(toml), cli_args=emptied).validate(world_size=1)
+
+
+class TestMixTemperatureNeedsAMixture:
+    """``data.mix_temperature`` scales the weights of a ``[[data.datasets]]`` mixture and nothing
+    else, so ``JobConfig.validate`` refuses a value other than 1.0 on a text run without one,
+    worded like the refusal of mixture weights there (see ``TestMixtureWeightsNeedAMixture``). A
+    VLM run refuses it with the other ``[data]`` fields it never reads (see
+    ``TestVlmRunsNeverReadTokenShards``)."""
+
+    REFUSAL = (
+        r"^data\.mix_temperature = 3\.0 would scale the weights of a \[\[data\.datasets\]\] "
+        r"mixture, but this run has none \(data\.datasets is empty\), so it would be ignored\. "
+        r"List the sources as \[\[data\.datasets\]\] tables or leave data\.mix_temperature at "
+        r"1\.0\.$"
+    )
+
+    def test_the_issue_reproduction(self, tmp_path):
+        """A text run on one directory of tokens with ``data.mix_temperature = 3.0`` validated and
+        trained on it alone, with no mixture whose weights the temperature could scale; it is
+        refused, and passes at the default temperature. Over a mixture of weights 1.0 and 3.0
+        the temperature validates and flattens the shares from 0.25 and 0.75 to about 0.41 and
+        0.59."""
+        tokens = tmp_path / "tokens"
+        tokens.mkdir()
+        np.save(tokens / "tokens.npy", np.arange(500, dtype=np.uint16) % 4)
+        config = JobConfig(
+            model=ModelConfig(dim=8, n_layers=1, n_heads=1, vocab_size=16, max_seq_len=64),
+            train=TrainConfig(batch_size=2, seq_len=4, max_steps=4, compile_model=False),
+            data=DataConfig(
+                num_workers=0, pin_memory=False, dataset_path=str(tokens), mix_temperature=3.0
+            ),
+        )
+        with pytest.raises(ValueError, match=self.REFUSAL):
+            config.validate(world_size=1)
+        config.data.mix_temperature = 1.0
+        config.validate(world_size=1)
+
+        sources = [
+            DatasetSource(name="web", path=str(tmp_path / "web"), weight=1.0),
+            DatasetSource(name="code", path=str(tmp_path / "code"), weight=3.0),
+        ]
+        mixture = _text_mixture(sources, mix_temperature=3.0)
+        mixture.validate(world_size=1)
+        flattened = 3 ** (1 / 3) / (1 + 3 ** (1 / 3))
+        assert _share(build_data_pipeline(mixture, _cpu_runtime()), 1) == pytest.approx(
+            flattened, abs=0.01
+        )
+
+    def test_the_temperature_and_the_sources_may_come_from_the_command_line(self, tmp_path):
+        """The check reads the config after the overrides: a TOML temperature on one source is
+        refused, and passes once the command line puts it back at 1.0 or gives the sources."""
+        toml = tmp_path / "temperature.toml"
+        toml.write_text('[data]\ndataset_path = "/data/tokens"\nmix_temperature = 3.0\n')
+        with pytest.raises(ValueError, match=self.REFUSAL):
+            load_config(str(toml), cli_args=[]).validate(world_size=1)
+        load_config(str(toml), cli_args=["--data.mix_temperature=1.0"]).validate(world_size=1)
+        sources = "--data.datasets=[{'path': '/data/a', 'name': 'a'}, {'path': '/data/b'}]"
+        load_config(str(toml), cli_args=[sources]).validate(world_size=1)
+
+
+class TestVlmRunsNeverReadTokenShards:
+    """A VLM run reads its data from ``data.hf_dataset_name``, whose whole split it loads into a
+    map-style dataset, or from ``[video]``, and builds no mixture, so ``JobConfig.validate``
+    refuses ``data.dataset_path``, ``data.file_pattern``, ``data.token_dtype``,
+    ``data.mix_temperature``, and on an image VLM run ``data.hf_streaming``, away from their
+    defaults there (``[video]`` refuses ``data.hf_streaming`` with the other ``data.hf_*``
+    fields). One error names each field with its value, where the run reads its data, and the
+    defaults to put back."""
+
+    IMAGE = (
+        r"^An image VLM run loads the whole data\.hf_dataset_name split into a map-style dataset "
+        r"and builds no \[\[data\.datasets\]\] mixture, so these \[data\] fields would be "
+        r"ignored: "
+    )
+
+    @staticmethod
+    def _vlm(tiny_vlm_configs, data: DataConfig) -> JobConfig:
+        model, vision, adapter, vlm = tiny_vlm_configs
+        return JobConfig(
+            model=model,
+            train=TrainConfig(batch_size=1, seq_len=64, max_steps=2, compile_model=False),
+            data=data,
+            vision_encoder=vision,
+            adapter=adapter,
+            vlm=vlm,
+        )
+
+    def test_the_streaming_issue_reproduction(self, tiny_vlm_configs, tiny_video_configs):
+        """An image VLM config with ``data.hf_streaming = true`` validated, then loaded the whole
+        split into a map-style dataset with no warning; it is refused, naming the field, and
+        passes without it. A ``[video]`` config with the same setting is refused as before, by
+        the ``[video]`` check."""
+        data = DataConfig(
+            num_workers=0,
+            pin_memory=False,
+            hf_streaming=True,
+            hf_dataset_name="/data/captions",
+            tokenizer_path="/data/tokenizer",
+        )
+        refusal = self.IMAGE + (
+            r"data\.hf_streaming = True\. Leave them at their defaults \(hf_streaming = False\)\.$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            self._vlm(tiny_vlm_configs, data).validate(world_size=1)
+        data.hf_streaming = False
+        self._vlm(tiny_vlm_configs, data).validate(world_size=1)
+
+        model, vision, adapter, vlm, video = tiny_video_configs
+        video_run = JobConfig(
+            model=model,
+            train=TrainConfig(batch_size=1, seq_len=64, max_steps=2, compile_model=False),
+            data=DataConfig(hf_streaming=True, tokenizer_path="/data/tokenizer"),
+            vision_encoder=vision,
+            adapter=adapter,
+            vlm=vlm,
+            video=video,
+        )
+        refusal = (
+            r"^\[video\] is set, so the dataset comes from \[video\] and these \[data\] fields "
+            r"would be ignored: data\.hf_streaming = True \(no \[video\] counterpart\)\. Leave "
+            r"them at their defaults \(hf_streaming = False\)\.$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            video_run.validate(world_size=1)
+
+    def test_the_dataset_path_issue_reproduction(self, tiny_vlm_configs):
+        """A VLM config with ``data.dataset_path`` and ``data.mix_temperature = 3.0`` beside its
+        image-text ``data.hf_dataset_name`` validated and trained on the captions alone; it is
+        refused, naming both fields with their values and their defaults."""
+        data = DataConfig(
+            num_workers=0,
+            pin_memory=False,
+            dataset_path="/data/tokens",
+            mix_temperature=3.0,
+            hf_dataset_name="/data/captions",
+            tokenizer_path="/data/tokenizer",
+        )
+        refusal = self.IMAGE + (
+            r"data\.dataset_path = '/data/tokens', data\.mix_temperature = 3\.0\. Leave them at "
+            r"their defaults \(dataset_path = '', mix_temperature = 1\.0\)\.$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            self._vlm(tiny_vlm_configs, data).validate(world_size=1)
+
+    def test_each_field_away_from_its_default_is_named(self, tiny_vlm_configs):
+        """The shard settings that go with ``data.dataset_path`` are named too, in the order
+        ``DataConfig`` declares the fields; a field at its default passes, set or not."""
+        data = DataConfig(token_dtype="uint16", file_pattern="tokenized_*.bin", hf_streaming=True)
+        refusal = self.IMAGE + (
+            r"data\.file_pattern = 'tokenized_\*\.bin', data\.token_dtype = 'uint16', "
+            r"data\.hf_streaming = True\. Leave them at their defaults \(file_pattern = '\*\.npy', "
+            r"token_dtype = '', hf_streaming = False\)\.$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            self._vlm(tiny_vlm_configs, data).validate(world_size=1)
+        defaults = DataConfig(
+            dataset_path="",
+            file_pattern="*.npy",
+            token_dtype="",
+            hf_streaming=False,
+            mix_temperature=1.0,
+        )
+        self._vlm(tiny_vlm_configs, defaults).validate(world_size=1)
+
+    def test_a_video_run_reads_its_data_from_its_video_section(self, tiny_video_configs):
+        model, vision, adapter, vlm, video = tiny_video_configs
+        config = JobConfig(
+            model=model,
+            train=TrainConfig(batch_size=1, seq_len=64),
+            data=DataConfig(
+                dataset_path="/data/tokens", mix_temperature=0.5, tokenizer_path="/data/tok"
+            ),
+            vision_encoder=vision,
+            adapter=adapter,
+            vlm=vlm,
+            video=video,
+        )
+        refusal = (
+            r"^A \[video\] run reads its data from \[video\] and builds no \[\[data\.datasets\]\] "
+            r"mixture, so these \[data\] fields would be ignored: data\.dataset_path = "
+            r"'/data/tokens', data\.mix_temperature = 0\.5\. Leave them at their defaults "
+            r"\(dataset_path = '', mix_temperature = 1\.0\)\.$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            config.validate(world_size=1)
+
+    def test_the_fields_may_come_from_the_command_line(self, tmp_path):
+        """The check reads the config after the overrides: a VLM TOML with ``data.dataset_path``
+        is refused, passes once the command line clears it, and is refused again with
+        ``data.hf_streaming`` given on the command line."""
+        toml = tmp_path / "vlm.toml"
+        toml.write_text(
+            "[model]\ndim = 64\nn_layers = 2\nn_heads = 4\nn_kv_heads = 4\nvocab_size = 256\n"
+            "max_seq_len = 64\n"
+            "[train]\nbatch_size = 1\nseq_len = 64\n"
+            '[data]\ndataset_path = "/data/tokens"\n'
+            '[vision_encoder]\ntype = "random"\nfeature_dim = 96\nnum_tokens = 8\n'
+            "[vlm]\nmax_text_len = 32\n"
+        )
+        path_set = self.IMAGE + r"data\.dataset_path = '/data/tokens'\. "
+        with pytest.raises(ValueError, match=path_set):
+            load_config(str(toml), cli_args=[]).validate(world_size=1)
+        cleared = "--data.dataset_path="
+        load_config(str(toml), cli_args=[cleared]).validate(world_size=1)
+        streamed = self.IMAGE + r"data\.hf_streaming = True\. "
+        with pytest.raises(ValueError, match=streamed):
+            load_config(str(toml), cli_args=[cleared, "--data.hf_streaming=true"]).validate(
+                world_size=1
+            )

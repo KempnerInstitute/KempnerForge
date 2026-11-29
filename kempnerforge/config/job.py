@@ -32,6 +32,10 @@ _VIDEO_INSTEAD_OF_DATA_HF_FIELDS = {
     "hf_streaming": "no [video] counterpart",
 }
 
+_VLM_UNREAD_DATA_FIELDS = frozenset(
+    {"dataset_path", "file_pattern", "token_dtype", "mix_temperature"}
+)
+
 
 def _set_away_from_default(value: object, default: object) -> bool:
     """Whether ``value`` departs from ``default``; ``""`` is unset where the default is ``None``."""
@@ -349,6 +353,60 @@ class JobConfig:
                 f"{named}; the [[data.datasets]] sources are {sources} (a source without a name "
                 "goes by its path or hf_name), and a weight for an unknown source would be "
                 "ignored."
+            )
+        if self.is_vlm:
+            unread = (
+                _VLM_UNREAD_DATA_FIELDS
+                if self.is_video
+                else _VLM_UNREAD_DATA_FIELDS | {"hf_streaming"}
+            )
+            ignored = [
+                spec
+                for spec in fields(DataConfig)
+                if spec.name in unread
+                and _set_away_from_default(getattr(self.data, spec.name), spec.default)
+            ]
+            if ignored:
+                reads = (
+                    "A [video] run reads its data from [video]"
+                    if self.is_video
+                    else "An image VLM run loads the whole data.hf_dataset_name split into a "
+                    "map-style dataset"
+                )
+                settings = ", ".join(
+                    f"data.{spec.name} = {getattr(self.data, spec.name)!r}" for spec in ignored
+                )
+                reset = ", ".join(f"{spec.name} = {spec.default!r}" for spec in ignored)
+                raise ValueError(
+                    f"{reads} and builds no [[data.datasets]] mixture, so these [data] fields "
+                    f"would be ignored: {settings}. Leave them at their defaults ({reset})."
+                )
+        elif not self.data.datasets and self.data.mix_temperature != 1.0:
+            raise ValueError(
+                f"data.mix_temperature = {self.data.mix_temperature!r} would scale the weights of "
+                "a [[data.datasets]] mixture, but this run has none (data.datasets is empty), so "
+                "it would be ignored. List the sources as [[data.datasets]] tables or leave "
+                "data.mix_temperature at 1.0."
+            )
+        if self.data.anneal_weights and self.data.phases:
+            raise ValueError(
+                "data.anneal_weights would be ignored: data.phases take the place of the "
+                "annealing shortcut. Give the weights to a phase's dataset_weights, or remove "
+                "data.anneal_weights."
+            )
+        if self.data.anneal_weights and self.data.anneal_start_step == 0:
+            raise ValueError(
+                "data.anneal_weights would be ignored: data.anneal_start_step is 0, and the "
+                "annealing shortcut makes its phase only from both fields. Set "
+                "data.anneal_start_step to the step the weights apply from, or remove "
+                "data.anneal_weights."
+            )
+        if self.data.anneal_start_step > 0 and not self.data.anneal_weights:
+            raise ValueError(
+                f"data.anneal_start_step = {self.data.anneal_start_step} would be ignored: "
+                "data.anneal_weights is empty, and the annealing shortcut makes its phase only "
+                "from both fields. Set data.anneal_weights to the weights that apply from that "
+                "step, or leave data.anneal_start_step at 0."
             )
 
         if self.train.fp32_master_weights and self.model.is_moe:
