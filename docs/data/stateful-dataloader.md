@@ -288,8 +288,10 @@ path. A process also calls it at exit, before `multiprocessing` stops its
 leftover workers, for every loader whose workers are still alive, so a
 script, or a `multiprocessing` child process, that ends or raises with an
 iterator alive still exits. `shutdown_workers(loader)` from the same module
-does the same for a plain `DataLoader` whose workers use
-`ignore_shutdown_signals_in_worker`.
+stops a plain `DataLoader`'s persistent workers the same way, but nothing
+closes a plain `DataLoader` at exit: when its workers use
+`ignore_shutdown_signals_in_worker`, the caller has to call
+`shutdown_workers` itself.
 
 ## Eval dataloader
 

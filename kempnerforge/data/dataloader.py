@@ -115,7 +115,11 @@ def _close_at_exit(loader: StatefulDataLoader | StreamingDataLoader) -> None:
 
 
 def _close_open_loaders() -> None:
-    """Close every loader that holds workers this process started."""
+    """Close every loader that holds workers this process started.
+
+    ``_close_at_exit`` records only ``StatefulDataLoader`` and ``StreamingDataLoader``
+    instances, so nothing closes a plain ``DataLoader`` at exit.
+    """
     pid = os.getpid()
     for loader, owner in list(_loaders_with_workers.items()):
         if owner == pid:
