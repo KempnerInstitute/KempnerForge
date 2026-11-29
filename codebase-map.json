@@ -204,7 +204,7 @@
       "purpose": "VLM (vision-language model) configuration. Discriminated union over `arch`: joint_decoder | cross_attention | mot. Each subclass registered via @registry.register_vlm_config",
       "classes": {
         "FreezeSpec": {
-          "purpose": "Single freeze directive (module alias or fnmatch pattern, frozen flag). Consumed by training/freeze.py"
+          "purpose": "Single freeze directive (module alias or fnmatch pattern, frozen flag; a pattern holds a dot or one of *?[, see is_parameter_pattern, and VLMConfig refuses a bare word that is no alias). Consumed by training/freeze.py"
         },
         "FreezeStage": {
           "purpose": "Step-boundary freeze transition (start_step + tuple of FreezeSpecs). Strictly monotonic in start_step"
@@ -238,6 +238,9 @@
           ]
         }
       },
+      "functions": [
+        "is_parameter_pattern(module) -> bool"
+      ],
       "globals": [
         "DEFAULT_MODULE_PATTERNS"
       ],
@@ -252,7 +255,8 @@
         "tests/unit/test_vlm_config.py::TestCrossAttentionResolvedHeads",
         "tests/unit/test_vlm_config.py::TestMoTConfig",
         "tests/unit/test_vlm_config.py::TestModalityStrategyRegistry",
-        "tests/unit/test_vlm_config.py::TestModelConfigWithVLM"
+        "tests/unit/test_vlm_config.py::TestModelConfigWithVLM",
+        "tests/unit/test_freeze.py::TestFreezeNames"
       ]
     },
     "kempnerforge/config/loader.py": {
@@ -487,7 +491,8 @@
           "methods": [
             "forward(x, rope_cos, rope_sin, *, kv_cache, attn_mask) (refuses a dense attn_mask under sdpa_backend=flash on CUDA)",
             "_sdpa_context()",
-            "_attention_with_weights(q, k, v, seq_len, attn_mask, kv_cache)"
+            "_attention_with_weights(q, k, v, seq_len, attn_mask, kv_cache)",
+            "_every_head(weights) (gathers the captured weights' heads over the tp mesh dimension under tensor parallelism)"
           ],
           "properties": [
             "capture_attention_weights",
@@ -499,7 +504,8 @@
         "tests/unit/test_model.py::TestAttention",
         "tests/unit/test_generate.py::TestKVCache",
         "tests/unit/test_packing.py::TestPackedAttentionMask",
-        "tests/unit/test_hooks.py::TestAttentionWeightCapture"
+        "tests/unit/test_hooks.py::TestAttentionWeightCapture",
+        "tests/unit/test_hooks.py::TestAttentionWeightCaptureParallel"
       ]
     },
     "kempnerforge/model/masking.py": {
@@ -730,7 +736,9 @@
         "tests/unit/test_hooks.py::TestAttentionWeightCapture",
         "tests/unit/test_hooks.py::TestExtractRepresentations",
         "tests/unit/test_hooks.py::TestSaveActivations",
-        "tests/unit/test_hooks.py::TestActivationStoreIntegration"
+        "tests/unit/test_hooks.py::TestActivationStoreIntegration",
+        "tests/unit/test_hooks.py::TestActivationStoreParallel",
+        "tests/unit/test_hooks.py::TestAttentionWeightCaptureParallel"
       ]
     },
     "kempnerforge/training/loss.py": {
@@ -842,11 +850,12 @@
     "kempnerforge/training/freeze.py": {
       "purpose": "Freeze utilities: resolve module aliases / fnmatch patterns to parameter names, flip requires_grad, build canonical metadata for checkpoint validation, compute effective freeze at a given step from base specs + a freeze_schedule with start_step boundaries",
       "functions": [
-        "freeze_params(model, specs, module_patterns) -> dict",
+        "freeze_params(model, patterns, *, frozen=True) -> int (elements flipped)",
         "apply_freeze_specs(model, specs, module_patterns) -> dict",
         "canonical_freeze_meta(specs) -> list[dict]",
         "effective_freeze(step, base_specs, schedule, valid_modules) -> list[FreezeSpec]",
         "freeze_meta_at_step(step, config) -> list[dict]",
+        "unmatched_patterns(model, specs, pattern_map) -> list[str]",
         "trainable_during_run(model, config) -> set[str] (names of the parameters that train at some step: after the build freeze, each FreezeStage, or a resume; never a parameter its module names in always_frozen)",
         "trainable_for_the_run(model, config) -> Iterator[list[str]] (context manager: those parameters require grad while the optimizer is built or a checkpoint loaded)"
       ],
@@ -855,6 +864,10 @@
         "tests/unit/test_freeze.py::TestApplyFreezeSpecs",
         "tests/unit/test_freeze.py::TestCanonicalFreezeMeta",
         "tests/unit/test_freeze.py::TestEffectiveFreeze",
+        "tests/unit/test_freeze.py::TestFreezeNames",
+        "tests/unit/test_freeze.py::TestResumedFreezeOrder",
+        "tests/unit/test_freeze.py::TestUnmatchedPatterns",
+        "tests/unit/test_freeze.py::TestBuildRefusesUnmatchedPatterns",
         "tests/unit/test_freeze.py::TestTrainableDuringRun",
         "tests/unit/test_freeze.py::TestTrainableForTheRun",
         "tests/integration/test_vlm_cross_attn.py::TestFreezeStageHook",
@@ -939,7 +952,8 @@
       "tested_by": [
         "tests/unit/test_train_entry.py::TestBuildDataPipeline",
         "tests/unit/test_train_entry.py::TestPhaseState",
-        "tests/unit/test_train_entry.py::TestAdvancePhases"
+        "tests/unit/test_train_entry.py::TestAdvancePhases",
+        "tests/unit/test_schedule_state.py"
       ]
     },
     "kempnerforge/training/loop.py": {
@@ -962,6 +976,7 @@
         "pipeline_step(session, step) -> StepResult",
         "checkpoint_extra(config, step, phases, documents_seen) -> dict",
         "_apply_stage_specs(model, specs, pattern_map) -> dict (one FreezeStage: refreshes the FSDP2 dtypes of what it unfreezes and resets a compiled model when it unfreezes parameters)",
+        "_start_lr_schedule(session) (an optimizer the checkpointer did not restore starts at the scheduler's last rate times the active lr_scale)",
         "_batch_counts(batch, image_positions) -> (documents, image_tokens, text_tokens, encoder_images)",
         "_step_counts(session, result) -> (tokens, documents, encoder_images) over the DP ranks"
       ],
@@ -981,7 +996,8 @@
         "tests/unit/test_train_entry.py::TestModuleLearningRateMetrics",
         "tests/unit/test_dp_info.py::TestLoggedMetricsOverDataParallel",
         "tests/e2e/test_training_e2e.py",
-        "tests/unit/test_shutdown_agreement.py::TestLoopStopsOnEveryRank"
+        "tests/unit/test_shutdown_agreement.py::TestLoopStopsOnEveryRank",
+        "tests/unit/test_schedule_state.py"
       ]
     },
     "kempnerforge/training/entry.py": {
@@ -991,7 +1007,8 @@
         "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None]",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
         "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int]",
-        "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)"
+        "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
+        "_apply_effective_freeze(model, vlm_cfg, step) (vlm.freeze and every FreezeStage up to step, at a fresh start and on a resume)"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py::TestRunTraining",
@@ -999,6 +1016,7 @@
         "tests/unit/test_train_entry.py::TestResumePastAnUnfreezeStage",
         "tests/unit/test_train_entry.py::TestResumeACheckpointThatLeftTheModuleOut",
         "tests/unit/test_train_entry.py::TestStageChangeWarmStart",
+        "tests/unit/test_schedule_state.py",
         "tests/e2e/test_training_e2e.py",
         "tests/smoke/test_smoke.py"
       ]
@@ -1364,7 +1382,7 @@
             "_resume_past_mismatch(view, envelope, error) -> (view, carried) (with ignore_rank_state_mismatch: a changed topology keeps the saved data position if the envelope is sound where it was saved, rank 0's or for a stream on the saved data-parallel size its own data-parallel rank's, else drops it; never restores RNG)",
             "_resume_without_rank_state(train_state) -> (view, carried) (with ignore_rank_state_mismatch, a checkpoint with no per-rank state resumes as if the topology changed: rank 0's data position kept, its RNG dropped)",
             "_read_saved_keys(dcp_dir) -> (keys, restored_on_any_rank) (this rank's DCP keys; with a scope or multipliers an all-reduce on the gloo group tells every rank whether any rank's index holds optimizer state)",
-            "_broadcast_metadata(ckpt_dir) -> (meta, error) (rank 0 reads metadata.json once per load and broadcasts the object or why it could not; the scope, multipliers and group-layout checks all decide from it)",
+            "_broadcast_metadata(ckpt_dir, read) -> (meta, error) (rank 0 shares the read _agreed_load_dir made, or reads metadata.json, and broadcasts the object or why it could not; the layout, scope, multipliers and group-layout checks all decide from one read per load)",
             "_check_plugins(metadata, ckpt_dir, expected) (every rank refuses another plugins list before any state is read, unless checkpoint.ignore_plugins_mismatch)",
             "_broadcast_train_state(path) -> dict (rank 0 reads train_state.pt and broadcasts the state or why it could not; rank 0 re-raises its error, every other rank raises a RuntimeError naming it)",
             "_check_weight_decay_scope(metadata, ckpt_dir) (every rank refuses a mismatch or an unreadable record)",
@@ -1374,14 +1392,19 @@
             "_position_refusals(dataloader, state) -> (refusals, world) (each rank's check_state verdict, gathered on every rank on the gloo group; a check that fails another way raises on every rank)",
             "claim_dir() (rank 0 claims <dir>/.owner through claim_checkpoint_dir; every rank agrees on the outcome)",
             "release_dir() (marks the <dir>/.owner record this rank's claim_dir wrote released, at a clean exit)",
+            "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts any other optimizer on its schedule)",
             "restored_extra (property: the extra keys the last load restored)",
             "_resolve_load_path(path)",
-            "_agreed_load_dir(path, fall_back) -> Path | None (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest step_N beside it that every stage saved when that one is not, and broadcasts its choice or its error)",
+            "_agreed_load_dir(path, fall_back) -> (Path | None, SavedLayout | None, rank 0's metadata read | None) (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest step_N beside it that every stage saved when that one is not, reads its metadata.json once for the whole load and its saved layout, and broadcasts the directory and the layout or its error)",
+            "_newest_saved_beside(resolved, num_stages) -> Path (the newest step_N beside resolved whose shards are durable, judged at its recorded pipeline degree, else at num_stages)",
+            "_shard_dir(ckpt_dir, layout) -> Path (where this rank reads the shards: the top of a flat checkpoint, also for a pipeline stage, or this rank's pp{k}/; refuses a stage checkpoint without PP or at another pp_size, naming both layouts and the dcp-to-hf, hf-to-dcp, load_path route)",
+            "_optimizer_across_layouts(ckpt_dir) -> str (why a stage refuses a flat checkpoint's optimizer state, with the weights-only route)",
             "_cleanup()"
           ]
         }
       },
       "functions": [
+        "_weights_route(ckpt_dir) -> str (the dcp-to-hf, hf-to-dcp and load_path route a layout refusal names)",
         "_load_train_state(path) -> dict (ownership-gated torch.load with weights_only=False)",
         "_intersect_freeze_meta_by_module(saved, expected) -> (saved_filt, expected_filt) (cross-arch drop-zero-match rule)",
         "_read_metadata(ckpt_dir) -> dict (the JSON object metadata.json holds; empty when there is none)",
@@ -1423,7 +1446,30 @@
         "tests/distributed/test_checkpoint.py",
         "tests/unit/test_checkpoint_per_rank.py",
         "tests/unit/test_data_position.py",
-        "tests/unit/test_streaming_resume.py"
+        "tests/unit/test_streaming_resume.py",
+        "tests/unit/test_pipeline_checkpoint_layouts.py"
+      ]
+    },
+    "kempnerforge/checkpoint/layout.py": {
+      "classes": {
+        "SavedLayout": {
+          "purpose": "How a checkpoint lays out its DCP shards: stages 0 for one index at its top (saved without PP), else the number of pp{k}/ stage indexes; recorded when metadata.json records the degree",
+          "properties": [
+            "flat"
+          ],
+          "methods": [
+            "describe() -> str (the layout in words, as the refusals name it)"
+          ]
+        }
+      },
+      "functions": [
+        "stage_dir(ckpt_dir, stage) -> Path",
+        "saved_layout(ckpt_dir, meta) -> SavedLayout | None (the pp the metadata.json record holds first, from meta when the caller read it, then an index at the top, then the pp{k}/ directories; None without any index; an unreadable or invalid record is logged and counts as none)",
+        "stage_dirs(ckpt_dir, layout) -> list[Path] (pp0/ to pp{n-1}/ when recorded, else the stage directories found)"
+      ],
+      "tested_by": [
+        "tests/unit/test_checkpoint_layout.py",
+        "tests/unit/test_pipeline_checkpoint_layouts.py"
       ]
     },
     "kempnerforge/checkpoint/async_save.py": {
@@ -1643,7 +1689,8 @@
         "get_slurm_info() -> SLURMInfo | None",
         "is_slurm_job() -> bool",
         "is_slurm_requeue() -> bool",
-        "resolve_resume_path(checkpoint_dir) -> Path | None",
+        "resolve_resume_path(checkpoint_dir, num_stages, require_train_state) -> Path | None",
+        "_dcp_durable(ckpt_dir, num_stages) -> bool (every shard index of the checkpoint's layout is there; a recorded stage checkpoint is complete at its own degree, one saved before the record at num_stages)",
         "log_job_info()"
       ],
       "tested_by": [
@@ -1678,11 +1725,14 @@
       "functions": [
         "_kf_to_hf_key()",
         "_hf_to_kf_key()",
-        "_build_hf_config()"
+        "_build_hf_config()",
+        "_load_stages() (a pipeline-parallel checkpoint, each stage from its own DCP index, the indexes checked together; refuses a tied config)",
+        "_stage_model_keys() (each stage's model entries; refuses a stage without an index or a tensor two stages hold)"
       ],
       "tested_by": [
         "tests/unit/test_convert_checkpoint.py",
-        "tests/unit/test_ep_checkpoint.py::TestExportFromAnEPCheckpoint"
+        "tests/unit/test_ep_checkpoint.py::TestExportFromAnEPCheckpoint",
+        "tests/unit/test_pipeline_checkpoint_layouts.py::TestAcrossRanks"
       ]
     },
     "scripts/prepare_data.py": {
@@ -1794,9 +1844,9 @@
           "TestNaNDetectorAcrossRanks(2)",
           "TestGPUHealth(2)",
           "TestSLURM(13)",
-          "TestResumePathResolution(9)"
+          "TestResumePathResolution(12)"
         ],
-        "count": 69
+        "count": 72
       },
       "tests/unit/test_shutdown_agreement.py": {
         "classes": [
@@ -1804,6 +1854,15 @@
           "TestLoopStopsOnEveryRank(6)"
         ],
         "count": 10
+      },
+      "tests/unit/test_schedule_state.py": {
+        "classes": [
+          "TestPhaseTiming(1)",
+          "TestFreezeStageAtStepZero(1)",
+          "TestRestoreWithoutOptimizerState(7)",
+          "TestResumeParity(9)"
+        ],
+        "count": 18
       },
       "tests/unit/test_checkpoint.py": {
         "classes": [
@@ -1943,11 +2002,11 @@
       "tests/unit/test_optimizer.py": {
         "classes": [
           "TestNewtonSchulz(5)",
-          "TestMuon(31)",
+          "TestMuon(33)",
           "TestMuonRouting(6)",
           "TestAdamW(2)"
         ],
-        "count": 44
+        "count": 46
       },
       "tests/unit/test_eval.py": {
         "classes": [
@@ -1973,9 +2032,29 @@
           "TestMoEKFtoHFKeyMapping(5)",
           "TestMoEHFtoKFKeyMapping(5)",
           "TestMoERoundTrip(1)",
-          "TestSigmoidRouterMasters(3)"
+          "TestSigmoidRouterMasters(3)",
+          "TestPipelineParallelExport(14)"
         ],
-        "count": 32
+        "count": 46
+      },
+      "tests/unit/test_checkpoint_layout.py": {
+        "classes": [
+          "TestSavedLayout(17)",
+          "TestDescribe(2)"
+        ],
+        "count": 19
+      },
+      "tests/unit/test_pipeline_checkpoint_layouts.py": {
+        "classes": [
+          "TestManagerArguments(3)",
+          "TestSavedDegree(2)",
+          "TestStageLoadsAFlatCheckpoint(6)",
+          "TestStageCheckpointRefusals(4)",
+          "TestStageCheckpointLoads(4)",
+          "TestResumeFallback(2)",
+          "TestAcrossRanks(5)"
+        ],
+        "count": 26
       },
       "tests/unit/test_ep_checkpoint.py": {
         "classes": [
@@ -2051,13 +2130,15 @@
       },
       "tests/unit/test_hooks.py": {
         "classes": [
-          "TestActivationStore(11)",
+          "TestActivationStore(12)",
           "TestAttentionWeightCapture(6)",
           "TestExtractRepresentations(5)",
           "TestSaveActivations(3)",
-          "TestActivationStoreIntegration(3)"
+          "TestActivationStoreIntegration(3)",
+          "TestActivationStoreParallel(11)",
+          "TestAttentionWeightCaptureParallel(3)"
         ],
-        "count": 28
+        "count": 43
       },
       "tests/unit/test_additional_optimizers.py": {
         "classes": [
@@ -2166,11 +2247,15 @@
           "TestApplyFreezeSpecs(3)",
           "TestCanonicalFreezeMeta(4)",
           "TestEffectiveFreeze(7)",
+          "TestFreezeNames(12)",
+          "TestResumedFreezeOrder(3)",
+          "TestUnmatchedPatterns(2)",
+          "TestBuildRefusesUnmatchedPatterns(3)",
           "TestTrainableDuringRun(9)",
-          "TestTrainableForTheRun(5)"
+          "TestTrainableForTheRun(6)"
         ],
         "note": "Also module-level functions: a module the build froze trains once a stage unfreezes it, under each registered optimizer (4), and apply_freeze_specs reaches the module a compiled model wraps (1)",
-        "count": 39
+        "count": 60
       },
       "tests/unit/test_unfreeze_fsdp.py": {
         "classes": [
@@ -2239,8 +2324,8 @@
         "count": 23
       },
       "tests/unit/test_mixture_phase_change.py": {
-        "note": "Module-level pytest functions (no Test* classes): a data phase that changes the mixture weights inside an epoch draws the rest of the epoch from the undrawn samples, with no repeat for a dataset no weighting oversamples (pipeline, loop-style reset); resumes before, at and after two changes in one epoch and in the next epoch match the uninterrupted run; resume at another batch size; no new sampler state without a change; fixed-weight lists against a reference of the sampler's draw; undrawn-first order, caps and overflow, several changes, a dataset entering mid-epoch split the same way on every rank, also beside a one-sample dataset padded across three ranks; the epoch_weights record (pending, applied, cleared), its replay with and without a temperature, a state without it, and one for another dataset count; the change and a resume with dataloader workers; a change at the largest seed",
-        "count": 17
+        "note": "Module-level pytest functions (no Test* classes): a data phase that changes the mixture weights inside an epoch draws the rest of the epoch from the undrawn samples, with no repeat for a dataset no weighting oversamples (pipeline, loop-style reset); resumes before, at and after two changes in one epoch and in the next epoch match the uninterrupted run; resume at another batch size; weights that differ at a resume (an added anneal or phase, an edited base weight or temperature) apply from the saved position; a run without a change records only the epoch's starting weights; fixed-weight lists against a reference of the sampler's draw; undrawn-first order, caps and overflow, several changes, a dataset entering mid-epoch split the same way on every rank, also beside a one-sample dataset padded across three ranks; the epoch_weights record (pending, applied, restarted in the next epoch), its replay with and without a temperature, a state without it, and one for another dataset count; the change and a resume with dataloader workers; a change at the largest seed",
+        "count": 19
       },
       "tests/unit/test_streaming_resume.py": {
         "note": "Module-level pytest functions (no Test* classes): streaming replay resume (0 and 2 workers), later epoch with workers, CheckpointManager round trip, changed-stream and source-file checks, map/stream refusals, replay past the end, warm start and missing-position warnings, later-pass warning on another rank's position, replay past a shorter part warning in every rank's log, mid-pass restart with workers, replay progress, check_state's verdicts; gloo CheckpointManager auto-resume with ignore_rank_state_mismatch of a stream saved as dp 2 x tp 2: each data-parallel rank's own position on the saved data-parallel size, a restart on every rank on another, a restart on every rank when one rank sees a data file at another size, every rank raising together without the flag, and every rank stopping when one rank's check fails another way; a warm start on 2 ranks restarting every rank when one rank sees a data file at another size",

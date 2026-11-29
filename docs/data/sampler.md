@@ -155,10 +155,10 @@ unchanged — weight changes don't re-seed.
 
 Same as `DistributedSampler`: `set_skip(k)` drops the first `k`
 entries of the assembled (final, shuffled) index list. The state dict
-records the weights the epoch drew with from each position where they
-changed, so a resume rebuilds the same list, phase changes before the
-saved position included, and weights that differ at the resume apply
-from the saved position as a change of their own. Each
+records the weights the epoch drew with from its start and from each
+position where they changed, so a resume rebuilds the same list, phase
+changes before the saved position included, and weights that differ at
+the resume apply from the saved position as a change of their own. Each
 rank's list depends on `num_replicas`, so there is no global position to
 carry over: `StatefulDataLoader` refuses to resume a mixture position on
 another data-parallel size.
@@ -176,13 +176,14 @@ Both samplers return the same keys:
 }
 ```
 
-`MixtureSampler` adds `epoch_weights` while its epoch has a weight
-change inside it: the sampling probabilities the epoch drew with, as
+`MixtureSampler` adds `epoch_weights` from its epoch's first pass on:
+the sampling probabilities the epoch drew with, as
 `[position, probabilities]` pairs from position 0, such as
-`[[0, [0.5, 0.5]], [1000, [0.6, 0.4]]]`. Its `load_state_dict` restores
-that record with `epoch`, and drops it with a warning when it covers
-another number of datasets. A state without it draws the epoch with the
-current weights from its start.
+`[[0, [0.5, 0.5]]]` for an epoch without a change and
+`[[0, [0.5, 0.5]], [1000, [0.6, 0.4]]]` after one. Its `load_state_dict`
+restores that record with `epoch`, and drops it with a warning when it
+covers another number of datasets. A state without it draws the epoch
+with the current weights from its start.
 
 Apart from that record, `load_state_dict` restores **only** `epoch`.
 `num_replicas` and `rank` are local to this process and are re-derived

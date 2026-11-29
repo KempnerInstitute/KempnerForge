@@ -238,8 +238,9 @@ class MixtureSampler(Sampler[int]):
     the epoch with the new weights, from the samples this rank has not drawn
     in the epoch first, so a dataset that no weighting of the epoch
     oversamples draws no sample twice in the epoch. The state dict records
-    the weights the epoch drew with from each such position, so a resume
-    draws what the uninterrupted run draws.
+    the weights the epoch drew with from its start and from each such
+    position, so a resume draws what the uninterrupted run draws, and weights
+    that differ at a resume apply from the saved position.
 
     Args:
         cumulative_sizes: ``[0, len(ds0), len(ds0)+len(ds1), ...]``
@@ -416,10 +417,10 @@ class MixtureSampler(Sampler[int]):
     def state_dict(self) -> dict:
         """Return checkpoint state.
 
-        Keys: ``epoch``, ``seed``, ``num_replicas``, ``rank``, and, once the
-        weights changed inside the epoch, ``epoch_weights``: the sampling
-        probabilities the epoch drew with, as ``[position, probabilities]``
-        pairs from position 0.
+        Keys: ``epoch``, ``seed``, ``num_replicas``, ``rank``, and, from the
+        epoch's first pass or a loaded record of it on, ``epoch_weights``: the
+        sampling probabilities the epoch drew with, as ``[position,
+        probabilities]`` pairs from position 0.
         """
         state: dict = {
             "epoch": self._epoch,
@@ -427,7 +428,7 @@ class MixtureSampler(Sampler[int]):
             "num_replicas": self.num_replicas,
             "rank": self.rank,
         }
-        if self._weights_epoch == self._epoch and self._epoch_weights != [(0, self._probs)]:
+        if self._weights_epoch == self._epoch:
             state["epoch_weights"] = [[pos, list(probs)] for pos, probs in self._epoch_weights]
         return state
 
