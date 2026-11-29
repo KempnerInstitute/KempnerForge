@@ -1,7 +1,12 @@
 """Checkpoint manager for distributed checkpointing.
 
 Uses PyTorch Distributed Checkpoint (DCP) for model and optimizer state,
-which supports automatic resharding (save with N GPUs, load with M GPUs).
+which supports automatic resharding: a checkpoint saved on N GPUs loads on M,
+under another ``dp_shard``, ``dp_replicate`` (HSDP), ``tp`` or ``ep`` layout,
+with the model and optimizer state as saved. A stage checkpoint loads only at
+the pipeline degree it was saved with (see ``SavedLayout``), and a checkpoint
+of an MoE model only into the expert layout, packed or not, that saved it (see
+``check_saved_experts``).
 
 Non-distributed state (scheduler, dataloader, training meta, RNG) is saved
 separately as a torch file written by rank 0 and broadcast from rank 0 on

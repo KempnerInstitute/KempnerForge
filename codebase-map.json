@@ -1447,7 +1447,8 @@
         "tests/unit/test_checkpoint_per_rank.py",
         "tests/unit/test_data_position.py",
         "tests/unit/test_streaming_resume.py",
-        "tests/unit/test_pipeline_checkpoint_layouts.py"
+        "tests/unit/test_pipeline_checkpoint_layouts.py",
+        "tests/unit/test_checkpoint_resharding.py"
       ]
     },
     "kempnerforge/checkpoint/layout.py": {
@@ -1522,7 +1523,8 @@
         "tests/unit/test_expert_layout.py",
         "tests/unit/test_ep_checkpoint.py",
         "tests/distributed/test_ep.py::TestEPCheckpoint",
-        "tests/unit/test_convert_checkpoint.py::TestMixtralExport"
+        "tests/unit/test_convert_checkpoint.py::TestMixtralExport",
+        "tests/unit/test_checkpoint_resharding.py::TestExpertLayouts"
       ]
     },
     "kempnerforge/checkpoint/ownership.py": {
@@ -2058,6 +2060,13 @@
           "TestCoreAgrees(17)"
         ],
         "count": 62
+      },
+      "tests/unit/test_checkpoint_resharding.py": {
+        "classes": [
+          "TestLoadOnAnotherLayout(5)",
+          "TestExpertLayouts(2)"
+        ],
+        "count": 7
       },
       "tests/unit/test_pipeline_checkpoint_layouts.py": {
         "classes": [
