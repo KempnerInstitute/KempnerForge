@@ -9,6 +9,9 @@ There is no `pip install kempnerforge` — you work from a clone.
   `pyproject.toml`'s `requires-python`. uv reads `.python-version` and will
   use any Python ≥ 3.12 already on your machine, or fetch a managed CPython
   for you. No manual Python install needed.
+- **PyTorch 2.12 or newer**: `uv sync` installs the version locked in
+  `uv.lock`, and `pyproject.toml` allows 2.12 and later (see
+  [Dependency floors](#dependency-floors)).
 - **NVIDIA driver 580 or newer**: PyTorch wheels are pulled from the CUDA 13.0
   index and bundle the CUDA runtime, so no separate CUDA toolkit is needed.
 - **A C++20 compiler (GCC 10 or newer)** for `torch.compile` on CPU, including
