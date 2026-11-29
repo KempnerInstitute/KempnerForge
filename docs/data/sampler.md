@@ -128,9 +128,10 @@ fewer samples than ranks gives no rank anything to draw. `__init__` and
 `update_weights` refuse a positive weight on one with a `ValueError` that
 names it (the pipeline passes each `[[data.datasets]]` source's name as
 `names`) and lists the fixes: as many samples as ranks, no more ranks
-than samples, leaving it out or giving it weight 0, or `drop_last=False`,
-which repeats it to give every rank a share. A zero-weight sub-dataset
-of any size is allowed.
+than samples, or leaving it out of the mixture, and, for a caller that
+builds the sampler directly, weight 0 or `drop_last=False`, which repeats
+it to give every rank a share. A zero-weight sub-dataset of any size is
+allowed.
 
 Each `__iter__()` then does:
 

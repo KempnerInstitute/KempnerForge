@@ -315,16 +315,17 @@ class MixtureSampler(Sampler[int]):
             if size == 0:
                 raise ValueError(
                     f"{name} has no samples, so no rank would draw from it and its weight "
-                    f"{weight:g} would be ignored. Give it samples, leave it out of the mixture, "
-                    f"or give it weight 0."
+                    f"{weight:g} would be ignored. Give it samples or leave it out of the "
+                    f"mixture. A caller building the sampler directly can also give it weight 0."
                 )
             raise ValueError(
                 f"{name} has fewer samples ({size}) than data-parallel ranks "
                 f"({self.num_replicas}), so with drop_last=True no rank would draw from it and "
                 f"its weight {weight:g} would be ignored. Give it as many samples as there are "
-                f"ranks, use no more ranks than it has samples, leave it out of the mixture or "
-                f"give it weight 0, or build the sampler with drop_last=False, which repeats a "
-                f"short sub-dataset so that every rank draws from it."
+                f"ranks, use no more ranks than it has samples, or leave it out of the mixture. "
+                f"A caller building the sampler directly can also give it weight 0, or pass "
+                f"drop_last=False, which repeats a short sub-dataset so that every rank draws "
+                f"from it."
             )
 
     def _set_probs(self, weights: list[float], temperature: float) -> None:

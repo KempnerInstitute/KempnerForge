@@ -399,9 +399,9 @@ class TestMixtureSampler:
                 "Sub-dataset 0 has fewer samples (2) than data-parallel ranks (3), so with "
                 "drop_last=True no rank would draw from it and its weight 1 would be ignored. "
                 "Give it as many samples as there are ranks, use no more ranks than it has "
-                "samples, leave it out of the mixture or give it weight 0, or build the sampler "
-                "with drop_last=False, which repeats a short sub-dataset so that every rank "
-                "draws from it."
+                "samples, or leave it out of the mixture. A caller building the sampler "
+                "directly can also give it weight 0, or pass drop_last=False, which repeats a "
+                "short sub-dataset so that every rank draws from it."
             )
 
     def test_an_empty_weighted_dataset_is_refused_by_name_with_drop_last(self):
@@ -410,8 +410,8 @@ class TestMixtureSampler:
 
         assert str(refused.value) == (
             "Sub-dataset 'empty' has no samples, so no rank would draw from it and its weight "
-            "1 would be ignored. Give it samples, leave it out of the mixture, or give it "
-            "weight 0."
+            "1 would be ignored. Give it samples or leave it out of the mixture. A caller "
+            "building the sampler directly can also give it weight 0."
         )
 
     def test_names_must_cover_every_dataset(self):
