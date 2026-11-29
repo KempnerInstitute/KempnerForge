@@ -3,8 +3,8 @@
 KempnerForge builds a `Transformer` from a `ModelConfig` via a
 component registry. Its `mlp`, `router`, `norm` and `model` categories
 build the model and `optimizer`, `scheduler` and `loss` train it, each
-swappable by name; [Registry](../configuration/registry.md) lists all
-fourteen. This page walks through the common cases: choose the
+swappable by name; [Registry](../configuration/registry.md) lists every
+category. This page walks through the common cases: choose the
 activation, flip on MoE, toggle QK-norm, and register your own MLP
 variant.
 

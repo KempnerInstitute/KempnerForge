@@ -305,11 +305,13 @@ builder under the right category:
 | `"video_dataset"` | `"webvid"` | `video.dataset_type` | `@registry.register_video_dataset(...)` | `build_video_dataset` |
 | `"sampling_policy"` | `"uniform"` | `video.sampling_policy` | `@registry.register_sampling_policy(...)` | `decode_video_frames` |
 | `"dyn_ckpt_strategy"` | `"power2"` | `checkpoint.dyn_ckpt_window.strategy` | `@registry.register_dyn_ckpt_strategy(...)` | `DynamicCheckpointWindow.is_milestone` |
+| `"adapter_accepts"` | `"avgpool"` | `adapter.type` | `@registry.register_adapter(..., accepts=...)` | `AdapterConfig._fields_in_use` |
+| `"adapter_output_num_tokens"` | `"attentional_pool"`, `"avgpool"` | `adapter.type` | `@registry.register_adapter(..., output_num_tokens=...)` | `AdapterConfig.output_num_tokens` |
 
-`@registry.register_adapter(...)` also takes an adapter's `accepts` and
-`output_num_tokens` declarations and files them under its name in two
-more stores, `"adapter_accepts"` and `"adapter_output_num_tokens"`,
-which `AdapterConfig` reads for `adapter.type`.
+The last two categories hold an adapter's declarations rather than a
+component: `register_adapter` files its `accepts` and
+`output_num_tokens` arguments, when given, under the adapter's name, and
+`AdapterConfig` reads them for `adapter.type`.
 
 See [Configuration](../configuration/index.md) for the step-by-step
 pattern for registering new components.

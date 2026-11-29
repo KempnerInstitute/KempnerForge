@@ -4,8 +4,10 @@ The component registry is a two-level map
 `category → name → builder`, lives in
 [`kempnerforge/config/registry.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/registry.py),
 and is the single indirection that lets configs pick components by
-string. Fourteen categories ship populated; you can add your own builder
-under any of them (or create a new category) without touching the core
+string. Sixteen categories ship populated: fourteen hold components
+that a config field selects, and two hold declarations that adapters
+register with. You can add your own builder under any component
+category (or create a new category) without touching the core
 training loop.
 
 ```python
@@ -44,18 +46,18 @@ with it).
 | `video_dataset` | `webvid` | `video.dataset_type` | `register_video_dataset` |
 | `sampling_policy` | `uniform` | `video.sampling_policy` | `register_sampling_policy` |
 | `dyn_ckpt_strategy` | `power2` | `checkpoint.dyn_ckpt_window.strategy` | `register_dyn_ckpt_strategy` |
+| `adapter_accepts` | `avgpool` | `adapter.type` | none: the `accepts` argument of `register_adapter` |
+| `adapter_output_num_tokens` | `attentional_pool`, `avgpool` | `adapter.type` | none: the `output_num_tokens` argument of `register_adapter` |
 
 `vlm.arch` names an entry in two categories: the loader builds the
 `[vlm]` section as the `vlm_config` class registered under that name,
 and the VLM build prepares the model's inputs with the
 `modality_strategy` registered under it. A new arch registers both.
 
-`register_adapter` also fills two stores that no config field selects,
-keyed by the adapter's name: `adapter_accepts` holds the `accepts`
-declaration of an adapter that passes one (the built-in `avgpool`), and
-`adapter_output_num_tokens` the `output_num_tokens` declaration
-(`avgpool`, `attentional_pool`). `AdapterConfig` reads both for
-`adapter.type`; see
+The last two categories hold declarations, not components.
+`register_adapter` files an adapter's `accepts` and `output_num_tokens`
+arguments, when it passes them, under the adapter's name, and
+`AdapterConfig` reads the entries for `adapter.type`; see
 [Adapters declare the fields they use](#adapters-declare-the-fields-they-use)
 and
 [Adapters that pool declare their token count](#adapters-that-pool-declare-their-token-count).
@@ -106,14 +108,17 @@ Where each category is looked up in the codebase:
 | `video_dataset` | `registry.get_video_dataset(video_config.dataset_type)` in [`kempnerforge/data/video_dataset.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/video_dataset.py) |
 | `sampling_policy` | `registry.get_sampling_policy(sampling_policy)` in [`kempnerforge/data/video_io.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/video_io.py) |
 | `dyn_ckpt_strategy` | `registry.get_dyn_ckpt_strategy(self.strategy)` in [`kempnerforge/config/checkpoint.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/checkpoint.py) |
-| `adapter_accepts`, `adapter_output_num_tokens` | `registry.get_adapter_accepts(self.type)` and `registry.get_adapter_output_num_tokens(self.type)` in [`kempnerforge/config/adapter.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/adapter.py) |
+| `adapter_accepts` | `registry.get_adapter_accepts(self.type)` in [`kempnerforge/config/adapter.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/adapter.py) |
+| `adapter_output_num_tokens` | `registry.get_adapter_output_num_tokens(self.type)` in [`kempnerforge/config/adapter.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/adapter.py) |
 
 ## Registering a new builder
 
-Every category but `norm`, `router` and `mlp` has a decorator, the
-`register_<category>` method in the Decorator column above. Those three
-are registered with `register("category", "name", fn)` at module-import
-time. Both routes land in the same `_stores` dict.
+Every component category but `norm`, `router` and `mlp` has a decorator,
+the `register_<category>` method in the Decorator column above. Those
+three are registered with `register("category", "name", fn)` at
+module-import time, and the two declaration categories through the
+arguments of `register_adapter`. All routes land in the same `_stores`
+dict.
 
 ### With a decorator
 
@@ -344,6 +349,8 @@ signature, and your builder has to match it." Existing examples:
 | `video_dataset` | `fn(video_config: VideoConfig, tokenizer_path: str, max_text_len: int) → VideoDataset` |
 | `sampling_policy` | `fn(duration_s: float, fps: float, min_frames: int, max_frames: int) → list[float]`, the sorted timestamps (seconds) to decode |
 | `dyn_ckpt_strategy` | `fn(window: DynamicCheckpointWindow, step: int) → bool`, `True` when `step` is saved |
+| `adapter_accepts` | a collection of `AdapterConfig` field names, or `fn(config: AdapterConfig) → Collection[str]` |
+| `adapter_output_num_tokens` | `fn(config: AdapterConfig, num_input_tokens: int) → int` |
 
 Check the closest existing builder (e.g.
 [`_build_swiglu`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/mlp.py))
