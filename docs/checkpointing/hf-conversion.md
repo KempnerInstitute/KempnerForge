@@ -55,7 +55,10 @@ neither has a query or key norm, so `dcp-to-hf` refuses, before it reads the
 checkpoint, a model with an `activation` other than `"silu"`,
 `norm_type = "layernorm"` or `qk_norm = true`, and an MoE model with what
 Mixtral lacks (see [MoE](#moe)). It names each setting; transformers would
-load such an export with those parts dropped or left random.
+load such an export with those parts dropped or left random. It refuses a
+`model_type` other than `"transformer"` the same way: the export reads the
+checkpoint into the built-in `Transformer`, so the weights only a model
+registered under another name has would not be exported.
 `--no-architecture-check` exports such a model anyway, with a warning, for
 `hf-to-dcp` to read back (see [Resharding](resharding.md)).
 

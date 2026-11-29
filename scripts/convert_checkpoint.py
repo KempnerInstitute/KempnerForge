@@ -36,6 +36,7 @@ from kempnerforge.checkpoint.expert_layout import check_saved_experts
 from kempnerforge.checkpoint.layout import DCP_INDEX_FILE, SavedLayout, saved_layout, stage_dirs
 from kempnerforge.checkpoint.manager import derived_buffer_owners, drop_derived_model_keys
 from kempnerforge.config.loader import load_config
+from kempnerforge.config.model import CORE_MODEL_TYPE
 from kempnerforge.config.schema import Activation, ModelConfig, NormType
 from kempnerforge.model.transformer import Transformer
 
@@ -475,10 +476,18 @@ def _architecture_problems(config: ModelConfig) -> list[str]:
     transformers builds a dense export as Llama and an MoE export as Mixtral: both have
     SwiGLU MLPs or experts, RMSNorm and no query or key norm, and Mixtral routes with
     softmax top-k in every layer, with no shared experts. Weights of any other part
-    would be dropped or left at their random init.
+    would be dropped or left at their random init. The export reads the checkpoint into
+    the built-in ``Transformer``, so a ``model_type`` that names another registered
+    model is one such setting too.
     """
     arch = "Mixtral" if config.is_moe else "Llama"
     problems = []
+    if config.model_type != CORE_MODEL_TYPE:
+        problems.append(
+            f"model_type={config.model_type!r}: the export reads the checkpoint into the "
+            "built-in Transformer, so weights only the model registered under that name has "
+            "are not exported"
+        )
     if config.is_moe and config.moe_shared_experts > 0:
         problems.append(f"moe_shared_experts={config.moe_shared_experts}: Mixtral has none")
     if config.is_moe and config.moe_frequency > 1:
@@ -511,10 +520,11 @@ def _build_hf_config(
 
     Raises:
         ValueError: ``dim`` is not divisible by ``n_heads``, or, with
-            ``check_architecture``, the model has what its architecture lacks: MLPs or
-            experts that are not SwiGLU, LayerNorm, or a query and key norm, and for an
-            MoE model shared experts, dense layers between its MoE layers, or a router
-            other than softmax top-k.
+            ``check_architecture``, the model has what its architecture lacks: a
+            ``model_type`` other than the built-in ``Transformer``'s, MLPs or experts
+            that are not SwiGLU, LayerNorm, or a query and key norm, and for an MoE model
+            shared experts, dense layers between its MoE layers, or a router other than
+            softmax top-k.
     """
     if config.dim % config.n_heads != 0:
         raise ValueError(

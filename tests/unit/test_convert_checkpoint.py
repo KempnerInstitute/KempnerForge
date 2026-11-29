@@ -1169,6 +1169,63 @@ class TestLlamaExport:
             assert torch.equal(back[name], tensor), name
 
 
+class ScaledModel(Transformer):
+    """A registered model: the built-in Transformer plus a learned scale on its logits."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__(config)
+        self.logit_scale = torch.nn.Parameter(torch.full((config.vocab_size,), 2.0))
+
+
+_REGISTERED_REFUSAL = (
+    "Cannot export this model as Llama: model_type='scaled_model': the export reads the "
+    "checkpoint into the built-in Transformer, so weights only the model registered under "
+    "that name has are not exported."
+)
+
+
+class TestRegisteredModelExport:
+    """The export reads the checkpoint into the built-in Transformer, so a model_type that
+    names another registered model is refused unless the architecture check is off."""
+
+    def test_refused_from_its_config_before_anything_is_written(
+        self, tmp_path, monkeypatch, isolated_registry
+    ):
+        isolated_registry.register("model", "scaled_model", ScaledModel)
+        toml = tmp_path / "job.toml"
+        toml.write_text(_TINY_TOML + 'model_type = "scaled_model"\n')
+        config = load_config(toml, cli_args=[]).model
+        dcp.save({"model": ScaledModel(config).state_dict()}, checkpoint_id=str(tmp_path / "dcp"))
+        argv = ["convert_checkpoint.py", "dcp-to-hf", "--config", str(toml)]
+        argv += ["--dcp-dir", str(tmp_path / "dcp"), "--hf-dir", str(tmp_path / "hf")]
+        monkeypatch.setattr(sys, "argv", argv)
+
+        with pytest.raises(ValueError, match=re.escape(_REGISTERED_REFUSAL)):
+            main()
+        assert not (tmp_path / "hf").exists()
+
+    def test_without_the_check_it_exports_the_transformer_weights_with_a_warning(
+        self, tmp_path, tiny_model_config, caplog
+    ):
+        config = replace(tiny_model_config, model_type="scaled_model")
+        source = ScaledModel(config)
+        dcp.save({"model": source.state_dict()}, checkpoint_id=str(tmp_path / "dcp"))
+
+        with caplog.at_level(logging.WARNING, logger="convert_checkpoint"):
+            dcp_to_hf(
+                str(tmp_path / "dcp"),
+                str(tmp_path / "hf"),
+                config,
+                dtype=torch.float32,
+                check_architecture=False,
+            )
+
+        assert "model_type='scaled_model': the export reads the checkpoint" in caplog.text
+        exported = load_file(tmp_path / "hf" / "model.safetensors")
+        assert len(exported) == len(Transformer(tiny_model_config).state_dict())
+        assert not any("logit_scale" in name for name in exported)
+
+
 class TestSigmoidRouterMasters:
     """The sigmoid router's FP32 masters stay out of the export and are derived on import.
 
