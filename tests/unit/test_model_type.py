@@ -3,8 +3,8 @@
 Only a text run without pipeline parallelism builds the model ``model.model_type``
 names. A VLM run builds the built-in ``Transformer`` inside its wrapper and a
 pipeline-parallel run builds each stage from its blocks, so ``JobConfig.validate``
-refuses another model type there. The loader refuses a name nothing registers, on
-every path, and knows core's name before any model module is imported.
+refuses another model type there. It also refuses a name nothing registers, on every
+path, and knows core's name before any model module is imported.
 """
 
 from __future__ import annotations
@@ -52,7 +52,14 @@ CPU = RuntimeContext(
 )
 
 TINY = {
-    "model": {"dim": 64, "n_layers": 1, "n_heads": 4, "vocab_size": 64, "max_seq_len": 16},
+    "model": {
+        "dim": 64,
+        "n_layers": 1,
+        "n_heads": 4,
+        "n_kv_heads": 4,
+        "vocab_size": 64,
+        "max_seq_len": 16,
+    },
     "train": {"seq_len": 16, "compile_model": False},
 }
 
@@ -112,14 +119,25 @@ def write_plugin(tmp_path, monkeypatch, isolated_registry):
         sys.modules.pop(module, None)
 
 
+@pytest.fixture
+def no_process_group(monkeypatch):
+    """Run ``setup_distributed`` as rank 0; returns the calls to ``init_distributed``."""
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    started: list[tuple] = []
+    monkeypatch.setattr(runtime, "init_distributed", lambda *a, **k: started.append(a))
+    return started
+
+
 def _config(run: str, *overrides: str):
     """``configs/train/debug.toml`` as a ``run`` run with ``overrides``, and its world size."""
     args, world_size = RUNS[run]
     return load_config(DEBUG_TOML, cli_args=[*args, *overrides]), world_size
 
 
-def _load(tmp_path, route: str, model_type: str, plugin: str | None = None):
-    """A tiny config with ``model_type`` (and ``plugin`` imported), from a TOML or the CLI."""
+def _load(tmp_path, route: str, model_type: str, plugin: str | None = None, cli=()):
+    """A tiny config with ``model_type`` (and ``plugin`` imported), from a TOML or the CLI,
+    with the command-line arguments ``cli`` laid over it."""
     sections = {**TINY, "model": {**TINY["model"], "model_type": model_type}}
     plugins = [plugin] if plugin else []
     if route == "cli":
@@ -127,22 +145,23 @@ def _load(tmp_path, route: str, model_type: str, plugin: str | None = None):
         args += [
             f"--{s}.{key}={value}" for s, table in sections.items() for key, value in table.items()
         ]
-        return load_config(cli_args=args)
+        return load_config(cli_args=[*args, *cli])
     lines = [f"plugins = {json.dumps(plugins)}"]
     for section, table in sections.items():
         lines.append(f"[{section}]")
         lines += [f"{key} = {json.dumps(value)}" for key, value in table.items()]
     path = tmp_path / "job.toml"
     path.write_text("\n".join(lines) + "\n")
-    return load_config(str(path), cli_args=[])
+    return load_config(str(path), cli_args=list(cli))
 
 
 def _unregistered(value: str) -> str:
-    """The loader's refusal of ``value`` as ``model.model_type``."""
+    """``JobConfig.validate``'s refusal of ``value`` as ``model.model_type``."""
     return (
-        f"ModelConfig.model_type: {value} is not registered under 'model'. Registered 'model' "
-        f"names: {sorted({CORE_MODEL_TYPE, *registry.list('model')})}. Modules listed in "
-        "'plugins' register their names before this check."
+        f"model.model_type = {value} is not registered under 'model'. Registered 'model' "
+        f"names: {sorted({CORE_MODEL_TYPE, *registry.list('model')})}. A plugin's model is "
+        "registered once the module that registers it is imported, as load_config does for "
+        "the modules listed in 'plugins'."
     )
 
 
@@ -164,17 +183,15 @@ class TestRegisteredModelType:
         assert probe_model == []
 
     @pytest.mark.parametrize("run", ["vlm", "pipeline"])
-    def test_the_refusal_comes_before_the_process_group_starts(self, probe_model, monkeypatch, run):
+    def test_the_refusal_comes_before_the_process_group_starts(
+        self, probe_model, no_process_group, monkeypatch, run
+    ):
         config, world_size = _config(run, "--model.model_type=probe_model")
-        monkeypatch.setenv("RANK", "0")
-        monkeypatch.setenv("LOCAL_RANK", "0")
         monkeypatch.setenv("WORLD_SIZE", str(world_size))
-        started = []
-        monkeypatch.setattr(runtime, "init_distributed", lambda *a, **k: started.append(a))
 
         with pytest.raises(ValueError, match="^model.model_type = 'probe_model' is not supported"):
             runtime.setup_distributed(config)
-        assert started == []
+        assert no_process_group == []
 
     def test_the_vlm_refusal_names_the_setting_and_the_paths(self, probe_model):
         config, world_size = _config("vlm", "--model.model_type=probe_model")
@@ -202,24 +219,31 @@ class TestRegisteredModelType:
 
 class TestUnregisteredModelType:
     @pytest.mark.parametrize("run", ["text", "vlm", "pipeline"])
-    def test_refused_when_the_config_loads(self, run):
-        with pytest.raises(
-            ValueError,
-            match="^ModelConfig.model_type: 'no_such_model' is not registered under 'model'",
-        ):
-            _config(run, "--model.model_type=no_such_model")
+    def test_refused_before_the_process_group_starts(self, no_process_group, monkeypatch, run):
+        config, world_size = _config(run, "--model.model_type=no_such_model")
+        monkeypatch.setenv("WORLD_SIZE", str(world_size))
+
+        with pytest.raises(ValueError) as excinfo:
+            runtime.setup_distributed(config)
+
+        assert str(excinfo.value) == _unregistered("'no_such_model'")
+        assert no_process_group == []
 
     @pytest.mark.parametrize("route", ["toml", "cli"])
     def test_the_refusal_lists_the_registered_models(self, tmp_path, route):
+        config = _load(tmp_path, route, "no_such_model")
+
         with pytest.raises(ValueError) as excinfo:
-            _load(tmp_path, route, "no_such_model")
+            config.validate(1)
 
         assert str(excinfo.value) == _unregistered("'no_such_model'")
         assert "'transformer'" in str(excinfo.value).split("Registered")[1]
 
     def test_a_value_that_is_not_a_name_is_refused(self):
+        config = load_config(cli_args=["--model.model_type=5"])
+
         with pytest.raises(ValueError) as excinfo:
-            load_config(cli_args=["--model.model_type=5"])
+            config.validate(1)
 
         assert str(excinfo.value) == _unregistered("5")
 
@@ -264,22 +288,37 @@ class TestPluginModelType:
 
     def test_a_name_another_category_registers_is_refused(self, tmp_path, write_plugin):
         module = write_plugin("model_plugin_norm")
+        config = _load(tmp_path, "cli", f"{module}_norm", plugin=module)
 
         with pytest.raises(ValueError) as excinfo:
-            _load(tmp_path, "cli", f"{module}_norm", plugin=module)
+            config.validate(1)
 
         assert str(excinfo.value) == _unregistered(f"'{module}_norm'")
         assert f"'{module}_model'" in str(excinfo.value).split("Registered")[1]
 
-    def test_core_model_type_is_known_with_only_the_loader_imported(self):
+    def test_a_toml_name_the_command_line_replaces_needs_no_registration(
+        self, tmp_path, write_plugin
+    ):
+        """The TOML's plugin model, replaced on the command line with the plugin dropped."""
+        module = write_plugin("model_plugin_replaced")
+        cli = ["--plugins=[]", f"--model.model_type={CORE_MODEL_TYPE}"]
+        config = _load(tmp_path, "toml", f"{module}_model", plugin=module, cli=cli)
+        config.validate(1)
+
+        assert (config.model.model_type, config.plugins) == (CORE_MODEL_TYPE, [])
+        assert module not in sys.modules
+
+    def test_core_model_type_passes_before_its_module_registers_it(self):
         """A fresh interpreter, where core's model module has not registered its name yet."""
         code = (
-            "from kempnerforge.config.loader import load_config\n"
+            "from kempnerforge.config.job import JobConfig\n"
+            "from kempnerforge.config.model import ModelConfig\n"
             "from kempnerforge.config.registry import registry\n"
             "assert registry.list('model') == []\n"
-            "print(load_config(cli_args=['--model.model_type=transformer']).model.model_type)\n"
+            "JobConfig().validate(1)\n"
+            "print('validated')\n"
             "try:\n"
-            "    load_config(cli_args=['--model.model_type=no_such_model'])\n"
+            "    JobConfig(model=ModelConfig(model_type='no_such_model')).validate(1)\n"
             "except ValueError as e:\n"
             "    print(e)\n"
         )
@@ -293,10 +332,11 @@ class TestPluginModelType:
 
         assert result.returncode == 0, result.stderr
         assert result.stdout.splitlines() == [
-            "transformer",
-            "ModelConfig.model_type: 'no_such_model' is not registered under 'model'. "
-            "Registered 'model' names: ['transformer']. Modules listed in 'plugins' register "
-            "their names before this check.",
+            "validated",
+            "model.model_type = 'no_such_model' is not registered under 'model'. Registered "
+            "'model' names: ['transformer']. A plugin's model is registered once the module "
+            "that registers it is imported, as load_config does for the modules listed in "
+            "'plugins'.",
         ]
 
     def test_core_model_type_is_the_name_the_transformer_registers(self):

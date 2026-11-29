@@ -43,7 +43,8 @@ class ModelConfig:
     ``model_type`` names a builder registered under ``model``: core's ``Transformer``
     (``CORE_MODEL_TYPE``) or a plugin's model. Only a text run without pipeline
     parallelism looks it up; a VLM run and a pipeline-parallel run build core's
-    ``Transformer``, so ``JobConfig.validate`` refuses another name there.
+    ``Transformer``. ``JobConfig.validate`` refuses a name nothing registers, and any
+    name but ``CORE_MODEL_TYPE`` on those two runs.
     """
 
     dim: int = 4096
