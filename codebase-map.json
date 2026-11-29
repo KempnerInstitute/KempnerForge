@@ -311,10 +311,14 @@
           ]
         }
       },
+      "functions": [
+        "check_core_model_type(model_config, builder) (refuses a model_type other than CORE_MODEL_TYPE in a builder of core's model: build_parallel_model with a VLM config, build_vlm_wrapper, PipelineStageModule)"
+      ],
       "registry": [
         "@registry.register_model('transformer') _build_transformer(model_config)"
       ],
       "tested_by": [
+        "tests/unit/test_model_type.py::TestBuildersRefuseOtherModelTypes",
         "tests/unit/test_model.py::TestTransformerBlock",
         "tests/unit/test_model.py::TestTransformer",
         "tests/unit/test_model.py::TestInputsEmbeds",

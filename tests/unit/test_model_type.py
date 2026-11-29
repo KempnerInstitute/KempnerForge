@@ -3,8 +3,9 @@
 Only a text run without pipeline parallelism builds the model ``model.model_type``
 names. A VLM run builds the built-in ``Transformer`` inside its wrapper and a
 pipeline-parallel run builds each stage from its blocks, so ``JobConfig.validate``
-refuses another model type there. It also refuses a name nothing registers, on every
-path, and knows core's name before any model module is imported.
+refuses another model type there, and so do those builders for a caller that skips it.
+``validate`` also refuses a name nothing registers, on every path, and knows core's name
+before any model module is imported.
 """
 
 from __future__ import annotations
@@ -22,9 +23,10 @@ import torch
 from kempnerforge.config.loader import load_config
 from kempnerforge.config.model import CORE_MODEL_TYPE, ModelConfig
 from kempnerforge.config.registry import registry
+from kempnerforge.distributed.parallel import build_parallel_model
 from kempnerforge.distributed.pipeline_parallel import PipelineStageModule, build_stage_module
 from kempnerforge.model.transformer import Transformer, TransformerBlock
-from kempnerforge.model.vlm import VLMWrapper
+from kempnerforge.model.vlm import VLMWrapper, build_vlm_wrapper
 from kempnerforge.training import runtime
 from kempnerforge.training.entry import build_model
 from kempnerforge.training.loss import build_loss_fn
@@ -81,6 +83,13 @@ REFUSAL = (
     "model.model_type up, so it would train another model than the one named. Only a text "
     "run without pipeline parallelism builds the model that model.model_type names. Set "
     "model.model_type = 'transformer', or train the named model {instead}."
+)
+
+BUILDER_REFUSAL = (
+    "model.model_type = {model_type!r} is not supported by {builder}, which builds the "
+    "built-in Transformer whatever model.model_type names. Only a text run without pipeline "
+    "parallelism builds the model that model.model_type names. Set model.model_type = "
+    "'transformer'."
 )
 
 
@@ -272,6 +281,59 @@ class TestBuiltInModelType:
         }
         layers = sorted(int(index) for stage in stages for index in stage.layers)
         assert layers == list(range(config.model.n_layers))
+
+
+@pytest.mark.parametrize("model_type", ["probe_model", "no_such_model"])
+class TestBuildersRefuseOtherModelTypes:
+    """A caller that builds without ``JobConfig.validate`` gets the refusal from the builder,
+    before the vision encoder loads or any block is built."""
+
+    @pytest.fixture(autouse=True)
+    def _no_encoder(self, monkeypatch):
+        def unexpected(name):
+            raise AssertionError(f"the {name!r} encoder was looked up")
+
+        monkeypatch.setattr(registry, "get_vision_encoder", unexpected)
+
+    def test_build_vlm_wrapper(self, probe_model, model_type):
+        config, _ = _config("vlm", f"--model.model_type={model_type}")
+
+        with pytest.raises(ValueError) as excinfo:
+            build_vlm_wrapper(config.model, config.vision_encoder, config.adapter, config.vlm)
+
+        assert str(excinfo.value) == BUILDER_REFUSAL.format(
+            model_type=model_type, builder="build_vlm_wrapper"
+        )
+        assert probe_model == []
+
+    def test_build_parallel_model_with_a_vlm_config(self, probe_model, model_type):
+        config, _ = _config("vlm", f"--model.model_type={model_type}")
+
+        with pytest.raises(ValueError) as excinfo:
+            build_parallel_model(
+                config.model,
+                torch.device("cpu"),
+                None,
+                vision_config=config.vision_encoder,
+                adapter_config=config.adapter,
+                vlm_config=config.vlm,
+            )
+
+        assert str(excinfo.value) == BUILDER_REFUSAL.format(
+            model_type=model_type, builder="build_parallel_model with a VLM config"
+        )
+        assert probe_model == []
+
+    def test_a_pipeline_stage(self, probe_model, model_type):
+        config, world_size = _config("pipeline", f"--model.model_type={model_type}")
+
+        with pytest.raises(ValueError) as excinfo:
+            build_stage_module(config.model, 0, world_size)
+
+        assert str(excinfo.value) == BUILDER_REFUSAL.format(
+            model_type=model_type, builder="PipelineStageModule"
+        )
+        assert probe_model == []
 
 
 class TestPluginModelType:

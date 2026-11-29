@@ -334,7 +334,11 @@ VLM wrapper, and a pipeline-parallel run builds each stage from the
 `Transformer`'s blocks, so either would train another model than the one
 named. The error names the setting, the run that ignores it and the run
 that honors it: set `model.model_type = "transformer"`, or train the named
-model on a text run with `distributed.pp = 1`.
+model on a text run with `distributed.pp = 1`. The builders those runs use
+refuse such a `model_type` too, for a caller that builds without running
+`validate`, such as an evaluation script: `build_parallel_model` with a VLM
+config, `build_vlm_wrapper` and `PipelineStageModule` (`build_stage_module`)
+raise a `ValueError` before they build anything.
 
 ### Sequence length
 

@@ -711,7 +711,7 @@ def _build_vlm(
     from kempnerforge.distributed.expert_parallel import apply_expert_parallel
     from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
     from kempnerforge.model.adapter import build_adapter
-    from kempnerforge.model.transformer import Transformer
+    from kempnerforge.model.transformer import Transformer, check_core_model_type
     from kempnerforge.model.vlm import VLMWrapper, _is_encoder_frozen, build_modality_strategy
     from kempnerforge.training.freeze import (
         apply_freeze_specs,
@@ -722,6 +722,7 @@ def _build_vlm(
     assert vlm_config is not None, "_build_vlm requires vlm_config to be set"
     assert vision_config is not None, "_build_vlm requires vision_config to be set"
     assert adapter_config is not None, "_build_vlm requires adapter_config to be set"
+    check_core_model_type(model_config, "build_parallel_model with a VLM config")
     tp_enabled = device_mesh is not None and "tp" in device_mesh.mesh_dim_names  # type: ignore[reportOperatorIssue]
 
     encoder_builder = registry.get_vision_encoder(vision_config.type)
@@ -871,6 +872,11 @@ def build_parallel_model(
 
     Returns:
         The parallelized model, ready for training.
+
+    Raises:
+        ValueError: With ``vlm_config``, ``model_config.model_type`` names a model other
+            than core's ``Transformer``, which the VLM wrapper holds (see
+            ``check_core_model_type``).
     """
     if vlm_config is not None:
         return _build_vlm(
