@@ -47,10 +47,14 @@ layers. For Llama-3 8B (32 layers) with `pp=3`: stage 0 and 1 get
 
 The layer keys in `PipelineStageModule.layers` match the full
 `Transformer` — stage 1 has keys `"11", "12", ..."21"`, not
-`"0", "1", ...`. Each stage still saves and loads only its own
-`pp{N}/` subdirectory, so a checkpoint resumes only at the `pp` it was
-saved with (see
-[Resharding § PP](../checkpointing/resharding.md#pp-the-one-special-case)).
+`"0", "1", ...`. Each stage saves only its own `pp{N}/` subdirectory,
+and the checkpoint records the degree, so a stage checkpoint resumes
+only at the `pp` it was saved with; any other `pp` is refused with an
+error that names both. The full model's names also let each stage
+load its own layers from a checkpoint saved without PP, but not its
+optimizer state (see
+[Resharding § PP](../checkpointing/resharding.md#pp-the-one-special-case),
+which also shows how to move weights to another `pp`).
 
 ## Application order with PP
 
@@ -164,17 +168,30 @@ the broadcast. See
 
 ## FSDP2 interaction
 
-When PP is on, the training loop calls `apply_fsdp2(model, device_mesh,
-mp_policy=mp_policy)` without overriding `reshard_after_forward`, so
-FSDP2 uses its default (`True`).
+With a data-parallel dimension, `build_model` wraps each stage with
+`apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy,
+reshard_after_forward=False)`.
 
-That's not ideal: 1F1B sends many microbatches through each stage, and
-resharding between them triggers a fresh all-gather every
-microbatch. The docstring on `pipeline_parallel.py` recommends
-`reshard_after_forward=False` for PP to amortize the all-gather over
-`n_microbatches`, but the current `build_model` doesn't thread
-the flag through. If you're running PP at scale and can't fit the
-extra all-gathers, pass it manually. See [FSDP2](fsdp2.md) — the
+The schedule sends every microbatch of a step through each stage. With
+FSDP2's default, `True`, a unit reshards after every microbatch's
+forward, so the backward or forward that follows all-gathers its
+parameters again. With `False` it stays gathered after each forward, so
+the next forward or backward through it does not all-gather again. A
+stage that is not compiled is then all-gathered once per step: the
+schedule keeps it gathered through the step's backwards and reshards it
+after the last one. A compiled stage (`train.compile_model`) reaches the
+schedule as a wrapper the schedule does not treat as FSDP, so FSDP2
+reshards it after each microbatch's backward; `False` then saves only
+the all-gather of a forward or backward that directly follows a
+forward, about half of them, and a backward that follows another
+backward still all-gathers. The cost is memory: a unit holds its
+unsharded parameters, in the param dtype, from its first forward until
+it reshards.
+
+The training loop evaluates inside `evaluation_point(optimizer, model)`,
+which reshards every unit around the schedule-free swap, so a unit left
+gathered by an eval forward does not hand the averaged weights `x` to
+the next training step. See [FSDP2](fsdp2.md), the
 **`reshard_after_forward`** section.
 
 ## Checkpointing
