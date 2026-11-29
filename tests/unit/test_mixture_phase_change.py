@@ -3,8 +3,9 @@
 From the phase's ``start_step`` on, the rest of the epoch draws with the new
 weights from the samples the epoch has not drawn yet, so a dataset that no
 weighting of the epoch oversamples repeats no sample in the epoch. A resume at
-any step draws what the uninterrupted run draws, and a run whose weights never
-change inside an epoch draws what the sampler always drew.
+any step draws what the uninterrupted run draws, weights that differ at a
+resume apply from the saved position, and a run whose weights never change
+inside an epoch draws what the sampler always drew.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import io
 import logging
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -65,21 +67,28 @@ def _run(
     batch: int = BATCH,
     workers: int = 0,
     saves: dict[int, dict] | None = None,
+    weights: tuple[float, float] = (0.5, 0.5),
+    **overrides: Any,
 ) -> list[int]:
     """Sample ids of steps ``start`` to ``stop - 1``, drawn the way training draws them.
 
     Like the training entry, a resume applies the saved loader state, then the
     phases due at ``start``. Like the loop, a phase that fires drops the batch
     iterator, and a checkpoint taken after a step holds the state ``saves``
-    keeps under the next step's number.
+    keeps under the next step's number. ``weights`` are the base weights of
+    ``a`` and ``b``, and ``overrides`` sets other ``DataConfig`` fields.
     """
     config = JobConfig(
         train=TrainConfig(batch_size=batch, seq_len=3),
         data=DataConfig(
             num_workers=workers,
             pin_memory=False,
-            datasets=[DatasetSource(path=str(root / n), name=n, weight=0.5) for n in "ab"],
+            datasets=[
+                DatasetSource(path=str(root / n), name=n, weight=w)
+                for n, w in zip("ab", weights, strict=True)
+            ],
             phases=phases,
+            **overrides,
         ),
     )
     data = build_data_pipeline(config, CPU)
@@ -129,8 +138,9 @@ def test_a_resume_draws_what_the_uninterrupted_run_draws(sources, resume):
     resumed = _run(sources, TWO_CHANGES, resume, 300, state=saves[resume])
 
     assert resumed == full[resume * BATCH :]
-    recorded = "epoch_weights" in saves[resume]["sampler"]
-    assert recorded == (60 <= resume <= 200)
+    recorded = [position for position, _ in saves[resume]["sampler"]["epoch_weights"]]
+    changes = [p for p in (600, 1300) if p < resume * BATCH <= 2 * SAMPLES]
+    assert recorded == [0, *changes]
 
 
 def test_a_resume_with_dataloader_workers_draws_what_the_uninterrupted_run_draws(sources):
@@ -152,11 +162,59 @@ def test_a_resume_at_another_batch_size_continues_the_sample_stream(sources):
     assert resumed == full[800:]
 
 
-def test_a_run_without_a_change_saves_no_new_state(sources):
+CHANGE_AT_70 = [TrainingPhase(start_step=70, dataset_weights={"a": 0.6, "b": 0.4})]
+
+
+@pytest.mark.parametrize(
+    ("phases", "overrides"),
+    [
+        ([], {"anneal_start_step": 70, "anneal_weights": {"a": 0.6, "b": 0.4}}),
+        (CHANGE_AT_70, {}),
+        ([], {"weights": (0.6, 0.4)}),
+    ],
+    ids=["anneal_added", "phase_added", "base_weights_edited"],
+)
+def test_weights_that_differ_at_a_resume_apply_from_the_saved_position(sources, phases, overrides):
+    """A checkpoint from an epoch with no change, resumed at step 70 with 0.6/0.4.
+
+    The rest of the epoch draws what a run whose weights change at step 70
+    draws, so ``b`` repeats nothing.
+    """
+    saves: dict[int, dict] = {}
+    before = _run(sources, [], 0, 70, saves=saves)
+    changed = _run(sources, CHANGE_AT_70, 0, 200)
+
+    after = _run(sources, phases, 70, 200, state=saves[70], **overrides)
+
+    assert before == changed[:700]
+    assert after == changed[700:]
+    b = [i for i in before + after if i >= SAMPLES]
+    assert len(b) == len(set(b))
+
+
+def test_a_temperature_that_differs_at_a_resume_applies_from_the_saved_position(sources):
+    """A checkpoint saved at ``mix_temperature`` 1.0, resumed at step 70 with 0.5.
+
+    From there 0.6/0.4 sharpens to 9/13 and 4/13, so ``b`` takes 400 of the
+    remaining 1,300 draws and repeats nothing.
+    """
+    saves: dict[int, dict] = {}
+    before = _run(sources, [], 0, 70, saves=saves, weights=(0.6, 0.4))
+
+    after = _run(sources, [], 70, 200, state=saves[70], weights=(0.6, 0.4), mix_temperature=0.5)
+
+    b = [i for i in before + after if i >= SAMPLES]
+    assert len(b) == len(set(b))
+    assert sum(i >= SAMPLES for i in after) == 400
+
+
+def test_a_run_without_a_change_records_only_the_epochs_starting_weights(sources):
     saves: dict[int, dict] = {}
     _run(sources, [], 0, 250, saves=saves)
 
-    assert all(set(state["sampler"]) == BASE_KEYS for state in saves.values())
+    samplers = [state["sampler"] for state in saves.values()]
+    assert all(set(sampler) == BASE_KEYS | {"epoch_weights"} for sampler in samplers)
+    assert all(sampler["epoch_weights"] == [[0, [0.5, 0.5]]] for sampler in samplers)
 
 
 def _reference(
@@ -223,7 +281,7 @@ def test_weights_that_change_only_between_epochs_draw_the_same_lists(shuffle, dr
         sampler.set_skip(5)
         expected = _reference(cumulative, after, replicas, rank, epoch=1, **options)
         assert list(sampler) == expected[5:]
-        assert set(sampler.state_dict()) == BASE_KEYS
+        assert [position for position, _ in sampler.state_dict()["epoch_weights"]] == [0]
 
 
 def test_a_change_to_the_same_weights_inside_an_epoch_changes_nothing():
@@ -234,7 +292,7 @@ def test_a_change_to_the_same_weights_inside_an_epoch_changes_nothing():
     sampler.set_skip(250)
 
     assert list(sampler) == full[250:]
-    assert set(sampler.state_dict()) == BASE_KEYS
+    assert [position for position, _ in sampler.state_dict()["epoch_weights"]] == [0]
 
 
 def _in_order(sizes: list[int], weights: list[float], position: int, new: list[float]) -> list[int]:
@@ -351,7 +409,7 @@ def test_the_state_records_a_change_until_the_next_epoch():
 
     assert pending["epoch_weights"] == [[0, [0.5, 0.5]]]
     assert applied["epoch_weights"] == [[0, [0.5, 0.5]], [40, [0.75, 0.25]]]
-    assert set(sampler.state_dict()) == BASE_KEYS
+    assert sampler.state_dict()["epoch_weights"] == [[0, [0.75, 0.25]]]
 
 
 @pytest.mark.parametrize("temperature", [1.0, 2.0])

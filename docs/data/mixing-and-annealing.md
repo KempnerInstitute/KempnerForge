@@ -227,14 +227,15 @@ epoch oversamples repeats samples once its undrawn ones run out, as that
 weighting does on its own. The epoch keeps its length, and the next epoch
 draws with the new weights from its start.
 
-The sampler records the weights the epoch drew with from each position
-where they changed, and its state dict carries that record as
-`epoch_weights` while the epoch has such a change. A resume at any step,
-before, at or after a change, draws what the uninterrupted run draws.
-Weights that differ at a resume, say from an edited phase, take effect at
-the saved position like any other change. A checkpoint saved without the
-record resumes the epoch as if the current weights had held from its
-start, which can skip or repeat samples for the rest of that epoch.
+The sampler records the weights the epoch drew with, from its start and
+from each position where they changed, and its state dict carries that
+record as `epoch_weights`. A resume at any step, before, at or after a
+change, draws what the uninterrupted run draws. Weights that differ at a
+resume, say from an added or edited phase or `anneal_start_step`, or an
+edited base weight or `mix_temperature`, take effect at the saved position
+like any other change. A checkpoint saved without the record resumes the
+epoch as if the current weights had held from its start, which can skip or
+repeat samples for the rest of that epoch.
 
 ## Per-source metrics
 
