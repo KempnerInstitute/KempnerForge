@@ -66,27 +66,29 @@ def _vlm_wrapper(arch: str, frames_per_clip: int = 1) -> VLMWrapper:
     Uniform ``n_layers=4`` (so CA has at least one cross-attention block) and
     ``ffn_hidden_dim=128`` (so MoT's per-modality FFN stays tiny) are valid for every
     arch; ``frames_per_clip`` x 8 image tokens + ``max_text_len`` (32) must fit
-    ``max_seq_len`` (64). The weights a fresh model leaves at zero, such as the
-    cross-attention and MoT residual projections, are drawn from a seeded generator, so
-    every arch's logits depend on its image, its frame mask and its whole prompt.
+    ``max_seq_len`` (64). Every call returns the same weights, drawn from a fixed seed
+    with the global RNG left as it was. The weights a fresh model leaves at zero, such as
+    the cross-attention and MoT residual projections, are drawn too, so every arch's
+    logits depend on its image, its frame mask and its whole prompt.
     """
     mc = ModelConfig(
         dim=64, n_layers=4, n_heads=4, vocab_size=256, max_seq_len=64, ffn_hidden_dim=128
     )
     vc = VisionEncoderConfig(type="random", feature_dim=96, num_tokens=8)
     lc = VLMConfig.for_arch(arch, max_text_len=32, **_ARCH_BUILD_KWARGS.get(arch, {}))
-    model = build_vlm_wrapper(mc, vc, AdapterConfig(), lc, frames_per_clip).eval()
-    _fill_zero_parameters(model, std=mc.init_std)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        model = build_vlm_wrapper(mc, vc, AdapterConfig(), lc, frames_per_clip).eval()
+        _fill_zero_parameters(model, std=mc.init_std)
     return model
 
 
 def _fill_zero_parameters(model: torch.nn.Module, std: float) -> None:
-    """Redraw every all-zero parameter of ``model`` from ``N(0, std)`` with a fixed seed."""
-    generator = torch.Generator().manual_seed(0)
+    """Redraw every all-zero parameter of ``model`` from ``N(0, std)``."""
     with torch.no_grad():
         for param in model.parameters():
             if not param.any():
-                param.normal_(0.0, std, generator=generator)
+                param.normal_(0.0, std)
 
 
 @pytest.fixture
@@ -580,6 +582,16 @@ class TestGenerateBatchMulti:
         ]
         batched = _generate_batch(arch_wrapper, _MockTokenizer(), pv, prompts, r, 64)
         assert batched == sequential
+
+    def test_rows_traded_images_change_the_continuations(self, arch_wrapper):
+        """Decoding each row with the previous row's image changes the batch's
+        continuations, so the parity test above catches a row given the wrong image."""
+        prompts = self._prompts()
+        pv = _pixels(len(prompts))
+        r = _resolve_gen_kwargs({"max_new_tokens": 5}, 128)
+        own = _generate_batch(arch_wrapper, _MockTokenizer(), pv, prompts, r, 64)
+        traded = _generate_batch(arch_wrapper, _MockTokenizer(), pv.roll(1, 0), prompts, r, 64)
+        assert traded != own
 
     def test_per_row_max_new_tokens(self, arch_wrapper):
         prompts = self._prompts()
