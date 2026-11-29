@@ -85,8 +85,10 @@ File:
   first, through the field's `Literal`.
 - `mixed_precision = "fp16"` is rejected, since there is no loss scaling; use `"bf16"`,
   or `"fp32"` on GPUs without bf16. A TOML that sets it fails to load everywhere,
-  including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, and a CLI
-  override cannot fix it, so edit the TOML.
+  including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, unless an
+  override replaces it. The check reads the TOML with the CLI overrides laid over it, so
+  `--train.mixed_precision=bf16` loads it on any command line that takes config
+  overrides; `convert_checkpoint.py` takes none, so edit the TOML for it.
 
 ### `OptimizerConfig`
 
