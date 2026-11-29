@@ -360,15 +360,22 @@ restarting its warmup and the data stream starting over. So:
 
 - `CheckpointManager.load` raises `FileNotFoundError`, naming the
   directory, before it loads anything, whenever the load would restore
-  that optimizer state: on auto-resume through `latest`, and from
-  `checkpoint.load_path`. Rank 0 checks for the file and broadcasts its
-  answer, so every rank raises together.
-- The `step_N` scan of [auto-resume](auto-resume.md) skips such a
-  directory with a warning and takes the newest complete one. When none
-  is complete, training starts from step 0 (or from
-  `checkpoint.load_path`, if set), which it reports at ERROR level.
-  `scripts/eval.py` loads the weights alone, so its scan keeps such a
-  directory (`require_train_state=False`).
+  that optimizer state: on auto-resume through a `latest` that no
+  complete checkpoint replaces, and from `checkpoint.load_path`. Rank 0
+  checks for the file and broadcasts its answer, so every rank raises
+  together.
+- [Auto-resume](auto-resume.md) skips such a directory, `latest`
+  included, with a warning and takes the newest complete one (see
+  [A complete save](index.md#a-complete-save)). Rank 0 writes
+  `metadata.json` after `train_state.pt`, so one that has
+  `train_state.pt` but no `metadata.json` is skipped the same way. When
+  none is complete, training starts from step 0 (or from
+  `checkpoint.load_path`, if set), which it reports at ERROR level,
+  unless `latest` names such a directory whose shards are all there:
+  that one is resumed after the ERROR, and the load refuses it as
+  above when it has no `train_state.pt`. `scripts/eval.py` loads the
+  weights alone, so its scan keeps such a directory
+  (`require_train_state=False`).
 - To start from its weights alone, warm-start a new run from it: a new
   `checkpoint.dir`, `checkpoint.load_path` pointing at it, and
   `checkpoint.exclude_from_loading = ["optimizer"]`.

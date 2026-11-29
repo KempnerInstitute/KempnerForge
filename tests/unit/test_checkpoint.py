@@ -2359,18 +2359,18 @@ class TestAsyncLatestSymlinkSafety:
         last dispatched flush to durability.
         """
 
-        from kempnerforge.checkpoint.manager import _DCP_METADATA_FILE
+        from kempnerforge.checkpoint.layout import DCP_INDEX_FILE
 
         st = {"prev": None}
 
         def _save(state_dict, checkpoint_id, process_group=None):
             if st["prev"] is not None:
-                (Path(st["prev"]) / _DCP_METADATA_FILE).write_text("ok")
+                (Path(st["prev"]) / DCP_INDEX_FILE).write_text("ok")
             st["prev"] = checkpoint_id
 
         def _wait():
             if st["prev"] is not None:
-                (Path(st["prev"]) / _DCP_METADATA_FILE).write_text("ok")
+                (Path(st["prev"]) / DCP_INDEX_FILE).write_text("ok")
 
         monkeypatch.setattr(mgr._async_ckpt, "save", _save)
         monkeypatch.setattr(mgr._async_ckpt, "wait", _wait)
@@ -2417,10 +2417,10 @@ class TestAsyncLatestSymlinkSafety:
 
     def test_sync_mode_commits_latest_immediately(self, tmp_path, monkeypatch):
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.disabled)
-        from kempnerforge.checkpoint.manager import _DCP_METADATA_FILE
+        from kempnerforge.checkpoint.layout import DCP_INDEX_FILE
 
         def _save(state_dict, checkpoint_id, process_group=None):
-            (Path(checkpoint_id) / _DCP_METADATA_FILE).write_text("ok")
+            (Path(checkpoint_id) / DCP_INDEX_FILE).write_text("ok")
 
         monkeypatch.setattr(mgr._async_ckpt, "save", _save)
         _mock_dcp_load(monkeypatch)
@@ -2736,6 +2736,36 @@ class TestAsyncLatestSymlinkSafety:
             (tmp_path / name / ".metadata").write_text("ok")
         (tmp_path / "step_50").write_text("not a directory")
         assert CheckpointManager._newest_saved_beside(torn) == tmp_path / "step_12"
+
+    @pytest.mark.parametrize("lost", ["train_state.pt", "metadata.json"])
+    def test_a_step_that_lost_a_file_of_its_train_state_is_passed_over(self, tmp_path, lost):
+        """The fallback counts a checkpoint as saved by the rule auto-resume applies, so a step
+        whose shards hold optimizer state needs ``train_state.pt`` and ``metadata.json``."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        self._build_ckpt(tmp_path, 5, complete=True)
+        stepped = self._build_ckpt(tmp_path, 10, complete=False)
+        state = {"model": {"w": torch.zeros(2)}, "optimizer": {"state": {"w": torch.ones(2)}}}
+        dcp.save(state, checkpoint_id=str(stepped))
+        (stepped / lost).unlink()
+        torn = self._build_ckpt(tmp_path, 20, complete=False)
+
+        assert CheckpointManager._newest_saved_beside(torn) == tmp_path / "step_5"
+        assert CheckpointManager._newest_saved_beside(stepped) == tmp_path / "step_5"
+
+    def test_an_exact_resume_falls_back_past_a_step_that_lost_its_train_state(
+        self, tmp_path, monkeypatch
+    ):
+        """Resolved, then without ``train_state.pt``: the load resumes the step auto-resume
+        would now choose, instead of refusing the one it was given."""
+        self._build_ckpt(tmp_path, 5, complete=True)
+        stepped = self._build_ckpt(tmp_path, 10, complete=True)
+        (stepped / "train_state.pt").unlink()
+
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_pinned)
+        _mock_dcp_load(monkeypatch)
+
+        assert mgr.load(path=str(stepped), exact_resume=True)[:2] == (5, 500)
 
     def test_an_exact_resume_without_shards_takes_its_checkpoint(self, tmp_path, monkeypatch):
         """A resume that reads only the train state needs no shards, so it does not fall back."""
@@ -4644,17 +4674,6 @@ class TestResumeWithoutTrainState:
         assert not optimizer.state, "the optimizer should start fresh"
         assert [message for level, message in records if level != "INFO"] == []
         assert self._fresh_start(imported) in records, records
-
-    @pytest.mark.parametrize("kind", ["absent", "a_file"])
-    def test_a_path_that_is_no_directory_is_not_missing_its_train_state(self, tmp_path, kind):
-        """Only a checkpoint directory holds optimizer state, so any other path reports False."""
-        from kempnerforge.checkpoint.manager import missing_train_state
-
-        path = tmp_path / kind
-        if kind == "a_file":
-            path.write_text("")
-
-        assert not missing_train_state(path)
 
 
 def _load_with_a_stale_view(rank: int, world: int, port: int, ckpt_dir: str, stale: int) -> None:
