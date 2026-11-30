@@ -481,30 +481,48 @@ def _dcp_keys(dcp_dir: Path) -> dict[str, Any]:
     return dcp.FileSystemReader(str(dcp_dir)).read_metadata().state_dict_metadata
 
 
-def _held_model_entries(
-    model_state: Mapping[str, Any], every_rank: Iterable[str]
-) -> dict[str, tuple[int, ...] | None]:
-    """The entries a load reads into the model, by every key a DCP index can hold them under.
+def _flat_as_planned(state: STATE_DICT_TYPE, index: Callable[[], Iterable[str]]) -> dict[str, Any]:
+    """``state`` keyed as DCP's load planner reads it from the DCP index ``index`` returns.
 
-    Each entry of the load's ``{"model": ...}`` state is keyed as DCP flattens it, with its
-    global shape, None for one that is not a tensor. A checkpoint saved before DCP flattened a
-    nested entry that holds no tensor keeps it whole under the entry's own key, which DCP's
-    load planner still reads, so that key is listed too, with no shape. So is each name in
-    ``every_rank``.
+    ``DefaultLoadPlanner`` reads the whole state in the key layout DCP has flattened nested
+    entries to since torch 2.4, or, when the index holds a key that only the layout of torch
+    2.3 and earlier gives the state, in that layout, which keeps each nested entry that holds
+    no tensor whole. ``index`` is called only when that older layout gives the state a key the
+    current one does not.
+
+    Raises:
+        ValueError: The state flattens to the same key twice in the current layout.
+    """
+    current, _ = flatten_state_dict(state)
+    earlier: dict[str, Any] = {}
+
+    def keep(path: tuple[str | int, ...], value: Any) -> None:
+        earlier.setdefault(".".join(map(str, path)), value)
+
+    traverse_state_dict_v_2_3(state, keep)
+    only_earlier = earlier.keys() - current.keys()
+    if only_earlier and not only_earlier.isdisjoint(index()):
+        return earlier
+    return current
+
+
+def _held_model_entries(
+    state: STATE_DICT_TYPE, every_rank: Iterable[str], index: Callable[[], Iterable[str]]
+) -> dict[str, tuple[int, ...] | None]:
+    """The entries a load reads into the model, keyed as DCP's load planner reads them.
+
+    ``state`` is the whole state the load reads, its ``"model"`` entry and any other, which
+    the planner keys in one layout, picked against the DCP index ``index`` returns (see
+    ``_flat_as_planned``). Each entry of the model is listed under its key with its global
+    shape, None for one that is not a tensor, and so is each name in ``every_rank``.
 
     Raises:
         ValueError: The state flattens to the same key twice.
     """
-    state = {"model": dict(model_state)}
-    flat, _ = flatten_state_dict(state)
     held: dict[str, tuple[int, ...] | None] = {}
-    for key, value in flat.items():
-        held[key] = tuple(value.shape) if isinstance(value, torch.Tensor) else None
-
-    def whole(path: tuple[str | int, ...], _value: Any) -> None:
-        held.setdefault(".".join(map(str, path)), None)
-
-    traverse_state_dict_v_2_3(state, whole)
+    for key, value in _flat_as_planned(state, index).items():
+        if key.startswith(_MODEL_PREFIX):
+            held[key] = tuple(value.shape) if isinstance(value, torch.Tensor) else None
     for name in every_rank:
         held.setdefault(f"{_MODEL_PREFIX}{name}", None)
     return held
@@ -515,8 +533,8 @@ def _model_misfit(
 ) -> tuple[list[str], list[str], list[str]]:
     """Compare the model entries a load reads from a DCP index with what the index holds.
 
-    ``held`` maps each key the entries can be held under to its global shape, None for an
-    entry that is not a tensor (see ``_held_model_entries``); ``saved`` is the index's
+    ``held`` maps the key DCP's load planner reads each entry under to its global shape, None
+    for an entry that is not a tensor (see ``_held_model_entries``); ``saved`` is the index's
     ``state_dict_metadata``.
 
     Returns:
@@ -1536,7 +1554,7 @@ class CheckpointManager:
 
     def _check_model_fits(
         self,
-        model_state: Mapping[str, Any],
+        dcp_state: STATE_DICT_TYPE,
         every_rank: Iterable[str],
         dcp_dir: Path,
         restaged: bool,
@@ -1544,12 +1562,14 @@ class CheckpointManager:
     ) -> None:
         """Refuse, on every rank before any tensor is read, a checkpoint of another model.
 
-        ``model_state`` is the model entry a load reads from ``dcp_dir``, as the checkpoint
-        holds it (see ``_present_experts``), and ``every_rank`` names, as the checkpoint does,
-        the experts that every expert-parallel rank of this rank's layers holds. Every rank
-        sends rank 0 the index it reads with the global shape of each entry, keyed as DCP
-        flattens it (see ``_held_model_entries``). Rank 0 reads each index once, or
-        takes ``saved_keys``, its own read of ``dcp_dir``, and compares it with what the ranks
+        ``dcp_state`` is the state a load reads from ``dcp_dir``, as the checkpoint holds it
+        (see ``_present_experts``), and ``every_rank`` names, as the checkpoint does, the
+        experts that every expert-parallel rank of this rank's layers holds. Every rank sends
+        rank 0 the index it reads with the global shape of each model entry, keyed as DCP's
+        load planner reads the whole state from that index (see ``_held_model_entries``),
+        which takes the index from ``saved_keys``, this rank's read of ``dcp_dir``, or reads it
+        when that is empty and the planner's layout depends on it. Rank 0 reads each index
+        once, or takes ``saved_keys``, and compares it with what the ranks
         that read it load together: every expert-parallel rank's experts and, when
         ``restaged``, every pipeline stage's layers. A model tensor the index holds that none
         of them loads, as a deeper model's layer, a tensor of another size, or a tensor a rank
@@ -1578,7 +1598,9 @@ class CheckpointManager:
         local_error: Exception | None = None
         held: dict[str, tuple[int, ...] | None] | str
         try:
-            held = _held_model_entries(model_state, every_rank)
+            held = _held_model_entries(
+                dcp_state, every_rank, lambda: saved_keys or _dcp_keys(dcp_dir)
+            )
         except Exception as e:
             local_error = e
             held = f"{type(e).__name__}: {_error_text(e)}"
@@ -2298,14 +2320,21 @@ class CheckpointManager:
                 param group fits it, or the checkpoint holds fewer param groups than the
                 optimizer and the missing ones are not groups of such names. Also, on every
                 rank, when rank 0 could not read a DCP index to compare it with the model.
+                Also when DCP's read of the shards failed, on every rank that does not raise
+                the ``CheckpointException``, naming the ranks that do.
+            torch.distributed.checkpoint.CheckpointException: DCP's read of the shards failed
+                on a rank that read them with this one: any rank without pipeline parallelism,
+                a rank of this one's stage under it.
 
         A load that restores optimizer state refuses it on every rank together, before any
         state is loaded: each rank checks its own part of the checkpoint, and one all-reduce
         on the manager's gloo group, which every rank enters, has the other ranks raise a
-        ``RuntimeError`` naming the ranks that refused. A second such all-reduce follows DCP's
-        load, once each rank has restored the state of the parameters its checkpoint left
-        out or never stepped, and before any state is set; every rank enters it too, also a
-        pipeline stage whose checkpoint holds no optimizer state.
+        ``RuntimeError`` naming the ranks that refused. Every load that reads DCP shards ends
+        the read with a second such all-reduce, before any state is set, once each rank has
+        restored the state of the parameters its checkpoint left out or never stepped. Every
+        rank enters it, also a pipeline stage whose checkpoint holds no optimizer state, so a
+        read that fails on one stage, which DCP reports to that stage's ranks alone, raises on
+        every rank at once.
         """
         self._restored_optimizer = False
         if exclude_keys is not None:
@@ -2453,28 +2482,28 @@ class CheckpointManager:
             self.agree(check_error, "Checkpoint load")
 
         layout: ExpertLayout | None = None
+        read_error: BaseException | None = None
         restore_error: BaseException | None = None
         if dcp_state:
             local_names = list(dcp_state.get("model", ()))
             dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
             if load_model:
                 every_rank = layout.group_names(local_names) if layout is not None else ()
-                self._check_model_fits(
-                    dcp_state["model"], every_rank, dcp_dir, restaged, saved_keys
-                )
+                self._check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys)
             saved_left_out, saved_template_groups = left_out, template_groups
             if layout is not None:
                 saved_left_out = set(layout.global_names(left_out))
                 saved_template_groups = [layout.group_names(names) for names in template_groups]
             planner = _NeverSteppedStatePlanner(saved_left_out)
-            dcp.load(
+            read_error = _attempt(
+                dcp.load,
                 dcp_state,
                 checkpoint_id=str(dcp_dir),
                 process_group=self._process_group,
                 planner=planner,
             )
 
-            if load_optim:
+            if load_optim and read_error is None:
                 optim_state = cast("dict[str, Any]", dcp_state["optimizer"])
 
                 def restore_unsaved() -> None:
@@ -2482,13 +2511,13 @@ class CheckpointManager:
                     _restore_left_out(optim_state, saved_template_groups, saved_left_out, dcp_dir)
 
                 restore_error = _attempt(restore_unsaved)
-            if planner.never_stepped:
+            if planner.never_stepped and read_error is None:
                 logger.info(
                     f"{len(planner.never_stepped)} parameters the saved optimizer held were never "
                     f"stepped and resume without state: {sorted(planner.never_stepped)[:8]}"
                 )
-        if optimizer_requested:
-            self.agree(restore_error, "Checkpoint load")
+        if will_load_dcp:
+            self.agree(read_error if read_error is not None else restore_error, "Checkpoint load")
         if dcp_state:
             if layout is not None:
                 dcp_state = layout.to_local(dcp_state)

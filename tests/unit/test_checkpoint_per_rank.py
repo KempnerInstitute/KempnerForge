@@ -1445,6 +1445,11 @@ def _model_check_calls(rank: int, ckpt_dir: Path) -> list[tuple]:
     return [(rank, "gather_object", str(ckpt_dir)), (rank, "broadcast", None)]
 
 
+def _read_agreement(rank: int) -> tuple:
+    """The all-reduce on ``rank`` that agrees on the outcome of DCP's read."""
+    return (rank, "all_reduce", None)
+
+
 def _per_rank_checkpoint(tmp_path, monkeypatch) -> Path:
     """A 4-rank ``step_7`` whose ``train_state.pt`` holds the per-rank envelope."""
     payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
@@ -1470,10 +1475,11 @@ class TestWeightsOnlyWarmStart:
     No rank restores loader or RNG state, its own entry or rank 0's copy, and no rank
     enters a collective of the train-state path (the existence and train-state broadcasts,
     the data-parallel layout gather), so the ranks cannot disagree on one; the only
-    collectives are rank 0's broadcast of the checkpoint it resolved and the model check,
-    which gathers each rank's model on rank 0 and broadcasts its verdict. Nothing is
-    checked against the saved topology: the warm start begins a new run on any world size
-    or layout without ``checkpoint.ignore_rank_state_mismatch``.
+    collectives are rank 0's broadcast of the checkpoint it resolved, the model check,
+    which gathers each rank's model on rank 0 and broadcasts its verdict, and the agreement
+    on the outcome of DCP's read. Nothing is checked against the saved topology: the warm
+    start begins a new run on any world size or layout without
+    ``checkpoint.ignore_rank_state_mismatch``.
     """
 
     @TOPOLOGIES
@@ -1510,14 +1516,19 @@ class TestWeightsOnlyWarmStart:
         assert calls == [
             call
             for r in range(world)
-            for call in [(r, "broadcast", chosen[r]), *_model_check_calls(r, ckpt_dir)]
+            for call in [
+                (r, "broadcast", chosen[r]),
+                *_model_check_calls(r, ckpt_dir),
+                _read_agreement(r),
+            ]
         ]
 
     @TOPOLOGIES
     def test_training_entry_warm_start(self, tmp_path, monkeypatch, world, layout):
         """Through ``restore_checkpoint``, every rank's only collectives are the broadcast
         of the resume path, which finds nothing to resume in the new run's directory, the
-        load's broadcast of the checkpoint rank 0 resolved, and the model check."""
+        load's broadcast of the checkpoint rank 0 resolved, the model check, and the
+        agreement on the outcome of DCP's read."""
         from kempnerforge.config.job import JobConfig
         from kempnerforge.training.entry import restore_checkpoint
 
@@ -1553,6 +1564,7 @@ class TestWeightsOnlyWarmStart:
                 (r, "broadcast", nothing),
                 (r, "broadcast", chosen[r]),
                 *_model_check_calls(r, ckpt_dir),
+                _read_agreement(r),
             ]
             for r in range(world)
         ]

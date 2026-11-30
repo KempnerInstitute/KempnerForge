@@ -257,8 +257,11 @@ dcp_state = {
 local_names = list(dcp_state["model"])
 dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
 every_rank = layout.group_names(local_names) if layout is not None else ()
-self._check_model_fits(dcp_state["model"], every_rank, dcp_dir, restaged, saved_keys)
-dcp.load(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
+self._check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys)
+read_error = _attempt(
+    dcp.load, dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group
+)
+self.agree(read_error, "Checkpoint load")
 if layout is not None:
     dcp_state = layout.to_local(dcp_state)
 set_model_state_dict(self.model, dcp_state["model"])
@@ -277,13 +280,26 @@ the model. See
 Before `dcp.load` reads anything, `_check_model_fits` compares the model
 entry with the checkpoint's DCP index, which lists each tensor's global
 size. Every rank sends rank 0 the index it reads and the shape of each
-model tensor it loads, keyed as DCP flattens the state, with the names
-of every expert-parallel rank's experts; rank 0 reads each index once and
-broadcasts one verdict, so every rank refuses alike a checkpoint that
-holds a model tensor none of them loads, or one of another size, or that
-lacks one a rank loads, before any rank's `dcp.load` could fail on it
-alone. See
+model tensor it loads, keyed as DCP's load planner will read the state
+from that index, with the names of every expert-parallel rank's experts;
+rank 0 reads each index once and broadcasts one verdict, so every rank
+refuses alike a checkpoint that holds a model tensor none of them loads,
+or one of another size, or that lacks one a rank loads, before any rank's
+`dcp.load` could fail on it alone. The planner reads the whole state in
+one key layout: the one torch flattens nested entries to since 2.4, or,
+when the index holds a key that only the layout of torch 2.3 and earlier
+gives the state, that layout, which keeps a nested entry holding no
+tensor whole. A saved tensor that only the other layout keys is never
+read, so it counts as one no rank loads. See
 [Resharding § What to check if resharding fails](resharding.md#what-to-check-if-resharding-fails).
+
+Under pipeline parallelism each stage reads its `pp{i}/` shards through
+its own group, so DCP reports a read that fails, as on a shard cut short,
+to that stage's ranks alone. Every rank therefore agrees on the read's
+outcome on the manager's gloo group before any state is set: the ranks
+DCP reported the failure to raise its error, and every other rank a
+`RuntimeError` naming them, instead of waiting for them in a later
+collective.
 
 A Muon checkpoint saved before the inner AdamW was checkpointed is the
 one exception: the load passes Muon alone — see
