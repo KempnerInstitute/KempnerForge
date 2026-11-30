@@ -1528,12 +1528,13 @@
           ],
           "methods": [
             "save(state_dict, checkpoint_id, process_group, planner)",
-            "wait()"
+            "wait() (raises a failed save's error once: the save stops being pending before its outcome is awaited, so the next save writes)"
           ]
         }
       },
       "tested_by": [
-        "tests/unit/test_checkpoint.py::TestAsyncCheckpointer"
+        "tests/unit/test_checkpoint.py::TestAsyncCheckpointer",
+        "tests/unit/test_checkpoint.py::TestAFailedSaveCommitsNothing"
       ]
     },
     "kempnerforge/checkpoint/expert_layout.py": {
@@ -1920,7 +1921,7 @@
           "TestBuildTrainState(4)",
           "TestRestoreTrainState(5)",
           "TestCheckpointRetention(9)",
-          "TestAsyncCheckpointer(7)",
+          "TestAsyncCheckpointer(10)",
           "TestDataloaderStatePersistence(9)",
           "TestIntersectFreezeMetaByModule(4)",
           "TestPeekSavedStep(5)",
@@ -1931,7 +1932,7 @@
           "TestWeightsOnlyWarmStart(8)",
           "TestLoadVLMFreezeCompare(9)",
           "TestAsyncLatestSymlinkSafety(22)",
-          "TestAFailedSaveCommitsNothing(11)",
+          "TestAFailedSaveCommitsNothing(12)",
           "TestSyncBarrierGroup(6)",
           "TestCheckpointManagerLoad(3)",
           "TestResumeWithUnsteppedParameters(18)",
@@ -1949,7 +1950,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 329
+        "count": 333
       },
       "tests/unit/test_checkpoint_per_rank.py": {
         "classes": [

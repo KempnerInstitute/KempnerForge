@@ -67,6 +67,9 @@ class AsyncCheckpointer:
     ) -> None:
         """Save distributed state, potentially asynchronously.
 
+        A previous async save that failed raises its error here, once (see ``wait``), and
+        this save is not dispatched.
+
         Args:
             state_dict: DCP-compatible state dict (model + optimizer).
             checkpoint_id: Checkpoint directory path.
@@ -140,7 +143,6 @@ class AsyncCheckpointer:
         try:
             self.wait()
         finally:
-            self._pending_future = None
             if self._release_stager is not None:
                 self._release_stager()
                 self._release_stager = None
@@ -149,11 +151,22 @@ class AsyncCheckpointer:
             self._stager = None
 
     def wait(self) -> None:
-        """Block until any pending async save completes."""
-        if self._pending_future is not None:
-            self._pending_future.result()
-            self._pending_future = None
-            logger.info("Async checkpoint completed")
+        """Block until any pending async save completes, and raise its error if it failed.
+
+        The save stops being pending once its write has ended, so a failed save's error is
+        raised once, by the first ``wait`` or ``save`` that finds it, and the next ``save``
+        writes again. A wait interrupted before the write ends, as by ``KeyboardInterrupt``,
+        leaves the save pending, so a write that is still running is not lost.
+        """
+        future = self._pending_future
+        if future is None:
+            return
+        try:
+            future.result()
+        finally:
+            if future.done():
+                self._pending_future = None
+        logger.info("Async checkpoint completed")
 
     @property
     def is_pending(self) -> bool:

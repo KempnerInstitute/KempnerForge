@@ -449,6 +449,48 @@ class TestAsyncCheckpointer:
         mock_future.result.assert_called_once()
         assert not ckpt.is_pending
 
+    @pytest.mark.parametrize("found_by", ["wait", "save"])
+    def test_a_failed_write_raises_once_and_the_next_save_dispatches(
+        self, monkeypatch, tmp_path, found_by
+    ):
+        """The first ``wait()`` or ``save()`` after a failed write raises its error, and only
+        that one: the checkpointer holds no save afterwards, and the next save is written."""
+        from unittest.mock import MagicMock
+
+        failed: Future[None] = Future()
+        failed.set_exception(OSError(28, "No space left on device"))
+        mock_async = MagicMock(side_effect=[failed, MagicMock()])
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", mock_async)
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        with pytest.raises(OSError, match="No space left"):
+            if found_by == "wait":
+                ckpt.wait()
+            else:
+                ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        assert not ckpt.is_pending
+        ckpt.wait()
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_3"))
+        assert ckpt.is_pending
+        assert [call.kwargs["checkpoint_id"] for call in mock_async.call_args_list] == [
+            str(tmp_path / "step_1"),
+            str(tmp_path / "step_3"),
+        ]
+
+    def test_an_interrupted_wait_keeps_the_write_pending(self):
+        """A wait interrupted before the write ends, as by ``KeyboardInterrupt``, keeps the
+        save pending, so a write that is still running is not dropped."""
+        from unittest.mock import MagicMock
+
+        running = MagicMock()
+        running.result.side_effect = KeyboardInterrupt
+        running.done.return_value = False
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt._pending_future = running
+        with pytest.raises(KeyboardInterrupt):
+            ckpt.wait()
+        assert ckpt.is_pending
+
     def test_save_waits_for_previous(self, monkeypatch, tmp_path):
         from unittest.mock import MagicMock
 
@@ -2907,7 +2949,8 @@ class TestAFailedSaveCommitsNothing:
 
     @staticmethod
     def _flushes(monkeypatch, failure: BaseException | None = None) -> list[str]:
-        """Make each ``dcp.async_save`` a flush that has ended, failed with ``failure`` if given.
+        """Make each ``dcp.async_save`` a flush that has ended: the first failed with
+        ``failure`` if given, and every other one succeeded.
 
         Returns the checkpoint ids the saves were dispatched to.
         """
@@ -2916,7 +2959,7 @@ class TestAFailedSaveCommitsNothing:
         def async_save(state_dict, checkpoint_id, process_group=None):
             dispatched.append(checkpoint_id)
             flush: Future[None] = Future()
-            if failure is None:
+            if failure is None or len(dispatched) > 1:
                 flush.set_result(None)
             else:
                 flush.set_exception(failure)
@@ -3014,6 +3057,21 @@ class TestAFailedSaveCommitsNothing:
         assert not (tmp_path / "step_2" / "train_state.pt").exists()
         mgr.wait()
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
+
+    def test_a_failed_flush_raises_once_and_the_next_save_commits(self, tmp_path, monkeypatch):
+        """Step 1's flush fails: ``save(2)`` raises it, and step 3 is then written and
+        committed. ``latest`` never names step 1."""
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch, OSError(28, "No space left on device"))
+        mgr.save(step=1)
+        with pytest.raises(OSError, match="No space left"):
+            mgr.save(step=2)
+        mgr.save(step=3)
+        assert not (tmp_path / "latest").exists()
+        mgr.wait()
+        assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_3")]
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_3").resolve()
+        assert not mgr.has_pending_save
 
     @pytest.mark.parametrize(
         "mode", [AsyncCheckpointMode.disabled, AsyncCheckpointMode.async_], ids=str
