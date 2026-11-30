@@ -292,8 +292,16 @@ Two directives:
   kills the workers, later by however long the handler waited to run (see
   Forced-exit timer above). Change a script's `--signal` lead and its
   export together; a unit test checks that they agree, and that
-  `singlenode.sh` exports `torchrun`'s default. A launch script of your
-  own that asks for a signal should export its lead the same way, or set
+  `singlenode.sh` exports `torchrun`'s default. Each `srun` script keeps
+  a `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` that is already set, so a lead
+  raised at submit time comes with the variable:
+  `sbatch --signal=SIGTERM@300 --export=ALL,KEMPNERFORGE_SHUTDOWN_LEAD_SEC=300 multinode.sh ...`.
+  A raised `--signal` lead without it leaves the timer at three quarters
+  of the script's own lead, and since `sbatch` passes on the environment
+  it is submitted from, a value left there by another run is kept as
+  well. `singlenode.sh` always exports `30`, since a `--signal` lead does
+  not change `torchrun`'s shutdown timeout. A launch script of your own
+  that asks for a signal should export its lead the same way, or set
   `shutdown_timeout_sec` below it.
 
 - **`--requeue`**: if the job is preempted, SLURM puts it back in the

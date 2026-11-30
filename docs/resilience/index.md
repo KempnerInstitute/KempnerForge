@@ -55,7 +55,7 @@ The reference preemption-resilient launch script is
 #SBATCH --signal=SIGTERM@120     # SIGTERM to the ranks before the time limit
 #SBATCH --requeue                # auto-resubmit on preempt
 
-export KEMPNERFORGE_SHUTDOWN_LEAD_SEC=120   # the --signal lead
+export KEMPNERFORGE_SHUTDOWN_LEAD_SEC="${KEMPNERFORGE_SHUTDOWN_LEAD_SEC:-120}"   # the --signal lead
 srun --kill-on-bad-exit=1 uv run python scripts/train.py "${CONFIG}"
 ```
 

@@ -1940,8 +1940,8 @@
         "count": 22
       },
       "tests/unit/test_slurm_scripts.py": {
-        "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, and under each the default forced-exit timer fires before the launcher can kill the ranks",
-        "count": 8
+        "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, an srun script unless it is already set, so a lead set at submit time reaches the srun ranks but not singlenode.sh's, which keep torchrun's 30, and under each the default forced-exit timer fires before the launcher can kill the ranks",
+        "count": 9
       },
       "tests/unit/test_checkpoint_per_rank.py": {
         "classes": [

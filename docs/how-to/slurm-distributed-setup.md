@@ -83,8 +83,9 @@ The script then:
   two jobs on the same node don't collide)
 - Detects the first UP IB interface and binds both NCCL and Gloo to
   it
-- Exports `KEMPNERFORGE_SHUTDOWN_LEAD_SEC=120`, the `--signal` lead, so a
-  `SIGTERM`'s forced-exit timer fires within it (see below)
+- Exports `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`, the `--signal` lead, `120`
+  unless it is already set, so a `SIGTERM`'s forced-exit timer fires
+  within it (see below)
 - Launches `srun uv run python scripts/train.py $CONFIG`
 
 ### Why Gloo needs the same IB interface
@@ -162,13 +163,14 @@ fires. Async DCP
 save times depend on model size, FSDP degree, and filesystem, so measure
 them on your cluster with `checkpoint.async_mode = "async"` and a test run
 before trusting the default for 70B+. If your save consistently overruns,
-raise `#SBATCH --signal=SIGTERM@<seconds>` accordingly, and the
-script's `export KEMPNERFORGE_SHUTDOWN_LEAD_SEC=<seconds>` with it: the
-forced-exit timer defaults to three quarters of that lead, so a hung
+raise `#SBATCH --signal=SIGTERM@<seconds>` accordingly, and set
+`KEMPNERFORGE_SHUTDOWN_LEAD_SEC=<seconds>` with it, in the script or in
+the environment you submit from, since the script keeps a value already
+set: the forced-exit timer defaults to three quarters of that lead, so a hung
 save ends in its own `Graceful shutdown timed out` log line before the
 limit rather than in SLURM's kill. Under `singlenode.sh`, `torchrun`
 gives its workers its shutdown timeout after the signal, 30 seconds by
-default, whatever the lead, and the script exports `30` to match, so the
+default, whatever the lead, and the script always exports `30` to match, so the
 forced exit fires at 22.5 seconds. On torch 2.14, the version the lock
 file pins, `torchrun --shutdown-timeout` or `TORCH_ELASTIC_SHUTDOWN_TIMEOUT`
 raises that timeout; raise the script's export with it. The script sets

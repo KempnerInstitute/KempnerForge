@@ -92,7 +92,7 @@ which sets the forced-exit timer of a rank that is shutting down (see
 
 | Variable | Set by | Purpose |
 |----------|--------|---------|
-| `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` | `multinode.sh`, `7b_requeue.sh` and `13b_validation.sh` (`120`, their `--signal` lead), `singlenode.sh` (`30`, `torchrun`'s default shutdown timeout, which it must match) | Seconds the ranks have from the shutdown `SIGTERM` until they may be killed. With `train.shutdown_timeout_sec` unset a `SIGTERM`'s forced exit fires at three quarters of it, and at 600 s without it; a `SIGUSR1`'s stays at 600 s, since no kill follows it. A timeout set at or above it gets a startup warning. A value that is not a positive number of seconds stops the run at startup; an empty one counts as unset |
+| `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` | `multinode.sh`, `7b_requeue.sh` and `13b_validation.sh` (`120`, their `--signal` lead, unless it is already set, as it must be for a `--signal` lead raised at submit time), `singlenode.sh` (always `30`, to match `torchrun`'s default shutdown timeout, which a `--signal` lead does not change) | Seconds the ranks have from the shutdown `SIGTERM` until they may be killed. With `train.shutdown_timeout_sec` unset a `SIGTERM`'s forced exit fires at three quarters of it, and at 600 s without it; a `SIGUSR1`'s stays at 600 s, since no kill follows it. A timeout set at or above it gets a startup warning. A value that is not a positive number of seconds stops the run at startup; an empty one counts as unset |
 
 ## Logging
 

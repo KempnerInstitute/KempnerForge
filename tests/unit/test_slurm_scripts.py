@@ -110,14 +110,17 @@ def kill_after(name: str) -> int:
 
 @pytest.mark.parametrize("path", SCRIPTS, ids=lambda p: p.name)
 def test_each_signaled_launcher_exports_the_lead_its_ranks_get(path):
-    """The lead a script exports matches its ``--signal`` lead, or torchrun's 30 s close
-    timeout under singlenode.sh; a script that asks for no signal exports none."""
+    """An srun script exports its ``--signal`` lead unless one is already set, and singlenode.sh
+    always exports torchrun's 30 s shutdown timeout, which no ``--signal`` lead changes; a
+    script that asks for no signal exports none."""
     exports = [
         line.split("=", 1)[1]
         for line in path.read_text().splitlines()
         if line.startswith(f"export {LEAD_ENV}=")
     ]
-    if path.name in SIGNALED:
+    if path.name in SRUN_SCRIPTS:
+        assert exports == [f'"${{{LEAD_ENV}:-{kill_after(path.name)}}}"']
+    elif path.name in SIGNALED:
         assert exports == [str(kill_after(path.name))]
     else:
         assert signal_lead(path) is None and exports == []
@@ -148,17 +151,8 @@ def armed_timeouts(monkeypatch, lead: str | None) -> tuple[float, float]:
     return armed.value.args
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="needs bash")
-@pytest.mark.parametrize("name", SIGNALED)
-def test_the_forced_exit_fires_before_the_launcher_can_kill_the_ranks(tmp_path, monkeypatch, name):
-    """The script's environment reaches ``train.py``, whose default timer fires first (#556).
-
-    A stub launcher records the environment the script hands it; ``run_training`` then sets
-    the forced-exit timeouts under that environment with ``train.shutdown_timeout_sec`` unset.
-    Without the lead a ``SIGTERM``'s timer waited 600 s, long after the ranks were killed, so
-    a hung emergency save ended in a kill with no ``Graceful shutdown timed out`` in the log.
-    A ``SIGUSR1``, the manual stop that no kill follows, keeps 600 s.
-    """
+def launch_env(tmp_path: Path, name: str, lead: str | None) -> dict[str, str]:
+    """The environment the script hands its launcher, with ``lead`` set beforehand, or unset."""
     head, launcher = {**LAUNCHERS, "13b_validation.sh": ([], "srun")}[name]
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -174,6 +168,8 @@ def test_the_forced_exit_fires_before_the_launcher_can_kill_the_ranks(tmp_path, 
     env = {key: value for key, value in os.environ.items() if key != LEAD_ENV}
     env.update(PATH=f"{bin_dir}:{os.environ['PATH']}", SLURM_JOB_ID="1", SLURM_NNODES="1")
     env["SLURM_JOB_NODELIST"] = "node1"
+    if lead is not None:
+        env[LEAD_ENV] = lead
     result = subprocess.run(
         ["bash", str(SLURM / name), *head],
         cwd=tmp_path,
@@ -183,12 +179,39 @@ def test_the_forced_exit_fires_before_the_launcher_can_kill_the_ranks(tmp_path, 
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    exported = dict(
+    return dict(
         line.split("=", 1) for line in (tmp_path / "env").read_text().splitlines() if "=" in line
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs bash")
+@pytest.mark.parametrize("name", SIGNALED)
+def test_the_forced_exit_fires_before_the_launcher_can_kill_the_ranks(tmp_path, monkeypatch, name):
+    """The script's environment reaches ``train.py``, whose default timer fires first (#556).
+
+    A stub launcher records the environment the script hands it; ``run_training`` then sets
+    the forced-exit timeouts under that environment with ``train.shutdown_timeout_sec`` unset.
+    Without the lead a ``SIGTERM``'s timer waited 600 s, long after the ranks were killed, so
+    a hung emergency save ended in a kill with no ``Graceful shutdown timed out`` in the log.
+    A ``SIGUSR1``, the manual stop that no kill follows, keeps 600 s.
+    """
+    exported = launch_env(tmp_path, name, None)
     timeout, sigterm_timeout = armed_timeouts(monkeypatch, exported.get(LEAD_ENV))
     assert 0 < sigterm_timeout < kill_after(name), f"{sigterm_timeout:g} s timer under {name}"
     assert timeout == 600.0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs bash")
+@pytest.mark.parametrize("name", SIGNALED)
+def test_a_lead_set_at_submit_time_reaches_only_the_srun_ranks(tmp_path, monkeypatch, name):
+    """``sbatch --signal=SIGTERM@300`` comes with ``KEMPNERFORGE_SHUTDOWN_LEAD_SEC=300`` set,
+    which an srun script keeps, so a SIGTERM's timer gets 225 s. torchrun kills singlenode.sh's
+    workers 30 s after the signal whatever the ``--signal`` lead, so that script keeps its 30,
+    and a value left for the srun scripts in the shell it is submitted from changes nothing."""
+    exported = launch_env(tmp_path, name, "300")
+    lead, sigterm_timeout = ("300", 225.0) if name in SRUN_SCRIPTS else ("30", 22.5)
+    assert exported.get(LEAD_ENV) == lead
+    assert armed_timeouts(monkeypatch, exported[LEAD_ENV]) == (600.0, sigterm_timeout)
 
 
 LAUNCHERS = {
