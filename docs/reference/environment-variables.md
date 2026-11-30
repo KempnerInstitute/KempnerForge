@@ -5,6 +5,7 @@ Authoritative locations in the tree:
 [`kempnerforge/distributed/setup.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/setup.py),
 [`kempnerforge/resilience/elastic.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py),
 [`kempnerforge/metrics/logger.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/metrics/logger.py),
+[`kempnerforge/resilience/signal_handler.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/signal_handler.py),
 and the helper launch scripts under
 [`scripts/slurm/`](https://github.com/KempnerInstitute/KempnerForge/tree/main/scripts/slurm).
 
@@ -82,6 +83,17 @@ owns a checkpoint directory has ended (see
 | `SLURM_JOB_PARTITION` | Partition name (logged) |
 | `SLURM_ARRAY_TASK_ID` | Array index when applicable (logged); part of the owner record's job |
 
+## Shutdown lead (forced-exit timer)
+
+Read by `resolve_shutdown_timeouts()` in
+[`kempnerforge/resilience/signal_handler.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/signal_handler.py),
+which sets the forced-exit timer of a rank that is shutting down (see
+[SLURM preemption § Forced-exit timer](../resilience/slurm-preemption.md#forced-exit-timer)).
+
+| Variable | Set by | Purpose |
+|----------|--------|---------|
+| `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` | `multinode.sh`, `7b_requeue.sh` and `13b_validation.sh` (`120`, their `--signal` lead, unless it is already set, as it must be for a `--signal` lead raised at submit time), `singlenode.sh` (always `30`, to match `torchrun`'s default shutdown timeout, which a `--signal` lead does not change) | Seconds the ranks have from the shutdown `SIGTERM` until they may be killed. With `train.shutdown_timeout_sec` unset a `SIGTERM`'s forced exit fires at three quarters of it, and at 600 s without it; a `SIGUSR1`'s stays at 600 s, since no kill follows it. A timeout set at or above it gets a startup warning. A value that is not a positive number of seconds stops the run at startup; an empty one counts as unset |
+
 ## Logging
 
 | Variable | Read in | Purpose |
@@ -140,6 +152,7 @@ not by any Python module:
 | `torchrun` | `RANK`, `LOCAL_RANK`, `WORLD_SIZE`, `MASTER_ADDR`, `MASTER_PORT` |
 | `srun` (SLURM) | `SLURM_*` (incl. `SLURM_PROCID`, `SLURM_LOCALID`, `SLURM_NTASKS`, `SLURM_JOB_*`) |
 | `scripts/slurm/_run_training.sh` | Exports `RANK`, `LOCAL_RANK`, `WORLD_SIZE`, `MASTER_ADDR`, `MASTER_PORT`, `NCCL_*`, `GLOO_*` before calling the trainer |
+| `scripts/slurm/multinode.sh`, `7b_requeue.sh`, `13b_validation.sh`, `singlenode.sh` | `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`, the lead their ranks get after the shutdown signal |
 | `init_distributed()` | Fills missing `RANK`/`LOCAL_RANK`/`WORLD_SIZE` from `SLURM_*`, missing `MASTER_ADDR`/`MASTER_PORT`, and all four `NCCL_*`/`GLOO_*` defaults |
 | MLflow backend, eval publisher | `DATABRICKS_CONFIG_PROFILE` (from a `databricks://<profile>` URI) and `DATABRICKS_TOKEN` (from `DATABRICKS_API_TOKEN`) when unset or empty; the backend also fills the three `MLFLOW_*` HTTP defaults and `MLFLOW_DISABLE_TELEMETRY` above |
 
