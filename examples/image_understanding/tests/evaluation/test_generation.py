@@ -248,6 +248,23 @@ class TestGreedyDecode:
         assert transformer.batches == [count for count in still_decoding if count]
         assert transformer.batches[-1] < transformer.batches[0]
 
+    def test_the_encoder_and_every_step_run_without_cudnn_attention(
+        self, model: VLMWrapper, pixels: torch.Tensor, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[bool] = []
+        for module in (model.vision_encoder, model.transformer):
+            forward = module.forward
+
+            def kept(*args: Any, _forward: Any = forward, **kwargs: Any) -> Any:
+                seen.append(torch.backends.cuda.cudnn_sdp_enabled())
+                return _forward(*args, **kwargs)
+
+            monkeypatch.setattr(module, "forward", kept)
+        before = torch.backends.cuda.cudnn_sdp_enabled()
+        _decode(model, _rows(pixels, PROMPTS))
+        assert len(seen) == 1 + 6 and not any(seen)
+        assert torch.backends.cuda.cudnn_sdp_enabled() == before
+
     def test_each_step_after_the_first_runs_one_token_per_row(
         self, model: VLMWrapper, pixels: torch.Tensor, monkeypatch: pytest.MonkeyPatch
     ) -> None:

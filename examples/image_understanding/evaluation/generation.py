@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from kempnerforge.model.attention import KVCache
 from kempnerforge.model.vlm import VLMWrapper, packed_tokens_per_image
@@ -78,7 +79,11 @@ def _check_budget(
         raise ValueError(f"a row of {row_len} exceeds the model's max_seq_len={max_seq_len}")
 
 
+DECODE_KERNELS = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+
+
 @torch.inference_mode()
+@sdpa_kernel(DECODE_KERNELS)
 def greedy_decode(
     model: VLMWrapper,
     rows: Sequence[ModelInputs],
@@ -97,7 +102,10 @@ def greedy_decode(
     still decoding, running only that token; the head runs on each row's last
     token only. A row ends on a token of ``stop_ids`` or after ``max_new_tokens``
     tokens, and rows that have ended leave the batch and the cache. ``model`` is
-    decoded as it is, so pass it in eval mode.
+    decoded as it is, so pass it in eval mode. Every SDPA call of the decode, the
+    vision encoder's included, runs on ``DECODE_KERNELS``, which leave out cuDNN's
+    kernel: its results for the same input differ from process to process, and on
+    a tiled checkpoint that flipped answers between runs.
 
     Raises:
         ValueError: before anything is computed, when there is no row, a prompt is
