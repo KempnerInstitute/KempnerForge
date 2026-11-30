@@ -232,9 +232,7 @@ def _reference(
 
     Each dataset with a positive target is permuted with the epoch generator,
     split across ranks, and drawn to its target, wrapping around when the
-    target exceeds the rank's share; the whole list is then shuffled. A dataset
-    that gives a rank no sample passes its target to the most probable one
-    that does.
+    target exceeds the rank's share; the whole list is then shuffled.
     """
     sizes = [hi - lo for lo, hi in zip(cumulative, cumulative[1:], strict=False)]
     probs = [w / sum(weights) for w in weights]
@@ -244,10 +242,6 @@ def _reference(
     by_prob = sorted(range(len(probs)), key=lambda i: -probs[i])
     for i in range(abs(diff)):
         targets[by_prob[i % len(probs)]] += 1 if diff > 0 else -1
-    least = replicas if drop_last else 1
-    spare = sum(t for t, s in zip(targets, sizes, strict=True) if s < least)
-    targets = [0 if s < least else t for t, s in zip(targets, sizes, strict=True)]
-    targets[next(i for i in by_prob if sizes[i] >= least)] += spare
     g = torch.Generator().manual_seed(seed + epoch)
     order: list[int] = []
     for size, offset, target in zip(sizes, cumulative, targets, strict=False):
@@ -272,10 +266,11 @@ def _reference(
 def test_weights_that_change_only_between_epochs_draw_the_same_lists(shuffle, drop_last, replicas):
     """No change, a change at an epoch's first sample, and a skip: the fixed-weight lists.
 
-    With drop_last every weighted dataset has a sample for each rank, which the
-    sampler requires; without it, one of 1 sample and an empty one take weight.
+    Every weighted dataset has a sample for each rank, which the sampler
+    requires; without drop_last, datasets of 1 and 2 samples get theirs from
+    the padding.
     """
-    cumulative = [0, 3, 43, 46, 106] if drop_last else [0, 1, 41, 41, 101]
+    cumulative = [0, 3, 43, 46, 106] if drop_last else [0, 1, 41, 43, 103]
     before, after = [1.0, 3.0, 1.0, 0.5], [0.0, 1.0, 2.0, 4.0]
     for rank in range(replicas):
         sampler = MixtureSampler(

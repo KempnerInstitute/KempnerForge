@@ -2111,12 +2111,12 @@
           "TestDataConfigMixing(4)",
           "TestMixingTomlLoading(3)",
           "TestMixtureDataset(10)",
-          "TestMixtureSampler(21)",
+          "TestMixtureSampler(22)",
           "TestTemperatureScaling(3)",
           "TestMixtureSamplerWithDataset(2)",
           "TestMixtureSamplerZeroWeights(8)"
         ],
-        "count": 58
+        "count": 59
       },
       "tests/unit/test_annealing.py": {
         "classes": [

@@ -130,7 +130,9 @@ names it (the pipeline passes each `[[data.datasets]]` source's name as
 `names`) and lists the fixes: as many samples as ranks, no more ranks
 than samples, leaving it out of the mixture, or weight 0, and, for a
 caller that builds the sampler directly, `drop_last=False`, which repeats
-it to give every rank a share. `check_weights` refuses the same weights
+it to give every rank a share. Without `drop_last` only an empty
+sub-dataset gives no rank a sample, and a positive weight on one is
+refused the same way. `check_weights` refuses the same weights
 without changing the sampler. A zero-weight sub-dataset of any size is
 allowed, and a sub-dataset that gives a rank no sample takes no draws:
 its share of the epoch goes to the others, so every rank yields `len()`

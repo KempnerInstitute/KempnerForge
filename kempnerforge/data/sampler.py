@@ -243,13 +243,14 @@ class MixtureSampler(Sampler[int]):
     that differ at a resume apply from the saved position.
 
     With ``drop_last`` a rank draws from ``size // num_replicas`` samples of a
-    sub-dataset, none of one with fewer samples than ranks, so a positive
-    weight on such a sub-dataset raises ``ValueError``, at construction and in
-    ``update_weights`` (``check_weights`` tests weights the same way), naming
-    it. Without ``drop_last`` a short sub-dataset is repeated to give every
-    rank a share. A sub-dataset that gives a rank no sample takes no draws, and
-    its share of the epoch goes to the others, so every rank yields ``len()``
-    samples.
+    sub-dataset, none of one with fewer samples than ranks; without it a short
+    sub-dataset is repeated to give every rank a share, and only an empty one
+    gives none. A positive weight on a sub-dataset that gives no rank a sample
+    raises ``ValueError``, at construction and in ``update_weights``
+    (``check_weights`` tests weights the same way), naming it. Such a
+    sub-dataset takes no draws even when a temperature gives its zero weight
+    a small probability: its share of the epoch goes to the others, so every
+    rank yields ``len()`` samples.
 
     Args:
         cumulative_sizes: ``[0, len(ds0), len(ds0)+len(ds1), ...]``
@@ -296,6 +297,7 @@ class MixtureSampler(Sampler[int]):
         self.shuffle = shuffle
         self.seed = seed
         self.drop_last = drop_last
+        self._fewest_samples = num_replicas if drop_last else 1
         self._names = list(names) if names is not None else None
         self._refuse_undrawable(weights)
 
@@ -310,11 +312,9 @@ class MixtureSampler(Sampler[int]):
         self._weights_epoch: int | None = None
 
     def _refuse_undrawable(self, weights: list[float]) -> None:
-        """Refuse a weighted sub-dataset of which ``drop_last`` leaves no rank a sample."""
-        if not self.drop_last:
-            return
+        """Refuse a positive weight on a sub-dataset that gives no rank a sample."""
         for i, (size, weight) in enumerate(zip(self._dataset_sizes, weights, strict=True)):
-            if weight <= 0 or size >= self.num_replicas:
+            if weight <= 0 or size >= self._fewest_samples:
                 continue
             name = f"Sub-dataset {i}" if self._names is None else f"Sub-dataset {self._names[i]!r}"
             if size == 0:
@@ -335,8 +335,10 @@ class MixtureSampler(Sampler[int]):
 
     def _targets(self, probs: list[float]) -> list[int]:
         """Draws per sub-dataset under ``probs``, none from one that gives this rank no sample."""
-        least = self.num_replicas if self.drop_last else 1
-        caps = [self._total_per_rank if size >= least else 0 for size in self._dataset_sizes]
+        caps = [
+            self._total_per_rank if size >= self._fewest_samples else 0
+            for size in self._dataset_sizes
+        ]
         return _capped_shares(self._total_per_rank, probs, caps)
 
     def _set_probs(self, weights: list[float], temperature: float) -> None:
@@ -496,10 +498,11 @@ class MixtureSampler(Sampler[int]):
         """Raise ``ValueError`` for weights ``update_weights`` would refuse; change nothing.
 
         Refused: a count other than one weight per sub-dataset, a negative or
-        all-zero list, and, with ``drop_last``, a positive weight on a
-        sub-dataset with fewer samples than ``num_replicas``, which the error
-        names. A caller can check weights it will apply later, such as a later
-        data phase's, before training starts.
+        all-zero list, and a positive weight on a sub-dataset that gives no
+        rank a sample (with ``drop_last``, one with fewer samples than
+        ``num_replicas``; without it, an empty one), which the error names. A
+        caller can check weights it will apply later, such as a later data
+        phase's, before training starts.
         """
         n = len(self._dataset_sizes)
         if len(weights) != n:
