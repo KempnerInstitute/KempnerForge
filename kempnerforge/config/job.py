@@ -83,10 +83,9 @@ class JobConfig:
         ``validate(world_size)`` covers checks that depend on the
         distributed world size; everything that is decidable from the
         config alone runs here so loader-time mistakes surface before
-        any distributed init. A check of a field that a TOML may leave to
-        a command-line override, such as ``vision_encoder.path``, runs in
-        ``validate`` instead: this also runs on the TOML layer alone, before
-        the overrides land (#526).
+        any distributed init. ``load_config`` builds the config once, from
+        the TOML with the command-line overrides laid over it, so these
+        checks read both layers together.
         """
         if not isinstance(self.plugins, list) or not all(isinstance(p, str) for p in self.plugins):
             raise ValueError(f"plugins must be a list of module paths (got {self.plugins!r})")
@@ -332,6 +331,20 @@ class JobConfig:
                 f"({self.train.grad_accum_steps}) under pipeline parallelism: eval runs its "
                 f"batches through the training schedule, grad_accum_steps at a time."
             )
+
+        weighted = self.data.mixture_weight_fields()
+        if weighted and (self.is_vlm or not self.data.datasets):
+            if self.is_vlm:
+                reason, remedy = "a VLM run never builds one", "Remove the weights"
+            else:
+                reason = "this run has none (data.datasets is empty)"
+                remedy = "List the sources as [[data.datasets]] tables or remove the weights"
+            raise ValueError(
+                f"{', '.join(weighted)} would reweight a [[data.datasets]] mixture, but "
+                f"{reason}, so the weights would be ignored. {remedy}; a data phase's "
+                "lr_scale applies without a mixture."
+            )
+
         if self.train.fp32_master_weights and self.model.is_moe:
             resolved = self.distributed.resolve(world_size)
             if max(resolved.dp_replicate, resolved.dp_shard, resolved.tp, resolved.ep) == 1:

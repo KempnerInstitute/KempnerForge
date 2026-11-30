@@ -85,8 +85,10 @@ File:
   first, through the field's `Literal`.
 - `mixed_precision = "fp16"` is rejected, since there is no loss scaling; use `"bf16"`,
   or `"fp32"` on GPUs without bf16. A TOML that sets it fails to load everywhere,
-  including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, and a CLI
-  override cannot fix it, so edit the TOML.
+  including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, unless an
+  override replaces it. The check reads the TOML with the CLI overrides laid over it, so
+  `--train.mixed_precision=bf16` loads it on any command line that takes config
+  overrides; `convert_checkpoint.py` takes none, so edit the TOML for it.
 
 ### `OptimizerConfig`
 
@@ -138,6 +140,9 @@ File:
   monotonically increasing (and unique).
 - `anneal_start_step ≥ 0`.
 - `phases` and `anneal_start_step > 0` are mutually exclusive.
+
+Weights for a mixture the run does not build are refused by
+[`JobConfig.validate`](#mixture-weights-without-a-mixture).
 
 `DatasetSource`:
 
@@ -225,8 +230,9 @@ File:
 - Every `module` in `freeze` and in each `FreezeStage` is a module alias, a key of
   `module_patterns`, or a parameter pattern, which holds a dot or one of `*?[`; a key
   resolves as its alias first, dot or not. A bare word that is neither, such as a typo of
-  an alias, fails when the config loads. The check runs once the TOML is applied and again
-  once the CLI overrides land, so a name the TOML gets wrong must be fixed in the TOML.
+  an alias, fails when the config loads. The check reads the TOML with the CLI overrides
+  laid over it, so the alias a spec names may be a `module_patterns` key set on the
+  command line.
 - The VLM build refuses a pattern in `freeze` or in a `FreezeStage` that matches no
   parameter of the built model, and names it.
 
@@ -256,12 +262,11 @@ File:
 
   A plugin adapter whose builder reads a `**kwargs` and registers no
   `accepts` accepts every field.
-  The check runs once the TOML is applied and again once the CLI overrides
-  land, so a setting the adapter would drop stops the run before
-  `init_distributed`. The first run sees the TOML alone, so its adapter
-  fields must fit its own `type`, and a type switched on the command line
-  needs the fields it does not use reset there too
-  (for example `--adapter.hidden_dim=0 --adapter.pre_norm=`); see
+  The check reads the TOML with the CLI overrides laid over it, so a
+  setting the adapter would drop stops the run before `init_distributed`,
+  whichever layer sets it. An override never restores a default, so a type
+  switched on the command line needs the fields it does not use reset there
+  too (for example `--adapter.hidden_dim=0 --adapter.pre_norm=`); see
   [Config sections](config-sections.md#adapter-adapterconfig).
 
 ## Cross-section rules in `JobConfig.__post_init__`
@@ -372,6 +377,23 @@ eval.enabled && distributed.pp > 1 && eval.steps % train.grad_accum_steps != 0  
 
 Eval runs its batches through the training schedule, `grad_accum_steps` at a
 time, so each eval microbatch has the shape the stages were built for.
+
+### Mixture weights without a mixture
+
+```
+(some data.phases[i].dataset_weights is nonempty
+ || data.anneal_start_step > 0 && data.anneal_weights is nonempty)
+&& (vlm set || data.datasets is empty)  →  ValueError
+```
+
+Only a text run with `[[data.datasets]]` builds a mixture; a run on
+`data.dataset_path` or `data.hf_dataset_name` and every VLM run build none, so
+weights for one would be dropped silently. The error names each field and asks
+for the sources as `[[data.datasets]]` tables (not offered on a VLM run) or the
+weights' removal. A phase's `lr_scale` needs no mixture: it scales the LR on
+any run. The check runs here, on the config after the CLI overrides, so a TOML
+can leave the sources to `--data.datasets`. `DataConfig.mixture_weight_fields`
+lists the fields.
 
 ### VLM architectures under tensor parallelism
 

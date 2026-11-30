@@ -19,6 +19,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.data import DataLoader
 
 from kempnerforge.config.checkpoint import CheckpointConfig, DynamicCheckpointWindow
 from kempnerforge.config.data import DataConfig, TrainingPhase
@@ -46,6 +47,7 @@ from kempnerforge.training.loop import (
     vlm_step,
 )
 from kempnerforge.training.runtime import RuntimeContext
+from tests.loader_workers import worker_sockets_fit
 
 VOCAB = 16
 DIM = 8
@@ -291,83 +293,56 @@ class TestBatchStream:
         stream.close()
         assert stream._iter is None
 
-    def test_close_drains_the_workers_explicitly(self):
-        """Shielded workers ignore SIGTERM, so terminate() cannot reap them.
+    def test_close_hands_the_call_to_the_loader(self):
+        """The loader shuts its own workers down, through its sentinel path."""
 
-        close() must go through the loader's own sentinel path instead, or the
-        interpreter blocks at exit joining daemonic children that refuse to die.
-        """
-
-        class _FakeIterator:
+        class _Loader:
             def __init__(self):
-                self.shutdown_calls = 0
+                self.closed = 0
 
-            def _shutdown_workers(self):
-                self.shutdown_calls += 1
+            def __iter__(self):
+                return iter(_fake_batches(3))
 
-        class _FakeInner:
-            def __init__(self):
-                self._iterator = _FakeIterator()
+            def close(self):
+                self.closed += 1
 
-        class _FakeLoader:
-            def __init__(self):
-                self._dataloader = _FakeInner()
-
-        loader = _FakeLoader()
-        iterator = loader._dataloader._iterator
+        loader = _Loader()
         stream = BatchStream(DataPipeline(dataloader=loader))
+        stream.next_batch()
 
         stream.close()
 
-        assert iterator.shutdown_calls == 1
-        assert loader._dataloader._iterator is None
+        assert loader.closed == 1
+        assert stream._iter is None
 
-    @pytest.mark.parametrize("alive", [True, False], ids=["stuck", "already-gone"])
-    def test_close_kills_a_worker_the_drain_left_behind(self, alive):
-        """SIGKILL is the only way out for a worker that ignored the sentinel.
+    def test_close_stops_a_plain_dataloaders_persistent_workers(self):
+        if not worker_sockets_fit():
+            pytest.skip("the temp directory path is too long for DataLoader worker sockets")
+        batches = _fake_batches(4)
+        loader = DataLoader(batches, batch_size=None, num_workers=2, persistent_workers=True)
+        stream = BatchStream(DataPipeline(dataloader=loader))
+        stream.next_batch()
+        workers = list(loader._iterator._workers)
 
-        These workers ignore SIGTERM by design, so terminate() cannot reap one
-        that failed to drain. Without a kill the interpreter blocks at exit on a
-        daemonic child that refuses to die -- the exact hang the shield would
-        otherwise reintroduce by removing the usual escape.
-        """
+        stream.close()
 
-        class _FakeWorker:
-            def __init__(self, alive):
-                self._alive = alive
-                self.killed = 0
-                self.joined = 0
+        assert [worker.exitcode for worker in workers] == [0, 0]
+        assert loader._iterator is None
 
-            def is_alive(self):
-                return self._alive
+    def test_close_prefers_a_dataloaders_own_close(self):
+        class _ClosingLoader(DataLoader):
+            closed = 0
 
-            def kill(self):
-                self.killed += 1
-                self._alive = False
+            def close(self):
+                self.closed += 1
 
-            def join(self, timeout=None):
-                self.joined += 1
+        loader = _ClosingLoader(_fake_batches(2), batch_size=None)
+        stream = BatchStream(DataPipeline(dataloader=loader))
+        stream.next_batch()
 
-        class _FakeIterator:
-            def __init__(self, worker):
-                self._workers = [worker]
+        stream.close()
 
-            def _shutdown_workers(self):
-                pass
-
-        class _FakeInner:
-            def __init__(self, worker):
-                self._iterator = _FakeIterator(worker)
-
-        class _FakeLoader:
-            def __init__(self, worker):
-                self._dataloader = _FakeInner(worker)
-
-        worker = _FakeWorker(alive)
-        BatchStream(DataPipeline(dataloader=_FakeLoader(worker))).close()
-
-        assert worker.killed == (1 if alive else 0)
-        assert worker.joined == (1 if alive else 0)
+        assert loader.closed == 1
 
     def test_close_is_idempotent(self):
         stream = BatchStream(DataPipeline(dataloader=_fake_batches(3)))
@@ -654,11 +629,27 @@ class TestPhaseState:
         assert state.lr_scale == 0.5
         assert data.mixture_sampler.calls[-1][0] == [9.0, 3.0]  # type: ignore[union-attr]
 
+    def test_without_a_mixture_a_resume_re_derives_the_active_lr_scale(self):
+        config = make_config()
+        config.data = DataConfig(
+            phases=[
+                TrainingPhase(start_step=5, lr_scale=0.5),
+                TrainingPhase(start_step=50, lr_scale=0.1),
+            ]
+        )
+        state = build_phase_state(config, DataPipeline(), step=10)
+        assert state.next_idx == 1
+        assert state.lr_scale == 0.5
+
 
 class TestAdvancePhases:
-    def test_noop_without_a_mixture(self):
-        state = PhaseState(phases=[TrainingPhase(start_step=1)])
+    def test_without_a_mixture_a_phase_sets_its_lr_scale_and_keeps_the_iterator(self):
+        """The phase becomes active, and ``advance_phases`` returns False: no weights changed,
+        so the caller keeps its data iterator."""
+        state = PhaseState(phases=[TrainingPhase(start_step=1, lr_scale=0.5)])
         assert advance_phases(state, DataPipeline(), 5) is False
+        assert state.next_idx == 1
+        assert state.lr_scale == 0.5
 
     def test_fires_once_then_stays_put(self):
         data = _mixture_pipeline()
@@ -3103,7 +3094,9 @@ class TestRestoreCheckpoint:
         (line,) = [m for m in seen if m.startswith("Warm start from")]
         assert "mlflow_run_id=FROM-SIDECAR" in line
 
-    def test_vlm_resume_computes_expected_freeze_at_the_saved_step(self, monkeypatch, tmp_path):
+    def test_vlm_resume_expects_the_freeze_at_the_step_load_settles_on(self, monkeypatch, tmp_path):
+        """No rank reads the saved step on its own before load: load calls the expectation
+        with the step of the checkpoint it settles on, as rank 0 read it."""
         import kempnerforge.training.entry as entry
         from kempnerforge.training.freeze import freeze_meta_at_step
 
@@ -3111,8 +3104,10 @@ class TestRestoreCheckpoint:
         config = _vlm_config()
         mgr = FakeResumeManager(saved_step=11)
         entry.restore_checkpoint(config, TinyTextModel(), None, mgr)
-        assert mgr.peeked == [str(tmp_path / "s")]
-        assert mgr.load_kwargs["vlm_freeze_expected"] == freeze_meta_at_step(11, config.vlm)
+        assert mgr.peeked == []
+        expected = mgr.load_kwargs["vlm_freeze_expected"]
+        assert expected(11) == freeze_meta_at_step(11, config.vlm)
+        assert expected(0) == freeze_meta_at_step(0, config.vlm)
 
     def test_vlm_resume_takes_parameter_patterns(self, monkeypatch, tmp_path):
         """A resume compares and reapplies a freeze that names parameter patterns."""
@@ -3133,7 +3128,7 @@ class TestRestoreCheckpoint:
         )
         mgr = FakeResumeManager(step=9, saved_step=9)
         entry.restore_checkpoint(config, TinyTextModel(), None, mgr)
-        expected = mgr.load_kwargs["vlm_freeze_expected"]
+        expected = mgr.load_kwargs["vlm_freeze_expected"](9)
         assert expected == freeze_meta_at_step(9, config.vlm)
         assert {"module": "adapter.*", "frozen": True} in expected
         assert applied == [
@@ -3354,9 +3349,9 @@ class TestRestoreCheckpoint:
         with pytest.raises(RuntimeError, match="Rank 0 could not find the checkpoint to resume"):
             entry.restore_checkpoint(make_config(), TinyTextModel(), None, FakeResumeManager())
 
-    def test_warm_start_exclude_leaves_the_vlm_freeze_probe_alone(self, monkeypatch):
-        """Excluding state keys does not skip the freeze-metadata check; a
-        weights-only checkpoint has no metadata.json, so the probe yields 0."""
+    def test_warm_start_exclude_leaves_the_vlm_freeze_check_alone(self, monkeypatch):
+        """Excluding state keys does not skip the freeze-metadata check: load compares the
+        freeze at the step the checkpoint records."""
         import kempnerforge.training.entry as entry
         from kempnerforge.training.freeze import freeze_meta_at_step
 
@@ -3366,11 +3361,11 @@ class TestRestoreCheckpoint:
         config.checkpoint.exclude_from_loading = ["model"]
         mgr = FakeResumeManager(step=0, tokens=0, saved_step=None)
         entry.restore_checkpoint(config, TinyTextModel(), None, mgr)
-        assert mgr.peeked == [None]
-        assert mgr.load_kwargs["vlm_freeze_expected"] == freeze_meta_at_step(0, config.vlm)
+        assert mgr.peeked == []
+        assert mgr.load_kwargs["vlm_freeze_expected"](0) == freeze_meta_at_step(0, config.vlm)
         assert mgr.load_kwargs["exclude_keys"] == ["model"]
 
-    def test_weights_only_warm_start_skips_the_freeze_probe(self, monkeypatch):
+    def test_weights_only_warm_start_skips_the_freeze_check(self, monkeypatch):
         import kempnerforge.training.entry as entry
 
         monkeypatch.setattr(entry, "resolve_resume_path", lambda _d, _n=None: None)
