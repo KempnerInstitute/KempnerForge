@@ -1,7 +1,9 @@
 # Config sections
 
-`JobConfig` aggregates ten typed sub-configs. Each one lives in its own
-module under
+`JobConfig` aggregates ten typed sub-configs that every run has, plus four
+VLM sections that stay `None` unless the config sets them, except that a
+`[vlm]` run without `[adapter]` gets the default adapter. Each one lives
+in its own module under
 [`kempnerforge/config/`](https://github.com/KempnerInstitute/KempnerForge/tree/main/kempnerforge/config)
 and declares its fields with dataclass defaults. TOML sections map
 one-to-one onto these dataclass attributes:
@@ -17,11 +19,16 @@ one-to-one onto these dataclass attributes:
 [checkpoint]     # → config.checkpoint
 [metrics]        # → config.metrics
 [profiling]      # → config.profiling
+[vlm]            # → config.vlm             (the class its arch registers)
+[vision_encoder] # → config.vision_encoder  (VisionEncoderConfig)
+[adapter]        # → config.adapter         (AdapterConfig)
+[video]          # → config.video           (VideoConfig)
 ```
 
 ## JobConfig
 
-Owns the ten sub-configs and the cross-section `validate` method.
+Owns the sub-configs and the cross-section checks, `__post_init__` and
+`validate(world_size)`.
 [`kempnerforge/config/job.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/job.py).
 
 | Field | Type | Purpose |
@@ -36,6 +43,10 @@ Owns the ten sub-configs and the cross-section `validate` method.
 | `checkpoint` | `CheckpointConfig` | DCP save cadence, retention, resume path |
 | `metrics` | `MetricsConfig` | logging cadence and backends |
 | `profiling` | `ProfilingConfig` | torch.profiler window and trace dir |
+| `vlm` | `VLMConfig \| None` | VLM architecture, text length, tiling and freeze; `None` is a text run |
+| `vision_encoder` | `VisionEncoderConfig \| None` | VLM image encoder; `[vlm]` requires it |
+| `adapter` | `AdapterConfig \| None` | VLM connector; a `[vlm]` run without it gets the defaults |
+| `video` | `VideoConfig \| None` | video dataset and frame sampling; requires `[vlm]` |
 | `plugins` | `list[str]` | module paths imported before the config is built, for their registry side effects; see [Registry](registry.md) |
 
 `plugins` is a top-level key, not a section: `plugins = ["pkg.module"]`.
@@ -368,6 +379,211 @@ bounds on tracking calls are on the [MLflow backend](../metrics-and-profiling/ml
 | `end_step` | `int` | `8` | last step recorded (must be `>` `start_step`) |
 | `trace_dir` | `str` | `"profiler_traces"` | output directory for Chrome/Perfetto traces |
 
+## `[vlm]`: `VLMConfig`
+
+The vision-language architecture: how image tokens join the transformer,
+the fixed text length, image tiling, and which modules train. A run without
+`[vlm]` is a text run. A run with it wraps the transformer in a `VLMWrapper`,
+needs `[vision_encoder]`, and takes the default `[adapter]` when that
+section is absent.
+[`kempnerforge/config/vlm.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/vlm.py).
+
+`arch` selects the config class. The loader looks it up in the `vlm_config`
+registry and builds the `[vlm]` table as that class, so the table takes the
+fields below plus the ones its arch adds, and a field of another arch fails
+to load as an unknown key. When the TOML has a `[vlm]` section, a
+`--vlm.arch` override naming another arch is rejected, so set `arch` in the
+TOML (see [CLI overrides](cli-overrides.md#unknown-keys)). Code builds one
+with `VLMConfig.for_arch(arch, **fields)`.
+
+| Field | Type | Default | Purpose |
+|-------|------|---------|---------|
+| `arch` | `str` | `"joint_decoder"` | `vlm_config` and `modality_strategy` registry key: `"joint_decoder"`, `"cross_attention"`, `"mot"`, `"moma"`, or an arch a plugin registers |
+| `max_text_len` | `int` | `512` | text tokens per sample: longer text is truncated to it; without `data.pack_sequences` or `data.hf_max_images != 1`, shorter text is also padded to it, so batches keep one shape on every rank; at least `2` (a caption token and its target) |
+| `tile_grid` | `int` | `0` | `0` encodes each image as one view; `n ≥ 2` cuts it into an `n × n` grid of crops, in raster order; `1` and negative values are rejected, and a `[video]` run keeps `0` |
+| `tile_global` | `bool` | `True` | a tiled image's views start with the whole image, so it has `n² + 1` views; ignored when `tile_grid = 0` |
+| `freeze` | `list[FreezeSpec]` | `[FreezeSpec("vision_encoder", True)]` | freeze specs applied when the model is built; the default freezes the vision encoder, and `freeze = []` trains every module (see [`[[vlm.freeze]]`](#vlmfreeze-freezespec)) |
+| `freeze_schedule` | `list[FreezeStage]` | `[]` | freeze changes that take effect at a step (see [`[[vlm.freeze_schedule]]`](#vlmfreeze_schedule-freezestage)) |
+| `module_patterns` | `dict[str, list[str]]` | `transformer`, `vision_encoder` and `adapter`, plus the arch's own alias | module aliases that freeze specs and `optimizer.lr_multipliers` name, each a list of fnmatch patterns over parameter names |
+
+The default `module_patterns` give each alias its module and everything in
+it:
+
+| Alias | Patterns | Arch |
+|-------|----------|------|
+| `transformer` | `transformer`, `transformer.*` | all |
+| `vision_encoder` | `vision_encoder`, `vision_encoder.*` | all |
+| `adapter` | `adapter`, `adapter.*` | all |
+| `cross_attention` | `transformer.cross_attention_layers`, `transformer.cross_attention_layers.*` | `cross_attention` |
+| `mot` | `transformer.layers`, `transformer.layers.*` | `mot` |
+| `moma` | `transformer.layers`, `transformer.layers.*` | `moma` |
+
+A `[vlm.module_patterns]` table replaces the whole map, so the default
+aliases it leaves out are gone, including the `vision_encoder` that the
+default `freeze` names. A dotted override sets one alias and keeps the
+others (see [CLI overrides](cli-overrides.md#dict-valued-fields)).
+
+The image tokens must fit the sequence. With `vision_encoder.num_tokens > 0`,
+`model.max_seq_len` (when `JobConfig` is built) and `train.seq_len` (in
+`JobConfig.validate`) must each hold `max_text_len` plus the image tokens in
+the residual stream. Those are the tokens the adapter emits per view, times
+the views per image (one, or `tile_grid²` plus one with `tile_global` when
+tiled; `video.max_frames` on a `[video]` run), times the images a document
+may hold (`data.hf_max_images`; one clip on a `[video]` run).
+Cross-Attention keeps image tokens out of the residual stream, so only
+`max_text_len` counts there. The model build checks `model.max_seq_len`
+again once the encoder has reported its token count.
+
+`JobConfig` also limits what each arch runs with (see
+[Validation rules](validation-rules.md)):
+
+- `data.pack_sequences` and `data.hf_max_images != 1` need `joint_decoder`.
+- `distributed.pp > 1` is refused for every arch.
+- `distributed.tp > 1` is refused for `mot`, and for the other arches while
+  sequence parallelism is on (see
+  [Validation rules](validation-rules.md#vlm-architectures-under-tensor-parallelism)).
+- `distributed.ep > 1` is refused for `mot` and `moma`.
+- `optimizer.lr_multipliers` may name only keys of `module_patterns`.
+
+A minimal VLM run sets `[vlm]` and `[vision_encoder]`; configs for every
+arch are in
+[`examples/vlm/configs/`](https://github.com/KempnerInstitute/KempnerForge/tree/main/examples/vlm/configs):
+
+```toml
+[vlm]
+arch = "joint_decoder"
+max_text_len = 128
+
+[vision_encoder]
+type = "siglip2"
+path = "google/siglip2-base-patch16-224"
+```
+
+### `arch = "joint_decoder"`: `JointDecoderConfig`
+
+The image tokens come before the text in the residual stream, and the output
+head runs on the text positions. No fields beyond the ones above. The only
+arch that takes `data.pack_sequences` and `data.hf_max_images != 1`.
+
+### `arch = "cross_attention"`: `CrossAttentionConfig`
+
+The residual stream carries text only; the image features enter as the keys
+and values of cross-attention blocks between the transformer blocks. Adds
+the `cross_attention` alias to `module_patterns`.
+
+| Field | Type | Default | Purpose |
+|-------|------|---------|---------|
+| `cross_attention_every_n_layers` | `int` | `4` | a cross-attention block after every `n`-th transformer block, `model.n_layers // n` blocks in all, so none when `n > model.n_layers`; must be positive |
+| `cross_attention_n_heads` | `int` | `0` | attention heads of each cross-attention block; `0` → `model.n_heads`; must be non-negative |
+| `cross_attention_n_kv_heads` | `int` | `0` | key/value heads of each cross-attention block; `0` → the resolved `cross_attention_n_heads`; must be non-negative |
+
+### `arch = "mot"`: `MoTConfig`
+
+Mixture-of-Transformers: every block holds its own attention projections,
+norms and FFN for each modality, and one global self-attention runs over the
+image-then-text sequence. Adds the `mot` alias, which covers the blocks and
+leaves out the embedding, the output head and the final norms. MoT trains
+with `distributed.tp = 1` and `distributed.ep = 1`.
+
+| Field | Type | Default | Purpose |
+|-------|------|---------|---------|
+| `mot_modalities` | `tuple[str, ...]` | `("image", "text")` | modalities with weights of their own; at least two, `"image"` and `"text"` among them, without repeats |
+| `mot_image_n_heads` | `int` | `0` | image attention heads; `0` → `model.n_heads`; must be non-negative, and the model build refuses any count but the text backbone's |
+| `mot_image_n_kv_heads` | `int` | `0` | image key/value heads; `0` → `model.n_kv_heads`; must be non-negative, and the model build refuses any count but the text backbone's |
+| `mot_warm_start_from_text` | `bool` | `False` | copy the dense block weights in `mot_warm_start_path` into every modality's copy on a fresh start (no checkpoint in `checkpoint.dir` and no `checkpoint.load_path`), or on a `load_path` warm start whose `checkpoint.exclude_from_loading` holds `"model"` |
+| `mot_warm_start_path` | `str` | `""` | a `torch.save`d state dict of a Joint-Decoder or text-only model, or a dict holding one under `"model"`; required with `mot_warm_start_from_text` |
+
+### `arch = "moma"`: `MoMaConfig`
+
+Mixture of Modality-Aware Experts: one set of attention projections, and in
+every block an FFN that sends each token to its modality's group of experts,
+where each expert picks the tokens it processes by sigmoid score
+(expert-choice routing). Adds the `moma` alias, which covers the blocks.
+Each expert's choice depends on the whole batch, so MoMa trains but does not
+generate (`is_generative` is `False`). MoMa needs `model.num_experts = 0` and
+`distributed.ep = 1` (`JobConfig.validate`), and logs a warning with
+`train.compile_model`.
+
+| Field | Type | Default | Purpose |
+|-------|------|---------|---------|
+| `moma_modalities` | `tuple[str, ...]` | `("image", "text")` | modality groups; at least two, `"image"` and `"text"` among them, without repeats |
+| `moma_experts_per_modality` | `dict[str, int]` | `{"image": 4, "text": 4}` | experts in each group: a positive count for every modality and no other keys |
+| `moma_capacity_factor` | `float` | `0.0` | each expert picks `ceil(factor × n)` of its group's `n` tokens in a batch, at least one and at most `n`; `0` → `1 / (experts in the group)`, the balanced load; must be `≥ 0` |
+| `moma_gumbel_noise` | `bool` | `True` | add Gumbel noise to the router logits in training |
+
+### `[[vlm.freeze]]`: `FreezeSpec`
+
+| Field | Type | Default | Purpose |
+|-------|------|---------|---------|
+| `module` | `str` | required | a key of `module_patterns`, or an fnmatch pattern over parameter names, which holds a dot or one of `*?[` |
+| `frozen` | `bool` | `True` | `True` freezes the parameters it matches, `False` trains them |
+
+Parameter names are the `VLMWrapper`'s: `transformer.*`, `vision_encoder.*`
+and `adapter.*`. A bare word that is not a key of `module_patterns`, such as
+a misspelled alias, fails when the config loads; a pattern that matches no
+parameter fails the model build.
+
+### `[[vlm.freeze_schedule]]`: `FreezeStage`
+
+| Field | Type | Default | Purpose |
+|-------|------|---------|---------|
+| `start_step` | `int` | required | step count at which the stage takes effect; `0` applies it from the start; strictly increasing across stages |
+| `specs` | `tuple[FreezeSpec, ...]` | required | the freeze specs the stage applies |
+
+The build applies `freeze`. Once the step count reaches a stage's
+`start_step`, its specs apply on top, and for each `module` the latest stage
+replaces what `freeze` or an earlier stage set; a resume applies `freeze` and
+every stage up to the step it resumes at. A stage may unfreeze a module that
+`freeze` froze: the module trains from that stage on, and its parameters are
+in the optimizer from the start. Each checkpoint records the freeze in
+effect, and loading it under a freeze that disagrees on a module both name
+fails unless `checkpoint.ignore_freeze_mismatch` is set (see
+[`[checkpoint]`](#checkpoint-checkpointconfig)).
+
+Train the adapter alone first, then the transformer too from step 2000. A
+`freeze` list replaces the default one, so this one names `vision_encoder`
+again to keep the encoder frozen:
+
+```toml
+[vlm]
+arch = "joint_decoder"
+
+[[vlm.freeze]]
+module = "vision_encoder"
+
+[[vlm.freeze]]
+module = "transformer"
+
+[[vlm.freeze_schedule]]
+start_step = 2000
+specs = [{ module = "transformer", frozen = false }]
+
+[vision_encoder]
+type = "siglip2"
+path = "google/siglip2-base-patch16-224"
+```
+
+## `[vision_encoder]`: `VisionEncoderConfig`
+
+The image encoder of a VLM run, which turns each image, tile or frame into
+patch features for the adapter. `[vlm]` requires this section; a run without
+`[vlm]` does not use it.
+[`kempnerforge/config/vision.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/vision.py).
+
+| Field | Type | Default | Purpose |
+|-------|------|---------|---------|
+| `type` | `str` | `"random"` | `vision_encoder` registry key: `"random"` (a stub that needs no weights and returns random features, for tests and smoke runs), `"siglip2"` or `"clip"` (pretrained Hugging Face towers), or an encoder a plugin registers |
+| `path` | `str` | `""` | Hub id or local directory of the pretrained model; `JobConfig.validate` requires it for `"siglip2"` and `"clip"`, and `"random"` ignores it |
+| `feature_dim` | `int` | `0` | width of the features the encoder returns; `0` → read at build time (the Hugging Face tower config's `hidden_size`, or `768` for `"random"`); must be non-negative |
+| `num_tokens` | `int` | `0` | tokens the encoder returns per image; `0` → read at build time (`(image_size // patch_size)²` from the Hugging Face tower config, without CLIP's class token, or `16` for `"random"`); a positive value lets the config check the sequence length (see [`[vlm]`](#vlm-vlmconfig)); must be non-negative |
+| `mixed_precision` | `"bf16" \| "fp32" \| None` | `None` | dtype the encoder computes in, independent of `train.mixed_precision`, while its parameters keep the dtype they were loaded in; `None` (left out of the TOML) keeps the default, the language model's dtype for an FSDP2-wrapped encoder and the loaded dtype for an unwrapped one (see [FSDP2](../distributed/fsdp2.md#what-it-shards)) |
+
+On a VLM run, a Hugging Face encoder with `feature_dim` or `num_tokens` above
+`0` logs a warning when `JobConfig` is built: the values replace the ones the
+encoder reads from its model and can disagree with them. Leave both at `0`
+unless the model's config has no `hidden_size`, which the build then asks to
+be given as `feature_dim`.
+
 ## `[adapter]`: `AdapterConfig`
 
 The VLM connector that maps vision-encoder features into the transformer's
@@ -378,11 +594,11 @@ defaults.
 | Field | Type | Default | Used by | Purpose |
 |-------|------|---------|---------|---------|
 | `type` | `str` | `"mlp_2layer"` | all | adapter registry key: `mlp_2layer` and `linear` keep the token count, `avgpool` and `attentional_pool` pool it |
-| `hidden_dim` | `int` | `0` | `mlp_2layer`, `avgpool` | MLP hidden width. `mlp_2layer`: `0` means `out_dim`. `avgpool`: a positive width makes the head after the pool a 2-layer MLP, normed first when `pre_norm` is set; `0` keeps the single `Linear` |
+| `hidden_dim` | `int` | `0` | `mlp_2layer`, `avgpool` | MLP hidden width. `mlp_2layer`: `0` means `out_dim`. `avgpool`: a positive width makes the head after the pool a 2-layer MLP, normed first when `pre_norm` is set; `0` keeps the single `Linear`. Must be non-negative |
 | `activation` | `str` | `"gelu"` | `mlp_2layer`; `avgpool` with `hidden_dim > 0` | `"gelu"`, `"silu"` or `"relu"` between the two MLP projections |
 | `pre_norm` | `str` | `""` | `mlp_2layer`; `avgpool` with `hidden_dim > 0` | norm-registry key for a norm ahead of the MLP, over the vision features (`mlp_2layer`) or the pooled features (`avgpool`); `""` builds none |
-| `pool_window` | `int` | `2` | `avgpool`, `attentional_pool` | pooling window side, e.g. `2` for 2×2 |
-| `pool_heads` | `int` | `16` | `attentional_pool` | attention heads; must divide the vision feature dim |
+| `pool_window` | `int` | `2` | `avgpool`, `attentional_pool` | pooling window side, e.g. `2` for 2×2; must be positive |
+| `pool_heads` | `int` | `16` | `attentional_pool` | attention heads; must be positive, and divide the vision feature dim when the adapter is built |
 
 A field outside the selected adapter's "Used by" entries must keep its
 default, or the config fails to load with an error naming the field and the
@@ -428,6 +644,66 @@ fit its own `type`. A TOML with `type = "attentional_pool"` and
 type and its fields in the same layer, both in the TOML or both on the
 command line.
 
+## `[video]`: `VideoConfig`
+
+Video input for a VLM run: the job trains on clips, each decoded into frames
+that the vision encoder and adapter process like images. Requires `[vlm]`,
+and so `[vision_encoder]`. Decoding needs PyAV (`uv sync --group video`); see
+[Train on video](../how-to/train-on-video.md).
+[`kempnerforge/config/video.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/video.py).
+
+| Field | Type | Default | Purpose |
+|-------|------|---------|---------|
+| `data_root` | `str` | `""` | root directory of the on-disk corpus |
+| `dataset_type` | `str` | `"webvid"` | `video_dataset` registry key: `"webvid"` (WebVid-style CSV manifests and `.mp4` files) or a dataset a plugin registers |
+| `dataset_name` | `str` | `"webvid-10M"` | corpus within the style; `"webvid"` reads its manifests under `<data_root>/raw/<dataset_name>/data/` |
+| `sampling_policy` | `str` | `"uniform"` | `sampling_policy` registry key: `"uniform"` (about `fps` frames per second, clamped to `[min_frames, max_frames]`, spread evenly from the first frame to the last) or a policy a plugin registers |
+| `split` | `str` | `"train"` | `"train"` or `"validation"` |
+| `max_samples` | `int` | `0` | read at most this many manifest entries (`0` = all); must be non-negative |
+| `max_frames` | `int` | `16` | frames per clip: a clip with fewer is padded to this many, and the padding is masked; must be at least `1` |
+| `min_frames` | `int` | `4` | fewest frames the policy samples from a clip of known, positive length (`"uniform"` takes one frame when the length is unknown); at least `1` and at most `max_frames` |
+| `fps` | `float` | `2.0` | target sampling rate in frames per second; must be positive |
+| `frame_size` | `int` | `224` | side, in pixels, of the square each frame is resized to; must be positive |
+| `prompt` | `str` | `""` | instruction placed before every caption and masked from the loss; must leave room in `vlm.max_text_len` for a caption token, checked when the dataset is built |
+
+A `[video]` run keeps `vlm.tile_grid = 0`, and takes neither
+`data.pack_sequences` nor `data.hf_max_images != 1`. From `[data]` it reads
+`tokenizer_path` and the loader settings, and `JobConfig.validate` refuses a
+`data.hf_*` field set away from its default (see
+[Validation rules](validation-rules.md#video-and-the-data-hugging-face-fields)).
+The residual stream holds `max_frames` times the adapter's tokens per frame,
+none under Cross-Attention, and with `vision_encoder.num_tokens > 0` the
+config checks that they fit with `vlm.max_text_len` (see
+[`[vlm]`](#vlm-vlmconfig)). The training setup refuses
+`model.sdpa_backend = "flash"` on CUDA for a Joint-Decoder or MoMa video run,
+whose padded frames need an attention mask.
+
+Eight frames of 49 tokens each (SigLIP2's 14×14 patches pooled 2×2) and 64
+text tokens take 456 positions:
+
+```toml
+[model]
+max_seq_len = 576
+
+[train]
+seq_len = 576
+
+[vlm]
+max_text_len = 64
+
+[vision_encoder]
+type = "siglip2"
+path = "google/siglip2-base-patch16-224"
+
+[adapter]
+type = "avgpool"
+pool_window = 2
+
+[video]
+data_root = "/data/webvid"
+max_frames = 8
+```
+
 ## Where to read next
 
 - [CLI overrides](cli-overrides.md): reshape any of these fields from
@@ -436,4 +712,6 @@ command line.
   `validate(world_size)` enforce.
 - [Registry](registry.md): how the string keys above
   (`moe_router`, `norm_type`, `optimizer.name`, `scheduler.name`,
-  `loss_fn`, `model_type`) resolve to builders.
+  `loss_fn`, `model_type`, `dyn_ckpt_window.strategy`, `vlm.arch`,
+  `vision_encoder.type`, `adapter.type`, `video.dataset_type`,
+  `video.sampling_policy`) resolve to builders.

@@ -42,8 +42,8 @@ validation-rules
 registry
 ```
 
-- **[Config sections](config-sections.md)** — `JobConfig` and its 10
-  sub-configs, field by field.
+- **[Config sections](config-sections.md)** — `JobConfig` and its
+  sub-configs, the VLM and video sections included, field by field.
 - **[CLI overrides](cli-overrides.md)** — dotted-path syntax, booleans,
   lists, nested dataclasses.
 - **[Validation rules](validation-rules.md)** — per-dataclass
