@@ -1932,12 +1932,12 @@
       "tests/unit/test_shutdown_timeout.py": {
         "classes": [
           "TestResolveShutdownTimeouts(9)",
-          "TestEachSignalsTimeout(7)",
+          "TestEachSignalsTimeout(8)",
           "TestASignalWhileArming(1)",
           "TestShutdownLinesOnEveryRank(1)",
           "TestShutdownTimeoutConfig(3)"
         ],
-        "count": 21
+        "count": 22
       },
       "tests/unit/test_slurm_scripts.py": {
         "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, and under each the default forced-exit timer fires before the launcher can kill the ranks",

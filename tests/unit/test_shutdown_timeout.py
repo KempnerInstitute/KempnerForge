@@ -191,6 +191,12 @@ class TestEachSignalsTimeout:
         handler = ShutdownHandler(timeout_sec=45)
         assert (handler._timeout_sec, handler._sigterm_timeout_sec) == (45, 45)
 
+    def test_none_keeps_a_given_sigterm_timeout(self, lead):
+        """Only the timeout left as ``None`` is resolved; a given SIGTERM timeout is kept."""
+        lead("120")
+        handler = ShutdownHandler(timeout_sec=None, sigterm_timeout_sec=30)
+        assert (handler._timeout_sec, handler._sigterm_timeout_sec) == (600.0, 30)
+
 
 class TestASignalWhileArming:
     """A signal whose handler runs in the middle of a call that arms the timer raises nothing,
