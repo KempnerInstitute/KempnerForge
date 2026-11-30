@@ -64,8 +64,8 @@ Expected output: after the startup messages, a metrics line for step 1
 and then one every 10 steps (`metrics.log_interval`), such as:
 
 ```
-2026-11-04 14:03:12.345 [rank 0] INFO     [step 10] loss=10.4200 | lr=6.00e-05 | grad_norm=1.842 | tok/s=8,420 | mfu=0.3% | mem=9.6/80GB | step_time=1.95s
-2026-11-04 14:03:31.630 [rank 0] INFO     [step 20] loss=9.8400 | lr=1.20e-04 | grad_norm=1.103 | tok/s=8,510 | mfu=0.3% | mem=9.6/80GB | step_time=1.93s
+2026-11-04 14:03:12.345 [rank 0] INFO     [step 10] loss=10.4200 | lr=5.40e-05 | grad_norm=1.842 | tok/s=8,420 | mfu=0.3% | mem=9.6/80GB | step_time=1.95s
+2026-11-04 14:03:31.630 [rank 0] INFO     [step 20] loss=9.8400 | lr=1.14e-04 | grad_norm=1.103 | tok/s=8,510 | mfu=0.3% | mem=9.6/80GB | step_time=1.93s
 ...
 ```
 
@@ -90,8 +90,8 @@ uv run torchrun --nproc_per_node=4 scripts/train.py configs/train/hf_wikitext.to
 tokens/sec (assumes 4× H100, bf16, Wikitext streaming fast enough to
 not bottleneck).
 
-Watch the log: only rank 0 prints, so the metrics lines are rank 0's,
-and their `tok/s` counts the tokens of all 4 GPUs. Every rank writes its
+Watch the log: only rank 0 prints the metrics lines; their loss is the
+mean over the 4 ranks and their `tok/s` counts the tokens of all 4 GPUs. Every rank writes its
 own shard of each checkpoint, and rank 0 also writes `train_state.pt`
 and `metadata.json`. By default, data appears in `checkpoints/hf_wikitext/`
 under the current working directory.
@@ -114,8 +114,8 @@ kill -TERM <pid>
 Expected rank-0 log:
 
 ```
-Shutdown requested at step 247 — saving emergency checkpoint
-Emergency checkpoint written to checkpoints/hf_wikitext/step_247
+Shutdown requested at step 247; saving emergency checkpoint
+Checkpoint committed: checkpoints/hf_wikitext/step_247 (step=247)
 ```
 
 If you just hit `Ctrl+C`, you'll resume from the last periodic save
@@ -135,10 +135,13 @@ completed if the symlink is missing; `CheckpointManager` then loads
 it. Training picks up at the next step with model, optimizer,
 scheduler, dataloader, and RNG state restored.
 
-The dataloader resumes from the exact sample via
-`StatefulDataLoader.load_state_dict` + `DistributedSampler.set_skip`
-(pre-tokenized path) or `_skip_rank_docs` (HF-streaming path), so no
-sample is replayed and none is skipped. See
+On the pre-tokenized path, `StatefulDataLoader` restores the position in
+the epoch's sample order, so the run resumes at the exact sample. This
+tutorial's HF-streaming path uses `StreamingDataLoader`, which replays
+each GPU's stream up to the batches it already trained on, so the resume
+is exact there too. The replay reads the consumed part of the stream
+again, which takes a moment at the start of the resumed run. See
+[Data § Hugging Face](../data/huggingface.md#resumption-in-streaming-mode),
 [Checkpointing § Auto-resume](../checkpointing/auto-resume.md) and
 [Resilience § SLURM preemption](../resilience/slurm-preemption.md).
 

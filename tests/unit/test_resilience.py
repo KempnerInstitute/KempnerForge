@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import threading
 
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 
@@ -34,21 +32,12 @@ from kempnerforge.resilience.signal_handler import (
     ShutdownHandler,
     ignore_shutdown_signals_in_worker,
 )
-
-
-def _free_port() -> int:
-    """An unused local TCP port for the gloo rendezvous."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from tests.gloo_ranks import gloo_group, spawn
 
 
 def _check_ranks_agree(rank: int, world: int, port: int, nan_rank: int | None) -> None:
     """Only ``nan_rank`` holds a NaN, in its shard of a row-sharded weight."""
-    dist.init_process_group(
-        "gloo", rank=rank, world_size=world, init_method=f"tcp://127.0.0.1:{port}"
-    )
-    try:
+    with gloo_group(rank, world, port):
         mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
         weight = torch.zeros(2 * world, 3)
         if nan_rank is not None:
@@ -56,8 +45,41 @@ def _check_ranks_agree(rank: int, world: int, port: int, nan_rank: int | None) -
         model = torch.nn.Linear(3, 2 * world)
         model.weight = torch.nn.Parameter(distribute_tensor(weight, mesh, [Shard(0)]))
         assert params_are_finite(model, "cpu") is (nan_rank is None)
-    finally:
-        dist.destroy_process_group()
+
+
+def _check_loss_across_ranks(rank: int, world: int, port: int) -> None:
+    """Only rank 1 has a NaN loss, then a non-finite gradient norm; every rank fails both."""
+    with gloo_group(rank, world, port):
+        det = NaNDetector(action="warn")
+        assert det.check_loss(1.0, step=1) is True
+        assert det.check_loss(float("nan") if rank == 1 else 1.0, step=2) is False
+        assert det.check_loss(1.0, step=3, grad_norm=float("inf") if rank == 1 else 0.5) is False
+        assert det.state.consecutive_nans == 2
+        assert det.state.nan_steps == [2, 3]
+
+
+def _check_gradients_across_ranks(rank: int, world: int, port: int) -> None:
+    """Only rank 1 holds a NaN gradient, then in its shard of a sharded one; every rank fails."""
+    with gloo_group(rank, world, port):
+        det = NaNDetector(action="warn")
+        model = torch.nn.Linear(3, 2)
+        model.weight.grad = torch.zeros(2, 3)
+        assert det.check_gradients(model, step=1) is True
+        if rank == 1:
+            model.weight.grad[0, 0] = float("nan")
+        assert det.check_gradients(model, step=2) is False
+        with pytest.raises(RuntimeError, match="NaN/Inf gradient"):
+            NaNDetector(action="raise").check_gradients(model, step=3)
+
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        sharded = torch.nn.Linear(3, 2 * world)
+        sharded.weight = torch.nn.Parameter(
+            distribute_tensor(torch.zeros(2 * world, 3), mesh, [Shard(0)])
+        )
+        grad = torch.zeros(2 * world, 3)
+        grad[2] = float("nan")
+        sharded.weight.grad = distribute_tensor(grad, mesh, [Shard(0)])
+        assert det.check_gradients(sharded, step=4) is False
 
 
 _TRITON_COMPILE_CHILD = """
@@ -356,13 +378,21 @@ class TestNaNDetector:
         assert det.state.consecutive_nans == 0
         assert det.state.total_nans == 2
 
-    def test_should_rollback(self):
+    def test_rollback_recommended(self):
         det = NaNDetector(action="warn", max_consecutive=3)
         det.check_loss(float("nan"), step=1)
         det.check_loss(float("nan"), step=2)
-        assert not det.should_rollback
+        assert not det.rollback_recommended
         det.check_loss(float("nan"), step=3)
-        assert det.should_rollback
+        assert det.rollback_recommended
+
+    def test_should_rollback_is_a_deprecated_alias(self):
+        det = NaNDetector(action="warn", max_consecutive=1)
+        with pytest.warns(DeprecationWarning, match="use rollback_recommended"):
+            assert det.should_rollback is False
+        det.check_loss(float("nan"), step=1)
+        with pytest.warns(DeprecationWarning, match="use rollback_recommended"):
+            assert det.should_rollback is True
 
     def test_raise_action(self):
         det = NaNDetector(action="raise")
@@ -412,7 +442,7 @@ class TestNaNDetector:
         det = NaNDetector(action="warn", max_consecutive=2)
         det.check_loss(1.0, step=1, grad_norm=float("nan"))
         det.check_loss(1.0, step=2, grad_norm=float("nan"))
-        assert det.should_rollback
+        assert det.rollback_recommended
 
     def test_bad_grad_norm_raises_with_action_raise(self):
         det = NaNDetector(action="raise")
@@ -425,18 +455,10 @@ class TestNaNDetector:
     def _fake_world(monkeypatch, remote_bad: bool) -> list[float]:
         """Run check_loss as one rank of a world whose other rank is bad or not.
 
-        The flag tensor is made on the CPU instead of CUDA, and all_reduce adds the
-        other rank's flag; returns the local flag seen by each all_reduce call.
+        all_reduce adds the other rank's flag; returns the local flag seen by each
+        all_reduce call.
         """
         import kempnerforge.resilience.health as health
-
-        class _CpuTorch:
-            def __getattr__(self, name):
-                return getattr(torch, name)
-
-            @staticmethod
-            def tensor(data, device=None, **kwargs):
-                return torch.tensor(data, **kwargs)
 
         seen: list[float] = []
 
@@ -444,7 +466,6 @@ class TestNaNDetector:
             seen.append(flag.item())
             flag.add_(1.0 if remote_bad else 0.0)
 
-        monkeypatch.setattr(health, "torch", _CpuTorch())
         monkeypatch.setattr(health.dist, "is_initialized", lambda: True)
         monkeypatch.setattr(health.dist, "all_reduce", all_reduce)
         return seen
@@ -471,6 +492,28 @@ class TestNaNDetector:
         with pytest.raises(RuntimeError, match="NaN/Inf gradient norm at step 1"):
             det.check_loss(1.0, step=1, grad_norm=float("inf"))
         assert seen == [1.0]
+
+    @pytest.mark.parametrize(("cuda", "device"), [(True, "cuda"), (False, "cpu")])
+    def test_the_flag_goes_on_cuda_only_when_cuda_is_available(self, monkeypatch, cuda, device):
+        """The flag is asked for on the device NCCL or gloo reduces, then made on the CPU."""
+        import kempnerforge.resilience.health as health
+
+        devices: list[str] = []
+
+        class _RecordingTorch:
+            def __getattr__(self, name):
+                return getattr(torch, name)
+
+            @staticmethod
+            def tensor(data, device=None, **kwargs):
+                devices.append(device)
+                return torch.tensor(data, **kwargs)
+
+        self._fake_world(monkeypatch, remote_bad=False)
+        monkeypatch.setattr(health, "torch", _RecordingTorch())
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+        assert NaNDetector(action="warn").check_loss(1.0, step=1) is True
+        assert devices == [device]
 
     def test_last_good_loss_tracked(self):
         det = NaNDetector(action="warn")
@@ -522,6 +565,22 @@ class TestNaNDetector:
             det.check_gradients(model, step=1)
 
 
+class TestNaNDetectorAcrossRanks:
+    """Two gloo ranks started with CUDA hidden, as on a CPU-only host."""
+
+    @pytest.fixture(autouse=True)
+    def _hide_cuda(self, monkeypatch):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+
+    def test_check_loss_reduces_its_flag_over_gloo(self):
+        """Rank 0's own values are finite, so only the all-reduce can fail its check."""
+        spawn(_check_loss_across_ranks, 2)
+
+    def test_check_gradients_gives_every_rank_the_same_verdict(self):
+        """Rank 0's own gradients are finite, so only the all-reduce can fail its check."""
+        spawn(_check_gradients_across_ranks, 2)
+
+
 class TestParamsAreFinite:
     def test_finite_parameters_pass(self):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 2))
@@ -537,7 +596,7 @@ class TestParamsAreFinite:
     @pytest.mark.parametrize("nan_rank", [None, 1], ids=["finite", "nan-on-rank-1"])
     def test_every_rank_gets_the_same_answer(self, nan_rank):
         """Rank 0's own shard is finite, so only the all-reduce can fail its check."""
-        mp.spawn(_check_ranks_agree, args=(2, _free_port(), nan_rank), nprocs=2)
+        spawn(_check_ranks_agree, 2, nan_rank)
 
 
 class TestGPUHealth:
@@ -844,8 +903,7 @@ class TestResumePathResolution:
         assert resolve_resume_path(str(tmp_path)) is None
 
     def test_latest_symlink(self, tmp_path):
-        step_dir = tmp_path / "step_100"
-        step_dir.mkdir()
+        step_dir = _durable_step_dir(tmp_path, 100)
         (step_dir / "metadata.json").write_text("{}")
 
         latest = tmp_path / "latest"
@@ -892,6 +950,38 @@ class TestResumePathResolution:
         result = resolve_resume_path(str(tmp_path))
         assert result is not None
         assert result.name == "step_50"
+
+    def test_latest_that_lost_its_shards_is_skipped(self, tmp_path, caplog, monkeypatch):
+        """``latest`` without DCP's ``.metadata`` falls back to the newest complete step."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _durable_step_dir(tmp_path, 10)
+        torn = _durable_step_dir(tmp_path, 20)
+        (torn / ".metadata").unlink()
+        (tmp_path / "latest").symlink_to("step_20")
+
+        with caplog.at_level(logging.WARNING):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_10"
+        skipped = f"Auto-resume: skipping latest -> {torn.resolve()}"
+        assert any(skipped in r.getMessage() for r in caplog.records), caplog.text
+
+    @pytest.mark.parametrize("stage_dir", [True, False], ids=["no_metadata", "no_stage_dir"])
+    def test_latest_missing_a_stage_is_skipped(self, tmp_path, stage_dir):
+        """Under PP every stage of ``latest`` must be durable, as for a ``step_N``."""
+        _durable_step_dir(tmp_path, 10, pp_stages=2)
+        torn = _durable_step_dir(tmp_path, 20, pp_stages=2)
+        (torn / "pp1" / ".metadata").unlink()
+        if not stage_dir:
+            (torn / "pp1").rmdir()
+        (tmp_path / "latest").symlink_to("step_20")
+
+        result = resolve_resume_path(str(tmp_path), num_stages=2)
+        assert result is not None
+        assert result.name == "step_10"
 
     def test_single_step_dir(self, tmp_path):
         """Works with exactly one step directory."""
@@ -1010,9 +1100,9 @@ class TestResumePathResolution:
     ):
         """A checkpoint saved with fewer stages fails to load instead of starting over.
 
-        The stage layout records no degree, so it looks like a save whose later
+        Saved before the degree was recorded, it looks like a save whose later
         stages never ran. With nothing better to resume, the scan returns it as
-        it did before, and the load fails on the missing stages.
+        it did before, and the load refuses it, naming both layouts.
         """
         import logging
 
@@ -1025,6 +1115,43 @@ class TestResumePathResolution:
         assert result is not None
         assert result.name == "step_10"
         assert "another pipeline degree" in caplog.text
+
+    @staticmethod
+    def _record_degree(step_dir, degree: int) -> None:
+        (step_dir / "metadata.json").write_text(json.dumps({"step": 1, "pp": degree}))
+
+    def test_a_recorded_stage_that_never_saved_is_noticed_without_the_degree(self, tmp_path):
+        """The recorded degree shows the missing ``pp1/`` that the directories cannot."""
+        partial = _durable_step_dir(tmp_path, 20, pp_stages=1)
+        assert _dcp_durable(partial)
+        self._record_degree(partial, 2)
+        assert not _dcp_durable(partial)
+        assert not _dcp_durable(partial, num_stages=1)
+
+    def test_a_recorded_checkpoint_is_complete_at_its_own_degree(self, tmp_path):
+        complete = _durable_step_dir(tmp_path, 10, pp_stages=2)
+        (complete / "pp2").mkdir()
+        self._record_degree(complete, 2)
+        assert _dcp_durable(complete)
+        assert _dcp_durable(complete, num_stages=4)
+
+    def test_a_checkpoint_of_another_recorded_degree_is_resumed_as_found(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        """It is complete, so no fallback picks an older step; the load refuses it."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _durable_step_dir(tmp_path, 5, pp_stages=4)
+        self._record_degree(_durable_step_dir(tmp_path, 10, pp_stages=2), 2)
+        (tmp_path / "latest").symlink_to("step_10")
+
+        with caplog.at_level(logging.INFO, logger="kempnerforge"):
+            result = resolve_resume_path(str(tmp_path), num_stages=4)
+        assert result is not None
+        assert result.name == "step_10"
+        assert "found latest checkpoint" in caplog.text
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     @staticmethod
     def _let_caplog_see_kempnerforge(monkeypatch):

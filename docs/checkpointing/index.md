@@ -25,6 +25,7 @@ contains two kinds of state:
 | `train_state.pt` | step, tokens_seen, scheduler, per-rank dataloader/RNG state, extras (e.g. `phase_idx`, `wandb_run_id`, `mlflow_run_id`) | [Train state](train-state.md) |
 | `metadata.json` | Human-readable `{"step": N, "tokens_seen": M}`, plus the logging runs live at save time | Plain JSON, see below |
 | `latest` symlink | Points at the most recent `step_N` (updated atomically) | [Auto-resume](auto-resume.md) |
+| `.owner` | The run that owns the directory: its claim id, host, pid, pid namespace and SLURM job | JSON, see [Auto-resume § One run per checkpoint directory](auto-resume.md#one-run-per-checkpoint-directory) |
 
 ## `metadata.json`
 
@@ -33,9 +34,15 @@ It holds `step` and `tokens_seen`, plus the run's `optimizer.weight_decay_scope`
 `weight_decay_scope` when the checkpoint manager was built with it, as the training entry does
 (VLM runs add `vlm_freeze`, and `lr_multipliers` with the `lr_module_patterns` of its
 modules and the module of each optimizer param group, `lr_group_modules`, when
-`optimizer.lr_multipliers` lists any). A load reads it on rank 0, once, for the checks of
-those records. When a logging backend has a live run at save time it also holds a
-`tracking` list, one entry per backend:
+`optimizer.lr_multipliers` lists any), the run's `plugins` list as `plugins` (see
+[Train state](train-state.md)), and under pipeline parallelism the degree as `pp` (see
+[Resharding § PP](resharding.md#pp-the-one-special-case)). A load reads it on rank 0,
+once, for the checks of those records and the checkpoint's layout. A checkpoint without the
+file records none of them: the `plugins` and VLM freeze comparisons are skipped with a
+warning, and the training entry refuses to restore its optimizer state, since the
+weight-decay scope it was saved under is unknown (see
+[Optimizers](../training/optimizers.md)). When a logging backend
+has a live run at save time it also holds a `tracking` list, one entry per backend:
 
 ```json
 {
@@ -78,6 +85,28 @@ those records. When a logging backend has a live run at save time it also holds 
   [`kempnerforge.metrics.mlflow.publish`](../metrics-and-profiling/mlflow.md#publishing-eval-results)
   appends eval metrics to the MLflow run its `mlflow` entry names.
 
+## Loading runs pickle
+
+A load passes checkpoint files to an unrestricted unpickler in three places, so a crafted
+checkpoint can run code in the process that loads it:
+
+- Every rank reads the DCP index, the `.metadata` file in the shard directory, through
+  PyTorch's `FileSystemReader.read_metadata`, which unpickles it with no check.
+- Values in the DCP shards (the `.distcp` files) that are not tensors, such as the
+  optimizer's param group settings, go through PyTorch's `DefaultLoadPlanner.load_bytes`,
+  which loads them with `torch.load(weights_only=False)`, also with no check.
+- Rank 0 reads `train_state.pt` with `torch.load(weights_only=False)`, since the file holds
+  scheduler, dataloader and RNG state and the run's extras. Before that it refuses a file
+  another user owns, and warns about, but still loads, one that is group- or world-writable.
+  It checks only the file's owner and mode: a checkpoint you downloaded, copied or extracted
+  from an archive is yours, and can load silently.
+
+So load only checkpoints you trust, in practice ones you or your team saved. Take weights
+from elsewhere with `hf-to-dcp` ([HF conversion](hf-conversion.md)), from a local directory or
+a Hub model ID: it reads safetensors files, and `.bin` files with `torch.load(weights_only=True)`,
+and runs none of the model repository's code. `metadata.json` is plain JSON: a tool that needs only
+the step, the token count or the logging runs can read it without loading the checkpoint.
+
 ## Key modules
 
 - [`kempnerforge/checkpoint/manager.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/checkpoint/manager.py)
@@ -85,7 +114,8 @@ those records. When a logging backend has a live run at save time it also holds 
   maintenance, retention cleanup.
 - [`kempnerforge/checkpoint/async_save.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/checkpoint/async_save.py)
   — `AsyncCheckpointer`: the sync and async save modes
-  (`async_with_pinned_mem` runs the same call as `async`).
+  (`async_with_pinned_mem` stages the snapshot in pinned CPU memory where a CUDA
+  device is available).
 - [`kempnerforge/checkpoint/state.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/checkpoint/state.py)
   — `build_train_state` / `restore_train_state`, RNG capture.
 - [`kempnerforge/resilience/elastic.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py)
