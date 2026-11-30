@@ -1517,6 +1517,9 @@ class TestRunTraining:
             def __init__(self) -> None:
                 super().__init__()
                 self._pending_dataloader_state: dict | None = {"position": 7}
+                self._pending_dataloader_warm_start = False
+                self._pending_dataloader_carried = False
+                self._pending_dataloader_missing = False
 
             def apply_dataloader_state(self, dataloader) -> None:
                 CheckpointManager.apply_dataloader_state(cast(CheckpointManager, self), dataloader)
