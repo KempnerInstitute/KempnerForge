@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 
+from kempnerforge.config.registry import registry
+
 
 class NormType(StrEnum):
     rmsnorm = "rmsnorm"
@@ -31,6 +33,29 @@ FLEX_BLOCK_SIZE = 128
 FLEX_MIN_HEAD_DIM = 16
 
 
+def check_registered_model_type(model_type: object) -> None:
+    """Refuse a ``model_type`` that names no builder registered under ``model``.
+
+    Core's ``Transformer`` registers as ``CORE_MODEL_TYPE`` when its module is imported,
+    so that name passes whatever was imported; a plugin's model passes once the module
+    that registers it is imported, as ``load_config`` does for the modules in
+    ``plugins``. The loader checks the value the TOML and the command line give, and
+    ``JobConfig.validate`` checks it again for a config built in code.
+
+    Raises:
+        ValueError: ``model_type`` is not registered; the message lists the names that
+            are.
+    """
+    registered = sorted({CORE_MODEL_TYPE, *registry.list("model")})
+    if model_type not in registered:
+        raise ValueError(
+            f"model.model_type = {model_type!r} is not registered under 'model'. "
+            f"Registered 'model' names: {registered}. A plugin's model is registered once "
+            "the module that registers it is imported, as load_config does for the modules "
+            "listed in 'plugins'."
+        )
+
+
 @dataclass
 class ModelConfig:
     """Architecture hyperparameters for a transformer model.
@@ -41,10 +66,10 @@ class ModelConfig:
     ``num_experts > 0``: the MoE expert kernels compute core's SwiGLU or standard MLP.
 
     ``model_type`` names a builder registered under ``model``: core's ``Transformer``
-    (``CORE_MODEL_TYPE``) or a plugin's model. Only a text run without pipeline
-    parallelism looks it up; a VLM run and a pipeline-parallel run build core's
-    ``Transformer``. ``JobConfig.validate`` refuses a name nothing registers, and any
-    name but ``CORE_MODEL_TYPE`` on those two runs.
+    (``CORE_MODEL_TYPE``) or a plugin's model; a name nothing registers is refused (see
+    ``check_registered_model_type``). Only a text run without pipeline parallelism looks
+    it up; a VLM run and a pipeline-parallel run build core's ``Transformer``, so
+    ``JobConfig.validate`` refuses any other name on those two runs.
     """
 
     dim: int = 4096

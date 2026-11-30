@@ -62,6 +62,9 @@
         "NormType",
         "Activation"
       ],
+      "functions": [
+        "check_registered_model_type(model_type) (refuses a name registered under no model builder; CORE_MODEL_TYPE passes before its module registers it; used by the loader and JobConfig.validate)"
+      ],
       "classes": {
         "ModelConfig": {
           "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, MoE, QK-norm)",
@@ -279,10 +282,12 @@
         "_coerce_value(field_type, value) (refuses a value that cannot stand for the type; a dict's values take its value type)",
         "_coerce_bool(value) -> bool (a bool, 0 or 1, or a true/false spelling; else ValueError)",
         "_coerce_number(field_type, value) (an int or float from a number or numeric string; refuses bools and fractional ints)",
-        "_coerce_field(dc_type, name, hint, raw) (_coerce_value whose errors name dc_type.name)",
+        "_coerce_field(dc_type, name, hint, raw) (_coerce_value whose errors name dc_type.name; ModelConfig.model_type must also be registered, see check_registered_model_type)",
         "_get_type_hints(dc_type) -> dict"
       ],
       "tested_by": [
+        "tests/unit/test_model_type.py::TestUnregisteredModelType",
+        "tests/unit/test_model_type.py::TestPluginModelType",
         "tests/unit/test_config.py::TestTomlLoading",
         "tests/unit/test_config.py::TestCliOverrides",
         "tests/unit/test_config.py::TestCliParsing",

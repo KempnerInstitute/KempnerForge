@@ -10,10 +10,14 @@ from kempnerforge.config.data import DataConfig
 from kempnerforge.config.distributed import DistributedConfig
 from kempnerforge.config.eval import EvalConfig
 from kempnerforge.config.metrics import MetricsConfig
-from kempnerforge.config.model import CORE_MODEL_TYPE, FLEX_BLOCK_SIZE, ModelConfig
+from kempnerforge.config.model import (
+    CORE_MODEL_TYPE,
+    FLEX_BLOCK_SIZE,
+    ModelConfig,
+    check_registered_model_type,
+)
 from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.profiling import ProfilingConfig
-from kempnerforge.config.registry import registry
 from kempnerforge.config.scheduler import SchedulerConfig
 from kempnerforge.config.training import FP8_DIM_MULTIPLE, TrainConfig
 from kempnerforge.config.video import VideoConfig
@@ -277,14 +281,7 @@ class JobConfig:
         """Run cross-config validations that depend on the world size."""
         self.distributed.validate_world_size(world_size)
 
-        registered = sorted({CORE_MODEL_TYPE, *registry.list("model")})
-        if self.model.model_type not in registered:
-            raise ValueError(
-                f"model.model_type = {self.model.model_type!r} is not registered under 'model'. "
-                f"Registered 'model' names: {registered}. A plugin's model is registered once "
-                "the module that registers it is imported, as load_config does for the modules "
-                "listed in 'plugins'."
-            )
+        check_registered_model_type(self.model.model_type)
         if self.model.model_type != CORE_MODEL_TYPE and (self.is_vlm or self.distributed.pp > 1):
             if self.is_vlm:
                 run = "[vlm]: a VLM run builds the built-in Transformer inside the VLM wrapper"

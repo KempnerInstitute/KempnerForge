@@ -4,8 +4,9 @@ Only a text run without pipeline parallelism builds the model ``model.model_type
 names. A VLM run builds the built-in ``Transformer`` inside its wrapper and a
 pipeline-parallel run builds each stage from its blocks, so ``JobConfig.validate``
 refuses another model type there, and so do those builders for a caller that skips it.
-``validate`` also refuses a name nothing registers, on every path, and knows core's name
-before any model module is imported.
+A name nothing registers is refused when the config loads, on every path, and again by
+``validate`` for a config built in code; both know core's name before any model module
+is imported.
 """
 
 from __future__ import annotations
@@ -165,7 +166,7 @@ def _load(tmp_path, route: str, model_type: str, plugin: str | None = None, cli=
 
 
 def _unregistered(value: str) -> str:
-    """``JobConfig.validate``'s refusal of ``value`` as ``model.model_type``."""
+    """The refusal of ``value`` as ``model.model_type``, at load and in ``validate``."""
     return (
         f"model.model_type = {value} is not registered under 'model'. Registered 'model' "
         f"names: {sorted({CORE_MODEL_TYPE, *registry.list('model')})}. A plugin's model is "
@@ -228,8 +229,32 @@ class TestRegisteredModelType:
 
 class TestUnregisteredModelType:
     @pytest.mark.parametrize("run", ["text", "vlm", "pipeline"])
-    def test_refused_before_the_process_group_starts(self, no_process_group, monkeypatch, run):
-        config, world_size = _config(run, "--model.model_type=no_such_model")
+    def test_refused_when_the_config_loads(self, run):
+        with pytest.raises(ValueError) as excinfo:
+            _config(run, "--model.model_type=no_such_model")
+
+        assert str(excinfo.value) == _unregistered("'no_such_model'")
+
+    @pytest.mark.parametrize("route", ["toml", "cli"])
+    def test_the_refusal_lists_the_registered_models(self, tmp_path, route):
+        with pytest.raises(ValueError) as excinfo:
+            _load(tmp_path, route, "no_such_model")
+
+        assert str(excinfo.value) == _unregistered("'no_such_model'")
+        assert "'transformer'" in str(excinfo.value).split("Registered")[1]
+
+    def test_a_value_that_is_not_a_name_is_refused(self):
+        with pytest.raises(ValueError) as excinfo:
+            load_config(cli_args=["--model.model_type=5"])
+
+        assert str(excinfo.value) == _unregistered("5")
+
+    @pytest.mark.parametrize("run", ["text", "vlm", "pipeline"])
+    def test_a_config_built_in_code_is_refused_before_the_process_group_starts(
+        self, no_process_group, monkeypatch, run
+    ):
+        config, world_size = _config(run)
+        config.model.model_type = "no_such_model"
         monkeypatch.setenv("WORLD_SIZE", str(world_size))
 
         with pytest.raises(ValueError) as excinfo:
@@ -237,24 +262,6 @@ class TestUnregisteredModelType:
 
         assert str(excinfo.value) == _unregistered("'no_such_model'")
         assert no_process_group == []
-
-    @pytest.mark.parametrize("route", ["toml", "cli"])
-    def test_the_refusal_lists_the_registered_models(self, tmp_path, route):
-        config = _load(tmp_path, route, "no_such_model")
-
-        with pytest.raises(ValueError) as excinfo:
-            config.validate(1)
-
-        assert str(excinfo.value) == _unregistered("'no_such_model'")
-        assert "'transformer'" in str(excinfo.value).split("Registered")[1]
-
-    def test_a_value_that_is_not_a_name_is_refused(self):
-        config = load_config(cli_args=["--model.model_type=5"])
-
-        with pytest.raises(ValueError) as excinfo:
-            config.validate(1)
-
-        assert str(excinfo.value) == _unregistered("5")
 
 
 @pytest.mark.parametrize(
@@ -296,7 +303,8 @@ class TestBuildersRefuseOtherModelTypes:
         monkeypatch.setattr(registry, "get_vision_encoder", unexpected)
 
     def test_build_vlm_wrapper(self, probe_model, model_type):
-        config, _ = _config("vlm", f"--model.model_type={model_type}")
+        config, _ = _config("vlm")
+        config.model.model_type = model_type
 
         with pytest.raises(ValueError) as excinfo:
             build_vlm_wrapper(config.model, config.vision_encoder, config.adapter, config.vlm)
@@ -307,7 +315,8 @@ class TestBuildersRefuseOtherModelTypes:
         assert probe_model == []
 
     def test_build_parallel_model_with_a_vlm_config(self, probe_model, model_type):
-        config, _ = _config("vlm", f"--model.model_type={model_type}")
+        config, _ = _config("vlm")
+        config.model.model_type = model_type
 
         with pytest.raises(ValueError) as excinfo:
             build_parallel_model(
@@ -325,7 +334,8 @@ class TestBuildersRefuseOtherModelTypes:
         assert probe_model == []
 
     def test_a_pipeline_stage(self, probe_model, model_type):
-        config, world_size = _config("pipeline", f"--model.model_type={model_type}")
+        config, world_size = _config("pipeline")
+        config.model.model_type = model_type
 
         with pytest.raises(ValueError) as excinfo:
             build_stage_module(config.model, 0, world_size)
@@ -350,10 +360,9 @@ class TestPluginModelType:
 
     def test_a_name_another_category_registers_is_refused(self, tmp_path, write_plugin):
         module = write_plugin("model_plugin_norm")
-        config = _load(tmp_path, "cli", f"{module}_norm", plugin=module)
 
         with pytest.raises(ValueError) as excinfo:
-            config.validate(1)
+            _load(tmp_path, "cli", f"{module}_norm", plugin=module)
 
         assert str(excinfo.value) == _unregistered(f"'{module}_norm'")
         assert f"'{module}_model'" in str(excinfo.value).split("Registered")[1]
@@ -374,15 +383,20 @@ class TestPluginModelType:
         """A fresh interpreter, where core's model module has not registered its name yet."""
         code = (
             "from kempnerforge.config.job import JobConfig\n"
+            "from kempnerforge.config.loader import load_config\n"
             "from kempnerforge.config.model import ModelConfig\n"
             "from kempnerforge.config.registry import registry\n"
             "assert registry.list('model') == []\n"
-            "JobConfig().validate(1)\n"
-            "print('validated')\n"
-            "try:\n"
-            "    JobConfig(model=ModelConfig(model_type='no_such_model')).validate(1)\n"
-            "except ValueError as e:\n"
-            "    print(e)\n"
+            "load_config(cli_args=['--model.model_type=transformer']).validate(1)\n"
+            "print('loaded and validated')\n"
+            "for refused in (\n"
+            "    lambda: load_config(cli_args=['--model.model_type=no_such_model']),\n"
+            "    lambda: JobConfig(model=ModelConfig(model_type='no_such_model')).validate(1),\n"
+            "):\n"
+            "    try:\n"
+            "        refused()\n"
+            "    except ValueError as e:\n"
+            "        print(e)\n"
         )
         result = subprocess.run(
             [sys.executable, "-c", code],
@@ -393,13 +407,13 @@ class TestPluginModelType:
         )
 
         assert result.returncode == 0, result.stderr
-        assert result.stdout.splitlines() == [
-            "validated",
+        refusal = (
             "model.model_type = 'no_such_model' is not registered under 'model'. Registered "
             "'model' names: ['transformer']. A plugin's model is registered once the module "
             "that registers it is imported, as load_config does for the modules listed in "
-            "'plugins'.",
-        ]
+            "'plugins'."
+        )
+        assert result.stdout.splitlines() == ["loaded and validated", refusal, refusal]
 
     def test_core_model_type_is_the_name_the_transformer_registers(self):
         model = registry.get_model(CORE_MODEL_TYPE)(ModelConfig(**TINY["model"]))

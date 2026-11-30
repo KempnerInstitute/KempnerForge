@@ -22,7 +22,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
-from kempnerforge.config.model import CORE_MLP_KEY_ACTIVATIONS, Activation, NormType
+from kempnerforge.config.model import (
+    CORE_MLP_KEY_ACTIVATIONS,
+    Activation,
+    ModelConfig,
+    NormType,
+    check_registered_model_type,
+)
 from kempnerforge.config.registry import registry
 from kempnerforge.config.scheduler import SchedulerType
 from kempnerforge.config.schema import JobConfig
@@ -186,11 +192,18 @@ def _coerce_number(field_type: type[int] | type[float], value: Any) -> int | flo
 
 
 def _coerce_field(dc_type: type, name: str, hint: Any, raw: Any) -> Any:
-    """``_coerce_value`` for the field ``name`` of ``dc_type``, whose errors name it."""
+    """``_coerce_value`` for the field ``name`` of ``dc_type``, whose errors name it.
+
+    ``ModelConfig.model_type`` must also name a registered model, which the modules in
+    ``plugins`` have registered by now (see ``check_registered_model_type``).
+    """
     try:
-        return _coerce_value(hint, raw)
+        value = _coerce_value(hint, raw)
     except ValueError as e:
         raise ValueError(f"{dc_type.__name__}.{name}: {e}") from None
+    if dc_type is ModelConfig and name == "model_type":
+        check_registered_model_type(value)
+    return value
 
 
 _type_hints_cache: dict[type, dict[str, Any]] = {}

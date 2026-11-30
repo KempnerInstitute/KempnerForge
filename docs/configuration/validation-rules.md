@@ -328,10 +328,12 @@ model.model_type != "transformer" && (vlm set || distributed.pp > 1)  →  Value
 ```
 
 `"transformer"` is core's `Transformer` and passes whatever was imported;
-any other name must be registered by the time `validate` runs, as the
-modules in `plugins` are once `load_config` imports them, and the error
-lists the registered names. A text run would otherwise fail on the name
-only when it builds the model, and the other runs not at all.
+any other name must be registered, as the modules in `plugins` are once
+`load_config` imports them, and the error lists the registered names. The
+loader checks this as the config loads (see [Registry](registry.md)), and
+`validate` checks it again for a config built in code. A text run would
+otherwise fail on the name only when it builds the model, and the other
+runs not at all.
 
 Only a text run without pipeline parallelism looks `model.model_type` up
 in the `model` registry. A VLM run builds core's `Transformer` inside the
