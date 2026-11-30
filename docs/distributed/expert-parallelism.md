@@ -200,7 +200,12 @@ EP runs after TP and before FSDP2 — see
   (`torch._grouped_mm`) doesn't go through `Float8Linear.forward`, so
   FP8 applied there is ineffective and adds surprise failures.
   See [FP8 § Exclusion rules](fp8.md#exclusion-rules).
-- **EP + VLM**: `JobConfig.validate` rejects `ep > 1` for
+- **EP + VLM**: `JobConfig.validate` rejects `ep > 1` for a VLM arch
+  whose config class does not turn on `supports_expert_parallel`, which
+  is off for a class derived directly from `VLMConfig` until it overrides
+  it, so an arch a plugin registers that way runs EP only once its author
+  turns it on; a subclass of an in-tree config class inherits that class's
+  answer. `joint_decoder` and `cross_attention` turn it on. It stays off for
   `vlm.arch = "mot"`, whose blocks the per-sub-module wrap above cannot
   take (it expects `layer.attention` and `layer.mlp`, and `MoTBlock` has
   `attn` and per-modality experts), and for `vlm.arch = "moma"`, whose

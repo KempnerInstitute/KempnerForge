@@ -429,15 +429,25 @@ Checked first when `distributed.tp > 1`, ahead of head divisibility, so the
 error names the arch rather than a head count:
 
 ```
-isinstance(vlm, MoTConfig) && distributed.tp > 1             →  ValueError
-vlm set && distributed.tp > 1 && sequence parallelism on     →  ValueError
+vlm set && !vlm.supports_tensor_parallel && distributed.tp > 1   →  ValueError
+vlm set && distributed.tp > 1 && sequence parallelism on         →  ValueError
 ```
+
+Each `VLMConfig` class says whether its arch runs under tensor parallelism
+with the `supports_tensor_parallel` property, which is `False` for a class
+derived directly from `VLMConfig` until it overrides it, so an arch a plugin
+registers that way is refused until its author has checked it under tensor
+parallelism and turned the property on. `joint_decoder`, `cross_attention`
+and `moma` turn it on, and `mot` keeps it off; a subclass of one of these
+classes inherits its answer, and a bare `VLMConfig`, which builds the joint
+decoder, answers as `JointDecoderConfig`. The checks act on the class of the `[vlm]`
+config, and the errors name that class's arch, followed by the reason the
+class gives in `tensor_parallel_refusal`, which by default names the
+property to override.
 
 The tensor-parallel plan
 ([`apply_tensor_parallel`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/tensor_parallel.py))
-is written for `TransformerBlock` and `CrossAttentionBlock`. The checks
-act on the class of the `[vlm]` config, and the errors name that class's
-arch.
+is written for `TransformerBlock` and `CrossAttentionBlock`.
 
 - `mot`: `MoTBlock` renames the attention modules (`attn_norm`, `attn`) and
   holds `mlp_norm` and `mlp` as per-modality `ModuleDict`s, so the build
@@ -539,15 +549,22 @@ model.is_moe && distributed.pp > 1  →  ValueError
 ```
 
 Rationale: routing is data-dependent and resists pipeline-stage
-splitting. Use FSDP, TP, or EP instead; for `vlm.arch = "mot"` the error
-offers FSDP alone, since MoT runs neither TP nor EP.
+splitting. Use FSDP, TP, or EP instead; for a VLM arch whose config class
+turns on neither `supports_tensor_parallel` nor `supports_expert_parallel`,
+such as `vlm.arch = "mot"`, the error offers FSDP alone, since the arch runs
+neither TP nor EP.
 
 ### Expert parallel
 
 When `distributed.ep > 1`:
 
-- `vlm.arch` must not be `"mot"` or `"moma"`. Checked first, so these jobs
-  get their own reason whatever `model.num_experts` is:
+- The `[vlm]` config class must turn on `supports_expert_parallel`, which
+  is `False` for a class derived directly from `VLMConfig` until it
+  overrides it, so an arch a plugin registers that way is refused until its
+  author has checked it under expert parallelism. `joint_decoder` and
+  `cross_attention` turn it on, and `mot` and `moma` keep it off; a subclass
+  of one of these classes inherits its answer. Checked first, so these jobs get their own reason
+  (the class's `expert_parallel_refusal`) whatever `model.num_experts` is:
   - `mot`: the FSDP2 wrap for expert-parallel blocks expects
     `layer.attention` and `layer.mlp`, and `MoTBlock` names its attention
     `attn` and keeps its experts per modality, so the model build fails. MoT

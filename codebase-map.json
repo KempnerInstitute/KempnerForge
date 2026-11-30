@@ -210,7 +210,8 @@
         "tests/unit/test_fp8.py::TestFP8Config",
         "tests/unit/test_vision_config.py::TestHFEncoderPath",
         "tests/unit/test_video_config.py::TestJobConfigVideoWiring",
-        "tests/unit/test_config.py::TestCrossAttentionUnderTensorParallelism"
+        "tests/unit/test_config.py::TestCrossAttentionUnderTensorParallelism",
+        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn"
       ]
     },
     "kempnerforge/config/vlm.py": {
@@ -228,18 +229,21 @@
             "__post_init__()",
             "residual_stream_image_tokens() -> int",
             "declared_arch() -> str",
-            "for_arch(arch, **kwargs) -> VLMConfig"
+            "for_arch(arch, **kwargs) -> VLMConfig",
+            "supports_tensor_parallel -> bool and supports_expert_parallel -> bool (properties JobConfig.validate reads; False for a class derived directly from VLMConfig until it overrides them, a subclass of an in-tree config class inherits its answers, VLMConfig itself answers as JointDecoderConfig)",
+            "tensor_parallel_refusal -> str and expert_parallel_refusal -> str (properties: the reason JobConfig.validate gives while the matching capability is off; the default names the property to override)"
           ]
         },
         "JointDecoderConfig(VLMConfig)": {
-          "purpose": "Joint-Decoder: image embeds prepended to text via prefix_embeds + output_slice. arch='joint_decoder'"
+          "purpose": "Joint-Decoder: image embeds prepended to text via prefix_embeds + output_slice. arch='joint_decoder'. Turns on supports_tensor_parallel and supports_expert_parallel"
         },
         "CrossAttentionConfig(VLMConfig)": {
           "purpose": "Cross-Attention (Llama-3-V style): image K/V flows into separate CrossAttentionBlocks at a configurable cadence. arch='cross_attention'",
           "methods": [
             "__post_init__()",
             "residual_stream_image_tokens() -> 0",
-            "resolved_heads(model_n_heads) -> (n_heads, n_kv_heads)"
+            "resolved_heads(model_n_heads) -> (n_heads, n_kv_heads)",
+            "supports_tensor_parallel -> True and supports_expert_parallel -> True (properties)"
           ]
         },
         "MoTConfig(VLMConfig)": {
@@ -247,7 +251,8 @@
           "methods": [
             "__post_init__()",
             "residual_stream_image_tokens() -> num_tokens",
-            "resolved_image_heads(model_n_heads, model_n_kv_heads) -> (n_heads, n_kv_heads)"
+            "resolved_image_heads(model_n_heads, model_n_kv_heads) -> (n_heads, n_kv_heads)",
+            "tensor_parallel_refusal and expert_parallel_refusal (properties: MoT keeps both capabilities off)"
           ]
         }
       },
@@ -269,6 +274,8 @@
         "tests/unit/test_vlm_config.py::TestMoTConfig",
         "tests/unit/test_vlm_config.py::TestModalityStrategyRegistry",
         "tests/unit/test_vlm_config.py::TestModelConfigWithVLM",
+        "tests/unit/test_vlm_config.py::TestParallelismCapabilities",
+        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn",
         "tests/unit/test_freeze.py::TestFreezeNames"
       ]
     },
@@ -2269,12 +2276,13 @@
         "classes": [
           "TestVLMConfigValidation(9)",
           "TestVLMConfigSubclasses(9)",
+          "TestParallelismCapabilities(1)",
           "TestCrossAttentionResolvedHeads(5)",
           "TestMoTConfig(21)",
           "TestModalityStrategyRegistry(4)",
           "TestModelConfigWithVLM(5)"
         ],
-        "count": 53
+        "count": 54
       },
       "tests/unit/test_vlm_dataset.py": {
         "classes": [

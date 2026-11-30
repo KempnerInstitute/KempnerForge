@@ -151,8 +151,12 @@ See
 ## VLM architectures
 
 The plan is written for `TransformerBlock` and `CrossAttentionBlock`.
-`JobConfig.validate` rejects `tp > 1`, ahead of the head-divisibility
-check, wherever a VLM run would fail or shard nothing:
+Each VLM config class says whether its arch runs under tensor parallelism
+with `supports_tensor_parallel`, which is off for a class derived directly
+from `VLMConfig` until the class turns it on (a subclass of an in-tree
+config class inherits that class's answer). `JobConfig.validate` rejects `tp > 1`, ahead
+of the head-divisibility check, for an arch that has not turned it on,
+and for every arch while SequenceParallel is on:
 
 | `vlm.arch` | SequenceParallel on (dense, untied embeddings) | SequenceParallel off (MoE or tied embeddings) |
 |------------|------------------------------------------------|-----------------------------------------------|
@@ -160,7 +164,9 @@ check, wherever a VLM run would fail or shard nothing:
 | `joint_decoder` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains |
 | `moma` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains with tied embeddings (MoMa keeps `model.num_experts = 0`) |
 | `cross_attention` | Rejected: the cross-attention blocks have no SequenceParallel plan | Trains, with both cross-attention head counts and the MLP hidden dim divisible by `tp` |
+| A plugin's arch | Rejected | Rejected until its config class turns `supports_tensor_parallel` on |
 
+`mot` keeps `supports_tensor_parallel` off; the other three turn it on.
 With SequenceParallel off the plan shards the transformer blocks and the
 cross-attention blocks, and MoMa's expert groups stay whole on every TP
 rank, as MoE experts do. See
