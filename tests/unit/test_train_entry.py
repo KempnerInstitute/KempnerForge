@@ -6029,16 +6029,26 @@ class TestEosFromTokenizer:
 
 class TestPpBuildFlags:
     def test_fp8_and_compile_are_applied_on_the_pp_path(self, monkeypatch):
+        """The stage is compiled in place, so the build returns the stage itself."""
         stage, calls = FakeStageModule(), {}
         entry = _stub_pp(monkeypatch, stage, calls)
         compiled: list = []
-        monkeypatch.setattr(torch, "compile", lambda m: compiled.append(m) or m)
+
+        def fake_compile(target):
+            """Like ``torch.compile``: a module comes back wrapped, a function as a new one."""
+            compiled.append(target)
+            if isinstance(target, nn.Module):
+                return nn.Sequential(target)
+            return lambda *args, **kwargs: target(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "compile", fake_compile)
 
         config = make_config()
         config.distributed.pp = 2
         config.train.mixed_precision = "fp8"
         config.train.compile_model = True
 
-        entry.build_model(config, _pp_runtime(), "LOSS")
+        model, _ = entry.build_model(config, _pp_runtime(), "LOSS")
         assert calls.get("apply_float8") is True
-        assert compiled and compiled[0] is stage
+        assert model is stage
+        assert [getattr(fn, "__self__", None) for fn in compiled] == [stage]

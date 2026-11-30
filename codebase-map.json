@@ -1020,7 +1020,7 @@
       "purpose": "Training job orchestration — build phases, run the loop, tear down",
       "functions": [
         "run_training(config, step_fn=None, hooks=None)",
-        "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None]",
+        "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
         "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int]",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
@@ -1029,6 +1029,7 @@
       "tested_by": [
         "tests/unit/test_train_entry.py::TestRunTraining",
         "tests/unit/test_train_entry.py::TestBuildPhaseHelpers",
+        "tests/unit/test_pipeline_grad_clip.py::TestCompiledStageSync",
         "tests/unit/test_train_entry.py::TestResumePastAnUnfreezeStage",
         "tests/unit/test_train_entry.py::TestResumeACheckpointThatLeftTheModuleOut",
         "tests/unit/test_train_entry.py::TestStageChangeWarmStart",
@@ -2010,9 +2011,10 @@
       },
       "tests/unit/test_pipeline_grad_clip.py": {
         "classes": [
-          "TestClipAcrossPipelineStages(11)"
+          "TestClipAcrossPipelineStages(11)",
+          "TestCompiledStageSync(1)"
         ],
-        "count": 11
+        "count": 12
       },
       "tests/unit/test_loss.py": {
         "classes": [

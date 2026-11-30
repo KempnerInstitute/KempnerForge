@@ -1,4 +1,4 @@
-"""Gradient clipping across pipeline stages, on CPU over gloo."""
+"""Gradient clipping and FSDP2 gradient sync across pipeline stages, on CPU over gloo."""
 
 from __future__ import annotations
 
@@ -239,6 +239,104 @@ def _check_pipeline_step(rank: int, world: int, port: int, with_ids: bool = Fals
             )
 
 
+def _check_compiled_stage_sync(rank: int, world: int, port: int) -> None:
+    """``build_model``'s pp=2 x dp_shard=2 stage syncs once per step, compiled or not.
+
+    Each build runs three steps of four microbatches and counts its stage's FSDP2
+    all-gathers and reduce-scatters in the two after the first, which also infers the
+    stage's shapes. The schedule holds off FSDP2's reduce-scatter and reshard after each
+    microbatch's backward only for a stage it sees as an ``FSDPModule``. A backend that
+    records each graph it is given and runs it as captured stands in for Inductor: what
+    the schedule does depends on the stage's type, not on the code a backend generates,
+    and the recorded graphs show the compiled build ran compiled code.
+    """
+    import functools
+    from collections.abc import Callable
+    from typing import Any
+    from unittest import mock
+
+    import torch.nn.functional as F
+    from torch.distributed.fsdp import FSDPModule
+    from torch.distributed.fsdp._fully_shard import _fsdp_param_group
+
+    import kempnerforge.distributed.pipeline_parallel as pp
+    from kempnerforge.config.schema import DistributedConfig, JobConfig, ModelConfig, TrainConfig
+    from kempnerforge.training.entry import build_model
+    from kempnerforge.training.runtime import RuntimeContext
+
+    def loss_fn(out: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return F.cross_entropy(out.flatten(0, 1).float(), target.flatten())
+
+    graphs: list[torch.fx.GraphModule] = []
+    stages: list[Any] = []
+    build_stage = pp.build_pipeline_stage
+
+    def record_graph(gm: torch.fx.GraphModule, example_inputs: list) -> Callable[..., Any]:
+        """Keep the graph and run it as captured, as the ``eager`` backend does."""
+        graphs.append(gm)
+        return gm.forward
+
+    def record_stage(*args: Any, **kwargs: Any) -> Any:
+        """Build the pipeline stage and keep it, so its ``submod`` can be read."""
+        stages.append(build_stage(*args, **kwargs))
+        return stages[-1]
+
+    micro, n_micro, seq = 2, 4, 32
+    gather, reduce = _fsdp_param_group.foreach_all_gather, _fsdp_param_group.foreach_reduce
+    with (
+        gloo_group(rank, world, port),
+        mock.patch.object(torch, "compile", functools.partial(torch.compile, backend=record_graph)),
+        mock.patch.object(pp, "build_pipeline_stage", record_stage),
+        mock.patch.object(_fsdp_param_group, "foreach_all_gather", wraps=gather) as all_gathers,
+        mock.patch.object(_fsdp_param_group, "foreach_reduce", wraps=reduce) as reduce_scatters,
+    ):
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("pp", "dp_shard"))
+        runtime = RuntimeContext(
+            rank=rank,
+            local_rank=rank,
+            world_size=world,
+            device=torch.device("cpu"),
+            device_mesh=mesh,
+        )
+        generator = torch.Generator().manual_seed(rank)
+        per_step: dict[bool, list[tuple[int, int]]] = {}
+        captured: dict[bool, int] = {}
+        for compiled in (False, True):
+            config = JobConfig(
+                model=ModelConfig(dim=64, n_layers=4, n_heads=4, vocab_size=128, max_seq_len=seq),
+                train=TrainConfig(
+                    batch_size=micro,
+                    seq_len=seq,
+                    grad_accum_steps=n_micro,
+                    compile_model=compiled,
+                    mixed_precision="fp32",
+                ),
+                distributed=DistributedConfig(pp=2, dp_shard=2),
+            )
+            model, pipeline = build_model(config, runtime, loss_fn)
+            assert pipeline is not None
+            graphs.clear()
+            counts = []
+            for _ in range(3):
+                tokens = torch.randint(0, 128, (micro * n_micro, seq), generator=generator)
+                labels = torch.randint(0, 128, (micro * n_micro, seq), generator=generator)
+                before = all_gathers.call_count, reduce_scatters.call_count
+                if pipeline.rank == 0:
+                    pipeline.schedule.step(tokens, target=labels, losses=[])
+                else:
+                    pipeline.schedule.step(target=labels, losses=[])
+                counts.append(
+                    (all_gathers.call_count - before[0], reduce_scatters.call_count - before[1])
+                )
+                model.zero_grad(set_to_none=True)
+            per_step[compiled] = counts[1:]
+            captured[compiled] = len(graphs)
+        units = sum(isinstance(m, FSDPModule) for m in model.modules())
+        assert per_step[True] == per_step[False] == [(units, units)] * 2, per_step
+        assert captured[False] == 0 < captured[True], captured
+        assert stages[-1].submod is model and isinstance(model, FSDPModule)
+
+
 class TestClipAcrossPipelineStages:
     @pytest.mark.parametrize("world", [2, 4])
     def test_every_stage_clips_with_the_whole_model_norm(self, world):
@@ -290,3 +388,10 @@ class TestClipAcrossPipelineStages:
     def test_fp64_stages_keep_an_fp64_norm(self):
         """fp64 gradients clip with an fp64 norm instead of failing to narrow to fp32."""
         spawn(_check_fp64_stage, 2)
+
+
+class TestCompiledStageSync:
+    def test_a_compiled_stage_syncs_once_per_step_as_an_eager_one(self):
+        """With ``train.compile_model`` the schedule still holds the FSDP2 stage, so each unit
+        is all-gathered and reduce-scattered once per step, not once per microbatch."""
+        spawn(_check_compiled_stage_sync, 4)
