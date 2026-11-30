@@ -2337,6 +2337,10 @@
         ],
         "count": 52
       },
+      "tests/unit/test_telemetry_scripts.py": {
+        "note": "Module-level pytest functions (no Test* classes): the weak-scaling benchmark's pulse_capture.sh, with a stub kempnerpulse found through KEMPNERPULSE, on PATH or in ~/.local/bin, writes <config>_<host>_s<k>.csv snapshots that parse_results.pulse_summary averages into one row; without kempnerpulse it names where it looked on one stderr line and exits 0; a failed or empty snapshot leaves no CSV; the host part is SLURMD_NODENAME or hostname -s with _ turned into -, or unknown; run_one.sbatch says it captured no telemetry when pulse_capture.sh is missing, and hands the real script the config name and pulse directory",
+        "count": 6
+      },
       "tests/unit/test_checkpoint_security.py": {
         "classes": [
           "TestLoadTrainStateOwnershipGate(4)",
