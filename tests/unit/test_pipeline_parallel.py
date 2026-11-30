@@ -14,6 +14,7 @@ from kempnerforge.distributed.pipeline_parallel import (
     build_stage_module,
     compute_layer_assignment,
 )
+from kempnerforge.model.transformer import Transformer
 from tests.gloo_ranks import gloo_group, spawn
 
 
@@ -276,6 +277,66 @@ class TestStageModuleDocIds:
             out_sdpa = stage("sdpa")(tokens, doc_ids)
             out_flex = stage("flex")(tokens, doc_ids)
         torch.testing.assert_close(out_flex, out_sdpa)
+
+
+class TestStageModuleGroupIds:
+    """``attention_group_ids`` reach a stage's mask as ``doc_ids`` do, as a schedule kwarg.
+
+    Forward only, for the reason ``TestStageModuleDocIds`` gives. A real pipeline step
+    with the ids runs in ``tests/unit/test_pipeline_grad_clip.py``.
+    """
+
+    @staticmethod
+    def _ids(batch: int, seq_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Two documents per row, each opening with a group of four tokens."""
+        half = seq_len // 2
+        doc_ids = torch.tensor([[0] * half + [1] * (seq_len - half)] * batch)
+        groups = torch.full((batch, seq_len), -1, dtype=torch.long)
+        groups[:, :4] = 0
+        groups[:, half : half + 4] = 1
+        return doc_ids, groups
+
+    @pytest.mark.parametrize("backend", ["sdpa", "flex"])
+    def test_two_stages_match_the_full_model(self, backend):
+        """Given the batch's doc and group ids, the stages compute the full model's logits.
+
+        Without the group ids they compute other logits, so the groups take part in the match.
+        """
+        config = ModelConfig(
+            dim=64,
+            n_layers=8,
+            n_heads=4,
+            vocab_size=256,
+            max_seq_len=32,
+            attention_backend=backend,
+        )
+        torch.manual_seed(0)
+        reference = Transformer(config)
+        weights = reference.state_dict()
+        stages = []
+        for pp_rank in range(2):
+            stage = build_stage_module(config, pp_rank=pp_rank, pp_size=2)
+            stage.load_state_dict({k: v for k, v in weights.items() if k in stage.state_dict()})
+            stages.append(stage)
+        tokens = torch.randint(0, 256, (2, 16), generator=torch.Generator().manual_seed(7))
+        doc_ids, groups = self._ids(2, 16)
+
+        def pipelined(**ids: torch.Tensor) -> torch.Tensor:
+            return stages[1](stages[0](tokens, **ids), **ids)
+
+        with torch.no_grad():
+            grouped = pipelined(doc_ids=doc_ids, attention_group_ids=groups)
+            expected = reference(tokens, doc_ids=doc_ids, attention_group_ids=groups)
+            causal = pipelined(doc_ids=doc_ids)
+        torch.testing.assert_close(grouped, expected)
+        assert not torch.allclose(grouped, causal, rtol=1e-3, atol=1e-3)
+
+    def test_group_ids_of_another_dtype_are_refused(self, small_config):
+        """A stage refuses the group ids ``Transformer.forward`` refuses."""
+        module = PipelineStageModule(small_config, stage_id=0, num_stages=2, layer_range=(0, 4))
+        _, groups = self._ids(2, 16)
+        with pytest.raises(ValueError, match="attention_group_ids.dtype must be torch.long"):
+            module(torch.randint(0, 256, (2, 16)), attention_group_ids=groups.int())
 
 
 def _check_stage_group_with_pp_second(rank: int, world: int, port: int) -> None:

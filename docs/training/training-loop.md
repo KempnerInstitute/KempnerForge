@@ -45,6 +45,9 @@ Key mechanics:
   data-parallel ranks when logged.
 - **Loss scaling** — `loss / grad_accum_steps` keeps the effective
   learning rate invariant to the accumulation factor.
+- **Attention ids**: a packed batch's `doc_ids` reach the model, and so
+  do its `attention_group_ids` when a collator emits them. A batch
+  without group ids calls the model without that argument, as before.
 
 ### PP step (`pipeline_step`)
 
@@ -67,7 +70,11 @@ Under PP, microbatches are collected up front and handed as one tensor
 to the schedule (`1f1b` / `gpipe`, built by
 [`build_pipeline_schedule`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/pipeline_parallel.py)).
 The schedule splits along dim 0 internally; the Python loop only sees
-one `step()` call. Loss is meaningful only on the last stage and is
+one `step()` call. A batch's `doc_ids` and `attention_group_ids`, when
+it has them, go to that call as keyword arguments on every stage and
+are split the same way (see
+[Pipeline parallelism § Training step under PP](../distributed/pipeline-parallelism.md#training-step-under-pp)).
+Loss is meaningful only on the last stage and is
 broadcast across the PP dimension for logging. The gradient norm is not
 broadcast: every stage clips with the whole model's norm, so each one
 already has it.

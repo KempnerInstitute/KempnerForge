@@ -470,6 +470,29 @@ class TestTextStep:
         result = session.step_fn(session, 0)
         assert result.loss > 0
 
+    def test_group_ids_reach_the_model_when_the_batch_has_them(self):
+        """A batch's ``attention_group_ids`` reach the model; a batch without them adds none."""
+        seen: list[dict[str, Any]] = []
+
+        class GroupAwareModel(TinyTextModel):
+            def forward(self, input_ids, doc_ids=None, **kwargs):
+                seen.append(kwargs)
+                return super().forward(input_ids, doc_ids)
+
+        plain = {
+            "input_ids": torch.zeros(2, 4, dtype=torch.long),
+            "labels": torch.zeros(2, 4, dtype=torch.long),
+        }
+        groups = torch.tensor([[0, 0, -1, -1], [-1, 1, 1, -1]])
+        session = make_session(
+            make_config(grad_accum_steps=2),
+            model=GroupAwareModel(),
+            data=DataPipeline(dataloader=[{**plain, "attention_group_ids": groups}, plain]),
+        )
+        session.step_fn(session, 0)
+        assert [set(kwargs) for kwargs in seen] == [{"attention_group_ids"}, set()]
+        assert torch.equal(seen[0]["attention_group_ids"], groups)
+
 
 class TestAutocastFallback:
     """``TrainingSession.autocast_dtype`` puts the step body's forward under ``torch.autocast``."""
@@ -4395,9 +4418,10 @@ class TestPipelineStep:
 
 
 class TestPipelineStepPacked:
-    """``doc_ids`` reaches the schedule as a kwarg, on every rank.
+    """``doc_ids``, and ``attention_group_ids`` with them, reach the schedule as kwargs, on
+    every rank.
 
-    Two reasons it cannot be positional. A schedule hands positional args to
+    Two reasons they cannot be positional. A schedule hands positional args to
     stage 0 only, so later stages would never see them; and a positional arg
     becomes an inter-stage activation, which ``PipelineStage`` marks as
     requiring grad without checking dtype -- so an integer tensor fails as soon
@@ -4405,7 +4429,10 @@ class TestPipelineStepPacked:
     still runs, it just attends across document boundaries.
     """
 
-    def _packed_session(self, monkeypatch, rank, size, sched, *, packed=True):
+    GROUPS = ((0, 0, -1, -1, 1, 1, -1, -1),) * 2
+    """Each document's first two tokens see each other."""
+
+    def _packed_session(self, monkeypatch, rank, size, sched, *, packed=True, groups=False):
         import kempnerforge.training.loop as loop
         from kempnerforge.training.runtime import PipelineBundle
 
@@ -4419,6 +4446,8 @@ class TestPipelineStepPacked:
         }
         if packed:
             batch["doc_ids"] = torch.tensor([[0] * 4 + [1] * 4] * 2)
+        if groups:
+            batch["attention_group_ids"] = torch.tensor(self.GROUPS)
 
         config = make_config()
         config.distributed.pp = size
@@ -4443,6 +4472,18 @@ class TestPipelineStepPacked:
             and torch.equal(a, call["kwargs"]["doc_ids"])
             for a in call["args"][1:]
         ), f"{label} stage passed doc_ids positionally"
+
+    @pytest.mark.parametrize("rank,size,label", [(0, 2, "first"), (1, 2, "last"), (1, 3, "middle")])
+    def test_group_ids_arrive_as_a_kwarg(self, monkeypatch, rank, size, label):
+        """A batch's ``attention_group_ids`` reach every stage as ``doc_ids`` do."""
+        sched = FakeSchedule()
+        session = self._packed_session(monkeypatch, rank, size, sched, groups=True)
+        session.step_fn(session, 0)
+
+        call = sched.calls[0]
+        assert set(call["kwargs"]) == {"doc_ids", "attention_group_ids"}, f"{label} stage"
+        assert torch.equal(call["kwargs"]["attention_group_ids"], torch.tensor(self.GROUPS))
+        assert len(call["args"]) == int(rank == 0), f"{label} stage passed ids positionally"
 
     def test_unpacked_batch_sends_no_doc_ids(self, monkeypatch):
         """An unpacked run must not grow a kwarg it never had."""

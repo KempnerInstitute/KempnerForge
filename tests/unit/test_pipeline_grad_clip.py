@@ -162,8 +162,12 @@ def _check_fp64_stage(rank: int, world: int, port: int) -> None:
         torch.testing.assert_close(norm, norm_sq.sqrt())
 
 
-def _check_pipeline_step(rank: int, world: int, port: int) -> None:
-    """A real 1F1B step with FSDP2 on pp=2 x dp_shard=2, clipped, against one process."""
+def _check_pipeline_step(rank: int, world: int, port: int, with_ids: bool = False) -> None:
+    """A real 1F1B step with FSDP2 on pp=2 x dp_shard=2, clipped, against one process.
+
+    With ``with_ids`` each row packs two documents that each open with a group of four
+    tokens, and every stage gets the ids as schedule kwargs, as ``pipeline_step`` passes them.
+    """
     import torch.nn.functional as F
     from torch.distributed.fsdp import MixedPrecisionPolicy
 
@@ -207,14 +211,26 @@ def _check_pipeline_step(rank: int, world: int, port: int) -> None:
         generator = torch.Generator().manual_seed(7)
         tokens = torch.randint(0, config.vocab_size, (2 * per_dp_batch, seq), generator=generator)
         labels = torch.randint(0, config.vocab_size, (2 * per_dp_batch, seq), generator=generator)
+        ids: dict[str, torch.Tensor] = {}
+        if with_ids:
+            half = seq // 2
+            doc_ids = torch.tensor([[0] * half + [1] * half] * (2 * per_dp_batch))
+            groups = torch.full_like(doc_ids, -1)
+            groups[:, :4] = 0
+            groups[:, half : half + 4] = 1
+            ids = {"doc_ids": doc_ids, "attention_group_ids": groups}
+            with torch.no_grad():
+                causal = reference(tokens, doc_ids=doc_ids)
+                assert not torch.allclose(reference(tokens, **ids), causal, rtol=1e-3, atol=1e-3)
         rows = slice(dp_rank * per_dp_batch, (dp_rank + 1) * per_dp_batch)
+        own_ids = {key: value[rows] for key, value in ids.items()}
         if pp_rank == 0:
-            schedule.step(tokens[rows], target=labels[rows], losses=[])
+            schedule.step(tokens[rows], target=labels[rows], losses=[], **own_ids)
         else:
-            schedule.step(target=labels[rows], losses=[])
+            schedule.step(target=labels[rows], losses=[], **own_ids)
         norm = clip_grad_norm_(stage_module, 0.05, pp_group=mesh["pp"].get_group())
 
-        loss_fn(reference(tokens), labels).backward()
+        loss_fn(reference(tokens, **ids), labels).backward()
         ref_norm = clip_grad_norm_(reference, 0.05)
         torch.testing.assert_close(norm, ref_norm, rtol=2e-4, atol=0.0)
         for name, p in stage_module.named_parameters():
@@ -247,6 +263,11 @@ class TestClipAcrossPipelineStages:
     def test_pipeline_step_with_fsdp2_matches_one_process(self):
         """Gradients from a real pipeline step with FSDP2 clip exactly as one process's do."""
         spawn(_check_pipeline_step, 4)
+
+    def test_packed_pipeline_step_with_group_ids_matches_one_process(self):
+        """Doc and group ids reach every stage as schedule kwargs, so the step's gradients
+        match one process's given the same ids."""
+        spawn(_check_pipeline_step, 4, True)
 
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
     def test_half_precision_stages_clip_with_the_fp32_norm(self, dtype):

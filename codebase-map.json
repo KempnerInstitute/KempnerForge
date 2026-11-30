@@ -1000,6 +1000,8 @@
         "tests/unit/test_train_entry.py::TestBatchStream",
         "tests/unit/test_train_entry.py::TestMoEMetrics",
         "tests/unit/test_train_entry.py::TestSelectStepFn",
+        "tests/unit/test_train_entry.py::TestTextStep",
+        "tests/unit/test_train_entry.py::TestPipelineStepPacked",
         "tests/unit/test_train_entry.py::TestCheckpointExtra",
         "tests/unit/test_train_entry.py::TestUnfreezeAtAStage",
         "tests/integration/test_freeze_schedule_compile.py",
@@ -1340,7 +1342,7 @@
         "PipelineStageModule": {
           "purpose": "Model chunk for a single pipeline stage",
           "methods": [
-            "forward(x)",
+            "forward(x, doc_ids=None, attention_group_ids=None)",
             "init_weights_and_freqs()"
           ]
         }
@@ -1349,6 +1351,7 @@
         "get_pp_mesh(device_mesh) -> DeviceMesh | None",
         "get_pp_rank(device_mesh) -> int",
         "get_pp_size(device_mesh) -> int",
+        "build_stage_group(device_mesh, timeout_sec=None) -> ProcessGroup",
         "compute_layer_assignment(n_layers, pp_size) -> list[tuple]",
         "build_stage_module(config, pp_rank, pp_size) -> PipelineStageModule",
         "build_pipeline_stage(stage_module, device_mesh, device, batch_size, seq_len, param_dtype) -> PipelineStage",
@@ -1358,7 +1361,11 @@
         "tests/unit/test_pipeline_parallel.py::TestComputeLayerAssignment",
         "tests/unit/test_pipeline_parallel.py::TestPipelineStageModule",
         "tests/unit/test_pipeline_parallel.py::TestBuildStageModule",
-        "tests/unit/test_pipeline_parallel.py::TestPipelineScheduleConfig"
+        "tests/unit/test_pipeline_parallel.py::TestPipelineScheduleConfig",
+        "tests/unit/test_pipeline_parallel.py::TestStageModuleDocIds",
+        "tests/unit/test_pipeline_parallel.py::TestStageModuleGroupIds",
+        "tests/unit/test_pipeline_parallel.py::TestBuildStageGroup",
+        "tests/unit/test_pipeline_grad_clip.py::TestClipAcrossPipelineStages"
       ]
     },
     "kempnerforge/distributed/utils.py": {
@@ -1375,7 +1382,8 @@
         "tests/unit/test_distributed.py::TestClipGradNorm",
         "tests/unit/test_dp_info.py::TestDataParallelReduction",
         "tests/unit/test_shutdown_agreement.py::TestAnyRank",
-        "tests/unit/test_ep_gradients.py::TestClipUnderExpertParallelism"
+        "tests/unit/test_ep_gradients.py::TestClipUnderExpertParallelism",
+        "tests/unit/test_pipeline_grad_clip.py::TestClipAcrossPipelineStages"
       ]
     },
     "kempnerforge/checkpoint/state.py": {
@@ -1993,9 +2001,18 @@
           "TestComputeLayerAssignment(7)",
           "TestPipelineStageModule(10)",
           "TestBuildStageModule(4)",
-          "TestPipelineScheduleConfig(2)"
+          "TestPipelineScheduleConfig(2)",
+          "TestStageModuleDocIds(3)",
+          "TestStageModuleGroupIds(2)",
+          "TestBuildStageGroup(2)"
         ],
-        "count": 23
+        "count": 30
+      },
+      "tests/unit/test_pipeline_grad_clip.py": {
+        "classes": [
+          "TestClipAcrossPipelineStages(11)"
+        ],
+        "count": 11
       },
       "tests/unit/test_loss.py": {
         "classes": [

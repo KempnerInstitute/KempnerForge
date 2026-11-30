@@ -207,7 +207,12 @@ class PipelineStageModule(nn.Module):
             )
         init_weights(self, self.config)
 
-    def forward(self, x: torch.Tensor, doc_ids: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        doc_ids: torch.Tensor | None = None,
+        attention_group_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Forward pass for this pipeline stage.
 
         Args:
@@ -220,25 +225,35 @@ class PipelineStageModule(nn.Module):
                 stages as an activation -- ``PipelineStage`` calls
                 ``requires_grad_(True)`` on every received buffer without
                 checking dtype, which an integer tensor cannot satisfy. Each
-                stage builds its own document mask from these ids, once per
+                stage builds its own mask from the ids it is given, once per
                 forward: a ``BlockMask`` is not a tensor and could not be
-                transmitted either. Document isolation is the only visibility
-                rule a stage applies; it takes no visibility group ids and no
-                key padding mask.
+                transmitted either.
+            attention_group_ids: Per-token visibility group ids, shape
+                (batch, seq_len), int64; negative means no group. Tokens of one
+                document that share a nonnegative id see each other
+                bidirectionally, as in ``Transformer.forward``. Supplied as a
+                schedule kwarg, like ``doc_ids`` and for the same reason. A
+                stage takes no key padding mask.
 
         Returns:
             For last stage: logits of shape (batch, seq_len, vocab_size).
             For other stages: hidden states of shape (batch, seq_len, dim).
 
         Raises:
-            ValueError: If ``doc_ids`` is not shaped ``(batch, seq_len)``.
+            ValueError: If ``doc_ids`` or ``attention_group_ids`` is not shaped
+                ``(batch, seq_len)``, or ``attention_group_ids`` is not int64.
         """
+        if attention_group_ids is not None and attention_group_ids.dtype != torch.long:
+            raise ValueError(
+                f"attention_group_ids.dtype must be torch.long, got {attention_group_ids.dtype}"
+            )
         attn_mask = build_attention_mask(
             backend=self.config.attention_backend,
             batch=x.shape[0],
             seq_len=x.shape[1],
             device=x.device,
             doc_ids=doc_ids,
+            group_ids=attention_group_ids,
         )
 
         if self.is_first and self.token_embedding is not None:

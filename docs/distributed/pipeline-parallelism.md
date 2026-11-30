@@ -160,6 +160,14 @@ across all microbatches internally. The training loop skips
 schedule owns all of that. See
 [Training loop § PP step](../training/training-loop.md).
 
+A packed batch's `doc_ids`, and its `attention_group_ids` when a
+collator emits them, go to `schedule.step()` on every stage as keyword
+arguments. The schedule splits them into microbatches with the tokens
+and hands each stage its rows, and each stage builds its own attention
+mask from them, as `Transformer.forward` does. They never travel between
+stages as activations: `PipelineStage` makes every tensor it receives
+require grad, which an integer tensor cannot.
+
 The clip passes `pp_group`, so the squared stage norms are summed over
 the stages and every stage scales by the whole model's coefficient.
 Each stage then returns the same `grad_norm`, and only the loss needs
