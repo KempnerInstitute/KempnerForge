@@ -70,6 +70,8 @@ class TinyTextModel(nn.Module):
 
 
 class FakeCheckpointManager:
+    """A pending save stays ``flushing`` until a test sets ``write_ended``."""
+
     def __init__(self) -> None:
         self.ownership: list[str] = []
         self.saves: list[tuple[int, int, dict]] = []
@@ -78,8 +80,13 @@ class FakeCheckpointManager:
         self.tracking_source = None
         self.checkpoint_registrar = None
         self.has_pending_save = False
+        self.write_ended = False
         self.restored_extra: dict = {}
         self.restored_optimizer = False
+
+    @property
+    def flushing(self) -> bool:
+        return self.has_pending_save and not self.write_ended
 
     def save(self, step, tokens_seen=0, scheduler=None, dataloader=None, extra=None) -> None:
         self.saves.append((step, tokens_seen, dict(extra or {})))
@@ -5744,6 +5751,86 @@ class TestCheckpointTiming:
         monkeypatch.setattr(session.tracker, "end_step", record)
         run_training_loop(session)
         assert step_times == [0.0, 0.0]
+
+
+class TestDrainAFinishedSave:
+    """An async save is drained, which moves ``latest`` to it, at the first step boundary
+    at which no rank is still writing it, not at the next save (#490). Each save of
+    ``TestCheckpointTiming``'s session stays pending, and its write running until the test
+    ends it; each drain logs ``checkpoint/wait_sec`` at its step."""
+
+    @staticmethod
+    def _writes_end(session, monkeypatch, at_step: int | None) -> None:
+        """Start each save's write running, and end the one in flight in the step ``at_step``."""
+        ckpt = session.checkpointer
+        save, step_fn = ckpt.save, session.step_fn
+
+        def save_and_write(*args: Any, **kwargs: Any) -> None:
+            save(*args, **kwargs)
+            ckpt.write_ended = False
+
+        def step_and_end(s: TrainingSession, step: int):
+            if step + 1 == at_step:
+                ckpt.write_ended = True
+            return step_fn(s, step)
+
+        monkeypatch.setattr(ckpt, "save", save_and_write)
+        session.step_fn = step_and_end
+
+    def test_a_write_that_ended_is_drained_at_that_steps_vote(self, monkeypatch):
+        config = make_config(max_steps=3)
+        config.checkpoint.interval = 2
+        session, logged = TestCheckpointTiming._session(monkeypatch, config)
+        session.checkpointer.write_ended = True
+        run_training_loop(session)
+        assert TestCheckpointTiming._times(logged, "checkpoint/wait_sec") == [(2, 2.0), (3, 2.0)]
+
+    def test_a_write_still_running_is_drained_at_the_first_vote_after_it_ends(self, monkeypatch):
+        """Step 2's write ends in step 3; step 4's never does, and the final wait drains it."""
+        config = make_config(max_steps=6)
+        config.checkpoint.interval = 2
+        session, logged = TestCheckpointTiming._session(monkeypatch, config)
+        self._writes_end(session, monkeypatch, at_step=3)
+        run_training_loop(session)
+        ckpt = session.checkpointer
+        assert isinstance(ckpt, FakeCheckpointManager)
+        assert ckpt.saved_steps == [2, 4, 6]
+        assert TestCheckpointTiming._times(logged, "checkpoint/wait_sec") == [(3, 2.0), (6, 2.0)]
+
+    def test_a_shutdown_saves_its_checkpoint_rather_than_draining(self, monkeypatch):
+        """A shutdown at step 3 writes the emergency checkpoint, whose save drains step 2's."""
+        config = make_config(max_steps=6)
+        config.checkpoint.interval = 2
+        session, logged = TestCheckpointTiming._session(
+            monkeypatch, config, shutdown_handler=FakeShutdownHandler(after_steps=3)
+        )
+        self._writes_end(session, monkeypatch, at_step=3)
+        run_training_loop(session)
+        ckpt = session.checkpointer
+        assert isinstance(ckpt, FakeCheckpointManager)
+        assert ckpt.saved_steps == [2, 3]
+        assert TestCheckpointTiming._times(logged, "checkpoint/wait_sec") == [(3, 2.0)]
+
+    def test_the_drain_adds_no_reduction_to_the_step(self, monkeypatch):
+        """Both flags ride on the one all-reduce the shutdown vote makes at every step."""
+        import kempnerforge.training.loop as loop
+
+        reductions: list[list[bool]] = []
+        any_rank_each = loop.any_rank_each
+
+        def counted(flags, group):
+            reductions.append(list(flags))
+            return any_rank_each(flags, group)
+
+        monkeypatch.setattr(loop, "any_rank_each", counted)
+        monkeypatch.setattr(loop, "any_rank", lambda *_a: pytest.fail("a second reduction"))
+        config = make_config(max_steps=4)
+        config.checkpoint.interval = 2
+        session, logged = TestCheckpointTiming._session(monkeypatch, config)
+        session.checkpointer.write_ended = True
+        run_training_loop(session)
+        assert reductions == [[False, False]] * 4
+        assert TestCheckpointTiming._times(logged, "checkpoint/wait_sec") == [(2, 2.0), (4, 2.0)]
 
 
 class TestFreezeStageFence:
