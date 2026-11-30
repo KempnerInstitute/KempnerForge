@@ -54,13 +54,14 @@ class ChatRenderer:
     next-token ``labels`` (``labels[i]`` is token ``i + 1``) that are ``-100`` on
     padding and, when ``answer_only``, outside the replies and their turn ends, and
     ``text_len``, the count of real tokens. ``max_text_len=None`` keeps the whole
-    text unpadded, for packing. ``pixel_values`` follows the core dataset's shapes:
-    by default (``max_images=None``, no cap) a document's images, or all their
-    views, are concatenated to ``(N, 3, H, W)``, as with ``max_images`` above 1.
-    With ``max_images=1`` an image is ``(3, H, W)``, or its ``V`` views
+    text unpadded, for packing. ``pixel_values`` follows the core dataset's shapes,
+    whatever ``max_images``: one image is ``(3, H, W)``, or its ``V`` views
     ``(V, 3, H, W)`` with ``tile_grid``, and a text-only document is empty,
-    ``(0, 3, H, W)`` or ``(0, V, 3, H, W)``. A document with more than
-    ``max_images`` images is refused with ``UnrenderableDocumentError``. The
+    ``(0, 3, H, W)`` or ``(0, V, 3, H, W)``, so ``VLMCollator`` batches them; the
+    images of a document with several, or all their views, are concatenated to
+    ``(N, 3, H, W)``, which only packing takes. ``max_images`` caps the images a
+    document may bring (``None``, the default, for any number); a document with
+    more is refused with ``UnrenderableDocumentError``. The
     replies are located by character span in the templated text, each where the
     template of the turns before it ends, so a user message that quotes a reply is
     not mistaken for it. What the template writes
@@ -271,7 +272,7 @@ class ChatRenderer:
     def _pixels(self, document: Document) -> torch.Tensor:
         if not document.images:
             views = self.tile_grid**2 + int(self.tile_global) if self.tile_grid else 0
-            tiled = (views,) if views and self.max_images == 1 else ()
+            tiled = (views,) if views else ()
             return torch.zeros(0, *tiled, 3, self.image_size, self.image_size)
         views = [
             image_to_views(
@@ -284,7 +285,7 @@ class ChatRenderer:
             )
             for image in document.images
         ]
-        if self.max_images == 1:
+        if len(views) == 1:
             return views[0]
         return torch.cat([v if v.dim() == 4 else v.unsqueeze(0) for v in views])
 

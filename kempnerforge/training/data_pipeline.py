@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader as TorchDataLoader
 
 from kempnerforge.config.data import TrainingPhase
 from kempnerforge.config.job import JobConfig
-from kempnerforge.data.dataloader import StatefulDataLoader
+from kempnerforge.data.dataloader import StatefulDataLoader, StreamingDataLoader
 from kempnerforge.data.dataset import (
     HuggingFaceDataset,
     MemoryMappedDataset,
@@ -27,7 +27,6 @@ from kempnerforge.data.dataset import (
 from kempnerforge.data.sampler import DistributedSampler, MixtureSampler
 from kempnerforge.distributed.utils import get_dp_info
 from kempnerforge.metrics.logger import get_logger
-from kempnerforge.resilience.signal_handler import ignore_shutdown_signals_in_worker
 from kempnerforge.training.eval import should_build_eval_dataloader
 from kempnerforge.training.runtime import RuntimeContext
 
@@ -105,9 +104,19 @@ def _row_tokens_per_image(tokens_per_image: int | None, setting: str) -> int:
 
 
 def _build_vlm_pipeline(
-    config: JobConfig, dp_rank: int, dp_size: int, tokens_per_image: int | None
+    config: JobConfig,
+    dp_rank: int,
+    dp_size: int,
+    tokens_per_image: int | None,
+    on_cuda: bool = False,
 ) -> DataPipeline:
-    """Image (Joint-Decoder) or video VLM loader, selected by ``config.is_video``."""
+    """Image (Joint-Decoder) or video VLM loader, selected by ``config.is_video``.
+
+    On CUDA, a dataset with text-only rows on the single-image route, unpacked with
+    ``data.hf_max_images = 1``, is refused under ``sdpa_backend="flash"`` where its frame
+    mask reaches attention under that backend (see
+    ``JobConfig.masks_frames_in_backend_attention``).
+    """
     tc = config.train
     vlm_cfg = config.vlm
     assert vlm_cfg is not None
@@ -178,9 +187,9 @@ def _build_vlm_pipeline(
             )
         else:
             flash = (
-                config.model.sdpa_backend == "flash"
-                and config.model.attention_backend == "sdpa"
-                and vlm_cfg.arch in ("joint_decoder", "moma")
+                on_cuda
+                and config.model.sdpa_backend == "flash"
+                and config.masks_frames_in_backend_attention()
             )
             if dataset.has_text_only_rows and flash:
                 raise ValueError(
@@ -248,7 +257,7 @@ def _build_mixture_pipeline(
         else:
             continue
         sub_datasets.append(ds)
-        names.append(src.name or src.path or src.hf_name)
+        names.append(src.mixture_name)
         weights.append(src.weight)
 
     mixture_dataset = MixtureDataset(sub_datasets, names)
@@ -332,15 +341,7 @@ def _build_hf_pipeline(config: JobConfig, dp_rank: int, dp_size: int) -> DataPip
             seed=tc.effective_data_seed,
             pack_sequences=config.data.pack_sequences,
         )
-        dataloader: Any = TorchDataLoader(
-            dataset,
-            batch_size=tc.batch_size,
-            num_workers=config.data.num_workers,
-            pin_memory=config.data.pin_memory,
-            prefetch_factor=(config.data.prefetch_factor if config.data.num_workers > 0 else None),
-            persistent_workers=config.data.num_workers > 0,
-            worker_init_fn=ignore_shutdown_signals_in_worker,
-        )
+        dataloader: Any = StreamingDataLoader(dataset, batch_size=tc.batch_size, config=config.data)
         logger.info(
             f"Dataset: streaming from {config.data.hf_dataset_name} "
             f"({config.data.hf_dataset_split}), rank={dp_rank}/{dp_size}"
@@ -413,7 +414,8 @@ def build_data_pipeline(
     dp_rank, dp_size = get_dp_info(runtime.device_mesh)
 
     if config.is_vlm:
-        return _build_vlm_pipeline(config, dp_rank, dp_size, tokens_per_image)
+        on_cuda = runtime.device.type == "cuda"
+        return _build_vlm_pipeline(config, dp_rank, dp_size, tokens_per_image, on_cuda)
     if config.data.datasets:
         return _build_mixture_pipeline(config, dp_rank, dp_size, eos_token_id)
     if config.data.dataset_path:
@@ -526,7 +528,13 @@ class _EvalTensorDataset(torch.utils.data.Dataset):
 
 
 def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> PhaseState:
-    """Resolve data-annealing phases and re-derive the active one on resume."""
+    """Resolve data-annealing phases and apply each one active at ``step``, the run's first.
+
+    Every phase with ``start_step <= step`` is applied in order, so a phase at step 0 sets
+    the ``lr_scale``, and on a mixture the sampler weights, the first step of a fresh run
+    uses, and a resume re-derives the phase it stopped in. The ``lr_scale`` applies with or
+    without a mixture.
+    """
     phases: list[TrainingPhase] = []
     if config.data.phases:
         phases = sorted(config.data.phases, key=lambda p: p.start_step)
@@ -544,49 +552,49 @@ def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> Phase
         temperature=config.data.mix_temperature,
     )
 
-    mixture, sampler = data.mixture_dataset, data.mixture_sampler
-    if step > 0 and phases and mixture is not None and sampler is not None:
-        for i, phase in enumerate(phases):
-            if step >= phase.start_step:
-                _apply_phase(phase, state, mixture, sampler)
-                state.next_idx = i + 1
-        if state.next_idx > 0:
-            logger.info(f"Resumed into phase {state.next_idx - 1}, lr_scale={state.lr_scale}")
+    for i, phase in enumerate(phases):
+        if step >= phase.start_step:
+            _apply_phase(phase, state, data)
+            state.next_idx = i + 1
+    if state.next_idx > 0:
+        logger.info(
+            f"Starting step {step} in phase {state.next_idx - 1}, lr_scale={state.lr_scale}"
+        )
 
     return state
 
 
-def _apply_phase(
-    phase: TrainingPhase,
-    state: PhaseState,
-    mixture: MixtureDataset,
-    sampler: MixtureSampler,
-) -> None:
+def _apply_phase(phase: TrainingPhase, state: PhaseState, data: DataPipeline) -> bool:
+    """Make ``phase`` the active one: its ``lr_scale``, and its weights on ``data``'s mixture.
+
+    Returns whether it reweighted a mixture.
+    """
+    state.lr_scale = phase.lr_scale
+    mixture, sampler = data.mixture_dataset, data.mixture_sampler
+    if mixture is None or sampler is None:
+        return False
     new_weights = [
         phase.dataset_weights.get(name, state.original_weights[name])
         for name in mixture.dataset_names
     ]
     sampler.update_weights(new_weights, temperature=state.temperature)
-    state.lr_scale = phase.lr_scale
+    return True
 
 
 def advance_phases(state: PhaseState, data: DataPipeline, step: int) -> bool:
     """Activate every phase whose ``start_step`` has been reached.
 
-    Returns True when at least one phase fired, so the caller can drop the
-    materialized data iterator and pick up the new sampler weights.
+    Each one sets the active ``lr_scale``, with or without a mixture, and the sampler
+    weights of ``data``'s mixture. Returns True when a phase reweighted the mixture, so the
+    caller can drop the materialized data iterator and pick up the new weights; a run
+    without a mixture keeps its iterator.
     """
-    mixture, sampler = data.mixture_dataset, data.mixture_sampler
-    if not state.phases or mixture is None or sampler is None:
-        return False
-
-    fired = False
+    reweighted = False
     while state.next_idx < len(state.phases) and step >= state.phases[state.next_idx].start_step:
         phase = state.phases[state.next_idx]
-        _apply_phase(phase, state, mixture, sampler)
+        reweighted |= _apply_phase(phase, state, data)
         logger.info(
             f"Phase transition at step {step}: phase={state.next_idx}, lr_scale={state.lr_scale}"
         )
         state.next_idx += 1
-        fired = True
-    return fired
+    return reweighted

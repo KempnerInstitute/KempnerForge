@@ -121,17 +121,21 @@ Nearly all of the AdamW share is the embedding and the output head,
 so both are there.
 
 **LR coupling.** Muon's scheduler sees only the Muon param groups.
-Before every Muon `step()`, the internal AdamW LR is rescaled by
-`muon_current_lr / muon_initial_lr` so both groups follow the same
-warmup/decay curve. If you set `muon_adam_lr`, it's the *initial* LR
-for the AdamW fallback group, then tracks the Muon schedule shape.
+In every Muon `step()`, before the internal AdamW steps, its LR is set
+to its base LR times `muon_current_lr / muon_peak_lr` so both groups
+follow the same warmup/decay curve. If you set `muon_adam_lr`, it's the
+peak LR for the AdamW fallback group, times a module's multiplier under
+`optimizer.lr_multipliers`, and `muon_peak_lr` is the peak the scheduler
+runs Muon from, so a resume or warm start that continues a schedule
+saved under another `optimizer.lr` keeps the fallback at `muon_adam_lr`
+times the schedule's factor. Unset, the fallback runs at Muon's LR.
 
-**FSDP2 interaction.** Newton-Schulz runs on each rank's local shard
-of the weight matrix rather than the fully gathered matrix — an
-approximation documented in the
-[`Muon` docstring](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/optimizer.py).
-Works in practice at 16+ GPU scale; the reference Muon config has been
-validated there.
+**FSDP2 interaction.** Under the default `muon_orthogonalize = "local"`,
+Newton-Schulz runs on each rank's shard of a weight on its own, an
+approximation whose measured gap the
+[`Muon` docstring](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/optimizer.py)
+states; `muon_orthogonalize = "exact"` orthogonalizes the full matrix
+(see [Optimizers § muon](../training/optimizers.md#muon)).
 
 ## Schedule-Free AdamW
 
@@ -163,16 +167,17 @@ Internal LR warmup is controlled by `schedule_free_warmup_steps`
 (default 0 = no warmup). Use a few hundred to stabilize early training.
 
 **Memory.** Three state tensors per parameter (`z`, `v` = second
-moment, `x` = Polyak average) + the `weight_sum` scalar — larger
-footprint than AdamW's two.
+moment, `x` = Polyak average) + the `weight_sum` and `step` scalars, a
+larger footprint than AdamW's two.
 
-**Eval quirk.** Best downstream numbers come from evaluating the
-Polyak-averaged `x` rather than the training point `y`. The class
-exposes `eval_params()` and `train_params()` to swap the parameters
-in place, but the training loop does **not** call them automatically.
-If you run `scripts/eval.py` on a schedule-free checkpoint, you're
-evaluating `y` unless you patch in those calls — usually close, but
-not optimal.
+**Eval point.** Best downstream numbers come from evaluating the
+Polyak-averaged `x` rather than the training point `y` the gradients
+are taken at, and that is what both eval paths see. The training loop
+swaps `x` in around `run_eval` with `eval_params()` and back to `y`
+with `train_params()`, bit for bit, and a checkpoint's model entry
+holds `x`, so `scripts/eval.py` on a schedule-free checkpoint evaluates
+`x` too. A checkpoint written before checkpoints held `x` has `y` in
+its model entry.
 
 ## Running a fair comparison
 

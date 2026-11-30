@@ -24,8 +24,8 @@ from image_text import pixmo, testbed
 from image_text.datacomp import DataCompStream
 from image_text.finevision import FineVisionArrow
 from image_text.packing import PackedLoader, PackedStreamLoader
-from image_text.render import ChatRenderer, RenderedDataset, RenderedStream
-from torch.utils.data import ConcatDataset, Dataset
+from image_text.render import ChatRenderer, DocumentSource, RenderedDataset, RenderedStream
+from torch.utils.data import ConcatDataset
 
 from kempnerforge.config.job import JobConfig
 from kempnerforge.data.vlm_dataset import build_tokenizer
@@ -33,7 +33,7 @@ from kempnerforge.distributed.utils import get_dp_info
 from kempnerforge.training.data_pipeline import DataFn, DataPipeline
 from kempnerforge.training.runtime import RuntimeContext
 
-READERS: dict[str, Callable[..., Dataset]] = {
+READERS: dict[str, Callable[..., DocumentSource]] = {
     "coco_captions": testbed.coco_captions,
     "vqav2": testbed.vqav2,
     "textvqa": testbed.textvqa,
@@ -87,10 +87,10 @@ def _check_arguments(
 ) -> None:
     accepted, required = _accepted(factory)
     allowed = None if accepted is None else accepted - fixed
-    unknown = sorted(given - allowed) if allowed is not None else []
-    if unknown:
+    if allowed is not None and given - allowed:
         raise ValueError(
-            f"{where}: unknown option(s) {unknown}; expected some of {sorted(allowed)}"
+            f"{where}: unknown option(s) {sorted(given - allowed)}; "
+            f"expected some of {sorted(allowed)}"
         )
     missing = sorted(required - given - fixed)
     if complete and missing:
@@ -198,12 +198,12 @@ def stream_source(mixture: dict[str, Any]) -> dict[str, Any] | None:
     return {key: value for key, value in entry.items() if key not in SOURCE_OPTIONS}
 
 
-def mixture_sources(mixture: dict[str, Any]) -> list[tuple[str, Dataset, int]]:
+def mixture_sources(mixture: dict[str, Any]) -> list[tuple[str, DocumentSource, int]]:
     """Each map-style source's name, reader and repeat count, in the file's order."""
     check_mixture(mixture)
     if stream_source(mixture) is not None:
         raise ValueError("a datacomp source streams alone; read it with stream_source")
-    sources: list[tuple[str, Dataset, int]] = []
+    sources: list[tuple[str, DocumentSource, int]] = []
     for entry in mixture.get("source", []):
         options = dict(entry)
         reader = options.pop("reader", None)
