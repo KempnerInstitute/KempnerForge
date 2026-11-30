@@ -380,6 +380,44 @@ class TestCheckpointRetention:
         assert slept == []
         assert len(warnings) == 1 and "step_10" in warnings[0], warnings
 
+    @pytest.mark.parametrize("stray", ["step_best_directory", "step_best_link", "step_3_old"])
+    def test_an_entry_not_named_step_n_is_neither_counted_nor_removed(
+        self, tmp_path, monkeypatch, pruned_dirs, stray
+    ):
+        """Five saves with ``keep_last_n=3`` prune step_1 and step_2, as with no stray entry.
+
+        Nothing warns, and the entry is left as it was: ``step_best`` is not read as a step,
+        and ``step_3_old``, a copy holding a file, does not take step_3's place (#426). Each
+        pruned directory counts once: one that NFS kept is tried again at the next save.
+        """
+        from kempnerforge.checkpoint import manager as mgr_mod
+
+        if stray == "step_best_directory":
+            (tmp_path / "step_best").mkdir()
+        elif stray == "step_best_link":
+            (tmp_path / "step_2").mkdir()
+            (tmp_path / "step_best").symlink_to("step_2")
+        else:
+            (tmp_path / "step_3_old").mkdir()
+            (tmp_path / "step_3_old" / "keep.txt").write_text("backup")
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.config.keep_last_n = 3
+        warnings: list[str] = []
+        monkeypatch.setattr(mgr_mod.logger, "warning", lambda msg, *args: warnings.append(msg))
+        for step in range(1, 6):
+            mgr.save(step=step)
+
+        assert warnings == []
+        assert list(dict.fromkeys(pruned_dirs)) == [tmp_path / "step_1", tmp_path / "step_2"]
+        assert pruned_dirs.still_present() == []
+        assert os.readlink(tmp_path / "latest") == "step_5"
+        if stray == "step_best_directory":
+            assert (tmp_path / "step_best").is_dir()
+        elif stray == "step_best_link":
+            assert os.readlink(tmp_path / "step_best") == "step_2"
+        else:
+            assert (tmp_path / "step_3_old" / "keep.txt").read_text() == "backup"
+
 
 _PINNED_WITHOUT_GPU_CHILD = """
 import sys

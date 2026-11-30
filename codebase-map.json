@@ -1442,13 +1442,14 @@
             "_newest_saved_beside(resolved, num_stages) -> Path (the newest step_N beside resolved whose shards are durable, judged at its recorded pipeline degree, else at num_stages)",
             "_shard_dir(ckpt_dir, layout) -> Path (where this rank reads the shards: the top of a flat checkpoint, also for a pipeline stage, or this rank's pp{k}/; refuses a stage checkpoint without PP or at another pp_size, naming both layouts and the dcp-to-hf, hf-to-dcp, load_path route)",
             "_optimizer_across_layouts(ckpt_dir) -> str (why a stage refuses a flat checkpoint's optimizer state, with the weights-only route)",
-            "_cleanup()"
+            "_cleanup() (prunes beyond keep_last_n among the step_N directories _step_dirs lists, never latest's target, the directory in flight or pending, or a dyn_ckpt_window milestone; any other step_* entry is neither counted nor removed)"
           ]
         }
       },
       "functions": [
         "_weights_route(ckpt_dir) -> str (the dcp-to-hf, hf-to-dcp and load_path route a layout refusal names)",
         "_load_train_state(path) -> dict (ownership-gated torch.load with weights_only=False)",
+        "_step_dirs(base) -> list[(step, path)] (the directories whose whole name is step_ and ASCII digits, sorted by step; step_best or step_3_old is never a step)",
         "_intersect_freeze_meta_by_module(saved, expected) -> (saved_filt, expected_filt) (cross-arch drop-zero-match rule)",
         "_read_metadata(ckpt_dir) -> dict (the JSON object metadata.json holds; ValueError when it is absent, unreadable or not an object)",
         "_recorded_step(meta) -> int | None (the recorded step when a non-negative integer)",
@@ -1741,6 +1742,7 @@
         "log_job_info()"
       ],
       "tested_by": [
+        "tests/unit/test_resilience.py::TestResumeStepNames",
         "tests/unit/test_resilience.py::TestSLURM",
         "tests/unit/test_resilience.py::TestResumePathResolution"
       ]
@@ -1893,9 +1895,10 @@
           "TestNaNDetectorAcrossRanks(2)",
           "TestGPUHealth(2)",
           "TestSLURM(13)",
-          "TestResumePathResolution(12)"
+          "TestResumePathResolution(12)",
+          "TestResumeStepNames(1)"
         ],
-        "count": 72
+        "count": 73
       },
       "tests/unit/test_shutdown_agreement.py": {
         "classes": [
@@ -1919,7 +1922,7 @@
           "TestRNGState(2)",
           "TestBuildTrainState(4)",
           "TestRestoreTrainState(5)",
-          "TestCheckpointRetention(9)",
+          "TestCheckpointRetention(12)",
           "TestAsyncCheckpointer(7)",
           "TestDataloaderStatePersistence(9)",
           "TestIntersectFreezeMetaByModule(4)",
@@ -1949,7 +1952,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 329
+        "count": 332
       },
       "tests/unit/test_checkpoint_per_rank.py": {
         "classes": [

@@ -27,9 +27,8 @@ def resolve_resume_path(
 
     # 2. newest step_N directory whose save completed
     step_dirs = sorted(
-        (d for d in base.iterdir()
-         if d.is_dir() and d.name.startswith("step_") and d.name.split("_")[1].isdigit()),
-        key=lambda d: int(d.name.split("_")[1]),
+        (d for d in base.iterdir() if d.is_dir() and re.fullmatch(r"step_[0-9]+", d.name)),
+        key=lambda d: int(d.name.removeprefix("step_")),
         reverse=True,
     )
     short_of_stages = None
@@ -351,7 +350,7 @@ two owners.
 ## Retention cleanup
 
 After updating the symlink, `CheckpointManager._cleanup()` keeps the
-`config.checkpoint.keep_last_n` highest-numbered `step_*` directories
+`config.checkpoint.keep_last_n` highest-numbered `step_N` directories
 and removes the older ones, except three kinds it never removes:
 
 - the checkpoint `latest` points at;
@@ -360,6 +359,11 @@ and removes the older ones, except three kinds it never removes:
   present, as after the manual rewind below;
 - every `dyn_ckpt_window` milestone, so the dense early checkpoints
   survive a finite `keep_last_n`.
+
+A `step_N` directory here is one whose whole name is `step_` followed
+by digits, as in the `step_N` scan of auto-resume. Any other entry, such
+as a `step_best` directory or link, or a `step_3_old` copy, is neither
+counted toward `keep_last_n` nor removed.
 
 Default `keep_last_n = 3`. Set `keep_last_n = 0`, or any value `<= 0`,
 to keep every checkpoint: cleanup then removes nothing.

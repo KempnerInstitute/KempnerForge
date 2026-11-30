@@ -1167,6 +1167,23 @@ def _replace_file(path: Path, text: str) -> None:
         raise
 
 
+_STEP_DIR_NAME = re.compile(r"step_([0-9]+)")
+
+
+def _step_dirs(base: Path) -> list[tuple[int, Path]]:
+    """The checkpoint directories in ``base``, as ``(step, path)`` pairs sorted by step.
+
+    Only a directory whose whole name is ``step_`` followed by ASCII digits counts, so an entry
+    such as ``step_best`` or ``step_3_old`` is never read as a step.
+    """
+    found: list[tuple[int, Path]] = []
+    for entry in base.iterdir():
+        match = _STEP_DIR_NAME.fullmatch(entry.name)
+        if match is not None and entry.is_dir():
+            found.append((int(match.group(1)), entry))
+    return sorted(found)
+
+
 def _remove_tree(path: Path, lock: threading.Lock, delays: Iterator[float]) -> None:
     """Remove the directory ``path``, retrying while NFS briefly keeps it non-empty.
 
@@ -3196,15 +3213,16 @@ class CheckpointManager:
         0.2 and 0.4 s, waits that all the removals of one cleanup share, so a
         cleanup requests at most 0.75 s of retry sleep. One that still cannot be
         removed is logged and left for the next cleanup.
+
+        Only the directories named ``step_<N>`` are checkpoints here (see ``_step_dirs``):
+        another entry, such as ``step_best`` or ``step_3_old``, is neither counted toward
+        ``keep_last_n`` nor removed.
         """
         keep = self.config.keep_last_n
         if keep <= 0:
             return
 
-        ckpt_dirs = sorted(
-            (d for d in self.base_dir.iterdir() if d.is_dir() and d.name.startswith("step_")),
-            key=lambda d: int(d.name.split("_")[1]),
-        )
+        ckpt_dirs = _step_dirs(self.base_dir)
 
         protected: set[Path] = set()
         latest = self._latest_link()
@@ -3215,13 +3233,13 @@ class CheckpointManager:
         if self._inflight_dir is not None:
             protected.add(self._inflight_dir.resolve())
 
-        for d in ckpt_dirs:
-            if self.config.is_dynamic_milestone(int(d.name.split("_")[1])):
+        for step, d in ckpt_dirs:
+            if self.config.is_dynamic_milestone(step):
                 protected.add(d.resolve())
 
         to_remove = ckpt_dirs[:-keep] if len(ckpt_dirs) > keep else []
         delays = iter(_REMOVE_RETRY_DELAYS)
-        for d in to_remove:
+        for _, d in to_remove:
             if d.resolve() in protected:
                 continue
             try:
