@@ -23,10 +23,12 @@ for micro_step in range(grad_accum_steps):       ── maybe_no_sync sets
     ├─ [+ moe_aux_loss_weight * model.get_moe_aux_loss()]
     └─ (loss / grad_accum_steps).backward()       ── gradient accumulation
 
+[EP] average_non_expert_grads_(model)
 grad_norm = clip_grad_norm_(model, grad_clip_norm)
-if NaN: zero_grad, maybe stop, skip the update; still run scheduler.step(),
-        freeze stages / phases and the shutdown check
-optimizer.step() ; scheduler.step() ; optimizer.zero_grad()
+if NaN: drop the routers' counts, zero_grad, maybe stop, skip the update;
+        still run freeze stages / phases, scheduler.step() and the shutdown check
+optimizer.step() ; [MoE] model.balance_routers() ; optimizer.zero_grad()
+step += 1 ; freeze stages / phases due at step ; scheduler.step()
 
 tracker.end_step(step, loss, grad_norm, lr, tokens_in_step)
 hook_runner.on_step_end(StepContext(...))
@@ -51,9 +53,10 @@ initializes the collaborators:
   preemption.
 - **`NaNDetector`** from
   [`kempnerforge.resilience.health`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/health.py)
-  — tracks consecutive NaN steps; `action="warn"` by default. After
-  `max_consecutive=10` in a row it sets `should_rollback` and the loop
-  stops; rolling back is manual.
+  — tracks consecutive NaN steps, with the action `train.nan_action`
+  (`"warn"` by default). After `train.nan_max_consecutive` (default 10) in
+  a row it sets `rollback_recommended` and the loop stops; rolling back is
+  manual.
 - **Loss function** from the registry (`"cross_entropy"` or
   `"chunked_cross_entropy"`).
 - **Model** via `build_parallel_model` — applies the full parallelism
@@ -62,6 +65,10 @@ initializes the collaborators:
 - **`CheckpointManager`** from
   [`kempnerforge.checkpoint.manager`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/checkpoint/manager.py)
   — owns DCP async save/load, latest-symlink, step_N directories.
+- **`ckpt_mgr.claim_dir()`**: rank 0 records the run in
+  `<checkpoint.dir>/.owner`, and every rank stops when another run that
+  is alive, or not known to have ended, owns the directory (see
+  [Auto-resume § One run per checkpoint directory](../checkpointing/auto-resume.md#one-run-per-checkpoint-directory)).
 - **`resolve_resume_path(config.checkpoint.dir)`** from
   [`kempnerforge.resilience.elastic`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py)
   — follows the `latest` symlink or picks the newest `step_N` whose
@@ -71,14 +78,20 @@ initializes the collaborators:
 - **`MetricsTracker`** from
   [`kempnerforge.metrics.tracker`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/metrics/tracker.py)
   — per-step metrics + EMA smoothing + WandB / TensorBoard backends.
-- **Data pipeline** — `MemoryMappedDataset` or `MixtureDataset` or an
-  HF streaming / eager dataset (config dispatches), wrapped by
-  `DistributedSampler` or `MixtureSampler` and then by
-  `StatefulDataLoader` from
+- **Data pipeline**: `MemoryMappedDataset`, `MixtureDataset` or an
+  eager HF dataset (config dispatches), wrapped by `DistributedSampler`
+  or `MixtureSampler` and then by `StatefulDataLoader`; or an HF
+  streaming dataset, wrapped by `StreamingDataLoader` with no sampler.
+  Both loaders are in
   [`kempnerforge.data`](https://github.com/KempnerInstitute/KempnerForge/tree/main/kempnerforge/data).
 - **Eval dataloader and `torch.profiler`** (optional).
-- **Phase schedule** (optional) — for curriculum training, rebalances
-  the mixture at `phase.start_step`.
+- **Phase schedule** (optional): for curriculum training, rebalances
+  a `[[data.datasets]]` mixture and scales the LR, on any run, from
+  `phase.start_step`. The phases
+  active at the step the run starts at, step 0 included, apply here, as
+  does the freeze of that step. An optimizer whose state no checkpoint
+  restored then starts at its scheduler's last LR times the active
+  phase's `lr_scale`.
 
 ## Inside the loop: one step
 
@@ -168,15 +181,17 @@ invariant to the accumulation factor.
 After the microbatch loop:
 
 ```python
+average_non_expert_grads_(model)
 grad_norm = clip_grad_norm_(model, tc.grad_clip_norm)
 
 if not nan_detector.check_loss(avg_loss, step, grad_norm=grad_norm):
+    _route_balance(session, step_ran=False)  # drops the sigmoid routers' counts
     optimizer.zero_grad()
-    if nan_detector.should_rollback:
+    if nan_detector.rollback_recommended:
         break
-    _advance_lr_schedule(session)            # scheduler.step() + phase LR scaling
     step += 1
     _apply_step_transitions(session, step)   # freeze stages, then phases (section 9)
+    _advance_lr_schedule(session)            # scheduler.step() + phase LR scaling
     if _shutdown_if_requested(               # saves only finite weights (section 11)
         session, step, tokens_seen, saved_this_step=False, nan_skipped=True
     ):
@@ -184,12 +199,19 @@ if not nan_detector.check_loss(avg_loss, step, grad_norm=grad_norm):
     continue                                 # no update, token count, metrics or hooks
 
 optimizer.step()
+_route_balance(session, step_ran=True)       # sigmoid routers balance (MoE)
+optimizer.zero_grad()
+step += 1                                    # section 8
+_apply_step_transitions(session, step)       # freeze stages, then phases (section 9)
 scheduler.step()
 if phase_lr_scale != 1.0:
     for pg in optimizer.param_groups: pg["lr"] *= phase_lr_scale
-optimizer.zero_grad()
 ```
 
+The step bodies make both calls through `clip_grads`. Under expert
+parallelism `average_non_expert_grads_` gives every EP rank the EP
+group's mean gradient of each parameter it holds a copy of, so the
+copies take the same step and stay equal; without EP it does nothing.
 `clip_grad_norm_` wraps PyTorch's utility so it works with FSDP2 sharded
 parameters. Under pipeline parallelism `pipeline_step` also passes the PP
 group, so the norm covers every stage rather than this rank's own; under
@@ -197,45 +219,63 @@ expert parallelism it reads the EP group from the model and covers every
 rank's experts. The NaN detector returns `False` on a NaN/Inf loss or
 gradient norm, and the loop zeroes the grads.
 After `max_consecutive` NaN steps in a row the detector sets
-`should_rollback` and the loop stops; rolling back to an earlier
+`rollback_recommended` and the loop stops; rolling back to an earlier
 checkpoint is manual (see
 [NaN detection](../resilience/nan-detection.md#rollback-recommendation)).
 
-A skipped step still counts as a step (section 8): it advances the LR
-schedule, applies the freeze stages and the phases (section 9) due at
-the new step, and runs the shutdown check (section 11), so all three
-stay on the step counter. It skips the update, the token count
+A skipped step still counts as a step (section 8): it applies the freeze
+stages and the phases (section 9) due at the new step, advances the LR
+schedule, and runs the shutdown check (section 11), so all three stay on
+the step counter. It skips the update, the token count
 (section 8), metrics and hooks (section 10), and the rest of the
 periodic work in section 11.
 
-Phase LR scaling applies *after* the scheduler — it multiplies the base
-LR that `scheduler.step()` just computed.
+Phase LR scaling applies *after* the scheduler: it multiplies the base
+LR that `scheduler.step()` just computed, with the `lr_scale` of the
+phase active at the new step, so the step that starts at a phase's
+`start_step` runs at its scale.
 
 ### 8 · Step accounting
 
 ```python
+tokens_in_step, documents_in_step, images_in_step = _step_counts(session, result)
+# each data-parallel rank adds result.tokens (the configured batch when a
+# step body counts none) in one reduction, with its documents and images
 step += 1
-tokens_in_step = tc.batch_size * tc.seq_len * tc.grad_accum_steps * dp_size
-tokens_seen   += tokens_in_step
+tokens_seen += tokens_in_step
 ```
 
-`tokens_in_step` times all ranks in the data-parallel dimension, not the
-full `world_size` — TP, PP, and EP don't multiply unique tokens.
+`result.tokens` counts every micro-step's positions, padding included; a
+VLM step also counts the image positions in the residual stream.
+
+`tokens_in_step` sums over the ranks of the data-parallel dimensions, not
+the full `world_size`: TP, PP and EP peers hold the same batch and count it
+once.
 
 ### 9 · Phase transitions
 
 If a mixture phase is due, `sampler.update_weights(...)` rebalances the
 MixtureSampler and `data_iter = None` forces a refresh next microbatch
-so the new weights take effect immediately.
+so the new weights take effect immediately. Without a mixture, a due
+phase sets only `phase_lr_scale`, and the iterator stays.
 
 ### 10 · Metrics and hooks
 
 ```python
-step_metrics = tracker.end_step(step=step, loss=avg_loss,
-                                grad_norm=grad_norm_val, lr=current_lr,
-                                tokens_in_step=tokens_in_step)
+applied_lr = optimizer.param_groups[0]["lr"]   # read before optimizer.step()
+...
+loss = dp_mean(result.loss, session.dp_groups, runtime.device)
+step_metrics = tracker.end_step(step=step, loss=loss,
+                                grad_norm=result.grad_norm, lr=applied_lr,
+                                tokens_in_step=tokens_in_step,
+                                seq_len=result.seq_len)
 hook_runner.on_step_end(StepContext(...))
 ```
+
+`loss` is the step's loss averaged over the data-parallel ranks, the same
+on every rank, and `lr` is the rate the step's update used (for
+`schedule_free_adamw`, the rate before the warmup the optimizer applies
+inside `step()`).
 
 `tracker.end_step` dispatches to WandB / TensorBoard at
 `metrics.log_interval`. `HookRunner` (from
@@ -281,6 +321,8 @@ After the loop exits:
 - `ckpt_mgr.wait()` drains the last async save.
 - `hook_runner.on_train_end(step, tokens_seen)`.
 - `tracker.close()` flushes WandB / TB.
+- `ckpt_mgr.release_dir()` marks the run's `.owner` record released, on a
+  clean finish.
 - `destroy_distributed()` tears down the process group.
 - `shutdown_handler.finish()`, last, restores the signal handlers and
   cancels the forced-exit timer, so both cover the flush and the teardown.

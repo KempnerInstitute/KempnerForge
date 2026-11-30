@@ -41,6 +41,9 @@ examples/vlm/
 they need no pretrained weights, but on first use they download the default
 dataset, `sayakpaul/coco-30-val-2014` (30,000 image-caption pairs, about 4.9 GB),
 and the `gpt2` tokenizer. The `vlm_7b*` presets are 4-8 GPU starting points.
+The two `vlm_7b_siglip2*` presets use the `meta-llama/Meta-Llama-3-8B`
+tokenizer, which is gated: it needs access granted on its Hugging Face page and
+a token (`HF_TOKEN` or `hf auth login`) before the first run.
 
 | Config | Arch | Encoder | For |
 | --- | --- | --- | --- |
@@ -58,6 +61,13 @@ and the `gpt2` tokenizer. The `vlm_7b*` presets are 4-8 GPU starting points.
 | `vlm_7b_siglip2_cross_attn.toml` | cross_attention | siglip2 | real-run starting point |
 | `vlm_video_webvid.toml` | joint_decoder | siglip2 | video (WebVid-10M) |
 | `vlm_qwen3_0.6b_joint_decoder_webvid.toml` | joint_decoder | siglip2 | video, from a pretrained backbone |
+
+A name in `vlm.freeze` or in a `FreezeStage` is a module alias of `vlm.module_patterns`
+(`transformer`, `vision_encoder` and `adapter` by default) or a parameter pattern, which
+holds a dot or one of `*?[`, such as `transformer.layers.1.*`. A bare word that is neither
+fails when the config loads. The check reads the TOML with the CLI overrides laid over it,
+so the alias a spec names may be a `module_patterns` key set on the command line.
+A pattern that matches no parameter fails when the model is built.
 
 Paths in these configs are placeholders (`data_root = "path-to-webvid-10m"`) —
 point them at your own data and output directories, or override on the CLI.

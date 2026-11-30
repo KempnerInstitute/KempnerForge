@@ -18,10 +18,39 @@ Usage:
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Collection
 from typing import Any
 
 AdapterAccepts = Collection[str] | Callable[[Any], Collection[str]]
+AdapterOutputNumTokens = Callable[[Any, int], int]
+
+_UNKNOWN_MODULE = "an unknown module"
+
+
+def _registering_module() -> str:
+    """Name of the module calling into the registry: the first frame outside this module."""
+    frame = inspect.currentframe()
+    while frame is not None and frame.f_globals.get("__name__") == __name__:
+        frame = frame.f_back
+    if frame is None:
+        return _UNKNOWN_MODULE
+    return frame.f_globals.get("__name__", _UNKNOWN_MODULE)
+
+
+def _registration_site(obj: Any) -> str:
+    """The registering module, plus where ``obj`` is defined when that is another module.
+
+    A shared helper or an ``__init_subclass__`` hook is the registering module for
+    every plugin that goes through it, so the module that defines a registered
+    function or class tells those plugins apart.
+    """
+    module = _registering_module()
+    if inspect.isfunction(obj) or inspect.isclass(obj):
+        defined_in = getattr(obj, "__module__", None)
+        if defined_in and defined_in != module:
+            return f"{module} (for {defined_in}.{obj.__qualname__})"
+    return module
 
 
 class Registry:
@@ -29,6 +58,7 @@ class Registry:
 
     def __init__(self) -> None:
         self._stores: dict[str, dict[str, Any]] = {}
+        self._owners: dict[str, dict[str, str]] = {}
 
     def _get_store(self, category: str) -> dict[str, Any]:
         if category not in self._stores:
@@ -36,11 +66,24 @@ class Registry:
         return self._stores[category]
 
     def register(self, category: str, name: str, obj: Any) -> Any:
-        """Register an object under category/name."""
+        """Register an object under category/name.
+
+        Records the registering module, the first caller outside this module, and
+        for a function or class defined in another module that module too, so
+        that registering the name again raises a ``ValueError`` naming both the
+        registration that owns it and the one trying again.
+        """
         store = self._get_store(category)
+        owners = self._owners.setdefault(category, {})
+        site = _registration_site(obj)
         if name in store:
-            raise ValueError(f"{category}/{name} is already registered")
+            owner = owners.get(name)
+            by = f" by {owner}" if owner is not None else ""
+            raise ValueError(
+                f"{category}/{name} is already registered{by}; {site} tried to register it again"
+            )
         store[name] = obj
+        owners[name] = site
         return obj
 
     def get(self, category: str, name: str) -> Any:
@@ -54,8 +97,9 @@ class Registry:
     def unregister(self, category: str, name: str) -> Any:
         """Remove the object under category/name and return it.
 
-        Removing an adapter also removes the ``accepts`` declaration it
-        registered with, so a later adapter under that name starts without one.
+        Removing an adapter also removes the ``accepts`` and
+        ``output_num_tokens`` declarations it registered with, so a later
+        adapter under that name starts without them.
 
         Raises:
             KeyError: Nothing is registered under category/name.
@@ -64,6 +108,7 @@ class Registry:
         del self._get_store(category)[name]
         if category == "adapter":
             self._get_store("adapter_accepts").pop(name, None)
+            self._get_store("adapter_output_num_tokens").pop(name, None)
         return obj
 
     def list(self, category: str) -> list[str]:
@@ -182,11 +227,16 @@ class Registry:
     def list_modality_strategies(self) -> list[str]:
         return self.list("modality_strategy")
 
-    def register_adapter(self, name: str, accepts: AdapterAccepts | None = None) -> Callable:
+    def register_adapter(
+        self,
+        name: str,
+        accepts: AdapterAccepts | None = None,
+        output_num_tokens: AdapterOutputNumTokens | None = None,
+    ) -> Callable:
         """Decorator to register an adapter builder.
 
         Adapters project image features (``(B, N, feature_dim)``) into the
-        LLM embedding space (``(B, N, model.dim)``). Builders take
+        LLM embedding space (``(B, M, model.dim)``). Builders take
         ``(in_dim, out_dim, **kwargs)`` and return an ``nn.Module`` with the
         expected forward shape.
 
@@ -204,21 +254,39 @@ class Registry:
                 ``**`` parameter is named ``_`` or it has none. A builder
                 with any other ``**`` parameter and no ``accepts`` accepts
                 every field.
+            output_num_tokens: The token count ``M`` the adapter emits for
+                ``N`` tokens in, as a callable that maps an ``AdapterConfig``
+                and ``N`` to ``M``. ``AdapterConfig.output_num_tokens`` returns
+                it, and the config-time sequence-length checks count image
+                tokens with it, so it must agree with the built module's
+                ``output_num_tokens``. ``None`` means the adapter keeps the
+                token count (``M == N``), as a projection adapter does; a
+                pooling adapter that declares nothing has its tokens counted
+                unpooled, and those checks can reject a ``model.max_seq_len``
+                that fits.
 
         Raises:
             TypeError: ``accepts`` is a string rather than a collection of
-                field names.
+                field names, or ``output_num_tokens`` is not callable.
         """
         if isinstance(accepts, str):
             raise TypeError(
                 f"accepts for adapter {name!r} must be a collection of field names or a "
                 f"callable, not the string {accepts!r}"
             )
+        if output_num_tokens is not None and not callable(output_num_tokens):
+            raise TypeError(
+                f"output_num_tokens for adapter {name!r} must be a callable that maps an "
+                f"AdapterConfig and an input token count to the output token count, not "
+                f"{output_num_tokens!r}"
+            )
 
         def decorator(fn: Callable) -> Callable:
             self.register("adapter", name, fn)
             if accepts is not None:
                 self.register("adapter_accepts", name, accepts)
+            if output_num_tokens is not None:
+                self.register("adapter_output_num_tokens", name, output_num_tokens)
             return fn
 
         return decorator
@@ -229,6 +297,10 @@ class Registry:
     def get_adapter_accepts(self, name: str) -> AdapterAccepts | None:
         """The ``accepts`` declaration adapter ``name`` registered, or ``None``."""
         return self._get_store("adapter_accepts").get(name)
+
+    def get_adapter_output_num_tokens(self, name: str) -> AdapterOutputNumTokens | None:
+        """The ``output_num_tokens`` declaration adapter ``name`` registered, or ``None``."""
+        return self._get_store("adapter_output_num_tokens").get(name)
 
     def list_adapters(self) -> list[str]:
         return self.list("adapter")

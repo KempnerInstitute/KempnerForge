@@ -9,26 +9,31 @@ forward passes on the same rows.
 
 from __future__ import annotations
 
+import contextlib
 import re
-import socket
+from collections.abc import Iterator
 from datetime import timedelta
 from typing import NamedTuple
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor
 
 from kempnerforge.config.model import ModelConfig
+from kempnerforge.distributed.expert_parallel import (
+    apply_expert_parallel,
+    average_non_expert_grads_,
+)
 from kempnerforge.distributed.parallel import build_parallel_model
 from kempnerforge.distributed.utils import clip_grad_norm_
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.grad import maybe_no_sync
-from kempnerforge.training.loop import add_moe_losses
+from kempnerforge.training.loop import add_moe_losses, clip_grads
+from tests.gloo_ranks import gloo_group, spawn
 
 SEQ = 16
 ROWS = 2
@@ -62,28 +67,17 @@ class _Step(NamedTuple):
     reference_loss: float
 
 
-def _free_port() -> int:
-    """An unused local TCP port for the gloo rendezvous."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _init(rank: int, world: int, port: int) -> None:
-    """Join a ``world``-rank gloo group, with one intra-op thread per rank.
+@contextlib.contextmanager
+def _group(rank: int, world: int, port: int) -> Iterator[None]:
+    """Be ``rank`` of a ``world``-rank gloo group for the block, with one intra-op thread.
 
     The ranks share the CPU, and one thread each keeps the step fast and its sums in
     a fixed order. The group's timeout ends a stuck collective after two minutes, so a
     deadlock cannot hold the test job for the default half hour.
     """
     torch.set_num_threads(1)
-    dist.init_process_group(
-        "gloo",
-        rank=rank,
-        world_size=world,
-        init_method=f"tcp://127.0.0.1:{port}",
-        timeout=timedelta(seconds=120),
-    )
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=120)):
+        yield
 
 
 def _spawn(fn, names: tuple[str, ...], sizes: tuple[int, ...], *args) -> None:
@@ -91,7 +85,7 @@ def _spawn(fn, names: tuple[str, ...], sizes: tuple[int, ...], *args) -> None:
     world = 1
     for size in sizes:
         world *= size
-    mp.spawn(fn, args=(world, _free_port(), names, sizes, *args), nprocs=world)
+    spawn(fn, world, names, sizes, *args)
 
 
 def _is_expert(name: str) -> bool:
@@ -148,12 +142,8 @@ def _loss(model: torch.nn.Module, rows: torch.Tensor, config: ModelConfig) -> to
     return add_moe_losses(loss, model, config)
 
 
-def _build(
-    names: tuple[str, ...], sizes: tuple[int, ...], overrides: dict
-) -> tuple[torch.nn.Module, Transformer, DeviceMesh]:
-    """The parallel model, the unsharded one loaded with its weights, and the mesh."""
-    mesh = init_device_mesh("cpu", sizes, mesh_dim_names=names)
-    config = ModelConfig(
+def _config(overrides: dict) -> ModelConfig:
+    return ModelConfig(
         dim=64,
         n_layers=2,
         n_heads=4,
@@ -164,6 +154,14 @@ def _build(
         moe_router_z_loss_weight=1e-3,
         **overrides,
     )
+
+
+def _build(
+    names: tuple[str, ...], sizes: tuple[int, ...], overrides: dict
+) -> tuple[torch.nn.Module, Transformer, DeviceMesh]:
+    """The parallel model, the unsharded one loaded with its weights, and the mesh."""
+    mesh = init_device_mesh("cpu", sizes, mesh_dim_names=names)
+    config = _config(overrides)
     torch.manual_seed(0)
     model = build_parallel_model(
         config, torch.device("cpu"), mesh, mp_policy=FP32, param_dtype=torch.float32
@@ -219,17 +217,13 @@ def _assert_grads_match(step: _Step) -> None:
 
 def _check_gradients(rank, world, port, names, sizes, overrides, micro_steps) -> None:
     """The step's gradients, unclipped, against one process."""
-    _init(rank, world, port)
-    try:
+    with _group(rank, world, port):
         _assert_grads_match(_step(names, sizes, overrides, micro_steps))
-    finally:
-        dist.destroy_process_group()
 
 
 def _check_norm(rank, world, port, names, sizes, overrides) -> None:
     """Every rank returns one process's norm, and the EP ranks the very same value."""
-    _init(rank, world, port)
-    try:
+    with _group(rank, world, port):
         step = _step(names, sizes, overrides)
         norm = clip_grad_norm_(step.model, 1e9)
         ref_norm = torch.nn.utils.clip_grad_norm_(step.reference.parameters(), 1e9)
@@ -237,8 +231,6 @@ def _check_norm(rank, world, port, names, sizes, overrides) -> None:
         peers = [torch.empty_like(norm) for _ in range(_ep_size(step.mesh))]
         dist.all_gather(peers, norm, group=step.mesh["ep"].get_group())
         assert all(torch.equal(peer, norm) for peer in peers), peers
-    finally:
-        dist.destroy_process_group()
 
 
 def _check_clipping(rank, world, port, names, sizes, overrides) -> None:
@@ -247,8 +239,7 @@ def _check_clipping(rank, world, port, names, sizes, overrides) -> None:
     The copies of the parameters every EP rank holds must agree to fp32 rounding:
     clipped by different coefficients they would differ by the coefficients' ratio.
     """
-    _init(rank, world, port)
-    try:
+    with _group(rank, world, port):
         step = _step(names, sizes, overrides)
         norm = clip_grad_norm_(step.model, MAX_NORM)
         assert norm > 2 * MAX_NORM, f"the clip does not bind: norm {float(norm)}"
@@ -270,35 +261,27 @@ def _check_clipping(rank, world, port, names, sizes, overrides) -> None:
                     atol=1e-5 * scale,
                     msg=lambda m, name=name: f"{name}: {m}",
                 )
-    finally:
-        dist.destroy_process_group()
 
 
 def _check_without_ep(rank, world, port, names, sizes, overrides) -> None:
     """Without ``ep``, an MoE model's clipped norm and gradients match one process."""
-    _init(rank, world, port)
-    try:
+    with _group(rank, world, port):
         step = _step(names, sizes, overrides)
         norm = clip_grad_norm_(step.model, MAX_NORM)
         norm = norm.full_tensor() if isinstance(norm, DTensor) else norm
         ref_norm = torch.nn.utils.clip_grad_norm_(step.reference.parameters(), MAX_NORM)
         torch.testing.assert_close(norm, ref_norm, rtol=1e-5, atol=0.0)
         _assert_grads_match(step)
-    finally:
-        dist.destroy_process_group()
 
 
 def _check_gradient_scale(rank, world, port, names, sizes, overrides) -> None:
     """With ``moe_gradient_scale`` the loss and gradients still match one process."""
-    _init(rank, world, port)
-    try:
+    with _group(rank, world, port):
         step = _step(names, sizes, overrides)
         assert abs(step.loss - step.reference_loss) <= 1e-6 * abs(step.reference_loss), (
             f"loss {step.loss} against one process's {step.reference_loss}"
         )
         _assert_grads_match(step)
-    finally:
-        dist.destroy_process_group()
 
 
 def _check_gradient_scale_modes(rank, world, port, names, sizes, overrides) -> None:
@@ -307,8 +290,7 @@ def _check_gradient_scale_modes(rank, world, port, names, sizes, overrides) -> N
     Training mode scales the expert outputs with or without gradients and eval mode
     never does, so the logits match in all four combinations.
     """
-    _init(rank, world, port)
-    try:
+    with _group(rank, world, port):
         model, reference, mesh = _build(names, sizes, overrides)
         dp_rank, dp_size = _dp(mesh)
         generator = torch.Generator().manual_seed(7)
@@ -331,8 +313,6 @@ def _check_gradient_scale_modes(rank, world, port, names, sizes, overrides) -> N
                     f"training={training}, grad_enabled={grad_enabled}: {m}"
                 ),
             )
-    finally:
-        dist.destroy_process_group()
 
 
 class TestExpertParallelGradients:
@@ -381,3 +361,139 @@ class TestClipUnderExpertParallelism:
     def test_moe_without_ep_matches_one_process(self):
         """Without ``ep`` the norm and gradients of an MoE model are those of one process."""
         _spawn(_check_without_ep, ("dp_shard",), (2,), {})
+
+
+FROZEN = "norm.weight"
+
+
+def _local(t: torch.Tensor) -> torch.Tensor:
+    return t.to_local() if isinstance(t, DTensor) else t
+
+
+def _ep_model(
+    names: tuple[str, ...], sizes: tuple[int, ...], overrides: dict, fsdp: bool
+) -> tuple[torch.nn.Module, DeviceMesh]:
+    """The model ``build_parallel_model`` gives, or without ``fsdp`` one with only EP applied."""
+    if fsdp:
+        model, _, mesh = _build(names, sizes, overrides)
+        return model, mesh
+    mesh = init_device_mesh("cpu", sizes, mesh_dim_names=names)
+    torch.manual_seed(0)
+    model = Transformer(_config(overrides))
+    apply_expert_parallel(model, mesh)
+    return model, mesh
+
+
+def _rank_gradients(
+    model: torch.nn.Module, rank: int, widen: str | None = None
+) -> dict[str, torch.Tensor]:
+    """Run a backward, then give each gradient values of this rank's own; return copies by name.
+
+    The final norm's gradient is dropped, as a frozen parameter's is. ``widen`` names a
+    parameter of a model without FSDP that goes to float64 with its gradient, so the
+    gradients come in two dtypes.
+    """
+    rows = torch.randint(
+        0, model.config.vocab_size, (ROWS, SEQ + 1), generator=torch.Generator().manual_seed(7)
+    )
+    _loss(model, rows, model.config).backward()
+    generator = torch.Generator().manual_seed(rank)
+    given = {}
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            assert p.grad is not None, name
+            if name == FROZEN:
+                p.grad = None
+                continue
+            if name == widen:
+                p.data = p.data.double()
+                p.grad = p.grad.double()
+            grad = _local(p.grad)
+            grad.copy_(torch.randn(grad.shape, generator=generator, dtype=grad.dtype))
+            given[name] = grad.clone()
+    return given
+
+
+def _ep_gathered(tensor: torch.Tensor, mesh: DeviceMesh) -> list[torch.Tensor]:
+    """``tensor`` from every rank of this rank's EP group."""
+    peers = [torch.empty_like(tensor) for _ in range(_ep_size(mesh))]
+    dist.all_gather(peers, tensor.contiguous(), group=mesh["ep"].get_group())
+    return peers
+
+
+def _assert_ep_mean(
+    model: torch.nn.Module, mesh: DeviceMesh, given: dict[str, torch.Tensor], coefficient: float
+) -> None:
+    """Each gradient outside the routed experts is ``coefficient`` times the EP mean of ``given``.
+
+    The EP ranks' copies of each such gradient must also be bitwise equal.
+    """
+    for name, p in model.named_parameters():
+        if _is_expert(name) or name == FROZEN:
+            continue
+        assert p.grad is not None, name
+        grad = _local(p.grad)
+        mean = torch.stack(_ep_gathered(given[name], mesh)).mean(0)
+        torch.testing.assert_close(
+            grad, coefficient * mean, rtol=1e-5, atol=1e-7, msg=lambda m, name=name: f"{name}: {m}"
+        )
+        assert all(torch.equal(copy, grad) for copy in _ep_gathered(grad, mesh)), name
+
+
+def _check_average(rank, world, port, names, sizes, overrides, fsdp, widen) -> None:
+    """EP ranks that hold different gradients each end with the EP group's mean.
+
+    The routed experts keep their own gradients, and the dropped one stays None.
+    """
+    with _group(rank, world, port):
+        model, mesh = _ep_model(names, sizes, overrides, fsdp)
+        given = _rank_gradients(model, rank, widen)
+        average_non_expert_grads_(model)
+        _assert_ep_mean(model, mesh, given, 1.0)
+        for name, p in model.named_parameters():
+            if name == FROZEN:
+                assert p.grad is None
+            elif _is_expert(name):
+                assert p.grad is not None and torch.equal(_local(p.grad), given[name]), name
+
+
+def _check_clip_grads(rank, world, port, names, sizes, overrides) -> None:
+    """``clip_grads`` averages the EP copies' gradients, then clips them by one coefficient."""
+    with _group(rank, world, port):
+        model, mesh = _ep_model(names, sizes, overrides, fsdp=True)
+        given = _rank_gradients(model, rank)
+        norm = clip_grads(model, MAX_NORM)
+        assert norm > 2 * MAX_NORM, f"the clip does not bind: norm {norm}"
+        _assert_ep_mean(model, mesh, given, MAX_NORM / (norm + 1e-6))
+
+
+class TestEPCopiesAveraged:
+    @pytest.mark.parametrize(
+        ("names", "sizes", "overrides", "fsdp", "widen"),
+        [
+            pytest.param(
+                ("dp_shard", "ep"),
+                (2, 2),
+                {"moe_packed_experts": True, "moe_shared_experts": 1},
+                True,
+                None,
+                id="dp_shard2_ep2_packed_shared",
+            ),
+            pytest.param(
+                ("dp_shard", "ep"),
+                (1, 2),
+                {},
+                False,
+                "layers.0.attention_norm.weight",
+                id="ep2_without_fsdp_two_dtypes",
+            ),
+            pytest.param(("dp_shard", "ep", "tp"), (1, 2, 2), {}, True, None, id="ep2_tp2"),
+        ],
+    )
+    def test_ep_ranks_end_with_the_mean_gradient(self, names, sizes, overrides, fsdp, widen):
+        """Every gradient outside the routed experts becomes the EP mean, equal on every rank."""
+        _spawn(_check_average, names, sizes, overrides, fsdp, widen)
+
+    def test_clip_grads_averages_before_it_clips(self):
+        """The training step's clip leaves every EP rank the same clipped mean gradient."""
+        _spawn(_check_clip_grads, ("dp_shard", "ep"), (2, 2), {})
