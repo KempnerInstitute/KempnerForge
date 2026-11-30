@@ -1,12 +1,15 @@
-"""GPU telemetry scripts: the weak-scaling benchmark's KempnerPulse capture."""
+"""GPU telemetry scripts: the weak-scaling benchmark's KempnerPulse capture and the DCGM monitor."""
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -15,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BENCH = ROOT / "benchmarks" / "weak_scaling_160gpu"
 CAPTURE = BENCH / "pulse_capture.sh"
 RUN_ONE = BENCH / "run_one.sbatch"
+DCGM_MONITOR = ROOT / "scripts" / "slurm" / "_dcgm_monitor.sh"
 SYSTEM_PATH = "/usr/bin:/bin"
 KP_ARGS = "--once --export --show-all --backend dcgm"
 SNAPSHOT = (
@@ -247,3 +251,55 @@ def test_run_one_hands_the_capture_script_its_name_and_pulse_dir(tmp_path):
     assert calls.read_text().splitlines() == [KP_ARGS] * 3
     summary = _parse_results().pulse_summary(tmp_path / "results")
     assert summary == {"13b_128gpu_tp4_fsdp32": SUMMARY}
+
+
+@pytest.mark.parametrize("where", ["log_dir", "submit_dir", "cwd"])
+def test_dcgm_monitor_logs_the_fields_and_stops_on_sigterm(tmp_path, where):
+    """``_dcgm_monitor.sh`` writes ``dcgm_job<id>_<host>.log`` where the docs say, and
+    ``exec``s ``dcgmi``, so a SIGTERM to its pid reaches ``dcgmi`` itself."""
+    bin_dir = tmp_path / "bin"
+    _stub(bin_dir, "hostname", "echo node7\n")
+    _stub(
+        bin_dir,
+        "dcgmi",
+        "trap 'echo got TERM; exit 0' TERM\necho \"$*\"\n"
+        "while :; do echo sample; sleep 0.05; done\n",
+    )
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    env = _env(tmp_path, f"{bin_dir}:{SYSTEM_PATH}", SLURM_JOB_ID="42", PWD=str(cwd))
+    env.pop("KEMPNERFORGE_LOG_DIR", None)
+    env.pop("SLURM_SUBMIT_DIR", None)
+    if where == "log_dir":
+        env["KEMPNERFORGE_LOG_DIR"] = str(tmp_path / "logs")
+        log = tmp_path / "logs" / "dcgm_job42_node7.log"
+    elif where == "submit_dir":
+        env["SLURM_SUBMIT_DIR"] = str(tmp_path / "submit")
+        log = tmp_path / "submit" / "logs" / "distributed" / "dcgm_job42_node7.log"
+    else:
+        log = cwd / "logs" / "distributed" / "dcgm_job42_node7.log"
+    proc = subprocess.Popen(
+        ["bash", str(DCGM_MONITOR)],
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not (log.exists() and "sample" in log.read_text()):
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        proc.send_signal(signal.SIGTERM)
+        output, _ = proc.communicate(timeout=30)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    assert proc.returncode == 0
+    assert output.strip() == f"[node7] dcgmi dmon -> {log}"
+    lines = log.read_text().splitlines()
+    assert lines[0] == "dmon -e 203,1002,1003,1004,1005,252,155,150 -d 1000"
+    assert lines[-1] == "got TERM"
