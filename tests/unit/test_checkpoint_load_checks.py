@@ -459,6 +459,81 @@ class TestTheLayoutThePlannerReads:
         assert torch.equal(model.loaded["group.kept"], torch.full((3,), 5.0))
 
 
+class _OddStateAdamW(torch.optim.AdamW):
+    """AdamW that also keeps, for each parameter marked ``odd``, state under a dotted key
+    beside a nested one, two entries that DCP flattens to the same key."""
+
+    def step(self, closure=None):
+        loss = super().step(closure)
+        for group in self.param_groups:
+            for param in group["params"]:
+                if getattr(param, "odd", False) and param in self.state:
+                    self.state[param]["a.b"] = torch.zeros(())
+                    self.state[param]["a"] = {"b": torch.zeros(())}
+        return loss
+
+
+class TestTheStateThePlannerIsLeft:
+    """The load's planner leaves out of the read the optimizer state of the parameters the
+    save recorded as never stepped and of those the saved optimizer did not hold, and the
+    model check keys only the state the planner is left with."""
+
+    @staticmethod
+    def _state() -> dict:
+        names = ["stepped", "never", "left"]
+        return {
+            "model": {"w": torch.zeros(2)},
+            "optimizer": {
+                "state": {name: {"exp_avg": torch.zeros(2)} for name in names},
+                "param_groups": [{"lr": 0.1, "params": names}],
+            },
+        }
+
+    def test_read_state_gives_the_state_set_up_planner_leaves(self):
+        from torch.distributed.checkpoint.metadata import Metadata
+
+        saved_keys = [
+            "model.w",
+            "optimizer.state.stepped.exp_avg",
+            "optimizer_never_stepped.never",
+            "optimizer.param_groups.0.lr",
+            "optimizer.param_groups.0.params",
+        ]
+        planner = manager_module._NeverSteppedStatePlanner(["left"])
+        given = self._state()
+        view = planner.read_state(given, saved_keys)
+        assert set(view["optimizer"]["state"]) == {"stepped"}
+        assert set(given["optimizer"]["state"]) == {"stepped", "never", "left"}
+        planned = self._state()
+        planner.set_up_planner(planned, Metadata(dict.fromkeys(saved_keys)))
+        assert planned["optimizer"]["state"].keys() == view["optimizer"]["state"].keys()
+        assert planner.never_stepped == {"never"}
+        model_only = {"model": {"w": torch.zeros(2)}}
+        assert planner.read_state(model_only, saved_keys) is model_only
+
+    def test_state_the_planner_drops_unread_is_not_flattened(self, tmp_path):
+        """The run's template gives a parameter the save recorded as never stepped state that
+        flattens to one key twice. The planner drops that state unread, so the load goes on."""
+        torch.manual_seed(0)
+        model = torch.nn.ModuleDict(
+            {"used": torch.nn.Linear(2, 2), "unused": torch.nn.Linear(2, 2)}
+        )
+        optimizer = _OddStateAdamW(model.parameters(), lr=0.1)
+        for param in model["used"].parameters():
+            param.grad = torch.ones_like(param)
+        optimizer.step()
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, optimizer).save(STEP)
+        loaded = torch.nn.ModuleDict(
+            {"used": torch.nn.Linear(2, 2), "unused": torch.nn.Linear(2, 2)}
+        )
+        loaded["unused"].weight.odd = True
+        loaded_optimizer = _OddStateAdamW(loaded.parameters(), lr=0.1)
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), loaded, loaded_optimizer)
+        assert manager.load()[0] == STEP
+        assert torch.equal(loaded["used"].weight, model["used"].weight)
+        assert not loaded_optimizer.state.get(loaded["unused"].weight)
+
+
 def _optimizer_like(value: float) -> dict:
     """An optimizer entry shaped as ``get_optimizer_state_dict`` gives one."""
     return {

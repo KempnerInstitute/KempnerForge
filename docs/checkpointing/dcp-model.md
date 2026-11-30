@@ -256,10 +256,15 @@ dcp_state = {
 }
 local_names = list(dcp_state["model"])
 dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
+planner = _NeverSteppedStatePlanner(left_out)
 every_rank = layout.group_names(local_names) if layout is not None else ()
-self._check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys)
+self._check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys, planner)
 read_error = _attempt(
-    dcp.load, dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group
+    dcp.load,
+    dcp_state,
+    checkpoint_id=str(dcp_dir),
+    process_group=self._process_group,
+    planner=planner,
 )
 self.agree(read_error, "Checkpoint load")
 if layout is not None:

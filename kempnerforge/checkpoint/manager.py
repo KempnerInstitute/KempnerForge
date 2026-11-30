@@ -808,11 +808,32 @@ class _NeverSteppedStatePlanner(DefaultLoadPlanner):
     ) -> None:
         optim_state = state_dict.get("optimizer")
         if optim_state is not None and metadata is not None:
-            fqns = set(optim_state["state"])
-            self.never_stepped = _params_recorded_never_stepped(fqns, metadata.state_dict_metadata)
-            for fqn in self.never_stepped | (self.left_out & fqns):
+            self.never_stepped, unread = self._unread(optim_state, metadata.state_dict_metadata)
+            for fqn in unread:
                 del optim_state["state"][fqn]
         super().set_up_planner(state_dict, metadata, is_coordinator)
+
+    def read_state(self, state_dict: STATE_DICT_TYPE, saved_keys: Iterable[str]) -> STATE_DICT_TYPE:
+        """``state_dict`` as ``set_up_planner`` leaves it to read from an index of ``saved_keys``.
+
+        ``state_dict`` itself is left as it is.
+
+        Raises:
+            ValueError: A parameter the save recorded as never stepped has saved state too.
+        """
+        optim_state = state_dict.get("optimizer")
+        if optim_state is None:
+            return state_dict
+        _, unread = self._unread(optim_state, saved_keys)
+        kept = {fqn: value for fqn, value in optim_state["state"].items() if fqn not in unread}
+        return {**state_dict, "optimizer": {**optim_state, "state": kept}}
+
+    def _unread(
+        self, optim_state: Mapping[str, Any], saved_keys: Iterable[str]
+    ) -> tuple[set[str], set[str]]:
+        fqns = set(optim_state["state"])
+        never_stepped = _params_recorded_never_stepped(fqns, saved_keys)
+        return never_stepped, never_stepped | (self.left_out & fqns)
 
 
 def _restore_never_stepped(
@@ -1559,18 +1580,20 @@ class CheckpointManager:
         dcp_dir: Path,
         restaged: bool,
         saved_keys: Mapping[str, Any],
+        planner: _NeverSteppedStatePlanner,
     ) -> None:
         """Refuse, on every rank before any tensor is read, a checkpoint of another model.
 
         ``dcp_state`` is the state a load reads from ``dcp_dir``, as the checkpoint holds it
-        (see ``_present_experts``), and ``every_rank`` names, as the checkpoint does, the
-        experts that every expert-parallel rank of this rank's layers holds. Every rank sends
-        rank 0 the index it reads with the global shape of each model entry, keyed as DCP's
-        load planner reads the whole state from that index (see ``_held_model_entries``),
-        which takes the index from ``saved_keys``, this rank's read of ``dcp_dir``, or reads it
-        when that is empty and the planner's layout depends on it. Rank 0 reads each index
-        once, or takes ``saved_keys``, and compares it with what the ranks
-        that read it load together: every expert-parallel rank's experts and, when
+        (see ``_present_experts``), ``planner`` the planner it reads it with, and
+        ``every_rank`` names, as the checkpoint does, the experts that every expert-parallel
+        rank of this rank's layers holds. Every rank sends rank 0 the index it reads with the
+        global shape of each model entry, keyed as DCP's load planner reads the state it is
+        left with (see ``_NeverSteppedStatePlanner.read_state``) from that index (see
+        ``_held_model_entries``), which takes the index from ``saved_keys``, this rank's read
+        of ``dcp_dir``, or reads it when that is empty and the planner's layout depends on it.
+        Rank 0 reads each index once, or takes ``saved_keys``, and compares it with what the
+        ranks that read it load together: every expert-parallel rank's experts and, when
         ``restaged``, every pipeline stage's layers. A model tensor the index holds that none
         of them loads, as a deeper model's layer, a tensor of another size, or a tensor a rank
         loads that the index lacks, as the router of an MoE layer that the checkpoint holds as
@@ -1599,7 +1622,9 @@ class CheckpointManager:
         held: dict[str, tuple[int, ...] | None] | str
         try:
             held = _held_model_entries(
-                dcp_state, every_rank, lambda: saved_keys or _dcp_keys(dcp_dir)
+                planner.read_state(dcp_state, saved_keys),
+                every_rank,
+                lambda: saved_keys or _dcp_keys(dcp_dir),
             )
         except Exception as e:
             local_error = e
@@ -2487,14 +2512,16 @@ class CheckpointManager:
         if dcp_state:
             local_names = list(dcp_state.get("model", ()))
             dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
-            if load_model:
-                every_rank = layout.group_names(local_names) if layout is not None else ()
-                self._check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys)
             saved_left_out, saved_template_groups = left_out, template_groups
             if layout is not None:
                 saved_left_out = set(layout.global_names(left_out))
                 saved_template_groups = [layout.group_names(names) for names in template_groups]
             planner = _NeverSteppedStatePlanner(saved_left_out)
+            if load_model:
+                every_rank = layout.group_names(local_names) if layout is not None else ()
+                self._check_model_fits(
+                    dcp_state, every_rank, dcp_dir, restaged, saved_keys, planner
+                )
             read_error = _attempt(
                 dcp.load,
                 dcp_state,
