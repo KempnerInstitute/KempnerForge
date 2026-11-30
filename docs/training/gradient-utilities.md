@@ -69,7 +69,7 @@ GPU, divided by the tensor-parallel degree, on top of the sharded
 parameters and optimizer state; frozen parameters keep none. It is why
 `grad_accum > 1` runs out of memory in the
 [175B benchmark](../reference/benchmarks.md#175b-dense-on-360-gpus)
-(about 87 GB per GPU at TP 8).
+(about 175 GB per GPU at TP 4).
 
 Not used under pipeline parallel — the PP schedule manages its own
 sync internally. See

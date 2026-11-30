@@ -157,7 +157,8 @@ healthy but unconverged.
   full activation checkpointing are.
 - **`grad_accum > 1` OOMs at 175B.** With gradient accumulation FSDP2 keeps
   the unsharded fp32 gradient across microbatches, roughly the model size
-  in fp32 divided by TP, about 87 GB. The failure is sequence-independent.
+  in fp32 divided by TP, about 175 GB per GPU at TP 4, more than an H200
+  holds. The failure is sequence-independent.
   Scale the batch instead: `batch_size=1` reaches only 8.1% MFU because one
   microbatch cannot amortize the FSDP collectives, while `batch_size=8`
   reaches the same global batch in one forward/backward at 47.7%.
