@@ -164,7 +164,7 @@ registered names.
 
 ## Unknown keys
 
-`_apply_dict_to_dataclass` rejects keys not declared on the dataclass.
+The loader rejects keys not declared on the dataclass.
 A typo surfaces immediately:
 
 ```bash
