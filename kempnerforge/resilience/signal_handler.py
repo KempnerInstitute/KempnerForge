@@ -16,6 +16,7 @@ import os
 import signal
 import threading
 import time
+from collections import deque
 from types import FrameType
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,8 @@ class ShutdownHandler:
         self._timer: threading.Timer | None = None
         self._deadline = math.inf
         self._armed_sec = 0.0
+        self._changes: deque[tuple[float, float] | None] = deque()
+        self._changing = threading.Lock()
         self._original_handlers: dict[signal.Signals, signal._HANDLER] = {}
 
     @property
@@ -253,19 +256,53 @@ class ShutdownHandler:
         A timeout of 0 arms nothing. A running timer due later is replaced, so the
         earliest deadline a shutdown has been given is the one that holds.
         """
-        if timeout_sec <= 0:
+        if timeout_sec > 0:
+            self._change((time.monotonic() + timeout_sec, timeout_sec))
+
+    def _change(self, change: tuple[float, float] | None) -> None:
+        """Queue a change to the forced-exit timer, and apply the queue unless a call already is.
+
+        ``change`` is ``(deadline, timeout_sec)`` to arm, or ``None`` to cancel. A signal
+        handler runs on the main thread between two bytecodes of whatever it interrupts,
+        which can be a call applying the queue, and a call from another thread can overlap
+        one too. Such a call only queues its change, which the call applying the queue
+        applies before it returns, in order. So no call builds, starts, cancels or replaces
+        a timer that another is still setting up, and the lock is only ever tried, never
+        waited on, so a handler cannot deadlock on it. A ``KeyboardInterrupt`` or
+        ``SystemExit`` that another signal handler raises right after ``acquire()`` returns
+        can leave the lock held, after which every change only queues, and one raised in
+        ``_arm`` after the new timer starts can leave that timer running untracked.
+        """
+        self._changes.append(change)
+        while self._changes and self._changing.acquire(blocking=False):
+            try:
+                while self._changes:
+                    queued = self._changes.popleft()
+                    if queued is None:
+                        self._drop_timer()
+                    else:
+                        self._arm(*queued)
+            finally:
+                self._changing.release()
+
+    def _arm(self, deadline: float, timeout_sec: float) -> None:
+        """Replace the timer with one due at ``deadline``, unless the one armed is due no later."""
+        if deadline >= self._deadline:
             return
-        deadline = time.monotonic() + timeout_sec
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._force_exit)
+        timer.daemon = True
+        timer.start()
         if self._timer is not None:
-            if self._deadline <= deadline:
-                return
             self._timer.cancel()
-        self._timer = threading.Timer(timeout_sec, self._force_exit)
-        self._timer.daemon = True
-        self._deadline = deadline
-        self._armed_sec = timeout_sec
-        self._timer.start()
+        self._timer, self._deadline, self._armed_sec = timer, deadline, timeout_sec
         logger.info(f"Forced exit in {timeout_sec:g}s if shutdown not complete", extra=_EVERY_RANK)
+
+    def _drop_timer(self) -> None:
+        """Cancel the timer, if one is armed."""
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+            self._deadline = math.inf
 
     def _force_exit(self) -> None:
         """Force-exit the process if graceful shutdown takes too long."""
@@ -277,7 +314,4 @@ class ShutdownHandler:
 
     def _cancel_timer(self) -> None:
         """Cancel the forced-exit timer if active."""
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-            self._deadline = math.inf
+        self._change(None)

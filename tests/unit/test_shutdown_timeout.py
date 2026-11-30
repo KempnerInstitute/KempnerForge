@@ -12,10 +12,12 @@ import logging
 import math
 import os
 import signal
+import sys
 import threading
 
 import pytest
 
+import kempnerforge.resilience.signal_handler as signal_handler
 from kempnerforge.config.loader import load_config
 from kempnerforge.config.training import TrainConfig
 from kempnerforge.metrics.logger import _RankFilter
@@ -188,6 +190,88 @@ class TestEachSignalsTimeout:
         lead("120")
         handler = ShutdownHandler(timeout_sec=45)
         assert (handler._timeout_sec, handler._sigterm_timeout_sec) == (45, 45)
+
+
+class TestASignalWhileArming:
+    """A signal whose handler runs in the middle of a call that arms the timer raises nothing,
+    leaves exactly one timer running, and keeps the earliest deadline.
+
+    A handler runs on the main thread between two bytecodes of the call it interrupts. A trace
+    calls it before each line of this module that the first call runs, one line per run, which
+    covers every point between building, configuring, publishing and starting a timer.
+    """
+
+    @staticmethod
+    def _arm(handler: ShutdownHandler, first: str, nested: str, at: int) -> int:
+        """Arm by ``first``, with ``nested``'s handler run before its ``at``-th line (0: never).
+
+        Returns the number of lines the arming ran in this module.
+        """
+        ran = [0]
+
+        def local(frame, event, arg):
+            if event == "line":
+                ran[0] += 1
+                if ran[0] == at:
+                    handler._handle_signal(getattr(signal, nested), None)
+            return local
+
+        def trace(frame, event, arg):
+            return local if frame.f_code.co_filename == signal_handler.__file__ else None
+
+        previous = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            if first == "request":
+                handler.request()
+            else:
+                handler._handle_signal(getattr(signal, first), None)
+        finally:
+            sys.settrace(previous)
+        return ran[0]
+
+    @pytest.mark.parametrize(
+        ("first", "nested"),
+        [("request", "SIGTERM"), ("SIGUSR1", "SIGTERM"), ("SIGTERM", "SIGUSR1")],
+    )
+    def test_before_any_line_one_timer_runs_and_the_earliest_deadline_holds(
+        self, monkeypatch, first, nested
+    ):
+        """The SIGTERM's 90 s beats the 600 s of a SIGUSR1 or a ``request()``, whichever
+        call it interrupts or is interrupted by."""
+        made: list[list[threading.Timer]] = [[]]
+
+        class Recorded(threading.Timer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                made[0].append(self)
+
+        monkeypatch.setattr(threading, "Timer", Recorded)
+
+        def fresh() -> ShutdownHandler:
+            made[0] = []
+            handler = ShutdownHandler(timeout_sec=600, sigterm_timeout_sec=90)
+            handler._force_exit = lambda: None
+            return handler
+
+        lines = self._arm(fresh(), first, nested, 0)
+        for timer in made[0]:
+            timer.cancel()
+        assert lines >= 5, f"the trace saw {lines} lines of the arming"
+        wrong: list[str] = []
+        for at in range(1, lines + 1):
+            handler = fresh()
+            try:
+                self._arm(handler, first, nested, at)
+            except Exception as e:
+                wrong.append(f"line {at}: {type(e).__name__}: {e}")
+            else:
+                running = [t for t in made[0] if t.ident is not None and not t.finished.is_set()]
+                if running != [handler._timer] or handler._armed_sec != 90.0:
+                    wrong.append(f"line {at}: {len(running)} running, {handler._armed_sec:g}s")
+            for timer in made[0]:
+                timer.cancel()
+        assert wrong == [], f"{len(wrong)} of {lines} points go wrong, such as {wrong[:4]}"
 
 
 class TestShutdownLinesOnEveryRank:

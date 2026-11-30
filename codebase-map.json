@@ -1668,7 +1668,7 @@
     "kempnerforge/resilience/signal_handler.py": {
       "classes": {
         "ShutdownHandler": {
-          "purpose": "Cooperative shutdown for SIGTERM/SIGUSR1 (SLURM preemption): a SIGTERM arms sigterm_timeout_sec, a SIGUSR1 or request() timeout_sec, and a later SIGTERM brings a longer deadline forward; timeout_sec=None resolves both as training does; the signal and forced-exit lines are logged on every rank",
+          "purpose": "Cooperative shutdown for SIGTERM/SIGUSR1 (SLURM preemption): a SIGTERM arms sigterm_timeout_sec, a SIGUSR1 or request() timeout_sec, and a later SIGTERM brings a longer deadline forward; timeout_sec=None resolves both as training does; the signal and forced-exit lines are logged on every rank; every change to the timer is queued and applied in order by one caller under a lock that is only tried, so a signal whose handler interrupts an arming only queues its own",
           "properties": [
             "shutdown_requested",
             "signal_received"
@@ -1688,6 +1688,7 @@
         "tests/unit/test_resilience.py::TestShutdownHandler",
         "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts",
         "tests/unit/test_shutdown_timeout.py::TestEachSignalsTimeout",
+        "tests/unit/test_shutdown_timeout.py::TestASignalWhileArming",
         "tests/unit/test_shutdown_timeout.py::TestShutdownLinesOnEveryRank",
         "tests/unit/test_slurm_scripts.py"
       ],
@@ -1932,10 +1933,11 @@
         "classes": [
           "TestResolveShutdownTimeouts(9)",
           "TestEachSignalsTimeout(7)",
+          "TestASignalWhileArming(1)",
           "TestShutdownLinesOnEveryRank(1)",
           "TestShutdownTimeoutConfig(3)"
         ],
-        "count": 20
+        "count": 21
       },
       "tests/unit/test_slurm_scripts.py": {
         "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, and under each the default forced-exit timer fires before the launcher can kill the ranks",

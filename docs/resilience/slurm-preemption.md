@@ -156,15 +156,19 @@ enforces a hard limit:
 # kempnerforge/resilience/signal_handler.py: _handle_signal
 self._start_timer(self._sigterm_timeout_sec if sigterm else self._timeout_sec)
 
-# _start_timer(timeout_sec): a timer due later is replaced, an earlier one kept
-deadline = time.monotonic() + timeout_sec
+# _start_timer(timeout_sec): queue the change
+self._change((time.monotonic() + timeout_sec, timeout_sec))
+
+# _change applies queued changes in order, under a lock that is only tried
+# _arm(deadline, timeout_sec): a timer due later is replaced, an earlier one kept
+if deadline >= self._deadline:
+    return
+timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._force_exit)
+timer.daemon = True
+timer.start()
 if self._timer is not None:
-    if self._deadline <= deadline:
-        return
     self._timer.cancel()
-self._timer = threading.Timer(timeout_sec, self._force_exit)
-self._timer.daemon = True
-self._timer.start()
+self._timer, self._deadline, self._armed_sec = timer, deadline, timeout_sec
 
 # _force_exit
 logger.error(..., extra={"every_rank": True})
