@@ -257,10 +257,12 @@ class TestChatRenderer:
         sample = renderer.render(doc, ["Same."])
         assert sample["pixel_values"].shape == (2, 3, 16, 16)
         assert renderer.text(doc, ["Same."]).startswith("<|im_start|>user\n<img><img> Compare.")
-        assert renderer.render(_qa(), ["a cat"])["pixel_values"].shape == (1, 3, 16, 16)
+        assert renderer.render(_qa(), ["a cat"])["pixel_values"].shape == (3, 16, 16)
 
-    @pytest.mark.parametrize("max_images", [1, 2])
-    def test_a_text_only_document_has_no_image(self, tokenizer: Any, max_images: int) -> None:
+    @pytest.mark.parametrize("max_images", [1, 2, None])
+    def test_a_text_only_document_has_no_image(
+        self, tokenizer: Any, max_images: int | None
+    ) -> None:
         renderer = _renderer(tokenizer, max_images=max_images, image_placeholder="<img>")
         doc = Document(images=(), turns=(Turn("What is shown?", ("a cat",)),))
         sample = renderer.render(doc, ["a cat"])
@@ -278,12 +280,17 @@ class TestChatRenderer:
     def test_mixed_samples_batch_with_the_core_collators(self, tokenizer: Any) -> None:
         text_only = Document(images=(), turns=(Turn("Hi?", ("Hello.",)),))
         two = Document(images=(_image(), _image()), turns=(Turn("Compare.", ("Same.",)),))
-        single = _renderer(tokenizer, max_images=1)
-        batch = VLMCollator(single.pad_id, 64)(
-            [single.render(_qa(), ["a cat"]), single.render(text_only, ["Hello."])]
+        for single in (_renderer(tokenizer, max_images=1), _renderer(tokenizer)):
+            batch = VLMCollator(single.pad_id, 64)(
+                [single.render(_qa(), ["a cat"]), single.render(text_only, ["Hello."])]
+            )
+            assert batch["pixel_values"].shape == (2, 3, 16, 16)
+            assert batch["frame_mask"].tolist() == [[True], [False]]
+        tiled = _renderer(tokenizer, tile_grid=2)
+        batch = VLMCollator(tiled.pad_id, 64)(
+            [tiled.render(_qa(), ["a cat"]), tiled.render(text_only, ["Hello."])]
         )
-        assert batch["pixel_values"].shape == (2, 3, 16, 16)
-        assert batch["frame_mask"].tolist() == [[True], [False]]
+        assert batch["pixel_values"].shape == (2, 5, 3, 16, 16)
         multi = _renderer(tokenizer, max_images=2)
         samples = [
             multi.render(two, ["Same."]),
@@ -325,7 +332,7 @@ class TestChatRenderer:
         many = Document(images=(_image(),) * 5, turns=(Turn("Compare.", ("Same.",)),))
         text_only = Document(images=(), turns=(Turn("Hi?", ("Hello.",)),))
         assert renderer.render(many, ["Same."])["pixel_values"].shape == (5, 3, 16, 16)
-        assert renderer.render(_qa(), ["a cat"])["pixel_values"].shape == (1, 3, 16, 16)
+        assert renderer.render(_qa(), ["a cat"])["pixel_values"].shape == (3, 16, 16)
         assert renderer.render(text_only, ["Hello."])["pixel_values"].shape == (0, 3, 16, 16)
 
     @pytest.mark.parametrize(
@@ -334,7 +341,8 @@ class TestChatRenderer:
             (1, 1, (5, 3, 16, 16)),
             (1, 0, (0, 5, 3, 16, 16)),
             (2, 2, (10, 3, 16, 16)),
-            (None, 0, (0, 3, 16, 16)),
+            (None, 1, (5, 3, 16, 16)),
+            (None, 0, (0, 5, 3, 16, 16)),
         ],
     )
     def test_tiled_images_bring_their_views(

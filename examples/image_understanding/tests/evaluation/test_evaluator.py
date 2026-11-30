@@ -5,12 +5,12 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import socket
 import statistics
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 import torch
+from _gloo_ranks import gloo_group, held_store
 from evaluation import evaluator
 from evaluation.checkpoint import load_model
 from evaluation.evaluator import (
@@ -875,7 +876,9 @@ class TestEvaluateCheckpoint:
     def test_an_unsupported_config_is_refused_before_anything_is_read(
         self, write_config: Callable[..., Path], write_task: Callable[..., Path], tmp_path: Path
     ) -> None:
-        config = load_config(write_config(), cli_args=["--vlm.arch=mot"])
+        path = tmp_path / "mot.toml"
+        path.write_text(write_config().read_text().replace('"joint_decoder"', '"mot"'))
+        config = load_config(path, cli_args=[])
         tasks = load_tasks(write_task())
         with pytest.raises(ValueError, match="vlm.arch='mot' is not supported"):
             evaluate_checkpoint(config, tasks, tmp_path / "missing", tmp_path / "results")
@@ -1103,16 +1106,16 @@ class TestJoiningRanks:
         import torch.distributed as dist
 
         started: list[Any] = []
+        group = ExitStack()
 
         def start_group(config: Any, seed: int) -> None:
             started.append((config.backend, seed))
-            dist.init_process_group(
-                "gloo", rank=0, world_size=1, init_method=f"tcp://127.0.0.1:{_free_port()}"
-            )
+            port = group.enter_context(held_store())
+            group.enter_context(gloo_group(0, 1, port))
 
         def end_group() -> None:
             started.append("ended")
-            dist.destroy_process_group()
+            group.close()
 
         monkeypatch.setattr(evaluator, "get_world_info", lambda: (0, 0, 2))
         monkeypatch.setattr(evaluator, "init_distributed", start_group)
@@ -1175,12 +1178,6 @@ class TestPublishing:
         assert f"{run.step_dir.resolve()} --metrics {output / 'metrics.json'}" in warning
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def _evaluate_on_rank(
     rank: int,
     world: int,
@@ -1201,6 +1198,7 @@ def _evaluate_on_rank(
     torch.cuda.is_available = lambda: False
 
     notes = Path(output).parent
+    group = ExitStack()
 
     def publish(checkpoint_dir: Path, metrics: dict[str, float]) -> Any:
         (notes / f"published-{rank}").write_text(json.dumps([str(checkpoint_dir), metrics]))
@@ -1215,17 +1213,14 @@ def _evaluate_on_rank(
         raise OSError("the tokenizer is not on this node")
 
     def start_group(config: Any, seed: int) -> None:
-        dist.init_process_group(
-            "gloo",
-            rank=rank,
-            world_size=world,
-            init_method=f"tcp://127.0.0.1:{port}",
-            timeout=timedelta(seconds=GROUP_TIMEOUT_SEC),
+        group.enter_context(
+            gloo_group(rank, world, port, timeout=timedelta(seconds=GROUP_TIMEOUT_SEC))
         )
 
     os.environ.update(RANK=str(rank), LOCAL_RANK="0", WORLD_SIZE=str(world))
     evaluator.publish_metrics = publish
     evaluator.init_distributed = start_group
+    evaluator.destroy_distributed = group.close
     if rank == broken_rank:
         if broken == "split":
             evaluator.build_reader = open_split
@@ -1244,8 +1239,7 @@ def _evaluate_on_rank(
     except Exception as exc:
         ended = f"{type(exc).__name__}: {exc}"
     (notes / f"ended-{rank}").write_text(ended)
-    if dist.is_initialized():
-        dist.destroy_process_group()
+    group.close()
 
 
 def _spawn_ranks(
@@ -1258,28 +1252,29 @@ def _spawn_ranks(
     """
     import torch.multiprocessing as mp
 
-    args = (
-        world,
-        _free_port(),
-        str(run.config_path),
-        str(run.step_dir),
-        str(tasks),
-        str(output),
-        broken_rank,
-        broken,
-    )
-    context = mp.start_processes(
-        _evaluate_on_rank, args=args, nprocs=world, join=False, start_method="spawn"
-    )
-    deadline = time.monotonic() + RANKS_BOUND_SEC
-    try:
-        while not context.join(timeout=1):
-            if time.monotonic() > deadline:
-                pytest.fail(f"the ranks did not all end within {RANKS_BOUND_SEC} s")
-    finally:
-        for process in context.processes:
-            if process.is_alive():
-                process.kill()
+    with held_store() as port:
+        args = (
+            world,
+            port,
+            str(run.config_path),
+            str(run.step_dir),
+            str(tasks),
+            str(output),
+            broken_rank,
+            broken,
+        )
+        context = mp.start_processes(
+            _evaluate_on_rank, args=args, nprocs=world, join=False, start_method="spawn"
+        )
+        deadline = time.monotonic() + RANKS_BOUND_SEC
+        try:
+            while not context.join(timeout=1):
+                if time.monotonic() > deadline:
+                    pytest.fail(f"the ranks did not all end within {RANKS_BOUND_SEC} s")
+        finally:
+            for process in context.processes:
+                if process.is_alive():
+                    process.kill()
     return [(output.parent / f"ended-{rank}").read_text() for rank in range(world)]
 
 

@@ -103,10 +103,14 @@ cap) images, using the per-row image counts `index.npz` stores; an index written
 without them takes the counts from `num_images`. The defaults read every image of
 a row, and the rows without images as text-only documents, so a `text_*` subset
 reads as is; `min_images=1` leaves out the text-only rows, and `text_only` keeps
-only them without reading the image column. A row is kept when its conversation
-holds a turn and the last turn has a reply; every turn is read, a missing user
-message or reply as empty text. `index` recomputes the keep flags of a file
-converted under an earlier keep rule, so a copy converted before needs only
+only them without reading the image column. Only an entry with image bytes counts
+as an image, so a blank entry, `{"bytes": None, "path": None}`, or a null one is
+neither counted nor read, and a row whose only entries are blank reads as a
+text-only document; for a subset converted before that, `index --recount-images`
+counts each file's images again from its Arrow file. A row is kept when its
+conversation holds a turn and the last turn has a reply; every turn is read, a
+missing user message or reply as empty text. `index` recomputes the keep flags of
+a file converted under an earlier keep rule, so a copy converted before needs only
 `index` run again.
 
 Convert FineVision once; any number of `convert` processes can share the work,
@@ -269,10 +273,11 @@ cross-attention blocks: their attention and MLP updates are zeroed for that
 row, so its text runs through the backbone alone. On `mot` the hidden blank
 image's tokens still pass through the image experts. On `moma` they are dropped
 before routing, so they take no expert capacity; a micro-batch with no image
-gives the image experts zero gradients. On `joint_decoder` and `moma` the
-FlashAttention kernel takes no mask, so an unpacked dataset with text-only rows
-is refused with `model.sdpa_backend = "flash"` under `attention_backend =
-"sdpa"`.
+gives the image experts zero gradients. On `joint_decoder` and `moma` the frame
+mask reaches attention under `model.sdpa_backend`, whose `"flash"` kernel takes
+no mask on CUDA, so on CUDA an unpacked dataset with text-only rows and
+`data.hf_max_images = 1` is refused with `model.sdpa_backend = "flash"` under
+either `attention_backend`, `"sdpa"` or `"flex"`; on CPU it is not.
 
 ## Documents with several images
 
@@ -493,7 +498,10 @@ again. A record of another checkpoint does not count: after a rollback to a new
 `checkpoint.dir` with the same `--eval-output`, each step is evaluated again, with a
 warning naming both directories. So a run takes up the complete steps already on
 disk when it begins and evaluates what no run recorded, and within a run no step is
-started twice at once.
+started twice at once. Across runs one can be, since output directories are named
+by step: after a rollback, an evaluation the old run queued can still be running in
+`step_<N>` when the new run's evaluation of that step starts there, and the one that
+starts later removes the other's files. So give a rollback a fresh `--eval-output`.
 
 A command that cannot be started, or that exits non-zero, is a warning (naming
 `launch.log` for an exit status) and leaves no record. Its step is tried again at
@@ -558,10 +566,9 @@ prompt starts with a space (`lead_space`), and each view's tokens attend to each
 other in both directions (`view_groups`).
 
 The run starts from a stage-1 checkpoint saved as one `.pt` state dict, written
-as a DCP for this config first. On the cluster that checkpoint is
-`/n/holystore01/LABS/kempner_project_d/Lab/checkpoints/cross-modal/init/dcpacked-s1-50k-p16-512-k2mlp.pt`,
-step 50,000 of a stage-1 run with this preset's encoder (SigLIP2 so400m/16 at
-512 px) and connector (2 × 2 pooling into the RMS-normed GELU MLP). The converter
+as a DCP for this config first. Replace `path-to-stage1-checkpoint.pt` with a
+stage-1 checkpoint of this preset's encoder (SigLIP2 so400m/16 at 512 px) and
+connector (2 × 2 pooling into the RMS-normed GELU MLP). The converter
 reads either name of the connector's tensors (`adapter.norm` and
 `adapter.proj.{0,2}`, or `adapter.model.ln_q` and `adapter.model.mlp.{0,2}`); a
 checkpoint of another encoder, such as SigLIP so400m/14 at 224 px, is refused on
@@ -569,7 +576,7 @@ its shapes.
 
 ```bash
 uv run python examples/image_understanding/scripts/convert_pt_checkpoint.py \
-    --checkpoint /n/holystore01/LABS/kempner_project_d/Lab/checkpoints/cross-modal/init/dcpacked-s1-50k-p16-512-k2mlp.pt \
+    --checkpoint path-to-stage1-checkpoint.pt \
     --config examples/image_understanding/configs/qwen3_0.6b_siglip2_p16_512_tile3x3_stage2.toml \
     --out /your/init/checkpoint
 ```

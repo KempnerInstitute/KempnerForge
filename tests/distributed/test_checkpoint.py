@@ -6,9 +6,12 @@ Run with: torchrun --nproc_per_node=4 -m pytest tests/distributed/test_checkpoin
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
+import re
 import shutil
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,6 +21,7 @@ import torch.distributed as dist
 
 from kempnerforge.checkpoint import manager as mgr_mod
 from kempnerforge.checkpoint.manager import CheckpointManager
+from kempnerforge.checkpoint.state import RankStateMismatchError
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import AsyncCheckpointMode, CheckpointConfig, ModelConfig
 from kempnerforge.distributed.parallel import apply_fsdp2
@@ -31,17 +35,6 @@ pytestmark = pytest.mark.skipif(
 
 SMALL_CONFIG = ModelConfig(dim=128, n_layers=2, n_heads=2, vocab_size=512, max_seq_len=64)
 REGISTERED_OPTIMIZERS = sorted(registry.list("optimizer"))
-RESUMABLE_OPTIMIZERS = [
-    pytest.param(
-        name,
-        marks=pytest.mark.xfail(
-            raises=ZeroDivisionError, strict=True, reason="#236: schedule_free_adamw cannot resume"
-        ),
-    )
-    if name == "schedule_free_adamw"
-    else name
-    for name in REGISTERED_OPTIMIZERS
-]
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _TEST_TMP = _PROJECT_ROOT / ".test_tmp"
@@ -324,7 +317,7 @@ class TestCheckpointRoundTrip:
             assert torch.equal(ref, a), "saving at step 0 changed the run"
             assert torch.equal(ref, b), "resuming from the step-0 checkpoint changed the run"
 
-    @pytest.mark.parametrize("name", RESUMABLE_OPTIMIZERS)
+    @pytest.mark.parametrize("name", REGISTERED_OPTIMIZERS)
     def test_resume_restores_the_optimizer_exactly(self, distributed_env, shared_tmp_dir, name):
         """FSDP2 resume restores the optimizer state bit for bit and continues the run exactly."""
         from torch.distributed.tensor import DTensor
@@ -498,6 +491,33 @@ class TestCheckpointLoadDivergentExistence:
         )
 
 
+class TestCheckpointLoadUnreadableTrainState:
+    """Every rank raises at once when rank 0 cannot read ``train_state.pt`` (#546)."""
+
+    def test_a_torn_train_state_fails_every_rank_at_once(self, distributed_env, shared_tmp_dir):
+        mesh = distributed_env
+        rank = dist.get_rank()
+        model = Transformer(SMALL_CONFIG).cuda()
+        apply_fsdp2(model, mesh)
+        from kempnerforge.config.schema import OptimizerConfig
+
+        opt = build_optimizer(model, OptimizerConfig(lr=1e-3, fused=False))
+        mgr = CheckpointManager(CheckpointConfig(dir=shared_tmp_dir), model, opt)
+        mgr.save(step=1, tokens_seen=100)
+        dist.barrier()
+        path = Path(shared_tmp_dir) / "step_1" / "train_state.pt"
+        if rank == 0:
+            path.write_bytes(path.read_bytes()[:100])
+        dist.barrier()
+        reason = "PytorchStreamReader"
+        if rank != 0:
+            reason = f"Rank 0 could not read {path}: RuntimeError: {reason}"
+        start = time.monotonic()
+        with pytest.raises(RuntimeError, match=re.escape(reason)):
+            mgr.load()
+        assert time.monotonic() - start < 60
+
+
 class TestAsyncCheckpointLatestSafety:
     """Real 2-rank FSDP coverage for the async `latest`-before-flush bug.
 
@@ -547,7 +567,7 @@ class TestAsyncCheckpointLatestSafety:
 
     def test_resume_falls_back_when_latest_incomplete(self, distributed_env, shared_tmp_dir):
         """Defense in depth: if `latest` points at an interrupted async
-        flush (no DCP `.metadata`), resume falls back to the newest
+        flush (no DCP `.metadata`), an exact resume falls back to the newest
         complete checkpoint instead of hard-failing in dcp.load."""
         mesh = distributed_env
         ckpt_dir = shared_tmp_dir
@@ -576,9 +596,59 @@ class TestAsyncCheckpointLatestSafety:
             tmp.rename(link)
         dist.barrier()
 
-        step, tokens_seen, _ = mgr.load()
+        step, tokens_seen, _ = mgr.load(exact_resume=True)
         assert step == 1, f"rank {rank}: expected fallback to step 1, got {step}"
         assert tokens_seen == 64
+
+
+class TestTornStageResume:
+    """Two pipeline stages of two ranks each: a step one stage cannot load is resumed by none."""
+
+    @pytest.mark.parametrize("torn", [0, 1], ids=["stage_0_torn", "stage_1_torn"])
+    def test_every_stage_resumes_the_same_step(self, distributed_env, shared_tmp_dir, torn):
+        """Each stage saves through its own group; stage ``torn`` loses its step-20 shards."""
+        if dist.get_world_size() != 4:
+            pytest.skip("needs 4 ranks, two stages of two")
+        rank = dist.get_rank()
+        stage = rank // 2
+        groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
+
+        def manager() -> tuple[torch.nn.Module, CheckpointManager]:
+            torch.manual_seed(stage)
+            model = torch.nn.Linear(16, 16).cuda()
+            optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+            config = CheckpointConfig(dir=shared_tmp_dir, keep_last_n=3)
+            return model, CheckpointManager(
+                config,
+                model,
+                optimizer,
+                process_group=groups[stage],
+                pp_rank=stage,
+                dp_info=(rank % 2, 2),
+            )
+
+        model, saver = manager()
+        model(torch.ones(2, 16, device="cuda")).sum().backward()
+        saver.optimizer.step()
+        saver.save(step=10, tokens_seen=100)
+        at_10 = model.weight.detach().clone()
+        with torch.no_grad():
+            model.weight.add_(1.0)
+        saver.save(step=20, tokens_seen=200)
+        dist.barrier()
+        if rank == 2 * torn:
+            (Path(shared_tmp_dir) / "step_20" / f"pp{torn}" / ".metadata").unlink()
+        dist.barrier()
+
+        model, loader = manager()
+        with torch.no_grad():
+            model.weight.zero_()
+        step, tokens_seen, _ = loader.load(
+            path=str(Path(shared_tmp_dir) / "step_20"), exact_resume=True
+        )
+        outcomes: list = [None] * 4
+        dist.all_gather_object(outcomes, (step, tokens_seen, torch.equal(model.weight, at_10)))
+        assert outcomes == [(10, 100, True)] * 4, f"(step, tokens, step 10's weights): {outcomes}"
 
 
 class TestAsyncSaveBarrierNoDeadlock:
@@ -732,13 +802,19 @@ class TestPerRankState:
         assert loader3.restored == {"cursor": 200 + rank}
         dist.barrier()
 
-    def test_layout_change_refused_or_discarded_on_every_rank(
-        self, distributed_env, shared_tmp_dir
+    def test_layout_change_refused_or_overridden_alike_on_every_rank(
+        self, distributed_env, shared_tmp_dir, caplog, monkeypatch
     ):
-        """Same world size, another data-parallel layout: an exact resume refuses
-        on all ranks, or with the override discards on all ranks, never a
-        per-rank mix; a load that is not a resume restores rank 0's single
-        copy on every rank, as before.
+        """Same world size, another data-parallel layout: every rank does the same.
+
+        An exact resume refuses on all ranks. With the override every rank
+        resumes, restarts its RNG streams and keeps the saved rank 0's data
+        position, which goes only to a loader that checks it fits the new
+        layout: this cursor loader may hold one rank's own cursor, so every
+        rank drops the position with a warning. Never a per-rank mix. A load
+        that is not a resume restores rank 0's single copy on every rank, as
+        before. The ``kempnerforge`` logger stops propagation once configured,
+        so the test lets records reach ``caplog``.
 
         The checkpoint is saved as dp x 2 (rank -> rank // 2) and resumed as
         2 x dp (rank -> rank % half), so with 4 ranks only ranks 0 and 3 keep
@@ -783,7 +859,7 @@ class TestPerRankState:
 
         loader = _CursorLoader(cursor=-1)
         refusing = CheckpointManager(cfg, model, opt, dp_info=current_dp)
-        with pytest.raises(ValueError, match="data-parallel layout"):
+        with pytest.raises(RankStateMismatchError, match="data-parallel layout"):
             refusing.load(path=path, dataloader=loader, exact_resume=True)
         assert loader.restored is None
 
@@ -794,10 +870,14 @@ class TestPerRankState:
         self._seed_all(7)
         fresh = self._draw()
         self._seed_all(7)
-        step, tokens_seen, _ = mgr.load(path=path, dataloader=loader, exact_resume=True)
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
+            step, tokens_seen, _ = mgr.load(path=path, dataloader=loader, exact_resume=True)
         assert (step, tokens_seen) == (5, 320)
         assert loader.restored is None, f"rank {rank} restored a cursor across a layout change"
         assert self._draw() == fresh, f"rank {rank} restored RNG across a layout change"
+        assert "Kept: the saved data position" in caplog.text, f"rank {rank}: {caplog.text}"
+        assert "Dropping the saved data position" in caplog.text, f"rank {rank}: {caplog.text}"
 
         plain_loader = _CursorLoader(cursor=-1)
         plain = CheckpointManager(cfg, model, opt, dp_info=current_dp)
@@ -1079,3 +1159,135 @@ class TestWeightDecayScopeAcrossStages:
             pytest.raises(expected, match=reason),
         ):
             resumed.load()
+
+
+class TestPinnedSnapshot:
+    def test_a_pinned_save_snapshots_dtensors_when_it_returns(
+        self, distributed_env, shared_tmp_dir, monkeypatch
+    ):
+        """A sharded weight and a 0-dim replicated DTensor changed right after an
+        async_with_pinned_mem save returns load back as they were at save time. The
+        background write is held until they have changed."""
+        import threading
+
+        import torch.distributed.checkpoint as dcp
+        from torch.distributed.checkpoint.filesystem import FileSystemWriter
+        from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+
+        from kempnerforge.checkpoint.async_save import AsyncCheckpointer
+
+        mesh = distributed_env["dp_shard"]
+
+        def state(weight: float, scale: float) -> dict:
+            return {
+                "weight": distribute_tensor(
+                    torch.full((64, 32), weight, device="cuda"), mesh, [Shard(0)]
+                ),
+                "scale": distribute_tensor(torch.tensor(scale, device="cuda"), mesh, [Replicate()]),
+            }
+
+        release = threading.Event()
+        real_write = FileSystemWriter.write_data
+
+        def held_write(writer, plan, planner):
+            assert release.wait(timeout=60)
+            return real_write(writer, plan, planner)
+
+        monkeypatch.setattr(FileSystemWriter, "write_data", held_write)
+        live = state(1.0, 1.0)
+        checkpoint_id = os.path.join(shared_tmp_dir, "pinned")
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_pinned)
+        try:
+            ckpt.save(live, checkpoint_id=checkpoint_id)
+            with torch.no_grad():
+                for tensor in live.values():
+                    tensor.mul_(11.0)
+        finally:
+            release.set()
+        ckpt.wait()
+        dist.barrier()
+        loaded = state(0.0, 0.0)
+        dcp.load(loaded, checkpoint_id=checkpoint_id)
+        assert torch.equal(loaded["weight"].full_tensor(), torch.ones(64, 32, device="cuda"))
+        assert loaded["scale"].full_tensor().item() == 1.0
+
+
+def _refusals(call) -> list[str | None]:
+    """Each rank's ``ValueError`` message from ``call``, None where it raised none."""
+    message = None
+    try:
+        call()
+    except ValueError as error:
+        message = str(error)
+    messages: list[str | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(messages, message)
+    return messages
+
+
+class TestModelFitAcrossRanks:
+    """A checkpoint of another model is refused on every rank alike, before DCP reads a tensor."""
+
+    def test_every_rank_refuses_a_shallower_model(self, distributed_env, shared_tmp_dir):
+        from kempnerforge.config.schema import OptimizerConfig
+
+        torch.manual_seed(0)
+        deep = Transformer(replace(SMALL_CONFIG, n_layers=4)).cuda()
+        apply_fsdp2(deep, distributed_env)
+        opt = build_optimizer(deep, OptimizerConfig(lr=1e-3, fused=False))
+        deep(torch.randint(0, 512, (2, 32), device="cuda")).sum().backward()
+        opt.step()
+        CheckpointManager(CheckpointConfig(dir=shared_tmp_dir), deep, opt).save(step=1)
+
+        shallow = Transformer(SMALL_CONFIG).cuda()
+        apply_fsdp2(shallow, distributed_env)
+        opt2 = build_optimizer(shallow, OptimizerConfig(lr=1e-3, fused=False))
+        before = [p.to_local().detach().clone() for p in shallow.parameters()]
+        manager = CheckpointManager(CheckpointConfig(dir=shared_tmp_dir), shallow, opt2)
+        messages = _refusals(manager.load)
+        assert messages[0] is not None, "a 2-layer model loaded a 4-layer checkpoint"
+        assert messages == [messages[0]] * dist.get_world_size()
+        assert "such as ['model.layers.2." in messages[0]
+        for b, p in zip(before, shallow.parameters(), strict=True):
+            assert torch.equal(b, p.to_local())
+
+    def test_every_pipeline_stage_refuses_when_one_stage_does_not_fit(
+        self, distributed_env, shared_tmp_dir
+    ):
+        """Two stages save into pp0/ and pp1/ through their own groups; stage 1 resumes with
+        two layers fewer than it saved, stage 0 with the model it saved."""
+        world = dist.get_world_size()
+        if world % 2:
+            pytest.skip("needs an even number of ranks, two stages")
+        group, _ = dist.new_subgroups_by_enumeration(
+            [list(range(0, world, 2)), list(range(1, world, 2))]
+        )
+        stage = dist.get_rank() % 2
+
+        def stage_run(n_layers):
+            torch.manual_seed(stage)
+            model = Transformer(replace(SMALL_CONFIG, n_layers=n_layers)).cuda()
+            opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+            manager = CheckpointManager(
+                CheckpointConfig(dir=shared_tmp_dir),
+                model,
+                opt,
+                process_group=group,
+                pp_rank=stage,
+                pp_size=2,
+            )
+            return model, opt, manager
+
+        model, opt, saver = stage_run(4)
+        model(torch.randint(0, 512, (2, 32), device="cuda")).sum().backward()
+        opt.step()
+        saver.save(step=1)
+
+        model, _, loader = stage_run(4 if stage == 0 else 2)
+        before = [p.detach().clone() for p in model.parameters()]
+        messages = _refusals(loader.load)
+        assert messages[0] is not None and messages == [messages[0]] * world
+        assert "step_1/pp1 holds" in messages[0]
+        assert "such as ['model.layers.2." in messages[0]
+        assert "pp0 holds" not in messages[0]
+        for b, p in zip(before, model.parameters(), strict=True):
+            assert torch.equal(b, p)

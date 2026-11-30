@@ -32,10 +32,12 @@ restore saved optimizer state, on any rank, stops on every rank, before loading
 anything, when the checkpoint was saved under a different scope; the error names both
 scopes. A checkpoint that holds no optimizer state, such as one converted from Hugging
 Face or one saved before the first step, loads under either scope with a fresh
-optimizer. A checkpoint that does not record a scope was written under
-`"exclude_norms_and_biases"`, the only grouping that existed before the scope was
-recorded. To change the scope, continue from the checkpoint with a fresh
-optimizer: set `checkpoint.load_path` to it and
+optimizer. A checkpoint whose `metadata.json` does not record a scope was written
+under `"exclude_norms_and_biases"`, the only grouping that existed before the scope
+was recorded. A checkpoint without `metadata.json`, as one whose save stopped
+before writing it, records no scope, so such a resume is refused under either
+scope, naming the route below. To change the scope, continue from the checkpoint
+with a fresh optimizer: set `checkpoint.load_path` to it and
 `checkpoint.exclude_from_loading = ["optimizer"]` (add `"train_state"` to also
 restart the step, schedule and data position), with a `checkpoint.dir` that holds
 no checkpoint. Training auto-resumes from a checkpoint in `checkpoint.dir` in place of
@@ -71,7 +73,10 @@ freeze = []
 - Each listed module gets its own decay and no-decay groups, after the groups of the
   parameters no listed module holds, which keep `optimizer.lr`. Groups with no parameters
   are left out, so a module frozen when the optimizer is built gets none, and the build
-  warns that its multiplier has no effect.
+  warns that its multiplier has no effect. The training entry builds the optimizer with
+  every parameter that trains at some step of the run made trainable, so the parameters a
+  later `FreezeStage` unfreezes have their groups from the start, and those frozen for the
+  whole run stay out.
 - The one `[scheduler]` scales every group's own peak by the same factor, so every module
   follows the same warmup and decay shape, each from its own peak (and to its own floor,
   `min_lr_ratio` times that peak).
@@ -86,7 +91,8 @@ freeze = []
   Ownership is decided over every parameter, frozen or not, so it does not change between
   freeze stages, and the build logs each module's parameters and the module it sits in.
 - Each listed module's rate is logged as `lr/<module>` on the metrics interval, the rate its
-  param groups step at next. Under `muon` that is the rate of its orthogonalized matrices,
+  param groups used for that step's update, read before `optimizer.step()` like `train/lr`.
+  Under `muon` that is the rate of its orthogonalized matrices,
   and the rate of its AdamW fallback is logged as `lr_adamw/<module>`. `train/lr` stays the
   rate of the first param group, which holds parameters outside the listed modules when
   there are any. No name nests under another, as `train/lr/<module>` would under `train/lr`,
@@ -151,13 +157,18 @@ weight_decay = 0.1
 fused = true
 ```
 
-Direct wrapper of `torch.optim.AdamW`. `fused = true` enables the
-fused CUDA kernel on PyTorch 2.x + CUDA; falls back to foreach
-implementation otherwise. The `fused` kernel is the default in every
-shipped dense config.
+Direct wrapper of `torch.optim.AdamW`. `fused = true`, the default,
+runs the fused CUDA kernel when a GPU is available. Without one, or
+with `fused = false`, the builder passes `fused=False` and no
+`foreach`, and AdamW runs its single-tensor loop: torch picks the
+foreach kernel on its own only when neither is given.
 
-Memory: 2 optimizer-state tensors per parameter (exp_avg, exp_avg_sq)
-in fp32 — the master-weight budget most estimators assume.
+Memory: 2 optimizer-state tensors per parameter, exp_avg and
+exp_avg_sq, in the parameter's dtype, plus a scalar step count. That
+dtype is `train.master_dtype` for the language model and the adapter:
+bf16 by default, and fp32 with `train.fp32_master_weights = true` or
+`mixed_precision = "fp32"`. A VLM's vision encoder keeps the dtype it
+was loaded in.
 
 ## `lion`
 
@@ -203,13 +214,39 @@ breaks the internal averaging.
 
 Gotchas:
 
-- **Eval mode switch**: call `optimizer.eval_params()` before
-  validation and `optimizer.train_params()` after, to swap in the
-  averaged weights `x` and restore the iterate `z`. This is not
-  automatic in the current loop.
+- **Evaluation point**: between steps the parameters hold the training
+  point `y = (1 - beta1) * z + beta1 * x`, where the gradients are taken.
+  In-loop eval runs at the averaged weights `x`: the loop calls
+  `optimizer.eval_params()` before `run_eval` and
+  `optimizer.train_params()` after, which restores `y` bit for bit. A
+  checkpoint's model entry holds `x` as well, so `scripts/eval.py`,
+  `scripts/convert_checkpoint.py`, `scripts/generate.py` and a warm start
+  with `checkpoint.exclude_from_loading = ["optimizer"]` all read `x`.
+  A resume loads `z` and `x` and rebuilds `y` from them: exactly when the
+  parameter dtype is unchanged, and from the cast `z` and `x` in the new
+  dtype when it changed. Wrap any other evaluation in
+  `evaluation_point(optimizer, model)` from
+  `kempnerforge.training.optimizer`. Pass the model: an FSDP2 unit that
+  does not reshard after its forward stays gathered after the eval
+  forward, holding `x`, and `evaluation_point` reshards every unit around
+  the swap so the next training forward gathers `y`.
+- **Per-parameter step counts**: each parameter keeps its own `step` in
+  the optimizer state, and its warmup, second-moment bias correction and
+  average all count from its first gradient, so a parameter whose `grad`
+  stays `None` for its first steps starts the way a fresh parameter does.
+  A zero gradient still counts as a step: an MoE expert that gets no
+  tokens receives zeros on the grouped-GEMM path and with packed experts,
+  so its count advances anyway. The counts are saved with the rest of the
+  optimizer state, so a resume continues them.
+- **Older checkpoints**: a checkpoint written before the step counts were
+  saved holds none, so its run cannot continue exactly, and its model
+  entry is `y`. The load refuses it and says how to start a fresh
+  optimizer from its weights: `checkpoint.load_path` pointing at it with
+  `checkpoint.exclude_from_loading = ["optimizer"]`, from a
+  `checkpoint.dir` that holds no checkpoint yet.
 - **Internal warmup**: `schedule_free_warmup_steps` is the optimizer's
-  own linear warmup, independent of any external scheduler. Zero
-  disables it.
+  own linear warmup, independent of any external scheduler and counted
+  for each parameter from its first gradient. Zero disables it.
 - **LR is 10-100× larger than AdamW's** — the Polyak averaging absorbs
   aggressive step sizes.
 
@@ -283,7 +320,15 @@ DTensor / FSDP2 notes:
   [DCP model § Inner optimizers](../checkpointing/dcp-model.md#inner-optimizers).
 - `muon_adam_lr` unset (default) makes the internal AdamW use the same
   LR as Muon. Pass a smaller value (e.g. `muon_adam_lr = 1e-4`) if you
-  want the AdamW parameters on a gentler schedule.
+  want the AdamW parameters on a gentler schedule. A set `muon_adam_lr`
+  follows Muon's schedule: each step runs the internal AdamW at
+  `muon_adam_lr`, times its module's multiplier under
+  `optimizer.lr_multipliers`, times the factor the scheduler gives Muon's
+  first param group. A resume or warm start that restores `train_state.pt` continues
+  the saved schedule from its saved peak, whatever `optimizer.lr` is now
+  (see [Per-module learning rates](#per-module-learning-rates)), and the
+  internal AdamW stays at `muon_adam_lr` times that schedule's factor;
+  unset, it runs at Muon's restored LR.
 
 Momentum and update scale:
 
@@ -331,6 +376,21 @@ test of all three features together.
 
 For any optimizer, the decay-vs-no-decay grouping is handled
 automatically — no need to thread `no_decay_params` through your config.
+
+A resume refuses a checkpoint whose saved optimizer state holds entries the
+current optimizer does not keep, as one saved by another optimizer does,
+before loading anything, naming those parameters (each expert under the
+name the checkpoint holds it by): an AdamW checkpoint would otherwise load
+into a Lion run with its `exp_avg` as Lion's momentum and its other entries
+dropped. Only parameters the current optimizer keeps state for are
+compared, so one frozen since the save is not. A saved state short of
+entries, as a Lion checkpoint is for AdamW, is refused the same way before
+anything loads, as partial state, and a checkpoint saved before the first
+step holds no optimizer state, so it loads under any optimizer. To
+change `optimizer.name`, continue from the checkpoint's weights with a
+fresh optimizer: `checkpoint.load_path` set to it and
+`checkpoint.exclude_from_loading = ["optimizer"]`, with a `checkpoint.dir`
+that holds no checkpoint (see [DCP model](../checkpointing/dcp-model.md)).
 
 ## See also
 
