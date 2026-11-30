@@ -1041,17 +1041,18 @@ class TestGenerateUntilVideo:
         assert traded != own
 
     def test_the_batch_frame_mask_has_a_padded_slot(self, monkeypatch, tiny_video_configs):
-        """Every forward over the batch masks the one-frame clip's padded slot and keeps
-        both frames of the other clip."""
+        """In every forward over the batch, the model's modality strategy gets a frame mask
+        that masks the one-frame clip's padded slot and keeps both frames of the other clip."""
         vlm = self._vlm(monkeypatch, tiny_video_configs)
+        strategy = vlm._model.strategy
+        prepare = strategy.prepare
         masks: list[torch.Tensor | None] = []
-        forward = VLMWrapper.forward
 
-        def recording_forward(model, *args, frame_mask=None, **kwargs):
+        def recording_prepare(model, *args, frame_mask=None, **kwargs):
             masks.append(frame_mask)
-            return forward(model, *args, frame_mask=frame_mask, **kwargs)
+            return prepare(model, *args, frame_mask=frame_mask, **kwargs)
 
-        monkeypatch.setattr(VLMWrapper, "forward", recording_forward)
+        monkeypatch.setattr(strategy, "prepare", recording_prepare)
         vlm.generate_until(self._requests(vlm, {"d0": "a.mp4", "d1": "b.mp4"}))
         assert masks
         assert all(m is not None and sorted(m.sum(dim=1).tolist()) == [1, 2] for m in masks)
