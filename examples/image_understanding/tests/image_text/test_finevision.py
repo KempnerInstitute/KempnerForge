@@ -491,7 +491,8 @@ class TestFineVisionArrow:
         renderer = ChatRenderer(tokenizer, max_text_len=None, image_size=8, answer_only=True)
         dataset = RenderedDataset(reader, renderer)
         samples = [dataset[i] for i in range(len(dataset))]
-        assert [s["pixel_values"].shape[0] for s in samples] == [1, 2, 1, 1]
+        shapes = [tuple(s["pixel_values"].shape) for s in samples]
+        assert shapes == [(3, 8, 8), (2, 3, 8, 8), (3, 8, 8), (3, 8, 8)]
         assert len({tuple(s["input_ids"].tolist()) for s in samples}) == 4
         assert dataset.skipped == 0
 
@@ -633,7 +634,7 @@ class TestFineVisionArrow:
         )
         dataset = RenderedDataset(FineVisionArrow(dst / "demo", max_images=2), renderer)
         shapes = [tuple(dataset[i]["pixel_values"].shape) for i in range(len(dataset))]
-        assert shapes == [(0, 3, 8, 8), (2, 3, 8, 8), (1, 3, 8, 8)]
+        assert shapes == [(0, 3, 8, 8), (2, 3, 8, 8), (3, 8, 8)]
         assert dataset.skipped == 0
 
     def test_counts_are_needed_only_to_filter_by_them(self, subset: Path) -> None:

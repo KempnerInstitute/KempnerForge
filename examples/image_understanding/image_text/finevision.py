@@ -178,7 +178,9 @@ class FineVisionArrow(Dataset):
         if not self.text_only:
             images = tuple(_decode(item) for item in row.get("images") or [] if _holds_image(item))
             if len(images) < self.min_images:
-                raise UnusableRowError(f"fewer than min_images={self.min_images} entries hold image bytes")
+                raise UnusableRowError(
+                    f"fewer than min_images={self.min_images} entries hold image bytes"
+                )
         return Document(images=images, turns=turns, kind="conversation")
 
     def read_with_index(self, index: int) -> tuple[int, Document]:
