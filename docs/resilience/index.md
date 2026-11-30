@@ -20,6 +20,7 @@ Three failure modes the module addresses:
 | Component | Source | Wired into `train.py`? |
 |-----------|--------|-------------------------|
 | `ShutdownHandler` | `resilience/signal_handler.py` | always-on |
+| `resolve_shutdown_timeouts` | `resilience/signal_handler.py` | always-on; the handler's forced-exit timeouts for `SIGUSR1` and `SIGTERM`, from `train.shutdown_timeout_sec` and the launch script's `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` |
 | `NaNDetector` | `resilience/health.py` | always-on; `train.nan_action`, `train.nan_max_consecutive` |
 | `check_nccl_health` | `resilience/health.py` | opt-in via `train.nccl_health_check_interval` |
 | `check_gpu_health` | `resilience/health.py` | no — manual utility |
@@ -33,8 +34,9 @@ Everything in the first column is importable from
 
 ```toml
 [train]
-shutdown_timeout_sec       = 600.0   # forced exit this long after a rank starts shutting down (0 = disabled);
-                                     # fires before SLURM's SIGKILL only if below the signal lead
+# shutdown_timeout_sec     = 90.0    # forced exit this long after a rank starts shutting down (0 = disabled);
+                                     # unset by default: a SIGTERM gets 3/4 of KEMPNERFORGE_SHUTDOWN_LEAD_SEC,
+                                     # else 600, and a SIGUSR1 600
 nccl_health_check_interval = 0       # NCCL ping every N steps (0 = disabled)
 nan_action                 = "warn"  # on a NaN/Inf step: "warn" or "skip" (the loop skips it either way),
                                      # or "raise" (every rank raises RuntimeError)
@@ -53,8 +55,14 @@ The reference preemption-resilient launch script is
 #SBATCH --signal=SIGTERM@120     # SIGTERM to the ranks before the time limit
 #SBATCH --requeue                # auto-resubmit on preempt
 
+export KEMPNERFORGE_SHUTDOWN_LEAD_SEC="${KEMPNERFORGE_SHUTDOWN_LEAD_SEC:-120}"   # the --signal lead
 srun --kill-on-bad-exit=1 uv run python scripts/train.py "${CONFIG}"
 ```
+
+The export tells the training process how long its ranks have after the
+`SIGTERM`, so with `train.shutdown_timeout_sec` unset the forced-exit
+timer fires at three quarters of it, before the time limit; see
+[SLURM preemption § Forced-exit timer](slurm-preemption.md#forced-exit-timer).
 
 Pair with a checkpoint interval of a few hundred steps (~1.5 hours for
 a 7B run on 16 H100s), so the emergency checkpoint never loses more
