@@ -19,10 +19,13 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.utils.data import DataLoader
 
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.vlm import FreezeSpec
+from kempnerforge.data.dataloader import shutdown_workers
+from kempnerforge.distributed.expert_parallel import average_non_expert_grads_
 from kempnerforge.distributed.parallel import refresh_fsdp_dtypes
 from kempnerforge.distributed.utils import (
     any_rank,
@@ -54,9 +57,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 LossFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
-
-
-_WORKER_KILL_TIMEOUT_S = 5.0
 
 
 class BatchStream:
@@ -97,38 +97,36 @@ class BatchStream:
         """Drop the iterator so the next step takes a fresh one from the loader.
 
         A ``StatefulDataLoader`` re-applies its recorded skip, so this picks up
-        inside the current epoch rather than restarting it.
+        inside the current epoch rather than restarting it. A loader with a
+        ``restart()``, as ``StatefulDataLoader`` and ``StreamingDataLoader``
+        have, is told, so a checkpoint saved before the next step records what
+        the iterator that step starts draws.
         """
         self._iter = None
+        restart = getattr(self.pipeline.dataloader, "restart", None)
+        if restart is not None:
+            restart()
 
     def close(self) -> None:
-        """Shut the loader's worker processes down explicitly.
+        """Drop the live iterator and shut the loader's worker processes down.
 
-        Workers ignore SIGTERM (see ``ignore_shutdown_signals_in_worker``) so a
-        preemption signal cannot kill them out from under an in-flight step.
-        The same shield means ``Process.terminate()``, which is SIGTERM, cannot
-        reap them either: left to the interpreter's exit hook, the process would
-        block forever joining daemonic children that refuse to die. Draining
-        them through the loader's own sentinel path avoids that.
+        Calls the loader's ``close()`` where it has one, as ``StatefulDataLoader``
+        and ``StreamingDataLoader`` do, and ``shutdown_workers`` for a plain
+        ``DataLoader``. Both stop the workers through the loader's own sentinel
+        path, since workers that ignore SIGTERM (see
+        ``ignore_shutdown_signals_in_worker``) cannot be stopped with it.
 
-        Rank-local and idempotent — it issues no collectives, so it is safe on
-        the exception path in ``train_loop``'s ``finally``.
+        Rank-local and idempotent, with no collective, so it is safe on the
+        exception path in ``train_loop``'s ``finally``.
         """
         self._iter = None
         self._source = None
         loader = self.pipeline.dataloader
-        if loader is None:
-            return
-        inner = getattr(loader, "_dataloader", loader)
-        iterator = getattr(inner, "_iterator", None)
-        if iterator is not None and hasattr(iterator, "_shutdown_workers"):
-            iterator._shutdown_workers()
-            for worker in getattr(iterator, "_workers", ()):
-                if worker.is_alive():
-                    worker.kill()
-                    worker.join(timeout=_WORKER_KILL_TIMEOUT_S)
-        if hasattr(inner, "_iterator"):
-            inner._iterator = None
+        close = getattr(loader, "close", None)
+        if close is not None:
+            close()
+        elif isinstance(loader, DataLoader):
+            shutdown_workers(loader)
 
     def next_batch(self) -> dict[str, torch.Tensor]:
         if self.dataloader is None:
@@ -244,6 +242,13 @@ class TrainingSession:
 
 
 def clip_grads(model: torch.nn.Module, max_norm: float, pp_group: Any = None) -> float:
+    """Clip the step's gradients to ``max_norm``; return their norm before clipping.
+
+    Under expert parallelism the gradients of the parameters every EP rank holds a copy
+    of are first averaged over the EP group (``average_non_expert_grads_``), so every EP
+    rank clips and steps its copies alike. Every rank must make the call.
+    """
+    average_non_expert_grads_(model)
     grad_norm = clip_grad_norm_(model, max_norm, pp_group=pp_group)
     return grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm
 
@@ -682,7 +687,11 @@ def select_step_fn(config: JobConfig) -> StepFn:
 
 
 def checkpoint_extra(
-    config: JobConfig, step: int, phases: PhaseState, documents_seen: int | None = None
+    config: JobConfig,
+    step: int,
+    phases: PhaseState,
+    documents_seen: int | None = None,
+    consecutive_nans: int = 0,
 ) -> dict:
     """Metadata saved alongside every checkpoint so a resume is exact.
 
@@ -690,11 +699,16 @@ def checkpoint_extra(
     has fired (see ``freeze_meta_at_step``). ``plugins`` is the run's plugins
     list, which a resume compares with its own (see ``restore_checkpoint``).
     ``documents_seen``, when given, is saved for the resumed run to count on from.
+    ``consecutive_nans``, the NaN detector's count of NaN steps in a row, is saved
+    when it is not zero, for the resumed run to count on from, so it stops at the
+    step the uninterrupted run stops at; a checkpoint without it resumes at zero.
     """
     extra: dict = {"phase_idx": phases.next_idx} if phases.phases else {}
     extra["plugins"] = list(config.plugins)
     if documents_seen is not None:
         extra["documents_seen"] = documents_seen
+    if consecutive_nans:
+        extra["consecutive_nans"] = consecutive_nans
     if config.metrics.wandb_run_id:
         extra["wandb_run_id"] = config.metrics.wandb_run_id
     if config.metrics.mlflow_run_id:
@@ -954,7 +968,11 @@ def _shutdown_if_requested(
                 scheduler=session.scheduler,
                 dataloader=session.data.dataloader,
                 extra=checkpoint_extra(
-                    session.config, step, session.phases, session.documents_seen
+                    session.config,
+                    step,
+                    session.phases,
+                    session.documents_seen,
+                    consecutive_nans=session.nan_detector.state.consecutive_nans,
                 ),
             )
     return True
@@ -1019,7 +1037,13 @@ def run_training_loop(
                 tokens_seen=0,
                 scheduler=scheduler,
                 dataloader=data.dataloader,
-                extra=checkpoint_extra(config, 0, phases, session.documents_seen),
+                extra=checkpoint_extra(
+                    config,
+                    0,
+                    phases,
+                    session.documents_seen,
+                    consecutive_nans=session.nan_detector.state.consecutive_nans,
+                ),
             )
         hooks.on_checkpoint_save(0, config.checkpoint.dir)
 
@@ -1141,7 +1165,13 @@ def run_training_loop(
             if prof is not None:
                 prof.step()
 
-            ckpt_extra = checkpoint_extra(config, step, phases, session.documents_seen)
+            ckpt_extra = checkpoint_extra(
+                config,
+                step,
+                phases,
+                session.documents_seen,
+                consecutive_nans=session.nan_detector.state.consecutive_nans,
+            )
             saved_this_step = config.checkpoint.should_save(step)
             if saved_this_step:
                 with _logged_time(tracker, "checkpoint/save_sec", step):

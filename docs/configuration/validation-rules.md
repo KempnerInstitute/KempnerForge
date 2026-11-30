@@ -24,7 +24,8 @@ involved, unless noted otherwise.
 File:
 [`kempnerforge/config/model.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/model.py).
 
-- `n_kv_heads` defaults to `n_heads` if left `None` (MHA).
+- `n_kv_heads` defaults to `n_heads` if left `None` (MHA), whichever layer
+  sets `n_heads`.
 - `dim`, `n_layers`, `n_heads`, `vocab_size`, `n_kv_heads` must all be
   positive.
 - `head_dim_override` must be non-negative and even; `0` infers the head
@@ -45,12 +46,16 @@ File:
 - `sdpa_backend ∈ {"auto", "flash", "efficient", "cudnn", "math"}`.
 - `attention_backend ∈ {"sdpa", "flex"}`.
 - `attention_backend = "flex"` requires `dim // n_heads ≥ 16` (below that the
-  Triton template fails to lower), and warns that `sdpa_backend` is ignored when
-  set. There is no upper bound — head_dim 256/320/384/512 are all verified
-  working. Note the usable set is not an interval: head_dim 192 fails to compile
-  on H200 / torch 2.11 while 128 and 256 are fine. That surfaces as a loud
-  compile-time error, not silent corruption, so it is documented rather than
-  guarded.
+  Triton template fails to lower). There is no upper bound: head_dim
+  256/320/384/512 are all verified working. Note the usable set is not an
+  interval: head_dim 192 fails to compile on H200 / torch 2.11 while 128 and 256
+  are fine. That surfaces as a loud compile-time error, not silent corruption,
+  so it is documented rather than guarded.
+- `attention_backend = "flex"` with an `sdpa_backend` other than `"auto"` logs a
+  warning: only a forward given a `BlockMask` (document or attention-group ids
+  without a key padding mask) runs FlexAttention, which ignores `sdpa_backend`.
+  Every other forward runs exactly as with `attention_backend = "sdpa"`, and
+  `sdpa_backend` applies to it as it does there.
 - `attention_backend = "flex"` requires `train.seq_len ≥ 128`, checked by
   `JobConfig` since it reads `[train]`. Below that an
   Inductor-compiled model silently leaks attention across document boundaries.
@@ -81,8 +86,10 @@ File:
   first, through the field's `Literal`.
 - `mixed_precision = "fp16"` is rejected, since there is no loss scaling; use `"bf16"`,
   or `"fp32"` on GPUs without bf16. A TOML that sets it fails to load everywhere,
-  including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, and a CLI
-  override cannot fix it, so edit the TOML.
+  including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, unless an
+  override replaces it. The check reads the TOML with the CLI overrides laid over it, so
+  `--train.mixed_precision=bf16` loads it on any command line that takes config
+  overrides; `convert_checkpoint.py` takes none, so edit the TOML for it.
 
 ### `OptimizerConfig`
 
@@ -240,8 +247,9 @@ File:
 - Every `module` in `freeze` and in each `FreezeStage` is a module alias, a key of
   `module_patterns`, or a parameter pattern, which holds a dot or one of `*?[`; a key
   resolves as its alias first, dot or not. A bare word that is neither, such as a typo of
-  an alias, fails when the config loads. The check runs once the TOML is applied and again
-  once the CLI overrides land, so a name the TOML gets wrong must be fixed in the TOML.
+  an alias, fails when the config loads. The check reads the TOML with the CLI overrides
+  laid over it, so the alias a spec names may be a `module_patterns` key set on the
+  command line.
 - The VLM build refuses a pattern in `freeze` or in a `FreezeStage` that matches no
   parameter of the built model, and names it.
 
@@ -271,12 +279,11 @@ File:
 
   A plugin adapter whose builder reads a `**kwargs` and registers no
   `accepts` accepts every field.
-  The check runs once the TOML is applied and again once the CLI overrides
-  land, so a setting the adapter would drop stops the run before
-  `init_distributed`. The first run sees the TOML alone, so its adapter
-  fields must fit its own `type`, and a type switched on the command line
-  needs the fields it does not use reset there too
-  (for example `--adapter.hidden_dim=0 --adapter.pre_norm=`); see
+  The check reads the TOML with the CLI overrides laid over it, so a
+  setting the adapter would drop stops the run before `init_distributed`,
+  whichever layer sets it. An override never restores a default, so a type
+  switched on the command line needs the fields it does not use reset there
+  too (for example `--adapter.hidden_dim=0 --adapter.pre_norm=`); see
   [Config sections](config-sections.md#adapter-adapterconfig).
 
 ## Cross-section rules in `JobConfig.__post_init__`

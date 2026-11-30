@@ -163,8 +163,19 @@ checkpoints/step_1000/
 │   └── __*_0.distcp
 ├── pp2/                           ← ...
 ├── pp3/                           ← last stage (final norm + output head)
+├── metadata.json                  ← records "pp": 4
 └── train_state.pt                 ← one per checkpoint, written by global rank 0
 ```
+
+`metadata.json` records the degree as `pp`, and a load compares it
+with the run's before it reads any shard: a stage checkpoint loads
+only at the `pp` it was saved with, and a PP run loads each stage's
+own layers from a checkpoint saved without PP, but not its optimizer
+state. The
+module `kempnerforge/checkpoint/layout.py` reads a checkpoint's
+layout; see
+[Resharding § PP](resharding.md#pp-the-one-special-case) for what each
+mismatch does and how to move weights to another `pp`.
 
 Each stage also gets a process group of its own ranks: every rank at
 the same `pp` coordinate, whatever the other mesh dimensions are (all
@@ -243,7 +254,10 @@ dcp_state = {
     "model":     get_model_state_dict(self.model),
     "optimizer": get_optimizer_state_dict(self.model, self.checkpointed_optimizers),
 }
+local_names = list(dcp_state["model"])
 dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
+every_rank = layout.group_names(local_names) if layout is not None else ()
+self._check_model_fits(dcp_state["model"], every_rank, dcp_dir, restaged, saved_keys)
 dcp.load(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
 if layout is not None:
     dcp_state = layout.to_local(dcp_state)
@@ -259,6 +273,17 @@ gives the setters this rank's names and tensors back. For any model with
 MoE layers it first refuses a checkpoint that holds fewer experts than
 the model. See
 [Expert parallelism § Checkpoints](../distributed/expert-parallelism.md#checkpoints).
+
+Before `dcp.load` reads anything, `_check_model_fits` compares the model
+entry with the checkpoint's DCP index, which lists each tensor's global
+size. Every rank sends rank 0 the index it reads and the shape of each
+model tensor it loads, keyed as DCP flattens the state, with the names
+of every expert-parallel rank's experts; rank 0 reads each index once and
+broadcasts one verdict, so every rank refuses alike a checkpoint that
+holds a model tensor none of them loads, or one of another size, or that
+lacks one a rank loads, before any rank's `dcp.load` could fail on it
+alone. See
+[Resharding § What to check if resharding fails](resharding.md#what-to-check-if-resharding-fails).
 
 A Muon checkpoint saved before the inner AdamW was checkpointed is the
 one exception: the load passes Muon alone — see

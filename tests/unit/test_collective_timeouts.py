@@ -319,7 +319,7 @@ class TestGroupTimeouts:
         monkeypatch.setattr(setup.torch.cuda, "set_device", lambda device: None)
         monkeypatch.setattr(setup, "init_device_mesh", fake_init_device_mesh)
         monkeypatch.setattr(setup, "_barrier_with_timeout", lambda seconds, reason: None)
-        monkeypatch.setattr(setup, "_set_seed", lambda seed, rank, pp_rank=0: None)
+        monkeypatch.setattr(setup, "_set_seed", lambda seed, pp_rank=0: None)
         monkeypatch.setenv("MASTER_ADDR", "localhost")
         monkeypatch.setenv("MASTER_PORT", "29500")
 
@@ -404,10 +404,11 @@ class TestGroupTimeouts:
         runtime = SimpleNamespace(device_mesh=object())
         model = torch.nn.Linear(2, 2)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-        pipeline = SimpleNamespace(rank=1)
+        pipeline = SimpleNamespace(rank=1, size=2)
         assert (
             entry.build_checkpoint_manager(config, runtime, model, optimizer, pipeline) == "manager"
         )
         assert seen["group_timeout_sec"] == 123
         assert seen["stage_timeout_sec"] == 123
         assert seen["process_group"] == "pg"
+        assert (seen["pp_rank"], seen["pp_size"]) == (1, 2)
