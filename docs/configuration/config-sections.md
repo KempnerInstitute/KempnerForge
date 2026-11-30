@@ -188,8 +188,8 @@ Single dataset, HuggingFace source, or mixture; optional phase schedule.
 | `pack_sequences` | `bool` | `False` | document-aware packing with cross-doc isolation (feeds `doc_ids` to attention); on a Joint-Decoder VLM run, packs `train.batch_size` image-text documents per micro-batch into rows of `train.seq_len`, each document's image tokens before its text, positions restarting per document |
 | `datasets` | `list[DatasetSource]` | `[]` | multi-dataset mixture (overrides `dataset_path`/`hf_dataset_name` when non-empty) |
 | `mix_temperature` | `float` | `1.0` | weight scaling; `1.0` → as-is, larger → more uniform |
-| `phases` | `list[TrainingPhase]` | `[]` | multi-phase schedule with weight/LR transitions |
-| `anneal_start_step` | `int` | `0` | syntactic sugar for a common 2-phase annealing pattern (`0` = disabled) |
+| `phases` | `list[TrainingPhase]` | `[]` | multi-phase schedule: LR scaling on any run, weight transitions on a `datasets` mixture |
+| `anneal_start_step` | `int` | `0` | syntactic sugar for a common 2-phase annealing pattern of a `datasets` mixture (`0` = disabled) |
 | `anneal_weights` | `dict[str, float]` | `{}` | per-dataset weights applied at `anneal_start_step` |
 
 A `[video]` run builds its dataset from `[video]`, so every `hf_*` field keeps
@@ -214,11 +214,14 @@ Either `path` or `hf_name` must be set per source.
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
 | `start_step` | `int` | `0` | step at which the phase activates |
-| `dataset_weights` | `dict[str, float]` | `{}` | per-dataset weights for this phase |
-| `lr_scale` | `float` | `1.0` | multiplier applied to scheduler LR |
+| `dataset_weights` | `dict[str, float]` | `{}` | per-dataset weights for this phase; needs a `datasets` mixture |
+| `lr_scale` | `float` | `1.0` | multiplier applied to scheduler LR, with or without a mixture |
 
 `phases[*].start_step` must be strictly increasing; `phases` and
-`anneal_start_step` are mutually exclusive.
+`anneal_start_step` are mutually exclusive. A run without a `datasets`
+mixture, on one source or a VLM run, takes neither a phase's
+`dataset_weights` nor the annealing shortcut; see
+[Validation rules](validation-rules.md#mixture-weights-without-a-mixture).
 
 ## `[eval]`: `EvalConfig`
 
@@ -278,6 +281,7 @@ DCP-based checkpointing.
 | `ignore_freeze_mismatch` | `bool` | `False` | load a checkpoint whose VLM freeze metadata disagrees with the configured freeze specs, downgrading the error to a warning |
 | `ignore_rank_state_mismatch` | `bool` | `False` | resume when the saved per-rank dataloader/RNG state does not fit this run (changed world size or data-parallel layout, or an unreadable or incomplete envelope), with a warning instead of raising: step, model, optimizer and scheduler continue and the random streams restart fresh. On a changed world size or layout every rank keeps the data position the saved rank 0 reached, or for a stream on the saved data-parallel size the one its own data-parallel rank saved, where the loaders can place it on the new layout, and otherwise every rank starts the data at its first sample; an unreadable or incomplete envelope restarts the data too. On the topology that saved a sound envelope the flag changes nothing: each rank restores its own state, and a position its loader cannot place, such as a changed stream, still raises `DataPositionError`. A checkpoint saved before per-rank state was recorded gives this check nothing to refuse: without the flag every rank restores rank 0's data position and RNG state, and with it the resume treats the topology as changed, even the one that saved it, keeping rank 0's data position by the rule above and restarting the random streams (see [Resharding](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)) |
 | `ignore_plugins_mismatch` | `bool` | `False` | resume, or warm start with the train state, from a checkpoint saved with another `plugins` list, with a warning instead of raising; for plugins that build no part of the model (see [Registry](registry.md#the-plugins-config-key)) |
+| `ignore_extra_model_tensors` | `bool` | `False` | load a checkpoint that holds model tensors this run's model does not have, such as a deeper model's last layers, and leave them unread with a warning instead of refusing it; a tensor of another size, or one this run loads that the checkpoint lacks, is still refused (see [Resharding](../checkpointing/resharding.md#what-to-check-if-resharding-fails)) |
 
 ### `[checkpoint.dyn_ckpt_window]`: `DynamicCheckpointWindow`
 
@@ -407,10 +411,10 @@ checkpoint keys. `hidden_dim = 0` builds the single `Linear`, saved as
 `adapter.proj.weight` and `adapter.proj.bias`. A positive `hidden_dim` builds
 the MLP head, saved as `adapter.proj.proj1.*` and `adapter.proj.proj2.*`, plus
 `adapter.proj.ln_q.*` when `pre_norm` is set. A checkpoint loads only into
-the head it was saved with: the other head fails the load with `Missing key
-in checkpoint state_dict` naming one of its parameters. To resume a
-checkpoint saved with the single `Linear`, set `hidden_dim = 0` and leave
-`activation` and `pre_norm` at their defaults.
+the head it was saved with: the other head's load is refused before any
+tensor is read, naming the parameters of that head the checkpoint lacks. To
+resume a checkpoint saved with the single `Linear`, set `hidden_dim = 0` and
+leave `activation` and `pre_norm` at their defaults.
 
 A command-line override sets a value and never restores a default, so
 switching `adapter.type` on the command line keeps every other field the TOML
@@ -422,11 +426,10 @@ value sets the empty string. For a TOML with `type = "mlp_2layer"`,
 --adapter.type=attentional_pool --adapter.hidden_dim=0 --adapter.pre_norm=
 ```
 
-The TOML is checked on its own before the overrides apply, so its fields must
-fit its own `type`. A TOML with `type = "attentional_pool"` and
-`hidden_dim = 1152` fails to load even with `--adapter.type=avgpool`: set the
-type and its fields in the same layer, both in the TOML or both on the
-command line.
+The check reads the TOML with the overrides laid over it, so a field and the
+type that uses it may sit in different layers: a TOML with
+`type = "attentional_pool"` and `hidden_dim = 1152` loads with
+`--adapter.type=avgpool`, which uses `hidden_dim`.
 
 ## Where to read next
 
