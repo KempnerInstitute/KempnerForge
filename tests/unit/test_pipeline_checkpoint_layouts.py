@@ -3,8 +3,11 @@
 A pipeline stage loads its own layers' weights from a checkpoint saved without pipeline
 parallelism, and refuses its optimizer state. A run refuses a stage checkpoint saved at
 another pipeline degree, or saved under pipeline parallelism when it has none, naming both
-layouts and the dcp-to-hf, hf-to-dcp and load_path route. The cases run in one process, and
-across gloo ranks on CPU with real stage modules under FSDP2.
+layouts and the dcp-to-hf, hf-to-dcp and load_path route. A run refuses a deeper model's
+checkpoint on every rank alike before any tensor is read, also with
+``checkpoint.ignore_extra_model_tensors`` set when a stage directory lacks a layer its stage
+holds. The cases run in one process, and across gloo ranks on CPU with real stage modules
+under FSDP2.
 """
 
 from __future__ import annotations
@@ -46,6 +49,8 @@ STEP = 3
 TOKENS = 96
 ROUTE = r"dcp-to-hf.*hf-to-dcp.*checkpoint\.load_path"
 WEIGHTS_ONLY = r'exclude_from_loading = \["optimizer"\]'
+OVERRIDE = "checkpoint.ignore_extra_model_tensors = true"
+GROUP_TIMEOUT_S = 30
 
 
 def _source() -> dict[str, torch.Tensor]:
@@ -407,6 +412,111 @@ def _check_rank_zero_decides(rank: int, world: int, port: int, root: str):
         _assert_holds(loaded, saved)
 
 
+def _save_deeper(rank: int, world: int, mesh: DeviceMesh, ckpt_dir: str) -> dict[str, torch.Tensor]:
+    """Save a model two layers deeper than ``MODEL`` on ``mesh``, after a step; return what
+    this rank's model saved."""
+    config, runtime, pipeline = _job(rank, world, mesh, ckpt_dir)
+    deeper = replace(MODEL, n_layers=MODEL.n_layers + 2)
+    torch.manual_seed(0)
+    if pipeline is not None:
+        model = build_stage_module(deeper, pipeline.rank, pipeline.size)
+    else:
+        model = Transformer(deeper)
+    apply_fsdp2(model, mesh, mp_policy=FP32)
+    manager = build_checkpoint_manager(config, runtime, model, _stepped(model), pipeline)
+    manager.save(STEP, tokens_seen=TOKENS)
+    manager.wait()
+    return _full(model)
+
+
+def _refusals(world: int, call) -> list[str | None]:
+    """Each rank's ``ValueError`` message from ``call``, None where it raised none."""
+    message = None
+    try:
+        call()
+    except ValueError as error:
+        message = str(error)
+    messages: list[str | None] = [None] * world
+    dist.all_gather_object(messages, message)
+    return messages
+
+
+def _outcomes(world: int, call) -> list[tuple[str, str] | None]:
+    """Each rank's error from ``call`` as its type name and message, None where it raised none."""
+    outcome = None
+    try:
+        call()
+    except (Exception, dcp.CheckpointException) as error:
+        outcome = (type(error).__name__, str(error))
+    outcomes: list[tuple[str, str] | None] = [None] * world
+    dist.all_gather_object(outcomes, outcome)
+    return outcomes
+
+
+def _check_a_deeper_checkpoint_is_refused_by_every_stage(
+    rank: int, world: int, port: int, root: str
+):
+    """A pp=2 run of ``MODEL`` refuses a model two layers deeper, on every rank alike: saved
+    without pipeline parallelism, its last two layers belong to no stage, and the refusal
+    offers the override; saved at pp=2, each stage directory holds layers its stage does not
+    have, and stage 1's lacks the layer the shallower split gives stage 1, so that refusal
+    names it instead of the override."""
+    with gloo_group(rank, world, port):
+        staged = _mesh((2, world // 2), ("pp", "dp_shard"))
+        _save_deeper(rank, world, _mesh((world,), ("dp_shard",)), f"{root}/flat")
+        _save_deeper(rank, world, staged, f"{root}/staged")
+        warm = {"load_path": f"{root}/flat/step_{STEP}", "exclude_from_loading": ["optimizer"]}
+        messages = _refusals(world, lambda: _restore(rank, world, staged, f"{root}/warm", **warm))
+        assert messages[0] is not None and messages == [messages[0]] * world
+        assert f"flat/step_{STEP} holds" in messages[0]
+        assert "such as ['model.layers.4." in messages[0]
+        assert OVERRIDE in messages[0]
+        messages = _refusals(world, lambda: _restore(rank, world, staged, f"{root}/staged"))
+        assert messages[0] is not None and messages == [messages[0]] * world
+        assert f"step_{STEP}/pp0 holds" in messages[0]
+        assert f"step_{STEP}/pp1 holds" in messages[0]
+        assert "model tensors this run loads, such as ['model.layers.2." in messages[0]
+        assert "ignore_extra_model_tensors" not in messages[0]
+
+
+def _check_the_override_leaves_no_stage_waiting(rank: int, world: int, port: int, root: str):
+    """With ``checkpoint.ignore_extra_model_tensors`` set, a pp=2 run of ``MODEL`` resumes its
+    checkpoint two layers deeper, whose stage 1 directory lacks the layer the shallower split
+    gives stage 1. Stage 1 used to fail inside DCP while stage 0 loaded its layers and waited
+    for it until the group timeout. Every rank now refuses alike before any tensor is read,
+    and none waits: the run's groups give up after ``GROUP_TIMEOUT_S``, so a rank left waiting
+    would raise that timeout instead. The override still warm starts every stage from the
+    deeper model saved without pipeline parallelism, which holds every stage's layers."""
+    with gloo_group(rank, world, port):
+        staged = _mesh((2, world // 2), ("pp", "dp_shard"))
+        flat = _save_deeper(rank, world, _mesh((world,), ("dp_shard",)), f"{root}/flat")
+        _save_deeper(rank, world, staged, f"{root}/staged")
+        config, runtime, pipeline = _job(
+            rank, world, staged, f"{root}/staged", ignore_extra_model_tensors=True
+        )
+        config.distributed.nccl_timeout_sec = GROUP_TIMEOUT_S
+        model = _model(staged)
+        before = _full(model)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        manager = build_checkpoint_manager(config, runtime, model, optimizer, pipeline)
+        outcomes = _outcomes(world, lambda: restore_checkpoint(config, model, None, manager))
+        assert outcomes[0] is not None and outcomes == [outcomes[0]] * world, outcomes
+        kind, message = outcomes[0]
+        assert kind == "ValueError", outcomes
+        assert f"step_{STEP}/pp1 lacks" in message
+        assert "such as ['model.layers.2." in message
+        assert "ignore_extra_model_tensors" not in message
+        _assert_holds(_full(model), before)
+        warm = {
+            "load_path": f"{root}/flat/step_{STEP}",
+            "exclude_from_loading": ["optimizer"],
+            "ignore_extra_model_tensors": True,
+        }
+        resumed, loaded = _restore(rank, world, staged, f"{root}/warm", **warm)
+        assert resumed == (STEP, TOKENS)
+        _assert_holds(loaded, flat)
+
+
 class TestAcrossRanks:
     def test_a_flat_checkpoint_warm_starts_every_stage(self, tmp_path):
         """dp_shard=4 save; a pp=2 x dp_shard=2 run loads each stage's layers from it, and
@@ -441,3 +551,9 @@ class TestAcrossRanks:
 
     def test_every_rank_loads_the_layout_rank_0_read(self, tmp_path):
         spawn(_check_rank_zero_decides, 2, str(tmp_path))
+
+    def test_every_stage_refuses_a_deeper_checkpoint_alike(self, tmp_path):
+        spawn(_check_a_deeper_checkpoint_is_refused_by_every_stage, 4, str(tmp_path))
+
+    def test_the_override_leaves_no_stage_waiting_on_a_layer_its_directory_lacks(self, tmp_path):
+        spawn(_check_the_override_leaves_no_stage_waiting, 4, str(tmp_path))
