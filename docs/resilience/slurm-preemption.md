@@ -19,7 +19,11 @@ at the end of every step, finite or skipped:
 
 ```python
 # training/entry.py::run_training
-shutdown_handler = ShutdownHandler(timeout_sec=config.train.shutdown_timeout_sec)
+timeout_sec, sigterm_timeout_sec = resolve_shutdown_timeouts(config.train.shutdown_timeout_sec)
+runtime = setup_distributed(config)
+shutdown_handler = ShutdownHandler(
+    timeout_sec=timeout_sec, sigterm_timeout_sec=sigterm_timeout_sec
+)
 try:
     shutdown_handler.register()
     ...
@@ -47,7 +51,10 @@ ckpt_mgr.wait()
 # training/loop.py::_shutdown_if_requested
 session.shutdown_handler.reinstall()
 requested_here = session.shutdown_handler.should_shutdown()
-if not any_rank(requested_here, session.control_group):
+requested, flushing = any_rank_each([requested_here, ckpt_mgr.flushing], session.control_group)
+if not requested:
+    if ckpt_mgr.has_pending_save and not flushing:
+        ckpt_mgr.wait()
     return False
 if not requested_here:
     session.shutdown_handler.request()
@@ -114,13 +121,21 @@ The flag is per rank, though, and a signal can reach the ranks at
 different times, or only some of them. A rank that acted on its own
 flag would enter the checkpoint's collectives while the others went on
 to the next step's, and the job would hang without a checkpoint. So the
-ranks vote first: `any_rank` all-reduces their flags over
+ranks vote first: `any_rank_each` all-reduces their flags over
 `session.control_group`, and every rank stops if any rank was signaled.
 A rank that learns of the shutdown this way logs `Shutdown requested on
 another rank at step N`, so rank 0's log shows the shutdown even when
 only another rank was signaled. Then a checkpoint can be written
 safely, `ckpt_mgr.wait()` can flush the async writer, and the process
 group can be destroyed cleanly.
+
+The same all-reduce carries each rank's `ckpt_mgr.flushing`, whether its
+write of a pending async checkpoint is still running. When no rank was
+signaled and none is still writing, every rank calls `ckpt_mgr.wait()`,
+which no longer blocks on the write and moves `latest` to that
+checkpoint, so it is the one a crash resumes from without waiting for
+the next save (see
+[Auto-resume § Symlink updates](../checkpointing/auto-resume.md#symlink-updates)).
 
 `session.control_group` is a gloo group that `run_training_loop` makes
 when it starts, unless the caller passed one in, and destroys when it
@@ -138,13 +153,25 @@ collective hangs (network drops, peer dies), it won't. A daemon thread
 enforces a hard limit:
 
 ```python
-# kempnerforge/resilience/signal_handler.py — _handle_signal
-if self._timeout_sec > 0 and self._timer is None:
-    self._timer = threading.Timer(self._timeout_sec, self._force_exit)
-    self._timer.daemon = True
-    self._timer.start()
+# kempnerforge/resilience/signal_handler.py: _handle_signal
+self._start_timer(self._sigterm_timeout_sec if sigterm else self._timeout_sec)
+
+# _start_timer(timeout_sec): queue the change
+self._change((time.monotonic() + timeout_sec, timeout_sec))
+
+# _change applies queued changes in order, under a lock that is only tried
+# _arm(deadline, timeout_sec): a timer due later is replaced, an earlier one kept
+if deadline >= self._deadline:
+    return
+timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._force_exit)
+timer.daemon = True
+timer.start()
+if self._timer is not None:
+    self._timer.cancel()
+self._timer, self._deadline, self._armed_sec = timer, deadline, timeout_sec
 
 # _force_exit
+logger.error(..., extra={"every_rank": True})
 os._exit(1)
 ```
 
@@ -158,14 +185,37 @@ arrives, and a rank that learned of the shutdown from the vote when it
 calls `request()`. The timer stays armed until `run_training` calls
 `finish()`, after the emergency checkpoint is flushed and the process
 group is destroyed, so, when it is shorter than the time SLURM allows,
-it bounds a hung flush or teardown too.
+it bounds a hung flush or teardown too. Each rank logs its own
+`Received SIGTERM`, `Forced exit in` and `Graceful shutdown timed out`
+lines, not only rank 0: under `srun --kill-on-bad-exit=1` the first rank
+to exit ends the job step, and it may be any rank.
 
-`timeout_sec` comes from `train.shutdown_timeout_sec` (default 600s = 10
-min). Set to 0 to disable the timer entirely — not recommended under
-SLURM because you then rely on SLURM's own kill-timeout, which may
-leave GPU state half-freed. Under the shipped SLURM scripts the 600 s
-default fires only after SLURM's SIGKILL; set it below the signal lead
-if you want the timer to bound a hung save.
+The timeouts come from `train.shutdown_timeout_sec`, through
+`resolve_shutdown_timeouts`. Left unset, a `SIGTERM`'s fits the launch
+script: each script under `scripts/slurm` that asks for a shutdown signal
+exports `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`, the seconds its ranks have from
+that `SIGTERM` until they may be killed, and a `SIGTERM` gets three
+quarters of it, 90 s under the `srun` scripts and 22.5 s under
+`singlenode.sh` (see SLURM side below). A `SIGUSR1`, the manual stop,
+which no kill follows, gets 600 s, and so does a rank that learns of the
+shutdown from the vote; a `SIGTERM` that reaches that rank later brings
+its forced exit forward to the `SIGTERM`'s timeout. Without the variable,
+as under a plain `torchrun` launch, both are 600 s. A value you set
+applies to both, with a warning at startup when it is not below the
+lead, since the launcher can then kill a rank before its timer fires.
+Set it to 0 to disable the timer entirely; that is not recommended under
+SLURM, because you then rely on SLURM's own kill, which may leave GPU
+state half-freed.
+
+The quarter of the lead left over covers the lag between the signal and
+the timer's start: the handler runs on the main thread, so while that
+thread waits in a CUDA synchronization or a collective the timer starts
+up to a step late. A main thread stuck in a C call that never returns,
+such as a hung collective, never runs the handler at all, so its timer
+never starts and only the launcher's kill ends the rank. An emergency
+save that needs more than three quarters of the lead is cut short by the
+timer; give it more time by raising the script's `--signal` lead and its
+export together.
 
 ## SLURM side
 
@@ -201,9 +251,17 @@ Two directives:
   sends a `SIGTERM` to that `uv` process, which forwards it to `torchrun`.
   It does not forward later ones: `torchrun` restarts its shutdown on a
   second `SIGTERM` and can exit on a third without waiting for its
-  workers. `torchrun` signals its workers and kills any still running 30
-  seconds later, so a single-node run has 30 seconds for its emergency
-  checkpoint, whatever the lead time. `torchrun` then exits with status 1,
+  workers. `torchrun` signals its workers and kills any still running
+  when its shutdown timeout ends, 30 seconds by default, so a single-node
+  run has that long for its emergency checkpoint, whatever the lead time,
+  and with the default forced-exit timer 22.5 seconds of it. The torch
+  that the lock file pins (2.14) reads the timeout from `torchrun
+  --shutdown-timeout` or from `TORCH_ELASTIC_SHUTDOWN_TIMEOUT`; the script
+  sets neither, since neither is confirmed on torch 2.12 and 2.13, the
+  oldest that `pyproject.toml` allows. Its `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`
+  must match torchrun's shutdown timeout: if you raise that timeout, raise
+  the export with it, and keep both below the `--signal` lead.
+  `torchrun` then exits with status 1,
   so `sacct` reports the job as failed even when the checkpoint was
   written; look in the log for `Checkpoint committed` for the step that
   `Shutdown requested at step N` names.
@@ -213,18 +271,38 @@ Two directives:
   of `SIGTERM`), which was verified with uv 0.9.16.
 
   The lead time has to cover the step in flight plus the emergency
-  checkpoint, including the flush of an async save. Measure the save on
-  your cluster before trusting 120 seconds for a large model, and raise
-  the lead if it does not fit. Plan for the emergency save to finish
-  before the time limit: at the limit SLURM sends `SIGTERM` again, and the
-  ranks may be killed at once rather than after `KillWait` (30 seconds on
-  the Kempner cluster), because `srun` itself can receive that `SIGTERM`
-  and turn it into a `SIGKILL` of its tasks.
+  checkpoint, including the flush of an async save, and with the default
+  forced-exit timer they get three quarters of it. Measure the save on
+  your cluster before trusting those 90 seconds for a large model, and
+  raise the lead if it does not fit. Plan for the emergency save to
+  finish before the timer fires, and so before the time limit: at the
+  limit SLURM sends `SIGTERM` again, and the ranks may be killed at once
+  rather than after `KillWait` (30 seconds on the Kempner cluster),
+  because `srun` itself can receive that `SIGTERM` and turn it into a
+  `SIGKILL` of its tasks.
 
-  The forced-exit timer only helps if it fires before SLURM's `SIGKILL`,
-  so `shutdown_timeout_sec` must be shorter than the lead. The 600 s
-  default is not, so under these scripts SLURM's kill always comes
-  first. Deriving the timeout from the lead is not done yet.
+  The forced-exit timer only helps if it fires before the ranks are
+  killed, so each script exports the lead its ranks get as
+  `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`: `120` in the three `srun` scripts, the
+  `--signal` lead, since `KillWait` after the limit cannot be counted on,
+  and `30` in `singlenode.sh`, where `torchrun`'s default 30-second
+  shutdown timeout binds. With `shutdown_timeout_sec` unset a `SIGTERM`'s
+  timer then fires at three quarters of it: 30 seconds before the limit
+  or earlier under the `srun` scripts, and 7.5 seconds before `torchrun`
+  kills the workers, later by however long the handler waited to run (see
+  Forced-exit timer above). Change a script's `--signal` lead and its
+  export together; a unit test checks that they agree, and that
+  `singlenode.sh` exports `torchrun`'s default. Each `srun` script keeps
+  a `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` that is already set, so a lead
+  raised at submit time comes with the variable:
+  `sbatch --signal=SIGTERM@300 --export=ALL,KEMPNERFORGE_SHUTDOWN_LEAD_SEC=300 multinode.sh ...`.
+  A raised `--signal` lead without it leaves the timer at three quarters
+  of the script's own lead, and since `sbatch` passes on the environment
+  it is submitted from, a value left there by another run is kept as
+  well. `singlenode.sh` always exports `30`, since a `--signal` lead does
+  not change `torchrun`'s shutdown timeout. A launch script of your own
+  that asks for a signal should export its lead the same way, or set
+  `shutdown_timeout_sec` below it.
 
 - **`--requeue`**: if the job is preempted, SLURM puts it back in the
   queue. The new run reads
@@ -244,8 +322,8 @@ At the time limit, for a script that launches the ranks with `srun`:
                   process of a step; a second SIGTERM only sets the flag
                   again. ShutdownHandler sets _shutdown_requested = True
                   and starts its forced-exit timer, due
-                  shutdown_timeout_sec later (with the 600 s default that
-                  is after SLURM's SIGKILL, so it never fires)
+                  shutdown_timeout_sec later (by default three quarters of
+                  the 120 s lead these scripts export, 90 s)
   next step end   the ranks vote on should_shutdown() and all write the
                   emergency checkpoint at the same step (or reuse that
                   step's scheduled save), then stop; a rank that learns of
@@ -254,8 +332,13 @@ At the time limit, for a script that launches the ranks with `srun`:
   then            the process group is destroyed; shutdown_handler.finish()
                   restores the handlers and cancels the timer; srun returns
                   0 and the job completes before its limit
+  signal + 90 s   a rank still shutting down (a slow or hung save, flush
+                  or teardown) is forced out by its timer, which logs
+                  `Graceful shutdown timed out`, around T-30 s (later by
+                  however long its handler waited to run)
   T-0             a rank still running gets SIGTERM again and may be killed
-                  at once; plan for the save to finish before this point
+                  at once; plan for the save to finish before the timer
+                  fires
 ```
 
 On preemption there is no lead. A partition without a preemption grace
@@ -267,8 +350,8 @@ a requeued job loses is bounded by `checkpoint.interval`, not by the
 
 ## `SIGUSR1`
 
-Intercepted identically to `SIGTERM`. Useful for a "nicely save and
-exit" command:
+Intercepted like `SIGTERM`. Useful for a "nicely save and exit"
+command:
 
 ```bash
 scancel --signal=USR1 <JOBID>
@@ -280,10 +363,17 @@ timing. This is the recommended way to stop a run manually — don't
 with a short grace period and may skip the emergency checkpoint if the
 step is long.
 
+No kill follows a `SIGUSR1`, so its forced-exit timer does not take the
+`SIGTERM`'s share of the lead: it keeps `train.shutdown_timeout_sec`, or
+600 s when that is unset, and only bounds a hang. A `SIGTERM` that comes
+during such a stop, such as SLURM's at the time limit, brings the forced
+exit forward to the `SIGTERM`'s timeout.
+
 `scancel` sends `USR1` to the job steps only. `scripts/slurm/singlenode.sh`
 has none, so stop it with `scancel --batch --signal=USR1 <JOBID>`: its
-trap turns that into one `SIGTERM` for `uv run torchrun`, with the
-30-second limit described above.
+trap turns that into one `SIGTERM` for `uv run torchrun`, so the workers
+get a `SIGTERM`, with `torchrun`'s shutdown timeout, 30 seconds by
+default, and the forced exit at 22.5 seconds, as described above.
 
 Native code can replace the handlers below Python, where
 `signal.getsignal` still reports KempnerForge's. The LLVM inside Triton
@@ -298,14 +388,18 @@ on another thread skips the reinstall.
 
 ## Troubleshooting
 
-**"Received SIGTERM" logged but no emergency checkpoint saved.** Usually
-means SLURM killed the ranks before the save and its flush finished:
-they took longer than the `--signal` lead, plus `KillWait` where SLURM
-waits that long after the limit. Raise the `--signal` lead or make the
-save faster. For `singlenode.sh` only a faster save helps, because
-`torchrun` allows its workers 30 seconds whatever the lead. With
-`shutdown_timeout_sec` below that window, the forced exit can also end
-a slow flush; the log then shows `Graceful shutdown timed out`. If an
+**"Received SIGTERM" logged but no emergency checkpoint saved.** Under
+the shipped scripts the log then usually shows `Graceful shutdown timed
+out`, from each rank whose timer fired: the save, its flush or the
+teardown took longer than three quarters of the lead, or hung, and the
+forced-exit timer ended the rank. Raise the script's `--signal` lead
+together with its `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`, or make the save
+faster. For `singlenode.sh`, raise `torchrun`'s shutdown timeout and the
+export together instead (see SLURM side). Without that line, the
+launcher killed the ranks first: a script that exports no lead, a
+`shutdown_timeout_sec` set at or above it, which a startup warning
+names, or a main thread stuck in a call that never returned, whose
+timer never started. If an
 ERROR says the parameters are not finite, the signal arrived during a
 run of NaN steps whose weights a bad update had already ruined, and the
 loop skipped the save on purpose; `latest` still names the last
