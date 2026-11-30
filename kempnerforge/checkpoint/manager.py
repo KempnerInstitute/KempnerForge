@@ -2359,7 +2359,9 @@ class CheckpointManager:
         restored the state of the parameters its checkpoint left out or never stepped. Every
         rank enters it, also a pipeline stage whose checkpoint holds no optimizer state, so a
         read that fails on one stage, which DCP reports to that stage's ranks alone, raises on
-        every rank at once.
+        every rank at once. A load of the model without optimizer state, of a model whose
+        modules derive buffers from the other state, reads the DCP index for them under one
+        more such all-reduce (see ``_agreed_dcp_keys``).
         """
         self._restored_optimizer = False
         if exclude_keys is not None:
@@ -2447,7 +2449,7 @@ class CheckpointManager:
         if load_model:
             dcp_state["model"] = get_model_state_dict(self.model)
             if derived_buffer_owners(self.model):
-                model_keys = saved_keys if load_optim else _dcp_keys(dcp_dir)
+                model_keys = saved_keys if optimizer_requested else self._agreed_dcp_keys(dcp_dir)
                 derived = drop_derived_model_keys(dcp_state["model"], self.model, model_keys)
             if derived:
                 logger.info(
@@ -2643,6 +2645,20 @@ class CheckpointManager:
         exists_flag = [path.exists() if self._rank == 0 else False]
         dist.broadcast_object_list(exists_flag, src=0)
         return bool(exists_flag[0])
+
+    def _agreed_dcp_keys(self, dcp_dir: Path) -> dict[str, Any]:
+        """Return the keys this rank's DCP index in ``dcp_dir`` lists; every rank calls this.
+
+        One all-reduce on the manager's gloo group, which every rank enters even when its own
+        read failed, follows the read (see ``agree``), so no rank waits for one that raised.
+
+        Raises:
+            Exception: Whatever this rank's read of its DCP index raised.
+            RuntimeError: On every other rank, naming the ranks whose read failed.
+        """
+        read: list[dict[str, Any]] = []
+        self.agree(_attempt(lambda: read.append(_dcp_keys(dcp_dir))), "Checkpoint load")
+        return read[0]
 
     def _read_saved_keys(self, dcp_dir: Path) -> tuple[dict[str, Any], bool]:
         """Return the keys this rank's DCP index in ``dcp_dir`` lists, and whether any rank's
