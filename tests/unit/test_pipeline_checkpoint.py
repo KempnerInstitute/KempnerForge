@@ -12,7 +12,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-from torch.distributed.checkpoint.filesystem import FileSystemWriter
+from torch.distributed.checkpoint.filesystem import FileSystemReader, FileSystemWriter
 from torch.distributed.checkpoint.staging import DefaultStager
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
@@ -510,9 +510,61 @@ def _check_a_failed_read(
         write_outcome(out_dir, rank, outcome)
 
 
+SIGMOID_MOE = ModelConfig(
+    dim=32,
+    n_layers=2,
+    n_heads=4,
+    vocab_size=64,
+    max_seq_len=16,
+    num_experts=4,
+    moe_top_k=2,
+    moe_router="sigmoid_topk",
+)
+
+
+def _failing_once(read_metadata):
+    """``read_metadata`` that fails on its first call, as a transient file system error does."""
+    failed: list[bool] = []
+
+    def read(reader):
+        if not failed:
+            failed.append(True)
+            raise OSError("Stale file handle")
+        return read_metadata(reader)
+
+    return read
+
+
+def _check_a_failed_index_read(rank: int, world: int, port: int, root: str, out_dir: str) -> None:
+    """Every rank saves an MoE model with the sigmoid router, whose derived buffers a load reads
+    the DCP index for, then loads it without the optimizer state while rank 1's next read of
+    the index fails; write how the load ends on this rank."""
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        torch.manual_seed(0)
+        model = Transformer(SIGMOID_MOE)
+        fp32 = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
+        apply_fsdp2(model, mesh, mp_policy=fp32)
+        config = CheckpointConfig(dir=root)
+        manager_module.CheckpointManager(config, model, _stepped_optimizer(model)).save(STEP)
+        dist.barrier()
+        if rank == 1:
+            FileSystemReader.read_metadata = _failing_once(FileSystemReader.read_metadata)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        manager = manager_module.CheckpointManager(config, model, optimizer)
+        mark(out_dir, rank)
+        try:
+            manager.load(exclude_keys=["optimizer"])
+            outcome = "returned"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
 @pytest.mark.timeout(360)
 class TestAFailedReadFailsEveryRank:
-    """A checkpoint read that fails, here on shards cut short, raises on every rank at once.
+    """A checkpoint read that fails on some ranks, of the shards or of the DCP index, raises
+    on every rank at once.
 
     Under PP each stage reads its ``pp{k}`` directory through its own process group, so DCP
     reports a failed read to that stage's ranks alone. The other stages used to go on and wait
@@ -571,3 +623,34 @@ class TestAFailedReadFailsEveryRank:
         manager = manager_module.CheckpointManager(config, resumed, optimizer)
         with pytest.raises(dcp.CheckpointException):
             manager.load(exclude_keys=exclude)
+
+    def test_an_index_read_that_fails_on_one_rank_fails_every_rank(self, tmp_path):
+        """A load without the optimizer state reads the DCP index on each rank for the sigmoid
+        router's derived buffers. Rank 1's read fails; it used to raise alone while rank 0
+        waited in the expert check's agreement until the group timed out."""
+        outcomes = run_to_outcomes(
+            _check_a_failed_index_read,
+            2,
+            (str(tmp_path / "ckpt"),),
+            tmp_path / "outcomes",
+            part="the load",
+            part_s=45,
+        )
+        assert outcomes == {
+            0: "RuntimeError: Checkpoint load failed on ranks [1]",
+            1: "OSError: Stale file handle",
+        }
+
+    def test_without_a_process_group_a_failed_index_read_raises_its_error(
+        self, tmp_path, monkeypatch
+    ):
+        torch.manual_seed(0)
+        model = Transformer(SIGMOID_MOE)
+        config = CheckpointConfig(dir=str(tmp_path))
+        manager_module.CheckpointManager(config, model, _stepped_optimizer(model)).save(STEP)
+        failing = _failing_once(FileSystemReader.read_metadata)
+        monkeypatch.setattr(FileSystemReader, "read_metadata", failing)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        manager = manager_module.CheckpointManager(config, model, optimizer)
+        with pytest.raises(OSError, match="Stale file handle"):
+            manager.load(exclude_keys=["optimizer"])
