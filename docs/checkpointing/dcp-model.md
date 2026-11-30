@@ -256,7 +256,8 @@ dcp_state = {
 }
 local_names = list(dcp_state["model"])
 dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
-planner = _NeverSteppedStatePlanner(left_out)
+saved_left_out = set(layout.global_names(left_out)) if layout is not None else left_out
+planner = _NeverSteppedStatePlanner(saved_left_out)
 every_rank = layout.group_names(local_names) if layout is not None else ()
 self._check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys, planner)
 read_error = _attempt(
