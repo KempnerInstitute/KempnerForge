@@ -1225,6 +1225,23 @@ class TestRegisteredModelExport:
         assert len(exported) == len(Transformer(tiny_model_config).state_dict())
         assert not any("logit_scale" in name for name in exported)
 
+    def test_hf_to_dcp_refuses_it_before_anything_is_read(self, tmp_path, tiny_model_config):
+        """The import writes the built-in Transformer's tensors; the HF directory here holds
+        no weights at all, so a read would fail with another error."""
+        (tmp_path / "hf").mkdir()
+        config = replace(tiny_model_config, model_type="scaled_model")
+
+        with pytest.raises(ValueError) as excinfo:
+            hf_to_dcp(str(tmp_path / "hf"), str(tmp_path / "dcp"), config)
+
+        assert str(excinfo.value) == (
+            "model_type='scaled_model': hf-to-dcp writes the built-in Transformer's tensors, "
+            "so a checkpoint for the model registered under that name would miss the tensors "
+            "only it has. Convert with model_type = 'transformer' when that model holds "
+            "exactly the built-in Transformer's tensors."
+        )
+        assert not (tmp_path / "dcp").exists()
+
 
 class TestSigmoidRouterMasters:
     """The sigmoid router's FP32 masters stay out of the export and are derived on import.

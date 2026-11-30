@@ -336,7 +336,18 @@ def hf_to_dcp(
         hf_dir: Path to HF model directory or HF model ID.
         dcp_dir: Output directory for DCP checkpoint.
         model_config: Model configuration matching the HF model architecture.
+
+    Raises:
+        ValueError: ``model_config.model_type`` names a model other than the built-in
+            ``Transformer``, whose tensors the import writes, before anything is read.
     """
+    if model_config.model_type != CORE_MODEL_TYPE:
+        raise ValueError(
+            f"model_type={model_config.model_type!r}: hf-to-dcp writes the built-in "
+            "Transformer's tensors, so a checkpoint for the model registered under that name "
+            f"would miss the tensors only it has. Convert with model_type = {CORE_MODEL_TYPE!r} "
+            "when that model holds exactly the built-in Transformer's tensors."
+        )
     hf_path = Path(hf_dir)
 
     hf_state = _load_hf_local(hf_path) if hf_path.exists() else _load_hf_hub(hf_dir)

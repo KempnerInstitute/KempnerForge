@@ -162,6 +162,12 @@ uv run python scripts/convert_checkpoint.py hf-to-dcp \
     --config configs/model/llama_8b.toml
 ```
 
+The import writes the built-in `Transformer`'s tensors, so a
+`model_type` other than `"transformer"` is refused before anything is
+read: a model registered under another name may not hold those tensors.
+Convert with `model_type = "transformer"` for a model that holds exactly
+them.
+
 What happens:
 
 1. Load the HF state dict from the standard weight files at the top of
