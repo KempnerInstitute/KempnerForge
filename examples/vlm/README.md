@@ -65,8 +65,9 @@ a token (`HF_TOKEN` or `hf auth login`) before the first run.
 A name in `vlm.freeze` or in a `FreezeStage` is a module alias of `vlm.module_patterns`
 (`transformer`, `vision_encoder` and `adapter` by default) or a parameter pattern, which
 holds a dot or one of `*?[`, such as `transformer.layers.1.*`. A bare word that is neither
-fails when the config loads; the TOML is checked before CLI overrides apply, so fix it in
-the TOML. A pattern that matches no parameter fails when the model is built.
+fails when the config loads. The check reads the TOML with the CLI overrides laid over it,
+so the alias a spec names may be a `module_patterns` key set on the command line.
+A pattern that matches no parameter fails when the model is built.
 
 Paths in these configs are placeholders (`data_root = "path-to-webvid-10m"`) —
 point them at your own data and output directories, or override on the CLI.
