@@ -50,7 +50,7 @@ from collections.abc import Callable, Collection, Container, Iterable, Iterator,
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, Protocol, TypeGuard, cast
+from typing import IO, Any, Protocol, TypeGuard, cast
 
 import torch
 import torch.distributed as dist
@@ -1142,8 +1142,15 @@ def _string_fields(fields: object) -> bool:
     )
 
 
-def _replace_file(path: Path, text: str) -> None:
-    """Replace ``path`` with ``text`` atomically: a temp file beside it, then a rename over it.
+def _replace_file(path: Path, content: str | Callable[[IO[bytes]], object]) -> None:
+    """Replace ``path`` atomically: a temp file beside it, synced, then a rename over it.
+
+    ``content`` is the text to write, or a function that writes the bytes into the open temp
+    file, as ``partial(torch.save, obj)`` does. The temp file, ``.<name>.<32 hex digits>.tmp``,
+    is flushed and fsynced before the rename, so a crash or a kill leaves the old file or the new
+    one, never a torn one. The rename survives a crash once the caller syncs the directory (see
+    ``_sync_dir``). A write that raises removes the temp file; one that a ``SIGKILL`` cuts short
+    leaves it.
 
     An existing file keeps its mode, and its replacement is never readable more widely while it is
     written; a new one gets the mode a plain write would give it.
@@ -1155,16 +1162,55 @@ def _replace_file(path: Path, text: str) -> None:
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "wb") as f:
             if mode is not None:
                 os.fchmod(f.fileno(), mode)
-            f.write(text)
+            if isinstance(content, str):
+                f.write(content.encode())
+            else:
+                content(f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+_DIR_SYNC_REFUSALS = frozenset(
+    {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EBADF}
+)
+
+
+def _sync_dir(directory: Path) -> None:
+    """fsync ``directory``, so the names renamed or created in it survive a crash; never raises.
+
+    Best effort: a filesystem that refuses to sync a directory, with ``EINVAL`` or ``ENOTSUP``
+    for example, is logged at debug level, and any other error as a warning, since what the
+    sync makes durable has happened either way.
+    """
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        log = logger.debug if e.errno in _DIR_SYNC_REFUSALS else logger.warning
+        log(f"Could not fsync directory {directory}: {e}")
+
+
+def _sync_checkpoint_dirs(ckpt_dir: Path) -> None:
+    """``_sync_dir`` each stage directory of ``ckpt_dir``, then ``ckpt_dir``; never raises.
+
+    DCP renames its ``.metadata`` into place and creates its shards without syncing their
+    directory, ``ckpt_dir`` or under pipeline parallelism each ``pp{k}`` in it, and rank 0
+    renames ``train_state.pt`` and ``metadata.json`` into ``ckpt_dir`` without syncing it.
+    """
+    with contextlib.suppress(OSError):
+        for stage in [d for d in ckpt_dir.iterdir() if d.name.startswith("pp") and d.is_dir()]:
+            _sync_dir(stage)
+    _sync_dir(ckpt_dir)
 
 
 _STEP_DIR_NAME = re.compile(r"step_([0-9]+)")
@@ -1434,9 +1480,12 @@ class CheckpointManager:
         one the checkpoint is committed, so an error while pruning is logged and
         the next commit prunes again. The new link is made under a temporary name of
         this host, process and call, so no other writer shares it, and is removed if
-        the rename fails.
+        the rename fails. The checkpoint's directories are synced before the rename, so
+        what DCP and ``_write_train_state`` put there survives a crash once `latest` names
+        it, and the base directory after it, so the rename does (see ``_sync_dir``).
         """
         latest = self._latest_link()
+        _sync_checkpoint_dirs(ckpt_dir)
         tag = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex}"
         tmp_link = latest.with_name(f"{latest.name}.{tag}.tmp")
         tmp_link.symlink_to(ckpt_dir.name)
@@ -1445,6 +1494,7 @@ class CheckpointManager:
         except BaseException:
             tmp_link.unlink(missing_ok=True)
             raise
+        _sync_dir(latest.parent)
         logger.info(f"Checkpoint committed: {ckpt_dir} (step={step})")
         self._register_committed(step, ckpt_dir)
         try:
@@ -1792,9 +1842,9 @@ class CheckpointManager:
 
         The registrar's ``record``: callable from any thread, and it never raises. The file is read
         and replaced atomically under the sidecar lock, so a reader always sees a whole file and an
-        amend never overwrites a newer save of the step. Only an existing record in that step's own
-        sidecar is amended: a checkpoint removed since, or saved without that backend's record, is
-        skipped quietly.
+        amend never overwrites a newer save of the step, and its directory is synced after, so the
+        amend survives a crash. Only an existing record in that step's own sidecar is amended: a
+        checkpoint removed since, or saved without that backend's record, is skipped quietly.
         """
         path = ckpt_dir / _METADATA_FILE
         try:
@@ -1817,6 +1867,7 @@ class CheckpointManager:
                     for entry in tracking
                 ]
                 _replace_file(path, json.dumps(meta, indent=2))
+                _sync_dir(ckpt_dir)
         except Exception as e:
             logger.warning(
                 "Could not record the %s fields in %s: %s", backend, path, _error_text(e)
@@ -2123,6 +2174,11 @@ class CheckpointManager:
     ) -> None:
         """Write ``train_state.pt`` and ``metadata.json`` into ``ckpt_dir``: rank 0's save() part.
 
+        Each replaces its file atomically (see ``_replace_file``), so a save killed while it
+        writes them, a save of a step that is already saved included, leaves the files it found.
+        ``_commit_latest`` syncs ``ckpt_dir`` before `latest` names it, so both renames survive a
+        crash once the checkpoint is committed.
+
         ``extra["vlm_freeze"]``, when present, is recorded in ``metadata.json`` as given:
         ``canonical_freeze_meta`` has already sorted and deduplicated it, so the comparison
         on load does not depend on order. ``extra["plugins"]``, when present, is recorded
@@ -2139,7 +2195,7 @@ class CheckpointManager:
             extra=extra,
             per_rank=per_rank,
         )
-        torch.save(train_state, ckpt_dir / _TRAIN_STATE_FILE)
+        _replace_file(ckpt_dir / _TRAIN_STATE_FILE, partial(torch.save, train_state))
         meta: dict[str, Any] = {"step": step, "tokens_seen": tokens_seen}
         for key in ("vlm_freeze", "plugins"):
             if extra is not None and key in extra:

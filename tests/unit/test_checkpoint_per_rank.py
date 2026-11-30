@@ -811,8 +811,8 @@ class TestFourRankSaveLoad:
     def test_collective_and_durability_ordering(self, tmp_path, monkeypatch):
         """gather -> train_state write -> latest commit -> closing agreement.
 
-        Only writes to a file count: pickling a payload's tensors calls ``torch.save``
-        into an in-memory buffer.
+        The write counts once ``train_state.pt`` is renamed into place, synced: it is written
+        to a temp file beside it first.
         """
         payloads, _ = _mk_payloads(seed_base=1, cursor_base=1)
         events: list = []
@@ -820,14 +820,14 @@ class TestFourRankSaveLoad:
             _install_fake_world(m, payloads, events)
             mgr = _mock_mgr(tmp_path, m)
 
-            orig_torch_save = torch.save
+            orig_replace = mgr_mod.os.replace
 
-            def recording_save(obj, f, *args, **kwargs):
-                if isinstance(f, (str, Path)):
-                    events.append(("write", Path(f).name))
-                orig_torch_save(obj, f, *args, **kwargs)
+            def recording_replace(src, dst):
+                orig_replace(src, dst)
+                if Path(dst).name == "train_state.pt":
+                    events.append(("write", Path(dst).name))
 
-            m.setattr(mgr_mod.torch, "save", recording_save)
+            m.setattr(mgr_mod.os, "replace", recording_replace)
             orig_commit = mgr._commit_latest
             m.setattr(
                 mgr,

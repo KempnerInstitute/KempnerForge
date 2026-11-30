@@ -1449,6 +1449,9 @@
       "functions": [
         "_weights_route(ckpt_dir) -> str (the dcp-to-hf, hf-to-dcp and load_path route a layout refusal names)",
         "_load_train_state(path) -> dict (ownership-gated torch.load with weights_only=False)",
+        "_replace_file(path, content) (text, or a writer such as partial(torch.save, obj), into .<name>.<hex>.tmp beside path, flushed and fsynced, then os.replace; train_state.pt and metadata.json both go through it, and the caller syncs the directory: _commit_latest before latest moves, _record after an amend)",
+        "_sync_dir(directory) (best-effort fsync of a directory: a refusal such as EINVAL or ENOTSUP is logged at debug, any other error as a warning; never raises)",
+        "_sync_checkpoint_dirs(ckpt_dir) (_sync_dir of each pp{k} stage directory, then the step directory, before _commit_latest moves latest to it, since neither DCP's shards and .metadata rename nor rank 0's train_state.pt and metadata.json renames sync their directory)",
         "_step_dirs(base) -> list[(step, path)] (the directories whose whole name is step_ and ASCII digits, sorted by step; step_best or step_3_old is never a step)",
         "_intersect_freeze_meta_by_module(saved, expected) -> (saved_filt, expected_filt) (cross-arch drop-zero-match rule)",
         "_read_metadata(ckpt_dir) -> dict (the JSON object metadata.json holds; ValueError when it is absent, unreadable or not an object)",
@@ -1477,6 +1480,7 @@
         "tests/unit/test_convert_checkpoint.py::TestSigmoidRouterMasters",
         "tests/unit/test_lr_multipliers.py::TestLayoutChange",
         "tests/unit/test_checkpoint.py::TestCheckpointRetention",
+        "tests/unit/test_checkpoint.py::TestDurableTrainState",
         "tests/unit/test_checkpoint.py::TestFlushPendingSave",
         "tests/unit/test_checkpoint.py::TestHasPendingSave",
         "tests/unit/test_checkpoint.py::TestPeekSavedStep",
@@ -1935,6 +1939,7 @@
           "TestLoadVLMFreezeCompare(9)",
           "TestAsyncLatestSymlinkSafety(22)",
           "TestAFailedSaveCommitsNothing(11)",
+          "TestDurableTrainState(6)",
           "TestSyncBarrierGroup(6)",
           "TestCheckpointManagerLoad(3)",
           "TestResumeWithUnsteppedParameters(18)",
@@ -1952,7 +1957,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 332
+        "count": 338
       },
       "tests/unit/test_checkpoint_per_rank.py": {
         "classes": [

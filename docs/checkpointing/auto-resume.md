@@ -235,6 +235,7 @@ Inside `CheckpointManager.save` (rank 0 only):
 ```python
 # manager.py
 latest = self._latest_link()                # <dir>/latest
+_sync_checkpoint_dirs(ckpt_dir)             # fsync step_N and its pp{k}, best effort
 tag = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex}"
 tmp_link = latest.with_name(f"{latest.name}.{tag}.tmp")
 tmp_link.symlink_to(ckpt_dir.name)          # relative link: "step_1000"
@@ -243,6 +244,7 @@ try:
 except BaseException:
     tmp_link.unlink(missing_ok=True)
     raise
+_sync_dir(latest.parent)                    # fsync <dir>, best effort
 ```
 
 Three details that matter:
@@ -253,7 +255,15 @@ Three details that matter:
 - **Atomic rename**: `tmp_link.rename(latest)` is a single atomic
   syscall (`rename(2)` on POSIX). Either the old symlink is still
   there or the new one is, never a half-written state. Safe against
-  crashes mid-save.
+  crashes mid-save. Rank 0 fsyncs `<dir>` after the rename, so the
+  rename survives a node crash or power loss, and before it the
+  checkpoint's own directories, `step_N` and under pipeline
+  parallelism each `pp{k}`, where DCP creates its shards and renames
+  its `.metadata` into place, and rank 0 renames `train_state.pt` and
+  `metadata.json` into place, none of them syncing the directory.
+  These directory syncs are best effort: a filesystem that refuses
+  one is logged at debug level, any other error as a warning, and
+  neither fails the save.
 - **A temporary name of its own**: the new link is made under a name
   of this host, process and call, so no other writer removes or
   replaces it before the rename, and a rename that fails removes it.
