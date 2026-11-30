@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from mixture import check_run, mixture_data_fn
 
@@ -115,6 +116,7 @@ def main() -> None:
     from evaluation.checkpoint import check_supported
     from evaluation.periodic import PeriodicEvaluation, PeriodicEvaluationHook
 
+    passed_on = [f"{MIXTURE_FLAG}{Path(mixtures[0]).resolve()}"] if mixtures else []
     try:
         check_supported(config)
         settings = PeriodicEvaluation(
@@ -122,7 +124,7 @@ def main() -> None:
             tasks=parsed.eval_tasks,
             command=parsed.eval_command,
             output_root=parsed.eval_output,
-            overrides=tuple(overrides),
+            overrides=(*passed_on, *overrides),
         )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
