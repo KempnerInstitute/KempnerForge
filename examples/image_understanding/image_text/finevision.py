@@ -37,6 +37,11 @@ def _turn(turn: dict[str, Any] | None) -> Turn:
     return Turn(turn.get("user") or "", (turn.get("assistant") or "",))
 
 
+def _holds_image(item: Any) -> bool:
+    """Whether an images entry holds image bytes; a blank or null entry holds none."""
+    return isinstance(item, dict) and item.get("bytes") is not None
+
+
 def _decode(item: dict[str, Any] | None) -> Image.Image:
     if item is None or item.get("bytes") is None:
         raise UnusableRowError("an image holds no bytes")
@@ -52,11 +57,15 @@ class FineVisionArrow(Dataset):
     images. The defaults keep every row: the rows without images as text-only
     documents, and every image of the others. ``min_images=1`` leaves the text-only
     rows out, and a ``text_only`` reader keeps only them, never reading the image
-    column. ``num_images`` overrides the per-row image counts stored in
-    ``index.npz``; they are needed only to filter by image count. Every turn is
-    kept, a missing user message or reply read as empty text; a row with a null
-    turn, or whose image does not decode or holds no bytes, is passed over for the
-    next row, up to ``max_attempts`` in a row, and ``skipped`` counts them. At most
+    column. An images entry without image bytes, blank or null, is not an image:
+    the converter does not count it and the reader leaves it out, so a row whose
+    only entries are blank reads as a text-only document. ``num_images`` overrides
+    the per-row image counts stored in ``index.npz``; they are needed only to
+    filter by image count. Every turn is kept, a missing user message or reply read
+    as empty text; a row with a null turn, whose image does not decode, or that an
+    index counted before blank entries stopped counting and that holds fewer than
+    ``min_images`` images after all, is passed over for the next row, up to
+    ``max_attempts`` in a row, and ``skipped`` counts them. At most
     ``max_open_files`` Arrow files stay mapped per process. ``max_images`` holds
     the most images a kept row can bring (``None`` for any number).
     """
@@ -85,6 +94,7 @@ class FineVisionArrow(Dataset):
             raise ValueError("text_only keeps the rows without images; min_images must be 0")
         self.subset_dir = Path(subset_dir)
         self.text_only = text_only
+        self.min_images = min_images
         self.max_images = 0 if text_only else max_images
         self.max_attempts = check_max_attempts(max_attempts)
         self.max_open_files = max_open_files
@@ -164,7 +174,11 @@ class FineVisionArrow(Dataset):
         turns = tuple(map(_turn, row["texts"] or []))
         if not turns:
             raise UnusableRowError("the conversation holds no turn")
-        images = () if self.text_only else tuple(map(_decode, row.get("images") or []))
+        images = ()
+        if not self.text_only:
+            images = tuple(_decode(item) for item in row.get("images") or [] if _holds_image(item))
+            if len(images) < self.min_images:
+                raise UnusableRowError(f"fewer than min_images={self.min_images} entries hold image bytes")
         return Document(images=images, turns=turns, kind="conversation")
 
     def read_with_index(self, index: int) -> tuple[int, Document]:

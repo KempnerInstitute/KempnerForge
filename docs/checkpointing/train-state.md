@@ -71,7 +71,11 @@ and `latest` stays on the previous checkpoint.
 
 On load, rank 0 reads the file and broadcasts it to every rank
 via `dist.broadcast_object_list`; all ranks agree on `step` and
-scheduler state. On an exact resume (the training entry's auto-resume
+scheduler state. When rank 0 cannot read it, a torn file or one the
+ownership check refuses, it broadcasts why in place of the state: it
+raises its own error, and every other rank raises a `RuntimeError`
+naming it at once, instead of waiting in the broadcast until the
+process-group timeout. On an exact resume (the training entry's auto-resume
 of the run's own checkpoint, `load(..., exact_resume=True)`) each rank
 then restores **its own** entry from `per_rank["ranks"]`, keyed by
 global rank. Any other load (a `load_path` warm start,
@@ -86,7 +90,8 @@ the layout gather.
 
 Dataloader cursors and RNG streams are rank-local: pipeline stages
 seed `seed + pp_rank`, CUDA streams diverge during training, and a
-stateful loader's position is its own rank's. The gather spans every
+stateful loader's state can be its own rank's, such as a mixture's
+position in this rank's list of samples. The gather spans every
 rank of every pipeline stage, so each stage resumes its own streams
 rather than stage 0's. The `per_rank` envelope records each rank's
 payload:
@@ -95,13 +100,13 @@ payload:
   the running code understands refuses to load.
 - `world_size`: the topology that saved the checkpoint. Resuming
   under a **different world size raises** with an actionable error:
-  exact data/RNG continuity only exists on the saved topology, while
-  model/optimizer resharding via DCP is unaffected.
+  every rank's own data and RNG state exists only on the saved
+  topology, while model/optimizer resharding via DCP is unaffected.
 - `data_parallel`: every global rank's `(dp_rank, dp_size)`, the data
   partition its loader read. The same world size can split into a
   different partition per rank (for example DP=4 vs DP=2 x TP=2), so
-  resuming under a **different layout also raises**: a loader cursor
-  is only valid on the partition it was saved on. `None` when the saving
+  resuming under a **different layout also raises**: a rank's saved
+  loader and RNG state belong to the partition it read. `None` when the saving
   `CheckpointManager` was built without `dp_info` (the training entry
   always passes it); the layout check is then skipped and only the
   world size is checked.
@@ -114,12 +119,33 @@ missing, extra or incomplete entry (no full `rng` capture, an RNG
 stream such as `torch_cuda` or `dataloader` state on only some ranks)
 refuses the resume. The check reads only what every rank shares (the
 broadcast envelope, the world size, the gathered current layout), so
-all ranks restore, refuse, or discard together. To proceed past a
-refusal, set
-`checkpoint.ignore_rank_state_mismatch = true`: the saved loader/RNG
-state is discarded on every rank with a warning and data order /
-random streams restart fresh (model, optimizer, scheduler and step
-still resume). See
+all ranks restore, refuse, keep the data position or discard together.
+To proceed past a refusal, set
+`checkpoint.ignore_rank_state_mismatch = true`. Model, optimizer,
+scheduler and step still resume, no rank restores saved RNG state, so
+the random streams restart fresh, and a warning names what was kept and
+what was dropped. What happens to the data position depends on the
+refusal:
+
+- **A changed world size or data-parallel layout**: when the envelope
+  is sound on the topology that saved it, every rank keeps the data
+  position the saved rank 0 reached, `per_rank["ranks"][0]["dataloader"]`.
+  With a `DistributedSampler` that position counts the samples all
+  data-parallel ranks consumed, so it means the same on every rank.
+  A stream's count is one data-parallel rank's, so on the saved
+  data-parallel size each rank keeps the entry whose stream state
+  records its own `data_parallel_rank`. Every rank's loader checks the
+  position and the ranks agree before any rank applies it: every rank
+  applies it where it fits the new layout, and otherwise every rank
+  starts at its first sample with a warning (see
+  [Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
+  Only `StatefulDataLoader` and `StreamingDataLoader` take it, since
+  they check the fit; another loader's state is dropped.
+- **A malformed or incomplete envelope**, or one written by a newer
+  schema version: the loader state is discarded as well, and the data
+  restarts from its first sample.
+
+See
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size)
 for the scale-up recipe and what it costs.
 
@@ -127,7 +153,10 @@ Compatibility:
 
 - **Old checkpoint, new reader**: no `per_rank` key, so rank 0's
   single-copy `rng`/`dataloader` keys restore on every rank, exactly
-  as before.
+  as before. Such a checkpoint cannot show whether the topology
+  changed, so with `checkpoint.ignore_rank_state_mismatch = true` an
+  auto-resume treats it as changed: rank 0's data position carries over
+  where the loader can place it, and the RNG streams restart.
 - **New checkpoint, old reader**: the single-copy keys (rank 0's)
   are still written beside the envelope, so pre-envelope readers
   keep loading. Their documented limitation is unchanged: they
@@ -147,12 +176,12 @@ Compatibility:
 |-----|-----------|------------------|
 | `python` | `random.getstate()` | Any use of the `random` module |
 | `numpy` | `np.random.get_state()` | Data loader sampling seeds, augmentations |
-| `torch_cpu` | `torch.random.get_rng_state()` | Dropout, random init on CPU |
+| `torch_cpu` | `torch.random.get_rng_state()` | Dropout, random init on CPU, the data loader workers' base seed |
 | `torch_cuda` | `torch.cuda.get_rng_state()` | Any CUDA-side randomness (dropout on GPU) |
 
-On load, `set_rng_state()` restores them all. Result: a resumed run
-produces the **exact same loss trajectory** as an uninterrupted run,
-step for step.
+On load, `set_rng_state()` restores them all, so the random draws after
+a resume, such as dropout masks, continue the uninterrupted run's
+streams.
 
 That holds only while nothing else draws from these generators after
 the restore. The MLflow backend keeps MLflow's usage telemetry off for
@@ -161,11 +190,43 @@ that reason, since it would draw from `random` on a background thread;
 lists what can still draw and how a hook keeps its own stream
 reproducible.
 
-The one thing the RNG snapshot doesn't cover: multi-process
-dataloader workers spawned by `torch.utils.data.DataLoader` have
-their own RNG state. Their seeds are set deterministically at worker
-init from the parent process's state, so they stay reproducible as
-long as `num_workers` doesn't change.
+### Data loader workers
+
+Data loader worker processes have generators of their own. torch seeds
+worker `k` with `base_seed + k`, and draws `base_seed` from the CPU
+generator each time the loader starts an iterator: every pass with
+`num_workers = 0`, and with persistent workers the first pass and the
+first after `close()`. The loader's state records the CPU generator
+state its iterator drew `base_seed` from, and a resumed loader draws
+`base_seed` from that state instead of from the CPU generator. With the
+same `num_workers`, a resume therefore leaves the CPU generator where
+the uninterrupted run has it, and gives the workers the same seeds (see
+[Stateful dataloader § Worker RNG](../data/stateful-dataloader.md#worker-rng)).
+The state travels with the data position, so a load that applies the
+position, a warm start or a carried position included, applies it too.
+
+A resumed worker starts its generators from its seed, while a
+persistent worker of the uninterrupted run has already drawn for the
+samples it loaded before the save. A dataset that draws random numbers
+in its workers, such as a random augmentation, therefore draws
+differently after a resume. A checkpoint saved before the loader
+recorded this state resumes with a new `base_seed` from the CPU
+generator, and the load warns where the uninterrupted run would have
+drawn none.
+
+### Bitwise reproducibility on GPU
+
+Restoring the generators makes the random draws repeat, not the
+arithmetic. On GPU some kernels are nondeterministic, such as
+reductions that accumulate with atomic adds, so two runs of the same
+configuration can differ from the first step, and the difference can
+grow over training. A resumed run differs from the uninterrupted one in
+the same way, so compare their losses against the difference between
+two runs of the same configuration, not bit for bit. Bitwise repeatable
+GPU runs need deterministic algorithms
+(`torch.use_deterministic_algorithms(True)`, with the
+`CUBLAS_WORKSPACE_CONFIG` environment variable set for cuBLAS), which
+cost speed; KempnerForge does not turn them on.
 
 ## Scheduler state
 
@@ -193,7 +254,11 @@ then laid out the same way, its groups all of no module. Either way
 the saved base LRs win over the ones the optimizer was built with, so
 a changed `optimizer.lr` takes no effect; a load whose groups name a
 module logs the peak of each module's groups, and warns when they
-differ from the ones the optimizer was built with.
+differ from the ones the optimizer was built with. The load also sets
+each param group's `initial_lr` to the base LR it restored, as building
+the scheduler sets it, and Muon takes its AdamW fallback's schedule
+factor from it, so a set `muon_adam_lr` runs at that rate times the
+restored schedule's factor.
 
 Pure `phase.lr_scale` overlays live in the training loop and are
 recomputed from the current phase, so they don't need to be saved.
@@ -202,9 +267,10 @@ See [Training § Schedulers](../training/schedulers.md).
 
 ## Dataloader state
 
-`StatefulDataLoader` exposes `state_dict()` / `load_state_dict()`, and the
-training loop passes `dataloader=` at every save site, so `build_train_state`
-records the loader position under the `dataloader` key:
+`StatefulDataLoader` and, on the streaming path, `StreamingDataLoader` expose
+`state_dict()` / `load_state_dict()`, and the training loop passes
+`dataloader=` at every save site, so `build_train_state` records the loader
+position under the `dataloader` key:
 
 ```python
 # training/loop.py::run_training_loop
@@ -217,12 +283,20 @@ ckpt_mgr.save(
 )
 ```
 
-A checkpoint taken mid-epoch carries e.g.
-`{'epoch': 7, 'batches_yielded': 14, 'sampler': {...}}`. On resume
-`StatefulDataLoader.__iter__` re-applies the skip, so training continues at the
-same sample boundary rather than restarting the epoch. Plain
-`torch.utils.data.DataLoader` (the streaming and eval paths) has no
-`state_dict`, so it is skipped and those loaders do restart.
+A checkpoint taken mid-epoch on 64 data-parallel ranks carries e.g.
+`{'epoch': 7, 'batch_size': 4, 'dataset_length': 1000000, 'global_position': 3584, 'batches_yielded': 14, 'sampler': {...}, 'base_seed_rng_state': b'...'}`.
+`global_position` counts the samples of the epoch's order that all ranks
+consumed, so on resume `StatefulDataLoader.__iter__` continues at the same
+sample rather than restarting the epoch, on this or another data-parallel
+size and batch size. A mixture saves this rank's `samples_consumed` instead
+and resumes on the saved data-parallel size only (see
+[Stateful dataloader](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
+The streaming loader saves how many batches training took and replays its
+stream to that point. Both save `base_seed_rng_state`, the CPU generator
+state their iterator drew the workers' base seed from (see
+[Data loader workers](#data-loader-workers)). The eval loader is a plain `torch.utils.data.DataLoader`
+with no `state_dict`; it is skipped, and it reads the full eval set at every
+evaluation anyway.
 
 ## The `extra` dict
 
@@ -232,15 +306,21 @@ can be threaded through `extra`:
 ```python
 # training/loop.py::checkpoint_extra
 extra = {"phase_idx": phases.next_idx} if phases.phases else {}
+extra["plugins"] = list(config.plugins)
 if config.metrics.wandb_run_id:
     extra["wandb_run_id"] = config.metrics.wandb_run_id
 if config.metrics.mlflow_run_id:
     extra["mlflow_run_id"] = config.metrics.mlflow_run_id
+if consecutive_nans:
+    extra["consecutive_nans"] = consecutive_nans
 ...
 return extra
 
-# training/loop.py::run_training_loop
-ckpt_extra = checkpoint_extra(config, step, phases)
+# training/loop.py::run_training_loop (documents_seen: a VLM run's documents)
+ckpt_extra = checkpoint_extra(
+    config, step, phases, session.documents_seen,
+    consecutive_nans=session.nan_detector.state.consecutive_nans,
+)
 ckpt_mgr.save(step=step, tokens_seen=tokens_seen, scheduler=scheduler,
               dataloader=data.dataloader, extra=ckpt_extra)
 ```
@@ -262,6 +342,12 @@ KempnerForge uses this for:
 
 - `phase_idx` — current curriculum phase (so training resumes the
   correct data mix without skipping forward).
+- `plugins`: the run's `plugins` list, which the save also records in
+  `metadata.json`. A resume, or a warm start that reads the train state,
+  compares it with that record before reading any state and refuses a
+  checkpoint saved with another list, unless
+  `checkpoint.ignore_plugins_mismatch` is set (see
+  [Registry § The plugins config key](../configuration/registry.md#the-plugins-config-key)).
 - `wandb_run_id`: so an auto-resumed run appends to the same W&B run
   rather than starting a new one. A `checkpoint.load_path` warm start
   does not restore it, since it is a new run with runs of its own.
@@ -272,6 +358,13 @@ KempnerForge uses this for:
   `kempnerforge.warm_start.source_run_id`. The checkpoint's
   `metadata.json` also records the live run as plain JSON, for tools
   that read it without loading this file.
+- `consecutive_nans`: the NaN detector's count of NaN steps in a row,
+  saved only when it is not zero, so only by an emergency checkpoint
+  written partway through a run of NaN steps. `run_training` restores it
+  whenever a load reads this file, so the resumed run stops at the step
+  the uninterrupted run stops at; a checkpoint without it resumes the
+  count at zero (see
+  [NaN detection § State tracking](../resilience/nan-detection.md#state-tracking)).
 
 Custom training workflows can use it for anything
 `torch.save`-serializable.

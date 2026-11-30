@@ -100,20 +100,25 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    to the model): `kempnerforge.model.masking.build_attention_mask` combines
    document isolation, bidirectional visibility groups and key validity into one
    mask, built once per forward at the Transformer or pipeline-stage boundary in
-   the form the configured backend consumes (a dense boolean mask for SDPA, a
-   `BlockMask` for flex). Every block receives it as `attn_mask`.
+   the form the configured backend consumes (a dense boolean mask for SDPA; for
+   flex a `BlockMask`, or the dense mask when a key padding mask applies). Every
+   block receives it as `attn_mask`.
 2. **Standard causal** (training and prefill into an empty cache, no mask
    inputs): SDPA with `is_causal=True`.
 3. **Single-token decode** (`seq_len == 1` with a KV cache): no mask, so the
    query attends to all cached positions. `is_causal=True` here would
-   incorrectly restrict attention to only the first key. Mask inputs are
-   refused together with a KV cache, whether passed as arguments or carried
-   on the ``ModalityContext``.
+   incorrectly restrict attention to only the first key. A prefill into an
+   empty cache accepts attention groups (as an argument or on the
+   `ModalityContext`) and `valid_keys`, and builds its mask as path 1 does.
+   `doc_ids` and a key padding mask are still refused with a KV cache.
 4. **Several tokens appended to a filled cache** (`seq_len > 1` with cached
    keys): SDPA with `torch.nn.attention.bias.causal_lower_right`, so each new
    token attends to every cached key and to the new keys up to its own
    position. `is_causal=True` would align the triangle to the first key
-   instead.
+   instead. With `valid_keys`, a forward on a filled cache, of one token or
+   several, uses the dense mask from
+   `kempnerforge.model.masking.build_cached_attention_mask` instead: the same
+   end-aligned causal triangle, narrowed to each row's valid keys.
 
 A further, slower path fires only when `capture_attention_weights=True`:
 `_attention_with_weights` computes `softmax(Q·Kᵀ / √d)` manually so
@@ -141,6 +146,17 @@ silent-incorrectness risk. Keep them module-level.
 math via a context manager. `"auto"` lets PyTorch pick. Cached multi-token
 appends use `causal_lower_right` without a dense mask or kernel fallback,
 so a pinned flash backend stays enabled.
+The CUDA flash kernel takes no dense mask, so under `"flash"` a forward
+that passes one to SDPA on CUDA (packed documents, padded frames,
+attention groups) raises a `ValueError`, and the training setup refuses
+the configs that build one (see
+[Validation rules](../configuration/validation-rules.md#flash-attention-and-masked-runs)).
+Capturing attention weights computes attention without SDPA and is not
+affected.
+
+Under `attention_backend = "flex"`, only a forward given a `BlockMask` runs
+FlexAttention, which `sdpa_backend` does not select. Every other forward runs
+exactly as under `"sdpa"`, and `sdpa_backend` applies to it as it does there.
 
 ## MLP
 
@@ -189,7 +205,12 @@ statistic from overflowing in bf16 for long sequences.
 
 When `ModelConfig.tie_embeddings=True` (and both layers exist), the head
 shares its weight with the embedding via `OutputHead.tie_weights(emb)`
-(`self.proj.weight = emb.embedding.weight`).
+(`self.proj.weight = emb.embedding.weight`). A meta-device build, which
+tensor parallelism uses, loses the tie in `to_empty()`, which gives each
+module a parameter of its own, unless FSDP2 wraps the model first, as on
+a mesh with a data-parallel dimension: its DTensor parameters are swapped
+in place. `init_weights_and_freqs()` ties the two again when needed,
+before it initializes the shared weight once.
 
 ## TransformerBlock
 
@@ -231,7 +252,8 @@ raises).
 Extra helpers on `Transformer`:
 
 - `init_weights_and_freqs()`: called after `model.to_empty(device=...)`
-  to fill parameter values after meta-device materialization
+  to fill parameter values after meta-device materialization, first
+  tying a tied output head to the embedding again
 - `set_moe_step(step, max_steps)`: forwards the current step to every
   `SigmoidTopKRouter`, each MoT modality's included, for the adaptive
   bias schedule

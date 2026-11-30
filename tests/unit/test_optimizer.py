@@ -53,6 +53,26 @@ class _OutputShapes(TorchFunctionMode):
         return out
 
 
+def _spectrum_matrix(rows: int, cols: int, decades: int | None) -> torch.Tensor:
+    """A Gaussian matrix, or one whose singular values fall geometrically over ``decades``."""
+    generator = torch.Generator().manual_seed(0)
+    if decades is None:
+        return torch.randn(rows, cols, generator=generator)
+    rank = min(rows, cols)
+    left, _ = torch.linalg.qr(torch.randn(rows, rank, generator=generator))
+    right, _ = torch.linalg.qr(torch.randn(cols, rank, generator=generator))
+    return (left * torch.logspace(0, -decades, rank)) @ right.T
+
+
+def _first_update(*grads: torch.Tensor) -> torch.Tensor:
+    """Muon's first update of zero weights with these gradients, the weights stacked by rows."""
+    weights = [nn.Parameter(torch.zeros_like(grad)) for grad in grads]
+    for weight, grad in zip(weights, grads, strict=True):
+        weight.grad = grad.clone()
+    Muon([{"params": weights}], [{"params": []}], lr=1.0).step()
+    return -torch.cat([weight.data for weight in weights])
+
+
 class TestNewtonSchulz:
     def test_produces_orthogonal_matrix(self):
         """Newton-Schulz output should be approximately orthogonal."""
@@ -130,6 +150,24 @@ class TestMuon:
         matrix = weight.grad.view(64, 12)
         expected = -0.1 * _muon_update_scale("original", 64, 12) * _newton_schulz(matrix)
         torch.testing.assert_close(weight.data.view(64, 12), expected)
+
+    @pytest.mark.parametrize("shape", [(0, 8), (0, 2, 4)])
+    @pytest.mark.parametrize("orthogonalize", ["local", "exact"])
+    def test_steps_a_shard_with_no_rows(self, orthogonalize, shape):
+        """A rank holds no rows of a weight with fewer rows than FSDP2 shards. It steps that
+        weight and the rest of its group, the rest as it would without that weight."""
+        torch.manual_seed(0)
+        empty = nn.Parameter(torch.zeros(shape))
+        weight = nn.Parameter(torch.zeros(4, 8))
+        empty.grad = torch.zeros(shape)
+        weight.grad = torch.randn(4, 8)
+        optimizer = Muon(
+            [{"params": [empty, weight]}], [{"params": []}], lr=0.1, orthogonalize=orthogonalize
+        )
+        optimizer.step()
+        assert empty.shape == shape
+        expected = -0.1 * _muon_update_scale("original", 4, 8) * _newton_schulz(weight.grad)
+        torch.testing.assert_close(weight.data, expected)
 
     def test_nesterov_orthogonalizes_the_lookahead(self):
         """With nesterov, Newton-Schulz sees grad + momentum * buffer."""
@@ -274,6 +312,58 @@ class TestMuon:
 
         weight_after = model.weight.data.norm().item()
         assert weight_after < weight_before
+
+    @pytest.mark.parametrize("weight_decay", [0.0, 0.1])
+    def test_fallback_group_without_a_decay_takes_muons(self, weight_decay):
+        """A fallback group that sets no ``weight_decay`` decays at Muon's ``weight_decay``,
+        not at AdamW's default, and a group that sets one keeps its own."""
+        matrix = nn.Parameter(torch.ones(4, 4))
+        bare = nn.Parameter(torch.ones(4))
+        own = nn.Parameter(torch.ones(4))
+        optimizer = Muon(
+            [{"params": [matrix]}],
+            [{"params": [bare]}, {"params": [own], "weight_decay": 0.3}],
+            lr=0.1,
+            weight_decay=weight_decay,
+        )
+        for param in (matrix, bare, own):
+            param.grad = torch.zeros_like(param)
+        optimizer.step()
+        torch.testing.assert_close(bare.detach(), torch.full((4,), 1 - 0.1 * weight_decay))
+        torch.testing.assert_close(own.detach(), torch.full((4,), 1 - 0.1 * 0.3))
+        assert optimizer._adam is not None
+        assert [g["weight_decay"] for g in optimizer._adam.param_groups] == [weight_decay, 0.3]
+
+    @pytest.mark.parametrize("lr_multipliers", [{}, {"embedding": 0.5}])
+    @pytest.mark.parametrize("scope", ["exclude_norms_and_biases", "all"])
+    def test_build_optimizer_fallback_decays_at_each_groups_own_rate(self, scope, lr_multipliers):
+        """``build_optimizer`` sets ``weight_decay`` on every group it gives Muon, so the AdamW
+        fallback decays each parameter at the builder's rate for it: ``optimizer.weight_decay``
+        where the scope decays and none elsewhere, never a default of Muon's or AdamW's."""
+        model = nn.ModuleDict(
+            {"embedding": nn.Embedding(16, 8), "linear": nn.Linear(8, 8), "norm": nn.LayerNorm(8)}
+        )
+        config = OptimizerConfig(
+            name="muon",
+            lr=0.1,
+            weight_decay=0.5,
+            weight_decay_scope=scope,
+            lr_multipliers=lr_multipliers,
+        )
+        optimizer = build_optimizer(model, config, module_patterns={"embedding": ["embedding.*"]})
+        names = {param: name for name, param in model.named_parameters()}
+        decayed = set(names.values()) if scope == "all" else {"embedding.weight"}
+        before = {param: param.detach().clone() for param in model.parameters()}
+        for param in model.parameters():
+            param.grad = torch.zeros_like(param)
+        optimizer.step()
+        assert optimizer._adam is not None
+        fallback = [(g, p) for g in optimizer._adam.param_groups for p in g["params"]]
+        assert {names[p] for _, p in fallback} == set(names.values()) - {"linear.weight"}
+        for group, param in fallback:
+            rate = 0.5 if names[param] in decayed else 0.0
+            assert group["weight_decay"] == rate
+            torch.testing.assert_close(param.detach(), before[param] * (1 - group["lr"] * rate))
 
     def test_momentum_config(self):
         config = OptimizerConfig(name="muon", muon_momentum=0.9, muon_ns_steps=3)
@@ -486,6 +576,28 @@ class TestMuon:
                 optimizer.step()
         assert torch.equal(weights[0].data, weights[1].data)
 
+    @pytest.mark.parametrize(
+        ("decades", "cosine", "rms"),
+        [(None, (0.8, 0.97), (0.75, 1.1)), (3, (0.58, 0.95), (0.92, 1.26))],
+        ids=["gaussian", "three-decades"],
+    )
+    def test_local_shards_stay_within_the_measured_gap_of_the_full_update(
+        self, decades, cosine, rms
+    ):
+        """Split by rows into 2, 4 and 8 shards, as FSDP2 splits a weight, a matrix's local
+        update keeps its cosine similarity to the full-matrix update and the ratio of their RMS
+        within these bounds, around the values the ``Muon`` docstring states."""
+        for rows, cols in [(1024, 512), (512, 1024), (1024, 1024)]:
+            grad = _spectrum_matrix(rows, cols, decades)
+            full = _first_update(grad)
+            for shards in (2, 4, 8):
+                local = _first_update(*grad.chunk(shards))
+                similarity = nn.functional.cosine_similarity(local.flatten(), full.flatten(), dim=0)
+                ratio = local.norm() / full.norm()
+                where = (rows, cols, shards)
+                assert cosine[0] <= similarity.item() <= cosine[1], (where, similarity.item())
+                assert rms[0] <= ratio.item() <= rms[1], (where, ratio.item())
+
     def test_rejects_unknown_orthogonalize(self):
         with pytest.raises(ValueError, match="orthogonalize must be one of"):
             Muon(
@@ -573,7 +685,7 @@ class TestMuonRouting:
         on_muon = bool(muon_router)
         assert (moe.router.gate.weight in muon) is on_muon
         assert (moe.router.gate.weight in adam) is not on_muon
-        assert moe.router.expert_bias in adam
+        assert moe.router.expert_bias not in adam | muon
         assert {expert.up_proj.weight for expert in moe.experts} <= muon
 
     @pytest.mark.parametrize("muon_router", [False, True])
