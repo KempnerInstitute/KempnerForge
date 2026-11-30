@@ -21,6 +21,22 @@ MoE blocks omit the MLP entries: experts are replicated across TP
 (TP doesn't shard expert weights), EP handles that dimension
 separately.
 
+Per `CrossAttentionBlock` (the `cross_attention` VLM arch, in
+`model.cross_attention_layers`), always without SequenceParallel:
+
+| Module | Style | Reason |
+|--------|-------|--------|
+| `attn.q_proj` | `ColwiseParallel` | Split the heads; reads the text hidden state |
+| `attn.k_proj`, `attn.v_proj` | `ColwiseParallel` | Split the key/value heads; read the image features, the same on every TP rank |
+| `attn.o_proj` | `RowwiseParallel` | Gather heads, all-reduce to a replicated output |
+| `mlp.gate_proj`, `mlp.up_proj` (SwiGLU) | `ColwiseParallel` | Split hidden dim |
+| `mlp.down_proj` | `RowwiseParallel` | Gather hidden, all-reduce |
+
+`attn_norm` and `mlp_norm` stay whole on every rank. The image features
+are not sharded along the sequence, so the blocks have no
+SequenceParallel plan, and `apply_tensor_parallel` raises for a model
+with cross-attention blocks whose config would turn SequenceParallel on.
+
 At the model level:
 
 | Module | Style | When |
@@ -123,25 +139,31 @@ For Llama-3 70B (`n_heads=64, n_kv_heads=8`), `tp` must be in `{1, 2,
 4, 8}` — and `tp=8` means 1 KV head per TP rank, which is usually
 where the GQA sharing stops paying off.
 
+Cross-attention blocks have head counts of their own,
+`vlm.cross_attention_n_heads` and `vlm.cross_attention_n_kv_heads` as
+`CrossAttentionConfig.resolved_heads` resolves them (`0` takes
+`model.n_heads`, then the resolved heads), and both must divide by `tp`
+as well, as must their MLP's hidden dim (`model.computed_ffn_hidden_dim`).
+
 See
 [Validation rules § Tensor-parallel head divisibility](../configuration/validation-rules.md#tensor-parallel-head-divisibility).
 
 ## VLM architectures
 
-The plan is written for `TransformerBlock`, and `apply_tensor_parallel`
-walks `model.layers` only. `JobConfig.validate` rejects `tp > 1`, ahead of
-the head-divisibility check, wherever a VLM run would fail or shard nothing:
+The plan is written for `TransformerBlock` and `CrossAttentionBlock`.
+`JobConfig.validate` rejects `tp > 1`, ahead of the head-divisibility
+check, wherever a VLM run would fail or shard nothing:
 
 | `vlm.arch` | SequenceParallel on (dense, untied embeddings) | SequenceParallel off (MoE or tied embeddings) |
 |------------|------------------------------------------------|-----------------------------------------------|
 | `mot` | Rejected: the build fails with a `KeyError` | Rejected: nothing is sharded |
 | `joint_decoder` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains |
 | `moma` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains with tied embeddings (MoMa keeps `model.num_experts = 0`) |
-| `cross_attention` | Rejected: the first cross-attention block fails on the sequence-sharded activations | Trains |
+| `cross_attention` | Rejected: the cross-attention blocks have no SequenceParallel plan | Trains, with both cross-attention head counts and the MLP hidden dim divisible by `tp` |
 
-With SequenceParallel off the plan shards the transformer blocks, and the
-cross-attention blocks and MoMa's expert groups stay whole on every TP rank,
-as MoE experts do. See
+With SequenceParallel off the plan shards the transformer blocks and the
+cross-attention blocks, and MoMa's expert groups stay whole on every TP
+rank, as MoE experts do. See
 [Validation rules § VLM architectures under tensor parallelism](../configuration/validation-rules.md#vlm-architectures-under-tensor-parallelism).
 
 ## TP across vs within nodes

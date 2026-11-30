@@ -17,7 +17,7 @@ from kempnerforge.config.scheduler import SchedulerConfig
 from kempnerforge.config.training import FP8_DIM_MULTIPLE, TrainConfig
 from kempnerforge.config.video import VideoConfig
 from kempnerforge.config.vision import VisionEncoderConfig
-from kempnerforge.config.vlm import MoMaConfig, MoTConfig, VLMConfig
+from kempnerforge.config.vlm import CrossAttentionConfig, MoMaConfig, MoTConfig, VLMConfig
 
 _HF_VISION_ENCODER_TYPES = frozenset({"siglip2", "clip"})
 
@@ -388,12 +388,17 @@ class JobConfig:
                     if isinstance(self.vlm, MoMaConfig)
                     else "an MoE model or tied embeddings give"
                 )
+                fails = (
+                    "the cross-attention blocks, which read the image features, have no "
+                    "sequence-parallel plan, so apply_tensor_parallel refuses them"
+                    if isinstance(self.vlm, CrossAttentionConfig)
+                    else "the first forward then fails on mixed torch.Tensor and DTensor operands"
+                )
                 raise ValueError(
                     f"vlm.arch={_arch_of(self.vlm)!r} does not support tensor parallelism with "
                     f"sequence parallelism on (distributed.tp={self.distributed.tp}): tensor "
                     "parallelism shards the activations along the sequence for a dense model "
-                    "with untied embeddings, and the first forward then fails on mixed "
-                    "torch.Tensor and DTensor operands. Set distributed.tp = 1. This arch "
+                    f"with untied embeddings, and {fails}. Set distributed.tp = 1. This arch "
                     "runs under tensor parallelism only with sequence parallelism off, which "
                     f"{ways}."
                 )
@@ -407,6 +412,24 @@ class JobConfig:
                     f"n_kv_heads ({self.model.n_kv_heads}) must be divisible by "
                     f"tp ({self.distributed.tp})"
                 )
+            if isinstance(self.vlm, CrossAttentionConfig):
+                ca_heads = self.vlm.resolved_heads(self.model.n_heads)
+                for name, heads in zip(("n_heads", "n_kv_heads"), ca_heads, strict=True):
+                    if heads % self.distributed.tp != 0:
+                        raise ValueError(
+                            f"vlm.cross_attention_{name} ({heads}) must be divisible by "
+                            f"tp ({self.distributed.tp})"
+                        )
+                ffn = self.model.computed_ffn_hidden_dim
+                if ffn % self.distributed.tp != 0:
+                    width = str(ffn)
+                    if self.model.ffn_hidden_dim is None:
+                        width += ", derived from model.dim"
+                    raise ValueError(
+                        f"model.ffn_hidden_dim ({width}) must be divisible by "
+                        f"tp ({self.distributed.tp}): tensor parallelism splits the hidden dim "
+                        "of each cross-attention block's MLP across the tp ranks"
+                    )
 
         if self.train.is_fp8 and self.distributed.tp > 1:
             raise ValueError(

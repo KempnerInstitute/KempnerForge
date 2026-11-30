@@ -435,9 +435,9 @@ vlm set && distributed.tp > 1 && sequence parallelism on     →  ValueError
 
 The tensor-parallel plan
 ([`apply_tensor_parallel`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/tensor_parallel.py))
-is written for `TransformerBlock` and walks `model.layers` only. The
-checks act on the class of the `[vlm]` config, and the errors name that
-class's arch.
+is written for `TransformerBlock` and `CrossAttentionBlock`. The checks
+act on the class of the `[vlm]` config, and the errors name that class's
+arch.
 
 - `mot`: `MoTBlock` renames the attention modules (`attn_norm`, `attn`) and
   holds `mlp_norm` and `mlp` as per-modality `ModuleDict`s, so the build
@@ -445,18 +445,39 @@ class's arch.
   is sharded.
 - Every other arch, with sequence parallelism on: the plan shards the
   activations along the sequence for a dense model with untied embeddings
-  (`ModelConfig.tp_sequence_parallel`, without pipeline parallelism), and the
-  first forward fails on mixed `torch.Tensor` and `DTensor` operands, in
-  `joint_decoder` and `moma` where the image prefix joins the token
-  embeddings and in `cross_attention` in the first cross-attention block.
+  (`ModelConfig.tp_sequence_parallel`, without pipeline parallelism). The
+  first forward of `joint_decoder` and `moma` then fails on mixed
+  `torch.Tensor` and `DTensor` operands where the image prefix joins the
+  token embeddings, and the cross-attention blocks have no
+  sequence-parallel plan, so `apply_tensor_parallel` refuses them.
 
 With sequence parallelism off, which an MoE model or tied embeddings give
 (for `moma` only tied embeddings, since MoMa keeps `model.num_experts = 0`),
 `joint_decoder`, `cross_attention` and `moma` train under tensor parallelism
 and match an unsharded model with the same weights. The plan shards the
-transformer blocks, and the cross-attention blocks and MoMa's expert groups
+transformer blocks and the cross-attention blocks, and MoMa's expert groups
 stay whole on every tensor-parallel rank and compute the same result there,
 as MoE experts do in text models. Otherwise set `distributed.tp = 1`.
+
+A cross-attention block splits its heads and its MLP's hidden dim across the
+tensor-parallel ranks too, so after the head-divisibility checks below, both
+of its head counts, as `CrossAttentionConfig.resolved_heads` resolves them,
+and the MLP's hidden dim must divide by `distributed.tp`:
+
+```
+cross_attention && (cross-attention n_heads or n_kv_heads) % distributed.tp != 0  →  ValueError
+cross_attention && model.computed_ffn_hidden_dim % distributed.tp != 0           →  ValueError
+```
+
+`vlm.cross_attention_n_heads = 0` takes `model.n_heads`, and
+`vlm.cross_attention_n_kv_heads = 0` takes the resolved heads (not
+`model.n_kv_heads`), so the head check fires only for a count set explicitly.
+The error names the field and its value, such as
+`vlm.cross_attention_n_kv_heads (2) must be divisible by tp (4)`. The MLP is
+`model.ffn_hidden_dim` wide, or a multiple of 256 derived from `model.dim`
+when that is unset. Its row-parallel `down_proj` needs even shards, and with
+MoE the cross-attention blocks hold the model's only dense MLPs, so without
+the check a width such as 198 under `tp = 4` would fail in the first forward.
 
 ### Tensor-parallel head divisibility
 
@@ -464,6 +485,9 @@ When `distributed.tp > 1`:
 
 - `model.n_heads % distributed.tp == 0`
 - `model.n_kv_heads % distributed.tp == 0`
+- for `vlm.arch = "cross_attention"`, the resolved cross-attention head
+  counts too (see
+  [VLM architectures under tensor parallelism](#vlm-architectures-under-tensor-parallelism))
 
 ### FP8 + TP
 
