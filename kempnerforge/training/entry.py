@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -44,6 +45,7 @@ from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.resilience.health import NaNDetector
 from kempnerforge.resilience.signal_handler import ShutdownHandler
 from kempnerforge.training.data_pipeline import (
+    DataFn,
     build_data_pipeline,
     build_eval_dataloader,
     build_phase_state,
@@ -408,7 +410,10 @@ def restore_checkpoint(
     checkpoint and the MLflow run that saved it (``_tag_warm_start_run``).
 
     A checkpoint saved with another ``plugins`` list is refused before any state is read
-    (see ``CheckpointManager.load``'s ``plugins_expected``).
+    (see ``CheckpointManager.load``'s ``plugins_expected``). A VLM run, unless it warm starts
+    from the weights alone, compares the freeze the checkpoint records with its own at the step
+    the checkpoint records, for the checkpoint ``load`` settles on (see its
+    ``vlm_freeze_expected``).
     """
     num_stages = config.distributed.pp if config.distributed.pp > 1 else None
     if dist.is_initialized():
@@ -436,8 +441,7 @@ def restore_checkpoint(
     vlm_freeze_expected = None
     if config.is_vlm and not weights_only:
         assert vlm_cfg is not None
-        probe_step = ckpt_mgr.peek_saved_step(str(resume_path) if resume_path else None) or 0
-        vlm_freeze_expected = freeze_meta_at_step(probe_step, vlm_cfg)
+        vlm_freeze_expected = partial(freeze_meta_at_step, config=vlm_cfg)
 
     with _trainable_for_the_run(model, config) as unfrozen_later:
         step, tokens_seen, ckpt_extra_loaded = ckpt_mgr.load(
@@ -470,14 +474,19 @@ def run_training(
     *,
     step_fn: StepFn | None = None,
     hooks: HookRunner | None = None,
+    data_fn: DataFn | None = None,
 ) -> None:
     """Run a full training job: build every phase, run the loop, tear down.
 
     ``step_fn`` and ``hooks`` let an experiment own the step body or register
-    hooks without copying the build phases. Both default to what
-    ``scripts/train.py`` uses. A custom ``step_fn`` must run its forward and
-    loss under ``session.autocast()``, which casts fp32 master weights to the
-    compute dtype when no FSDP2 wrap does (one GPU, a pp-only mesh).
+    hooks, and ``data_fn`` its data pipeline, without copying the build phases.
+    All default to what ``scripts/train.py`` uses; ``data_fn`` is called as
+    ``build_data_pipeline`` is, after the model is built, so it receives the
+    model's ``tokens_per_image`` on a packed or multi-image VLM run, and must
+    follow the ``DataFn`` contract. A custom
+    ``step_fn`` must run its forward and loss under ``session.autocast()``, which
+    casts fp32 master weights to the compute dtype when no FSDP2 wrap does (one
+    GPU, a pp-only mesh).
 
     The shutdown handler stays registered, and its forced-exit timer armed,
     until the process group is destroyed, so a second signal cannot cut the
@@ -526,12 +535,20 @@ def run_training(
 
         laid_out = config.data.pack_sequences or config.data.hf_max_images != 1
         tokens_per_image = packed_tokens_per_image(model) if config.is_vlm and laid_out else None
-        data = build_data_pipeline(config, runtime, tokens_per_image=tokens_per_image)
+        data = (data_fn or build_data_pipeline)(config, runtime, tokens_per_image=tokens_per_image)
+        expected = get_dp_info(runtime.device_mesh)
+        if (data.dp_rank, data.dp_size) != expected:
+            raise ValueError(
+                f"data_fn returned dp_rank={data.dp_rank}, dp_size={data.dp_size}, but this "
+                f"rank's data-parallel partition is dp_rank={expected[0]}, "
+                f"dp_size={expected[1]} (get_dp_info(runtime.device_mesh))"
+            )
         if data.dataloader is not None:
             ckpt_mgr.apply_dataloader_state(data.dataloader)
 
         eval_dataloader = build_eval_dataloader(config, runtime)
         phases = build_phase_state(config, data, step)
+        nan_detector.state.consecutive_nans = ckpt_mgr.restored_extra.get("consecutive_nans", 0)
 
         session = TrainingSession(
             config=config,
