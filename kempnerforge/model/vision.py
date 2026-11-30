@@ -17,6 +17,7 @@ Currently shipped:
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 import torch
@@ -40,12 +41,20 @@ class VisionEncoder(nn.Module):
         raise NotImplementedError
 
 
+def _image_hash(image: torch.Tensor) -> int:
+    """Return a 64-bit hash of the bytes of one contiguous CPU float32 image."""
+    digest = hashlib.blake2b(image.numpy().tobytes(), digest_size=8).digest()
+    return int.from_bytes(digest, "little")
+
+
 class RandomVisionEncoder(VisionEncoder):
     """Deterministic random-token stub.
 
-    The output is computed from a hash of ``pixel_values.sum()`` so the
-    same image produces the same tokens across calls; independent of
-    model weights so it works under FSDP2 without sharding a real encoder.
+    Each image's tokens come from a generator seeded with ``seed`` plus a
+    hash of that image's float32 values, so the same image produces the same
+    tokens at any batch size, batch position or CPU thread count, and on any
+    device; independent of model weights so it works under FSDP2 without
+    sharding a real encoder.
 
     Used in tests and in VLM smoke configs.
     """
@@ -59,7 +68,7 @@ class RandomVisionEncoder(VisionEncoder):
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         B = pixel_values.shape[0]
-        per_image = pixel_values.flatten(1).sum(dim=1)
+        images = pixel_values.detach().to(device="cpu", dtype=torch.float32).contiguous()
         anchor = self.get_buffer("_anchor")
         out = torch.empty(
             B,
@@ -70,7 +79,7 @@ class RandomVisionEncoder(VisionEncoder):
         )
         for i in range(B):
             gen = torch.Generator(device="cpu")
-            gen.manual_seed(int(self._seed) + int(per_image[i].item() * 1e6))
+            gen.manual_seed((int(self._seed) + _image_hash(images[i])) % 2**64)
             out[i] = torch.randn(
                 self.num_tokens,
                 self.feature_dim,
