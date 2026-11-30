@@ -460,3 +460,114 @@ class TestAFailedSaveFailsEveryRank:
         outcomes = _outcomes(tmp_path, shape, names, async_mode, "pruning")
         assert outcomes == {0: "returned", 1: "returned"}
         assert (tmp_path / "ckpt" / "latest").resolve().name == f"step_{STEP}"
+
+
+def _check_a_failed_read(
+    rank: int,
+    world: int,
+    port: int,
+    shape: tuple[int, ...],
+    names: tuple[str, ...],
+    root: str,
+    exclude: list[str] | None,
+    cut: str,
+    out_dir: str,
+) -> None:
+    """Every rank saves step 3, then the shards ``cut`` matches in it are cut to 64 bytes;
+    write how restoring step 3 ends on this rank.
+
+    Without ``exclude`` the run resumes; with it, a new run warm starts from step 3 through
+    ``checkpoint.load_path``, leaving out what ``exclude`` names.
+    """
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", shape, mesh_dim_names=names)
+        saved = Path(root) / "saved"
+        config, runtime, pipeline = _job(
+            rank, world, mesh, str(saved), AsyncCheckpointMode.disabled
+        )
+        stage = _stage(mesh, seed=0)
+        build_checkpoint_manager(config, runtime, stage, _stepped_optimizer(stage), pipeline).save(
+            STEP, tokens_seen=TOKENS
+        )
+        dist.barrier()
+        if rank == 1:
+            for shard in (saved / f"step_{STEP}").glob(cut):
+                shard.write_bytes(shard.read_bytes()[:64])
+        dist.barrier()
+        if exclude is not None:
+            config.checkpoint.dir = str(Path(root) / "warm")
+            config.checkpoint.load_path = str(saved / f"step_{STEP}")
+            config.checkpoint.exclude_from_loading = exclude
+        resumed = _stage(mesh, seed=1)
+        optimizer = torch.optim.AdamW(resumed.parameters(), lr=0.1)
+        manager = build_checkpoint_manager(config, runtime, resumed, optimizer, pipeline)
+        mark(out_dir, rank)
+        try:
+            restore_checkpoint(config, resumed, None, manager)
+            outcome = "returned"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
+@pytest.mark.timeout(360)
+class TestAFailedReadFailsEveryRank:
+    """A checkpoint read that fails, here on shards cut short, raises on every rank at once.
+
+    Under PP each stage reads its ``pp{k}`` directory through its own process group, so DCP
+    reports a failed read to that stage's ranks alone. The other stages used to go on and wait
+    for them, in the agreement after the read or, on a load without the optimizer, in the
+    train-state broadcast, until the group timed out; a weights-only warm start returned on
+    them. Each case runs under ``run_to_outcomes``: 240 s to reach the load, 45 s in it and
+    60 s to exit, within the class's 360 s timeout.
+    """
+
+    @pytest.mark.parametrize(
+        ("shape", "names", "cut", "exclude", "failed"),
+        [
+            ((2,), ("pp",), "pp1/*.distcp", None, [1]),
+            ((2,), ("pp",), "pp1/*.distcp", ["optimizer"], [1]),
+            ((2,), ("pp",), "pp1/*.distcp", ["optimizer", "train_state"], [1]),
+            ((2, 2), ("pp", "dp_shard"), "pp1/*.distcp", None, [2, 3]),
+            ((2,), ("dp_shard",), "__1_*.distcp", None, [0, 1]),
+        ],
+        ids=[
+            "pp2-resume",
+            "pp2-warm-start",
+            "pp2-weights-only",
+            "pp2-fsdp2-resume",
+            "fsdp2-resume",
+        ],
+    )
+    def test_every_rank_raises_and_none_waits(self, tmp_path, shape, names, cut, exclude, failed):
+        """The ranks in ``failed`` raise the read's error: the ranks of the stage whose read
+        failed or, without PP, every rank, which DCP reads with. Every other rank raises a
+        ``RuntimeError`` naming them."""
+        outcomes = run_to_outcomes(
+            _check_a_failed_read,
+            math.prod(shape),
+            (shape, names, str(tmp_path), exclude, cut),
+            tmp_path / "outcomes",
+            part="the load",
+            part_s=45,
+        )
+        for rank, outcome in outcomes.items():
+            if rank in failed:
+                assert outcome.startswith("CheckpointException"), f"rank {rank}: {outcome}"
+            else:
+                expected = f"RuntimeError: Checkpoint load failed on ranks {failed}"
+                assert outcome == expected, f"rank {rank}: {outcome}"
+
+    @pytest.mark.parametrize("exclude", [None, ["optimizer"]], ids=["resume", "warm-start"])
+    def test_without_a_process_group_the_load_raises_the_read_error(self, tmp_path, exclude):
+        torch.manual_seed(0)
+        model = Transformer(MODEL)
+        config = CheckpointConfig(dir=str(tmp_path))
+        manager_module.CheckpointManager(config, model, _stepped_optimizer(model)).save(STEP)
+        for shard in (tmp_path / f"step_{STEP}").glob("*.distcp"):
+            shard.write_bytes(shard.read_bytes()[:64])
+        resumed = Transformer(MODEL)
+        optimizer = torch.optim.AdamW(resumed.parameters(), lr=0.1)
+        manager = manager_module.CheckpointManager(config, resumed, optimizer)
+        with pytest.raises(dcp.CheckpointException):
+            manager.load(exclude_keys=exclude)
