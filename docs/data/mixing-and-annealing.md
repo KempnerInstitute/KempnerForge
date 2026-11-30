@@ -91,11 +91,11 @@ In `training/data_pipeline.py`:
 
 ## Weights, temperature, and oversampling
 
-The sampler normalizes raw `weights` into probabilities. Temperature
-`> 1` flattens the distribution:
+The sampler normalizes raw `weights` into probabilities in
+`_mixture_probs` (`kempnerforge/data/sampler.py`). Temperature `> 1`
+flattens the distribution:
 
 ```python
-# kempnerforge/data/sampler.py: _mixture_probs
 if temperature != 1.0:
     log_w = [math.log(max(w, 1e-12)) / temperature for w in weights]
     max_lw = max(log_w)
