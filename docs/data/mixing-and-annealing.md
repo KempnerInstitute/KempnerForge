@@ -271,11 +271,14 @@ Exposed names come from `DatasetSource.name` (auto-derived from
 - All sub-datasets share the same global `tokenizer_path` and
   `pack_sequences` setting. Multiple tokenizers in one run is not
   supported.
-- Every source needs at least one sample per data-parallel rank, whatever
-  weights the data phases give it. A rank's share of a source is
-  `size // dp_size` samples, so a smaller source would never be drawn,
-  and the run refuses it when it builds the mixture, naming it (see
-  [Sampler § `MixtureSampler`](sampler.md#mixturesampler)).
+- A source with fewer samples than data-parallel ranks can only have
+  weight 0. A rank's share of a source is `size // dp_size` samples, so
+  such a source would never be drawn. The run refuses it when it builds
+  the mixture, naming it, unless a data phase at step 0 gives it weight 0
+  (a `[[data.datasets]]` weight must be positive), and it refuses any
+  later phase that gives it a positive weight, including a phase that
+  leaves it out and so gives it back its base weight, before training
+  starts (see [Sampler § `MixtureSampler`](sampler.md#mixturesampler)).
 
 ## See also
 

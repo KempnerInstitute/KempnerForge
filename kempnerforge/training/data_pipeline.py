@@ -223,10 +223,29 @@ def _build_vlm_pipeline(
     return DataPipeline(dataloader=dataloader, dp_rank=dp_rank, dp_size=dp_size)
 
 
+def _configured_phases(config: JobConfig) -> list[TrainingPhase]:
+    """The run's data phases in start order: ``data.phases``, or the one ``anneal_*`` sets."""
+    if config.data.phases:
+        return sorted(config.data.phases, key=lambda p: p.start_step)
+    if config.data.anneal_start_step > 0 and config.data.anneal_weights:
+        return [
+            TrainingPhase(
+                start_step=config.data.anneal_start_step,
+                dataset_weights=dict(config.data.anneal_weights),
+            )
+        ]
+    return []
+
+
 def _build_mixture_pipeline(
     config: JobConfig, dp_rank: int, dp_size: int, eos_token_id: int | None
 ) -> DataPipeline:
-    """Weighted mixture over ``[[data.datasets]]`` sources."""
+    """Weighted mixture over ``[[data.datasets]]`` sources.
+
+    The sampler is built with the weights a data phase at step 0 sets, if one
+    does, and the weights of every later phase are checked against it here, so
+    weights the sampler would refuse stop the run before training starts.
+    """
     tc = config.train
 
     sub_datasets = []
@@ -261,9 +280,14 @@ def _build_mixture_pipeline(
         weights.append(src.weight)
 
     mixture_dataset = MixtureDataset(sub_datasets, names)
+    base: dict[str, float] = dict(zip(names, weights, strict=True))
+    schedule = [
+        (phase.start_step, [phase.dataset_weights.get(name, base[name]) for name in names])
+        for phase in _configured_phases(config)
+    ]
     sampler = MixtureSampler(
         cumulative_sizes=mixture_dataset.cumulative_sizes,
-        weights=weights,
+        weights=next((w for start, w in schedule if start == 0), weights),
         num_replicas=dp_size,
         rank=dp_rank,
         shuffle=True,
@@ -271,6 +295,12 @@ def _build_mixture_pipeline(
         temperature=config.data.mix_temperature,
         names=names,
     )
+    for start, phase_weights in schedule:
+        if start > 0:
+            try:
+                sampler.check_weights(phase_weights)
+            except ValueError as error:
+                raise ValueError(f"Data phase at step {start}: {error}") from error
     dataloader = StatefulDataLoader(
         mixture_dataset,
         batch_size=tc.batch_size,
@@ -511,16 +541,7 @@ def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> Phase
     the sampler weights and ``lr_scale`` the first step of a fresh run uses, and a resume
     re-derives the phase it stopped in.
     """
-    phases: list[TrainingPhase] = []
-    if config.data.phases:
-        phases = sorted(config.data.phases, key=lambda p: p.start_step)
-    elif config.data.anneal_start_step > 0 and config.data.anneal_weights:
-        phases = [
-            TrainingPhase(
-                start_step=config.data.anneal_start_step,
-                dataset_weights=dict(config.data.anneal_weights),
-            )
-        ]
+    phases = _configured_phases(config)
 
     state = PhaseState(
         phases=phases,

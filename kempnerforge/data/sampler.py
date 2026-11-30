@@ -245,8 +245,11 @@ class MixtureSampler(Sampler[int]):
     With ``drop_last`` a rank draws from ``size // num_replicas`` samples of a
     sub-dataset, none of one with fewer samples than ranks, so a positive
     weight on such a sub-dataset raises ``ValueError``, at construction and in
-    ``update_weights``, naming it. Without ``drop_last`` a short sub-dataset is
-    repeated to give every rank a share.
+    ``update_weights`` (``check_weights`` tests weights the same way), naming
+    it. Without ``drop_last`` a short sub-dataset is repeated to give every
+    rank a share. A sub-dataset that gives a rank no sample takes no draws, and
+    its share of the epoch goes to the others, so every rank yields ``len()``
+    samples.
 
     Args:
         cumulative_sizes: ``[0, len(ds0), len(ds0)+len(ds1), ...]``
@@ -282,6 +285,8 @@ class MixtureSampler(Sampler[int]):
         self._dataset_sizes = [cumulative_sizes[i + 1] - cumulative_sizes[i] for i in range(n)]
         self._offsets = list(cumulative_sizes[:n])
 
+        if len(weights) != n:
+            raise ValueError(f"Expected {n} weights, got {len(weights)}")
         _validate_weights(weights, "MixtureSampler(weights=...)")
         if names is not None and len(names) != n:
             raise ValueError(f"Expected {n} names, got {len(names)}")
@@ -315,22 +320,28 @@ class MixtureSampler(Sampler[int]):
             if size == 0:
                 raise ValueError(
                     f"{name} has no samples, so no rank would draw from it and its weight "
-                    f"{weight:g} would be ignored. Give it samples or leave it out of the "
-                    f"mixture. A caller building the sampler directly can also give it weight 0."
+                    f"{weight:g} would be ignored. Give it samples, leave it out of the "
+                    f"mixture, or give it weight 0 (in a training run, through a data phase)."
                 )
             raise ValueError(
                 f"{name} has fewer samples ({size}) than data-parallel ranks "
                 f"({self.num_replicas}), so with drop_last=True no rank would draw from it and "
                 f"its weight {weight:g} would be ignored. Give it as many samples as there are "
-                f"ranks, use no more ranks than it has samples, or leave it out of the mixture. "
-                f"A caller building the sampler directly can also give it weight 0, or pass "
-                f"drop_last=False, which repeats a short sub-dataset so that every rank draws "
-                f"from it."
+                f"ranks, use no more ranks than it has samples, leave it out of the mixture, or "
+                f"give it weight 0 (in a training run, through a data phase). A caller building "
+                f"the sampler directly can also pass drop_last=False, which repeats a short "
+                f"sub-dataset so that every rank draws from it."
             )
+
+    def _targets(self, probs: list[float]) -> list[int]:
+        """Draws per sub-dataset under ``probs``, none from one that gives this rank no sample."""
+        least = self.num_replicas if self.drop_last else 1
+        caps = [self._total_per_rank if size >= least else 0 for size in self._dataset_sizes]
+        return _capped_shares(self._total_per_rank, probs, caps)
 
     def _set_probs(self, weights: list[float], temperature: float) -> None:
         self._probs = _mixture_probs(weights, temperature)
-        self._target_counts = _apportion(self._total_per_rank, self._probs)
+        self._target_counts = self._targets(self._probs)
         self.num_samples = sum(self._target_counts)
 
     def set_epoch(self, epoch: int) -> None:
@@ -427,7 +438,7 @@ class MixtureSampler(Sampler[int]):
         epoch's start did not draw from are the same split on every rank.
         """
         g = torch.Generator().manual_seed(self.seed + self._epoch)
-        targets = _apportion(self._total_per_rank, self._epoch_weights[0][1])
+        targets = self._targets(self._epoch_weights[0][1])
         order, first_pools = self._first_order(targets, g)
         if len(self._epoch_weights) == 1:
             return order
@@ -440,7 +451,7 @@ class MixtureSampler(Sampler[int]):
         ]
         oversampled = [target > len(pool) for target, pool in zip(targets, pools, strict=True)]
         for position, probs in self._epoch_weights[1:]:
-            targets = _apportion(self._total_per_rank, probs)
+            targets = self._targets(probs)
             oversampled = [
                 over or target > len(pool)
                 for over, target, pool in zip(oversampled, targets, pools, strict=True)
@@ -475,16 +486,26 @@ class MixtureSampler(Sampler[int]):
         Takes effect on the next ``__iter__()`` call: a pass at the start of an
         epoch draws the epoch with the new weights, and a pass that starts
         inside the epoch draws the rest of it with them (see the class).
-        Weights the constructor would refuse raise ``ValueError`` and leave the
+        Weights ``check_weights`` refuses raise ``ValueError`` and leave the
         sampler unchanged.
+        """
+        self.check_weights(weights)
+        self._set_probs(weights, temperature)
+
+    def check_weights(self, weights: list[float]) -> None:
+        """Raise ``ValueError`` for weights ``update_weights`` would refuse; change nothing.
+
+        Refused: a count other than one weight per sub-dataset, a negative or
+        all-zero list, and, with ``drop_last``, a positive weight on a
+        sub-dataset with fewer samples than ``num_replicas``, which the error
+        names. A caller can check weights it will apply later, such as a later
+        data phase's, before training starts.
         """
         n = len(self._dataset_sizes)
         if len(weights) != n:
             raise ValueError(f"Expected {n} weights, got {len(weights)}")
-
         _validate_weights(weights, "MixtureSampler.update_weights")
         self._refuse_undrawable(weights)
-        self._set_probs(weights, temperature)
 
     def load_state_dict(self, state: dict) -> None:
         """Restore from checkpoint: the epoch and the weights it recorded.

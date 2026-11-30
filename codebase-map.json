@@ -1144,6 +1144,7 @@
             "set_epoch(epoch)",
             "set_skip(skip)",
             "update_weights(weights, temperature)",
+            "check_weights(weights)",
             "__iter__()",
             "__len__()",
             "state_dict()",
@@ -2110,12 +2111,12 @@
           "TestDataConfigMixing(4)",
           "TestMixingTomlLoading(3)",
           "TestMixtureDataset(10)",
-          "TestMixtureSampler(18)",
+          "TestMixtureSampler(21)",
           "TestTemperatureScaling(3)",
           "TestMixtureSamplerWithDataset(2)",
           "TestMixtureSamplerZeroWeights(8)"
         ],
-        "count": 55
+        "count": 58
       },
       "tests/unit/test_annealing.py": {
         "classes": [

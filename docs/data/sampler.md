@@ -128,10 +128,19 @@ fewer samples than ranks gives no rank anything to draw. `__init__` and
 `update_weights` refuse a positive weight on one with a `ValueError` that
 names it (the pipeline passes each `[[data.datasets]]` source's name as
 `names`) and lists the fixes: as many samples as ranks, no more ranks
-than samples, or leaving it out of the mixture, and, for a caller that
-builds the sampler directly, weight 0 or `drop_last=False`, which repeats
-it to give every rank a share. A zero-weight sub-dataset of any size is
-allowed.
+than samples, leaving it out of the mixture, or weight 0, and, for a
+caller that builds the sampler directly, `drop_last=False`, which repeats
+it to give every rank a share. `check_weights` refuses the same weights
+without changing the sampler. A zero-weight sub-dataset of any size is
+allowed, and a sub-dataset that gives a rank no sample takes no draws:
+its share of the epoch goes to the others, so every rank yields `len()`
+samples, also when a temperature gives a zero weight a small probability.
+
+The training pipeline builds the sampler with the weights a data phase at
+step 0 sets, so such a phase can give a small source weight 0, and checks
+the weights of every later phase with `check_weights` before training
+starts, so a phase that would weight a small source stops the run then,
+not when it begins.
 
 Each `__iter__()` then does:
 

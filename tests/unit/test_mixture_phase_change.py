@@ -232,7 +232,9 @@ def _reference(
 
     Each dataset with a positive target is permuted with the epoch generator,
     split across ranks, and drawn to its target, wrapping around when the
-    target exceeds the rank's share; the whole list is then shuffled.
+    target exceeds the rank's share; the whole list is then shuffled. A dataset
+    that gives a rank no sample passes its target to the most probable one
+    that does.
     """
     sizes = [hi - lo for lo, hi in zip(cumulative, cumulative[1:], strict=False)]
     probs = [w / sum(weights) for w in weights]
@@ -242,6 +244,10 @@ def _reference(
     by_prob = sorted(range(len(probs)), key=lambda i: -probs[i])
     for i in range(abs(diff)):
         targets[by_prob[i % len(probs)]] += 1 if diff > 0 else -1
+    least = replicas if drop_last else 1
+    spare = sum(t for t, s in zip(targets, sizes, strict=True) if s < least)
+    targets = [0 if s < least else t for t, s in zip(targets, sizes, strict=True)]
+    targets[next(i for i in by_prob if sizes[i] >= least)] += spare
     g = torch.Generator().manual_seed(seed + epoch)
     order: list[int] = []
     for size, offset, target in zip(sizes, cumulative, targets, strict=False):

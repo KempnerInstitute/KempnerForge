@@ -399,9 +399,10 @@ class TestMixtureSampler:
                 "Sub-dataset 0 has fewer samples (2) than data-parallel ranks (3), so with "
                 "drop_last=True no rank would draw from it and its weight 1 would be ignored. "
                 "Give it as many samples as there are ranks, use no more ranks than it has "
-                "samples, or leave it out of the mixture. A caller building the sampler "
-                "directly can also give it weight 0, or pass drop_last=False, which repeats a "
-                "short sub-dataset so that every rank draws from it."
+                "samples, leave it out of the mixture, or give it weight 0 (in a training run, "
+                "through a data phase). A caller building the sampler directly can also pass "
+                "drop_last=False, which repeats a short sub-dataset so that every rank draws "
+                "from it."
             )
 
     def test_an_empty_weighted_dataset_is_refused_by_name_with_drop_last(self):
@@ -410,11 +411,13 @@ class TestMixtureSampler:
 
         assert str(refused.value) == (
             "Sub-dataset 'empty' has no samples, so no rank would draw from it and its weight "
-            "1 would be ignored. Give it samples or leave it out of the mixture. A caller "
-            "building the sampler directly can also give it weight 0."
+            "1 would be ignored. Give it samples, leave it out of the mixture, or give it "
+            "weight 0 (in a training run, through a data phase)."
         )
 
-    def test_names_must_cover_every_dataset(self):
+    def test_weights_and_names_must_cover_every_dataset(self):
+        with pytest.raises(ValueError, match="Expected 2 weights, got 3"):
+            MixtureSampler([0, 10, 20], [1.0, 1.0, 1.0], 1, 0)
         with pytest.raises(ValueError, match="Expected 2 names, got 1"):
             MixtureSampler([0, 10, 20], [1.0, 1.0], 1, 0, names=["web"])
 
@@ -463,6 +466,48 @@ class TestMixtureSampler:
                 assert not any(count[d] for d, w in enumerate(weights) if w == 0)
                 counts.append(count)
             assert all(count == counts[0] for count in counts)
+
+    def test_check_weights_refuses_what_update_weights_refuses_and_changes_nothing(self):
+        """A 2-sample and a 60-sample dataset on 3 ranks, built with weights 0 and 1."""
+        sampler = MixtureSampler([0, 2, 62], [0.0, 1.0], 3, 0, seed=5, names=["tiny", "web"])
+        before = list(sampler)
+
+        sampler.check_weights([0.0, 2.0])
+        with pytest.raises(ValueError, match=r"^Sub-dataset 'tiny' has fewer samples \(2\)"):
+            sampler.check_weights([1.0, 1.0])
+        with pytest.raises(ValueError, match="Expected 2 weights, got 1"):
+            sampler.check_weights([1.0])
+        with pytest.raises(ValueError, match="sum to > 0"):
+            sampler.check_weights([0.0, 0.0])
+        assert len(sampler) == 20
+        assert list(sampler) == before
+
+    @pytest.mark.parametrize("temperature", [0.5, 2.0, 10.0])
+    def test_a_zero_weight_dataset_smaller_than_the_ranks_takes_no_draws(self, temperature):
+        """A 2-sample dataset with weight 0 beside a 60-sample one on 3 ranks, with drop_last.
+
+        A temperature gives the zero weight a positive probability, but no rank
+        has a sample of that dataset, so its share goes to the other one and
+        every rank still yields ``len()`` samples.
+        """
+        for rank in range(3):
+            sampler = MixtureSampler(
+                [0, 2, 62], [0.0, 1.0], 3, rank, seed=5, temperature=temperature
+            )
+            drawn = list(sampler)
+            assert len(drawn) == len(sampler) == 20
+            assert not any(index < 2 for index in drawn)
+
+    def test_an_empty_weighted_dataset_without_drop_last_takes_no_draws(self):
+        """An empty and a 60-sample dataset with equal weights on 3 ranks, without drop_last.
+
+        The empty one has nothing to draw, so its share goes to the other one
+        and every rank yields ``len()`` samples.
+        """
+        for rank in range(3):
+            sampler = MixtureSampler([0, 0, 60], [1.0, 1.0], 3, rank, seed=5, drop_last=False)
+            drawn = list(sampler)
+            assert len(drawn) == len(sampler) == 20
 
 
 class TestTemperatureScaling:
