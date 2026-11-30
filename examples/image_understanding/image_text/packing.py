@@ -234,9 +234,10 @@ class PackedStreamLoader:
     handed out, so ``state_dict`` resumes at the first document of the next row.
     The loader workers start afresh from the recorded positions on each ``iter``,
     so ``persistent_workers`` is refused; ``close`` shuts them down. A stream that
-    ends yields its last, partly filled row; one that ends before any document
-    fits, or passes over ``max_oversize_run`` documents in a row, raises
-    ``RuntimeError``, as nothing it holds fits ``seq_len``.
+    ends yields its last, partly filled row, and one with nothing left to read
+    yields nothing; one that ends after reading only documents longer than
+    ``seq_len``, or passes over ``max_oversize_run`` documents in a row, raises
+    ``RuntimeError``, as nothing it holds fits.
     """
 
     def __init__(
@@ -278,7 +279,6 @@ class PackedStreamLoader:
         self._iterator = iter(DataLoader(self.stream, batch_size=None, **self.options))
         rows: list[dict[str, torch.Tensor]] = []
         fill = 0
-        placed = False
         run = 0
         for position, sample in self._iterator:
             size = footprint(sample, self.tokens_per_image)
@@ -292,7 +292,6 @@ class PackedStreamLoader:
                     )
                 continue
             run = 0
-            placed = True
             if rows and fill + size > self.seq_len:
                 yield pack_documents(
                     rows,
@@ -305,8 +304,10 @@ class PackedStreamLoader:
             self.stream.advance(position)
             rows.append(sample)
             fill += size
-        if not placed:
-            raise RuntimeError(f"the stream ended before a document fit seq_len={self.seq_len}")
+        if run and not rows:
+            raise RuntimeError(
+                f"the stream ended after {run} documents, none of which fit seq_len={self.seq_len}"
+            )
         if rows:
             yield pack_documents(
                 rows,

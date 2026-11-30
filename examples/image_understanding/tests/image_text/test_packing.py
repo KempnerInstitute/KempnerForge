@@ -290,8 +290,21 @@ class TestPackedStreamLoader:
         assert rows == _greedy(SIZES, list(range(len(SIZES))), 16)
         assert loader.state_dict()["stream"] == {"next": len(SIZES)}
 
+    def test_a_stream_that_has_run_out_yields_nothing(self) -> None:
+        loader = _stream_loader(end=len(SIZES))
+        rows = list(loader)
+        assert rows and list(loader) == []
+        assert list(_stream_loader(end=0)) == []
+        resumed = _stream_loader(end=len(SIZES))
+        resumed.load_state_dict(loader.state_dict())
+        assert list(resumed) == []
+
+    def test_a_stream_ending_on_oversize_documents_keeps_the_rows_before(self) -> None:
+        sizes = [(1, 2), (5, 10), (5, 10)]
+        assert [_documents(b) for b in _stream_loader(sizes, end=3)] == [[0]]
+
     def test_a_stream_with_nothing_that_fits_raises(self) -> None:
-        with pytest.raises(RuntimeError, match="ended before a document fit"):
+        with pytest.raises(RuntimeError, match="after 3 documents, none of which fit"):
             list(_stream_loader([(5, 10)], end=3))
         with pytest.raises(RuntimeError, match="5 documents in a row"):
             next(iter(_stream_loader([(5, 10)], max_oversize_run=5)))
