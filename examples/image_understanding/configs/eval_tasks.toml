@@ -101,3 +101,12 @@ max_new_tokens = 10
 
 [tasks.reader_args]
 annotation_file = "path-to-mmlu-test-parquet"
+
+[[tasks]]
+name = "realworldqa"
+reader = "realworldqa"
+scorer = "realworldqa_accuracy"
+max_new_tokens = 16
+
+[tasks.reader_args]
+dataset_dir = "path-to-realworldqa"

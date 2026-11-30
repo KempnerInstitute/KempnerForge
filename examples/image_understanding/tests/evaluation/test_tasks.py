@@ -160,13 +160,15 @@ class TestSampleFile:
             ("pixmo-counting", "pixmo_count_eval", "count_accuracy", 20),
             ("gsm8k", "gsm8k", "final_number", 256),
             ("mmlu", "mmlu", "choice_letter", 10),
+            ("realworldqa", "realworldqa", "realworldqa_accuracy", 16),
         ]
 
     def test_its_paths_are_placeholders(self) -> None:
+        own = {"realworldqa": {"dataset_dir"}}
         for task in load_tasks(SAMPLE):
             text_only = task.reader in ("gsm8k", "mmlu")
-            expected = {"annotation_file"} if text_only else {"annotation_file", "image_root"}
-            assert set(task.reader_args) == expected
+            default = {"annotation_file"} if text_only else {"annotation_file", "image_root"}
+            assert set(task.reader_args) == own.get(task.reader, default)
             for value in task.reader_args.values():
                 assert Path(value).parent == SAMPLE.parent
                 assert Path(value).name.startswith("path-to-")
