@@ -126,8 +126,8 @@ def _install_fake_world(
     ``all_gather_object`` fills the output list with every rank's
     ``(global_rank, dp_coordinates, serialized payload)``, exactly as the real
     collective would (coordinates from ``layout``, or None); events record the
-    gather and the closing status agreement with the group they ran on, and the
-    agreement reports no failure on any rank.
+    agreement before the write, the gather and the closing status agreement with
+    the group they ran on, and each agreement reports no failure on any rank.
     """
     monkeypatch.setattr(mgr_mod.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(mgr_mod.dist, "get_rank", lambda group=None: 0)
@@ -607,8 +607,9 @@ def _install_capture_world(m, me: int, failing: set[int], events: list) -> list:
 
     The gather hands back what this rank contributed in its own slot, a serialized
     payload for every other rank, and no payload for each rank in ``failing``, the way
-    a rank whose capture failed enters the real collective. The closing agreement marks
-    the ``failing`` ranks as failed. Returns the list of objects this rank contributed.
+    a rank whose capture failed enters the real collective. The closing agreement, the
+    all-reduce right after the gather, marks the ``failing`` ranks as failed; the one
+    before the write reports no failure. Returns the list of objects this rank contributed.
     """
     contributed: list = []
     m.setattr(mgr_mod.dist, "is_initialized", lambda: True)
@@ -617,8 +618,9 @@ def _install_capture_world(m, me: int, failing: set[int], events: list) -> list:
     m.setattr(mgr_mod.dist, "new_group", lambda backend=None: "GLOO_PG")
 
     def fake_all_reduce(flags, group=None):
+        closing = bool(events) and events[-1][0] == "gather"
         events.append(("agree", group))
-        for r in failing:
+        for r in failing if closing else ():
             flags[r] = 1
 
     def fake_all_gather(obj_list, obj, group=None):
@@ -654,7 +656,7 @@ class TestAFailedCaptureFailsEveryRank:
             with pytest.raises(OSError, match="cursor unavailable"):
                 mgr.save(step=1, dataloader=_BrokenLoader())
 
-        assert events == [("gather", "GLOO_PG"), ("agree", "GLOO_PG")]
+        assert events == [("agree", "GLOO_PG"), ("gather", "GLOO_PG"), ("agree", "GLOO_PG")]
         assert contributed == [(me, None, None)]
         assert not (tmp_path / "step_1" / "train_state.pt").exists()
         assert not (tmp_path / "latest").exists()
@@ -671,7 +673,7 @@ class TestAFailedCaptureFailsEveryRank:
             with pytest.raises(TypeError, match="cannot serialize this cursor"):
                 mgr.save(step=1, dataloader=Loader())
 
-        assert events == [("gather", "GLOO_PG"), ("agree", "GLOO_PG")]
+        assert events == [("agree", "GLOO_PG"), ("gather", "GLOO_PG"), ("agree", "GLOO_PG")]
         assert contributed == [(0, None, None)]
         assert not (tmp_path / "step_1" / "train_state.pt").exists()
 
@@ -809,7 +811,8 @@ class TestFourRankSaveLoad:
         assert "torch_cpu" in payload["rng"]
 
     def test_collective_and_durability_ordering(self, tmp_path, monkeypatch):
-        """gather -> train_state write -> latest commit -> closing agreement.
+        """agreement before the write -> gather -> train_state write -> latest commit ->
+        closing agreement.
 
         Only writes to a file count: pickling a payload's tensors calls ``torch.save``
         into an in-memory buffer.
@@ -837,9 +840,10 @@ class TestFourRankSaveLoad:
             mgr.save(step=4)
 
         names = [e[0] for e in events]
-        assert names == ["gather", "write", "commit", "agree"]
-        assert events[0][1] == "GLOO_PG" and events[-1][1] == "GLOO_PG"
-        assert events[1][1] == "train_state.pt"
+        assert names == ["agree", "gather", "write", "commit", "agree"]
+        assert events[0][1] == "GLOO_PG" and events[1][1] == "GLOO_PG"
+        assert events[-1][1] == "GLOO_PG"
+        assert events[2][1] == "train_state.pt"
 
 
 class TestLegacyAndTopology:

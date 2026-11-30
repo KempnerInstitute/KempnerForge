@@ -2977,7 +2977,8 @@ class TestAFailedSaveCommitsNothing:
         assert not (tmp_path / "latest").exists()
 
     def test_a_dcp_failure_is_reported_to_the_other_ranks(self, tmp_path, monkeypatch):
-        """DCP's ``CheckpointException``, a ``BaseException``, still reaches the agreement."""
+        """DCP's ``CheckpointException``, a ``BaseException``, still reaches the agreement that
+        ends the save, after the one before the write found no failure."""
         failure = dcp.CheckpointException("write failed", {})
 
         def write(*args, **kwargs):
@@ -2985,7 +2986,7 @@ class TestAFailedSaveCommitsNothing:
 
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.disabled)
         monkeypatch.setattr(mgr._async_ckpt, "save", write)
-        reported: list[list[int]] = []
+        reported: list[list] = []
         _fake_gather_of_one(monkeypatch)
         monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.is_initialized", lambda: True)
         monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.get_rank", lambda group=None: 0)
@@ -2999,7 +3000,7 @@ class TestAFailedSaveCommitsNothing:
         with pytest.raises(dcp.CheckpointException) as raised:
             mgr.save(step=1)
         assert raised.value is failure
-        assert reported == [[1]]
+        assert reported == [[[0], [0]], [1]]
 
     @pytest.mark.parametrize(
         "mode", [AsyncCheckpointMode.disabled, AsyncCheckpointMode.async_], ids=str
@@ -3071,6 +3072,66 @@ class TestAFailedSaveCommitsNothing:
         mgr.wait()
         assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_3")]
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_3").resolve()
+        assert not mgr.has_pending_save
+
+    @pytest.mark.parametrize("failing", ["mkdir", "state"])
+    def test_a_save_that_fails_before_its_write_still_commits_the_one_before(
+        self, tmp_path, monkeypatch, failing
+    ):
+        """Step 2's directory or state cannot be made after step 1's flush ended: step 2 is
+        never dispatched, and step 1 is committed before the save raises."""
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch)
+        mgr.save(step=1)
+        if failing == "mkdir":
+            mkdir = Path.mkdir
+
+            def mkdir_but_step_2(path: Path, *args: object, **kwargs: object) -> None:
+                if path.name == "step_2":
+                    _no_space()
+                mkdir(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "mkdir", mkdir_but_step_2)
+        else:
+            monkeypatch.setattr("kempnerforge.checkpoint.manager.get_model_state_dict", _no_space)
+        with pytest.raises(OSError, match="No space left"):
+            mgr.save(step=2)
+        assert dispatched == [str(tmp_path / "step_1")]
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
+        assert not mgr.has_pending_save
+
+    @pytest.mark.parametrize("flush_failed", [False, True], ids=["its_part", "its_flush"])
+    def test_a_peer_that_fails_before_the_write_stops_this_rank_before_it(
+        self, tmp_path, monkeypatch, flush_failed
+    ):
+        """Rank 1 fails before step 2's write: rank 0 dispatches nothing and raises naming it.
+
+        The same agreement tells rank 0 whether rank 1's flush of step 1 failed too. Step 1
+        is committed when only rank 1's part of step 2 failed, and dropped when that flush
+        failed, though rank 0's own flush of it ended well.
+        """
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch)
+        _fake_world_of_two(mgr, monkeypatch)
+        mgr.save(step=1)
+
+        def rank_one_failed(flags: torch.Tensor, group: object = None) -> None:
+            """Rank 1 reports a failure at any agreement, and at the one before the write
+            whether its flush of step 1 failed too."""
+            if flags.dim() == 1:
+                flags[1] = 1
+            else:
+                flags[0, 1] = 1
+                flags[1, 1] = int(flush_failed)
+
+        monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.all_reduce", rank_one_failed)
+        with pytest.raises(RuntimeError, match=r"Checkpoint save failed on ranks \[1\]"):
+            mgr.save(step=2)
+        assert dispatched == [str(tmp_path / "step_1")]
+        if flush_failed:
+            assert not (tmp_path / "latest").exists()
+        else:
+            assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
         assert not mgr.has_pending_save
 
     @pytest.mark.parametrize(

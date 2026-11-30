@@ -21,21 +21,29 @@ dcp_state = {
     "optimizer":               optim_state,
     "optimizer_never_stepped": _never_stepped_record(optim_state),
 }
-dcp_state, layout = self._present_experts(dcp_state)
+layout = expert_layout(self.model)
+if layout is not None:
+    dcp_state = layout.to_global(dcp_state)
 save = self._async_ckpt.save
 if layout is not None:
     save = partial(save, planner=DefaultSavePlanner(dedup_save_to_lowest_rank=True))
 save(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
 ```
 
-`_present_experts` returns the state as it is unless a layer splits its
-experts with expert parallelism. Then it places each rank's experts,
-and their optimizer state, among all of the layer's experts, so the
-checkpoint holds every expert; `load` does the same before DCP and
-undoes it after. Such a save also writes each chunk that several ranks
-hold from its lowest rank, so the EP ranks' copies of the other weights
-are not mixed. See
+`expert_layout` is `None` unless a layer splits its experts with expert
+parallelism. Then `to_global` places each rank's experts, and their
+optimizer state, among all of the layer's experts, so the checkpoint
+holds every expert; `load` does the same before DCP and undoes it
+after. Such a save also writes each chunk that several ranks hold from
+its lowest rank, so the EP ranks' copies of the other weights are not
+mixed. See
 [Expert parallelism § Checkpoints](../distributed/expert-parallelism.md#checkpoints).
+
+Every rank creates the step's directory and builds this state before
+any rank calls `save`, and the ranks first agree that every one of them
+did, so a rank that fails here fails the save on every rank before
+DCP's collectives (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)).
 
 `checkpointed_optimizers` is the optimizer plus any inner optimizers it
 hands parameters to — see [Inner optimizers](#inner-optimizers).
