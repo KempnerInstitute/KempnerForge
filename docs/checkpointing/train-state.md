@@ -76,7 +76,9 @@ renames over `train_state.pt`. The directory is fsynced before
 [Auto-resume § Symlink updates](auto-resume.md#symlink-updates)). A save
 killed while it writes the file, a save of a step already saved
 included, leaves the file it found whole, so `latest` never names a
-torn one.
+torn one. A temp file that a `SIGKILL` leaves behind is removed when
+the next run claims the directory (see
+[Auto-resume § One run per checkpoint directory](auto-resume.md#one-run-per-checkpoint-directory)).
 
 On load, rank 0 reads the file and broadcasts it to every rank
 via `dist.broadcast_object_list`; all ranks agree on `step` and

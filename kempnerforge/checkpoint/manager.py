@@ -1150,7 +1150,7 @@ def _replace_file(path: Path, content: str | Callable[[IO[bytes]], object]) -> N
     is flushed and fsynced before the rename, so a crash or a kill leaves the old file or the new
     one, never a torn one. The rename survives a crash once the caller syncs the directory (see
     ``_sync_dir``). A write that raises removes the temp file; one that a ``SIGKILL`` cuts short
-    leaves it.
+    leaves it, for ``_remove_stale_temp_files`` to remove.
 
     An existing file keeps its mode, and its replacement is never readable more widely while it is
     written; a new one gets the mode a plain write would give it.
@@ -1228,6 +1228,47 @@ def _step_dirs(base: Path) -> list[tuple[int, Path]]:
         if match is not None and entry.is_dir():
             found.append((int(match.group(1)), entry))
     return sorted(found)
+
+
+_LATEST_TEMP_NAME = re.compile(r"latest\..+-[0-9]+-[0-9a-f]{32}\.tmp")
+_SIDECAR_TEMP_NAME = re.compile(
+    rf"\.(?:{re.escape(_TRAIN_STATE_FILE)}|{re.escape(_METADATA_FILE)})\.[0-9a-f]{{32}}\.tmp"
+)
+
+
+def _remove_stale_temp_files(base: Path) -> None:
+    """Remove the temp files that saves killed mid-write left in ``base``; never raises.
+
+    A ``SIGKILL``, or a node going down, stops ``_replace_file`` before it removes its temp file
+    and ``_commit_latest`` before it removes its temp link. Only those names are removed:
+    ``.train_state.pt.<hex>.tmp`` and ``.metadata.json.<hex>.tmp`` at the top of each ``step_N``
+    directory (see ``_step_dirs``), and ``latest.<host>-<pid>-<hex>.tmp`` in ``base``, each logged
+    at INFO. A ``step_N`` that is a link is skipped, since it can lead into another run's
+    directory. A directory that cannot be listed, or a file that cannot be removed, is logged as a
+    warning and the rest are swept. Only the run that owns ``base`` may call this, since a live
+    save of another run would lose its temp file.
+    """
+    try:
+        step_dirs = [d for _, d in _step_dirs(base) if not d.is_symlink()]
+    except OSError as e:
+        logger.warning(f"Could not list {base} for the temp files of killed saves: {e}")
+        return
+    listings = [(base, _LATEST_TEMP_NAME)] + [(d, _SIDECAR_TEMP_NAME) for d in step_dirs]
+    stale: list[Path] = []
+    for directory, name in listings:
+        try:
+            stale += [path for path in directory.iterdir() if name.fullmatch(path.name)]
+        except OSError as e:
+            logger.warning(f"Could not list {directory} for the temp files of killed saves: {e}")
+    for path in stale:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            logger.warning(f"Could not remove {path}, left by a killed save: {e}")
+            continue
+        logger.info(f"Removed {path}, a temp file left by a save that was killed")
 
 
 def _remove_tree(path: Path, lock: threading.Lock, delays: Iterator[float]) -> None:
@@ -1507,12 +1548,15 @@ class CheckpointManager:
 
         Rank 0 records the run in ``<dir>/.owner`` (see ``claim_checkpoint_dir``), and
         every rank raises when that fails, so two live runs never share the directory.
-        Every rank must call this.
+        Once the directory is this run's, rank 0 removes the temp files that saves killed
+        mid-write left in it (see ``_remove_stale_temp_files``). Every rank must call this.
         """
         claims: list[str] = []
         error: BaseException | None = None
         if self._rank == 0:
             error = _attempt(lambda: claims.append(claim_checkpoint_dir(self.base_dir)))
+            if error is None:
+                error = _attempt(_remove_stale_temp_files, self.base_dir)
         self.agree(error, "Checkpoint directory claim")
         self._claim = claims[0] if claims else None
 

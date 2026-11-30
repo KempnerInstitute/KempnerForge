@@ -357,6 +357,17 @@ sessions and NFSv3 servers with a duplicate request cache give both; on
 a server that loses its reply cache, rare orderings could still admit
 two owners.
 
+Once the directory is the run's, rank 0 removes the temp files of
+saves that were killed mid-write, for example by the `SIGKILL` that
+follows SLURM's `SIGTERM`, and logs each removal at INFO:
+`.train_state.pt.<hex>.tmp` and `.metadata.json.<hex>.tmp` at the top
+of each `step_N` directory, and `latest.<host>-<pid>-<hex>.tmp` beside
+`latest`. It removes no other name, and no other run can be writing
+these files then, since the run owns the directory. A `step_N` that is
+a link is skipped, since it can lead into another run's directory, and
+one that cannot be listed is logged as a warning while the others are
+still swept.
+
 ## Retention cleanup
 
 After updating the symlink, `CheckpointManager._cleanup()` keeps the
