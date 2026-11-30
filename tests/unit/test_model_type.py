@@ -2,11 +2,11 @@
 
 Only a text run without pipeline parallelism builds the model ``model.model_type``
 names. A VLM run builds the built-in ``Transformer`` inside its wrapper and a
-pipeline-parallel run builds each stage from its blocks, so ``JobConfig.validate``
+pipeline-parallel run builds each stage from its blocks, so ``JobConfig``
 refuses another model type there, and so do those builders for a caller that skips it.
-A name nothing registers is refused when the config loads, on every path, and again by
-``validate`` for a config built in code; both know core's name before any model module
-is imported.
+``JobConfig`` refuses a name nothing registers, on every path. Both checks run when the
+config is built and again in ``validate``, and both know core's name before any model
+module is imported.
 """
 
 from __future__ import annotations
@@ -185,18 +185,17 @@ class TestRegisteredModelType:
         assert (type(model), pipeline, probe_model) == (ProbeModel, None, ["probe_model"])
 
     @pytest.mark.parametrize("run", ["vlm", "pipeline"])
-    def test_a_vlm_or_pipeline_run_refuses_it(self, probe_model, run):
-        config, world_size = _config(run, "--model.model_type=probe_model")
-
+    def test_a_vlm_or_pipeline_run_refuses_it_when_the_config_loads(self, probe_model, run):
         with pytest.raises(ValueError, match="^model.model_type = 'probe_model' is not supported"):
-            config.validate(world_size)
+            _config(run, "--model.model_type=probe_model")
         assert probe_model == []
 
     @pytest.mark.parametrize("run", ["vlm", "pipeline"])
-    def test_the_refusal_comes_before_the_process_group_starts(
+    def test_validate_refuses_a_config_changed_after_it_was_built(
         self, probe_model, no_process_group, monkeypatch, run
     ):
-        config, world_size = _config(run, "--model.model_type=probe_model")
+        config, world_size = _config(run)
+        config.model.model_type = "probe_model"
         monkeypatch.setenv("WORLD_SIZE", str(world_size))
 
         with pytest.raises(ValueError, match="^model.model_type = 'probe_model' is not supported"):
@@ -204,10 +203,8 @@ class TestRegisteredModelType:
         assert no_process_group == []
 
     def test_the_vlm_refusal_names_the_setting_and_the_paths(self, probe_model):
-        config, world_size = _config("vlm", "--model.model_type=probe_model")
-
         with pytest.raises(ValueError) as excinfo:
-            config.validate(world_size)
+            _config("vlm", "--model.model_type=probe_model")
 
         assert str(excinfo.value) == REFUSAL.format(
             run="[vlm]: a VLM run builds the built-in Transformer inside the VLM wrapper",
@@ -215,10 +212,8 @@ class TestRegisteredModelType:
         )
 
     def test_the_pipeline_refusal_names_the_setting_and_the_paths(self, probe_model):
-        config, world_size = _config("pipeline", "--model.model_type=probe_model")
-
         with pytest.raises(ValueError) as excinfo:
-            config.validate(world_size)
+            _config("pipeline", "--model.model_type=probe_model")
 
         assert str(excinfo.value) == REFUSAL.format(
             run="pipeline parallelism (distributed.pp = 2): a pipeline-parallel run builds each "
@@ -250,7 +245,7 @@ class TestUnregisteredModelType:
         assert str(excinfo.value) == _unregistered("5")
 
     @pytest.mark.parametrize("run", ["text", "vlm", "pipeline"])
-    def test_a_config_built_in_code_is_refused_before_the_process_group_starts(
+    def test_validate_refuses_a_config_changed_after_it_was_built(
         self, no_process_group, monkeypatch, run
     ):
         config, world_size = _config(run)

@@ -10,14 +10,10 @@ from kempnerforge.config.data import DataConfig
 from kempnerforge.config.distributed import DistributedConfig
 from kempnerforge.config.eval import EvalConfig
 from kempnerforge.config.metrics import MetricsConfig
-from kempnerforge.config.model import (
-    CORE_MODEL_TYPE,
-    FLEX_BLOCK_SIZE,
-    ModelConfig,
-    check_registered_model_type,
-)
+from kempnerforge.config.model import CORE_MODEL_TYPE, FLEX_BLOCK_SIZE, ModelConfig
 from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.profiling import ProfilingConfig
+from kempnerforge.config.registry import registry
 from kempnerforge.config.scheduler import SchedulerConfig
 from kempnerforge.config.training import FP8_DIM_MULTIPLE, TrainConfig
 from kempnerforge.config.video import VideoConfig
@@ -200,6 +196,50 @@ class JobConfig:
                 f"got {self.train.seq_len}. Use attention_backend='sdpa' for shorter sequences."
             )
 
+        self._check_model_type()
+
+    def _check_model_type(self) -> None:
+        """Refuse a ``model.model_type`` the run could not build.
+
+        The name must be registered under ``model``: core's ``CORE_MODEL_TYPE`` passes
+        whatever was imported, and a plugin's model once the module that registers it is
+        imported, as ``load_config`` does for ``plugins`` before it builds the config. Only
+        a text run without pipeline parallelism looks the name up; a VLM run and a
+        pipeline-parallel run build core's ``Transformer``, so any other name is refused
+        there. ``__post_init__`` runs this, and ``validate`` again for a config changed
+        after it was built.
+
+        Raises:
+            ValueError: The name is not registered (the message lists those that are), or
+                it is not ``CORE_MODEL_TYPE`` on a VLM or pipeline-parallel run (the message
+                names the setting, that run and the run that honors it).
+        """
+        registered = sorted({CORE_MODEL_TYPE, *registry.list("model")})
+        if self.model.model_type not in registered:
+            raise ValueError(
+                f"model.model_type = {self.model.model_type!r} is not registered under 'model'. "
+                f"Registered 'model' names: {registered}. A plugin's model is registered once "
+                "the module that registers it is imported, as load_config does for the modules "
+                "listed in 'plugins'."
+            )
+        if self.model.model_type != CORE_MODEL_TYPE and (self.is_vlm or self.distributed.pp > 1):
+            if self.is_vlm:
+                run = "[vlm]: a VLM run builds the built-in Transformer inside the VLM wrapper"
+                instead = "without [vlm]"
+            else:
+                run = (
+                    f"pipeline parallelism (distributed.pp = {self.distributed.pp}): a "
+                    "pipeline-parallel run builds each stage from the built-in Transformer's blocks"
+                )
+                instead = "with distributed.pp = 1"
+            raise ValueError(
+                f"model.model_type = {self.model.model_type!r} is not supported with {run} and "
+                "never looks model.model_type up, so it would train another model than the one "
+                "named. Only a text run without pipeline parallelism builds the model that "
+                f"model.model_type names. Set model.model_type = {CORE_MODEL_TYPE!r}, or train "
+                f"the named model {instead}."
+            )
+
     @property
     def images_per_document(self) -> int:
         """Images one document may hold: the image cap, or one clip on a video run."""
@@ -280,25 +320,7 @@ class JobConfig:
     def validate(self, world_size: int = 1) -> None:
         """Run cross-config validations that depend on the world size."""
         self.distributed.validate_world_size(world_size)
-
-        check_registered_model_type(self.model.model_type)
-        if self.model.model_type != CORE_MODEL_TYPE and (self.is_vlm or self.distributed.pp > 1):
-            if self.is_vlm:
-                run = "[vlm]: a VLM run builds the built-in Transformer inside the VLM wrapper"
-                instead = "without [vlm]"
-            else:
-                run = (
-                    f"pipeline parallelism (distributed.pp = {self.distributed.pp}): a "
-                    "pipeline-parallel run builds each stage from the built-in Transformer's blocks"
-                )
-                instead = "with distributed.pp = 1"
-            raise ValueError(
-                f"model.model_type = {self.model.model_type!r} is not supported with {run} and "
-                "never looks model.model_type up, so it would train another model than the one "
-                "named. Only a text run without pipeline parallelism builds the model that "
-                f"model.model_type names. Set model.model_type = {CORE_MODEL_TYPE!r}, or train "
-                f"the named model {instead}."
-            )
+        self._check_model_type()
 
         if self.train.seq_len > self.model.max_seq_len:
             raise ValueError(

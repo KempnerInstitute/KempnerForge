@@ -26,8 +26,8 @@ in the canonical
 [5-step order](../architecture/parallelism-order.md). Only a text run
 without pipeline parallelism reads `model_type`: a VLM run builds core's
 `Transformer` inside its wrapper and a pipeline-parallel run builds each
-stage from its blocks, so `JobConfig.validate` refuses another
-`model_type` there (see
+stage from its blocks, so `JobConfig` refuses another `model_type`
+there (see
 [Validation rules](../configuration/validation-rules.md#model-type)). The
 `Transformer` itself is composition:
 

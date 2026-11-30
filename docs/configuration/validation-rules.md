@@ -302,6 +302,34 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   [`OptimizerConfig`](#optimizerconfig)).
 - `attention_backend = "flex"` needs `train.seq_len ≥ 128` (see
   [`ModelConfig`](#modelconfig)).
+- `model.model_type` must name a registered model, and the built-in one
+  on a VLM or pipeline-parallel run (see [Model type](#model-type)).
+
+### Model type
+
+```
+model.model_type not registered under "model"                          →  ValueError
+model.model_type != "transformer" && (vlm set || distributed.pp > 1)  →  ValueError
+```
+
+Both checks run when `JobConfig` is built, which `load_config` does after it
+imports the modules in `plugins`, and `validate` runs them again for a
+config changed after it was built. `"transformer"` is core's `Transformer`
+and passes whatever was imported; any other name must be registered, and
+the error lists the registered names. A text run would otherwise fail on
+the name only when it builds the model, and the other runs not at all.
+
+Only a text run without pipeline parallelism looks `model.model_type` up
+in the `model` registry. A VLM run builds core's `Transformer` inside the
+VLM wrapper, and a pipeline-parallel run builds each stage from the
+`Transformer`'s blocks, so either would train another model than the one
+named. The error names the setting, the run that ignores it and the run
+that honors it: set `model.model_type = "transformer"`, or train the named
+model on a text run with `distributed.pp = 1`. The builders those runs use
+refuse such a `model_type` too, for a caller that builds a model from a
+config changed in code: `build_parallel_model` with a VLM config,
+`build_vlm_wrapper` and `PipelineStageModule` (`build_stage_module`) raise
+a `ValueError` before they build anything.
 
 ## Cross-section rules — `JobConfig.validate(world_size)`
 
@@ -319,33 +347,6 @@ dp_replicate × dp_shard × tp × pp × cp × ep == world_size
 with `dp_shard=-1` resolving to `world_size / (dp_replicate·tp·pp·cp·ep)`
 (must be an integer). Any mismatch raises `ValueError` naming all six
 factors and the resolved `dp_shard`.
-
-### Model type
-
-```
-model.model_type not registered under "model"                          →  ValueError
-model.model_type != "transformer" && (vlm set || distributed.pp > 1)  →  ValueError
-```
-
-`"transformer"` is core's `Transformer` and passes whatever was imported;
-any other name must be registered, as the modules in `plugins` are once
-`load_config` imports them, and the error lists the registered names. The
-loader checks this as the config loads (see [Registry](registry.md)), and
-`validate` checks it again for a config built in code. A text run would
-otherwise fail on the name only when it builds the model, and the other
-runs not at all.
-
-Only a text run without pipeline parallelism looks `model.model_type` up
-in the `model` registry. A VLM run builds core's `Transformer` inside the
-VLM wrapper, and a pipeline-parallel run builds each stage from the
-`Transformer`'s blocks, so either would train another model than the one
-named. The error names the setting, the run that ignores it and the run
-that honors it: set `model.model_type = "transformer"`, or train the named
-model on a text run with `distributed.pp = 1`. The builders those runs use
-refuse such a `model_type` too, for a caller that builds without running
-`validate`, such as an evaluation script: `build_parallel_model` with a VLM
-config, `build_vlm_wrapper` and `PipelineStageModule` (`build_stage_module`)
-raise a `ValueError` before they build anything.
 
 ### Sequence length
 

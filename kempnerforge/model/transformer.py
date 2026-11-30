@@ -826,8 +826,9 @@ def check_core_model_type(model_config: ModelConfig, builder: str) -> None:
     """Refuse a ``model_type`` other than ``CORE_MODEL_TYPE`` in a builder of core's model.
 
     The VLM builders and the pipeline stage build core's ``Transformer`` or its blocks
-    whatever ``model_type`` names; ``JobConfig.validate`` refuses such a config before a
-    run starts, and this check refuses it for a caller that builds without validating.
+    whatever ``model_type`` names. ``JobConfig`` refuses such a config when it is built
+    and in ``validate``; this check refuses it for a caller that builds from a config
+    changed afterward, before anything is built.
 
     Args:
         model_config: The config the builder was given.
