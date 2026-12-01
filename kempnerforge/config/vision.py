@@ -38,9 +38,10 @@ Field summary:
   (``"fp32"``, the default, or ``"bf16"``), set apart from
   ``train.grad_reduce_dtype`` and from ``mixed_precision``: a bf16 reduce of an
   encoder that computes in fp32 rounds its gradients to bf16 for the reduce
-  only. Gradients are accumulated and stepped in the encoder's parameter dtype
-  either way. ``"bf16"`` is refused at build when the encoder is not
-  FSDP2-wrapped (no data-parallel mesh, or no step of the run trains it).
+  only. A VLM step reduces every micro-step, so gradients are accumulated and
+  stepped in the encoder's parameter dtype either way. ``"bf16"`` is refused
+  where the encoder is not FSDP2-wrapped: by ``JobConfig.validate`` without a
+  data-parallel mesh, and at build when no step of the run trains it.
 - ``drop_pooling_head`` removes a SigLIP tower's attention-pooling head, which
   HF runs for a pooled output the encoder never returns. Only an encoder whose
   builder declares a ``drop_pooling_head`` parameter takes it (``siglip2``);

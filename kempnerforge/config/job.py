@@ -360,6 +360,28 @@ class JobConfig:
                     "fp32_master_weights off or train on more than one GPU."
                 )
 
+        unwrapped = [
+            f"{field} = 'bf16'"
+            for field, dtype in (
+                ("train.grad_reduce_dtype", self.train.grad_reduce_dtype),
+                (
+                    "vision_encoder.grad_reduce_dtype",
+                    self.vision_encoder.grad_reduce_dtype
+                    if self.is_vlm and self.vision_encoder is not None
+                    else "fp32",
+                ),
+            )
+            if dtype != "fp32"
+        ]
+        if unwrapped:
+            resolved = self.distributed.resolve(world_size)
+            if max(resolved.dp_replicate, resolved.dp_shard, resolved.tp, resolved.ep) == 1:
+                raise ValueError(
+                    f"{' and '.join(unwrapped)} has no effect: FSDP2 does not wrap the model "
+                    "without a data-parallel mesh (one GPU, or a pp-only mesh), so no gradient "
+                    "is reduced. Leave it 'fp32'."
+                )
+
         if self.model.is_moe and self.train.compile_model:
             import logging
 

@@ -446,7 +446,7 @@ def vlm_step(session: TrainingSession, step: int) -> StepResult:
         if document_text_tokens is not None:
             document_text_tokens = None if counts[2] is None else document_text_tokens + counts[2]
 
-        with maybe_no_sync(model, micro_step, tc.grad_accum_steps):
+        with maybe_no_sync(model, micro_step, tc.grad_accum_steps, tc.reduces_every_micro_step):
             if mc.is_moe:
                 inner_transformer(model).set_moe_step(step, tc.max_steps)  # type: ignore[attr-defined]
             with session.autocast():
@@ -646,7 +646,7 @@ def text_step(session: TrainingSession, step: int) -> StepResult:
         seq_len = input_ids.shape[1]
         total_tokens += input_ids.numel()
 
-        with maybe_no_sync(model, micro_step, tc.grad_accum_steps):
+        with maybe_no_sync(model, micro_step, tc.grad_accum_steps, tc.reduces_every_micro_step):
             if mc.is_moe:
                 inner_transformer(model).set_moe_step(step, tc.max_steps)  # type: ignore[attr-defined]
             with session.autocast():

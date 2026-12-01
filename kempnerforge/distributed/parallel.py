@@ -667,19 +667,19 @@ def _set_encoder_precision(
 def _encoder_mp_policy(
     mp_policy: MixedPrecisionPolicy | None, vision_config
 ) -> MixedPrecisionPolicy | None:
-    """The encoder's own FSDP2 policy, or ``None`` to share the language model's.
+    """The encoder's own FSDP2 policy, or ``None`` to share ``mp_policy`` unchanged.
 
-    It computes in ``vision_encoder.mixed_precision``, else the language model's dtype, and
-    reduces in ``vision_encoder.grad_reduce_dtype`` whatever the language model reduces in.
+    The encoder shares ``mp_policy`` unless ``vision_encoder.mixed_precision`` or a bf16
+    ``vision_encoder.grad_reduce_dtype`` is set; then it computes in ``mixed_precision``,
+    else in ``mp_policy``'s dtype, and reduces in ``grad_reduce_dtype``.
     """
-    policy = mp_policy or default_mp_policy()
     compute = vision_config.compute_dtype
-    reduce = vision_config.reduce_dtype
-    if compute is None and reduce == policy.reduce_dtype:
+    if compute is None and vision_config.grad_reduce_dtype == "fp32":
         return None
+    policy = mp_policy or default_mp_policy()
     return MixedPrecisionPolicy(
         param_dtype=compute if compute is not None else policy.param_dtype,
-        reduce_dtype=reduce,
+        reduce_dtype=vision_config.reduce_dtype,
         cast_forward_inputs=True,
     )
 
@@ -698,6 +698,7 @@ def _build_vlm(
     compile_model: bool,
     fp8: bool,
     frames_per_clip: int = 1,
+    encoder_mp_policy: MixedPrecisionPolicy | None = None,
 ) -> torch.nn.Module:
     """Build a VLM wrapper with parallelism applied in the correct order.
 
@@ -714,8 +715,10 @@ def _build_vlm(
       5. FSDP2 is applied component-by-component (transformer blocks,
          transformer root, adapter, and vision encoder unless no step of
          the run trains it, or, for an encoder without parameters, unless the
-         build freeze freezes it). With ``vision_config.mixed_precision`` set,
-         the encoder's unit gets its own policy that computes in that dtype.
+         build freeze freezes it). The encoder's unit takes
+         ``encoder_mp_policy`` when given; otherwise, with
+         ``vision_config.mixed_precision`` or a bf16 ``grad_reduce_dtype`` set,
+         it gets its own policy that computes and reduces in those dtypes.
       6. Meta subtrees are materialized (transformer / adapter), the
          vision encoder is moved to ``device``, and the transformer and
          adapter are cast to ``param_dtype``. The vision encoder's
@@ -796,7 +799,11 @@ def _build_vlm(
             device_mesh,
             mp_policy,
             encoder_frozen=encoder_frozen,
-            encoder_mp_policy=_encoder_mp_policy(mp_policy, vision_config),
+            encoder_mp_policy=(
+                encoder_mp_policy
+                if encoder_mp_policy is not None
+                else _encoder_mp_policy(mp_policy, vision_config)
+            ),
         )
     if vision_config.grad_reduce_dtype != "fp32" and not isinstance(
         wrapper.vision_encoder, FSDPModule
@@ -867,6 +874,7 @@ def build_parallel_model(
     vlm_config=None,
     ac_mode: ActivationCheckpointing = ActivationCheckpointing.none,
     mp_policy: MixedPrecisionPolicy | None = None,
+    encoder_mp_policy: MixedPrecisionPolicy | None = None,
     param_dtype: torch.dtype = torch.bfloat16,
     compile_model: bool = False,
     fp8: bool = False,
@@ -894,6 +902,9 @@ def build_parallel_model(
         vlm_config: VLMConfig. None for a pure text-only run.
         ac_mode: Activation checkpointing mode.
         mp_policy: FSDP2 mixed-precision policy. Defaults to bf16 params + fp32 reduce.
+        encoder_mp_policy: A trainable vision encoder's FSDP2 policy. ``None`` gives it
+            ``mp_policy`` unchanged, unless ``vision_config`` sets ``mixed_precision`` or a
+            bf16 ``grad_reduce_dtype``, which give it its own policy.
         param_dtype: Dtype for model parameters.
         compile_model: Whether to torch.compile the model.
         fp8: Whether to enable Float8 mixed precision (torchao).
@@ -915,6 +926,7 @@ def build_parallel_model(
             compile_model=compile_model,
             fp8=fp8,
             frames_per_clip=frames_per_clip,
+            encoder_mp_policy=encoder_mp_policy,
         )
 
     from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel

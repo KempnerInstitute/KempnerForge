@@ -30,7 +30,6 @@ from kempnerforge.distributed.parallel import (
     autocast_dtype,
     build_parallel_model,
     default_mp_policy,
-    is_fsdp_wrapped,
 )
 from kempnerforge.distributed.setup import destroy_distributed
 from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
@@ -73,15 +72,6 @@ from kempnerforge.training.scheduler import build_scheduler
 logger = get_logger(__name__)
 
 
-def _refuse_unused_grad_reduce_dtype(grad_reduce_dtype: str, model: torch.nn.Module) -> None:
-    """Refuse a non-default ``train.grad_reduce_dtype`` on a model FSDP2 did not wrap."""
-    if grad_reduce_dtype != "fp32" and not is_fsdp_wrapped(model):
-        raise ValueError(
-            f"train.grad_reduce_dtype = {grad_reduce_dtype!r} has no effect: FSDP2 does not "
-            "wrap this model (no data-parallel mesh), so no gradient is reduced. Leave it 'fp32'."
-        )
-
-
 def build_model(
     config: JobConfig, runtime: RuntimeContext, loss_fn: LossFn
 ) -> tuple[torch.nn.Module, PipelineBundle | None]:
@@ -101,6 +91,12 @@ def build_model(
     mp_policy = default_mp_policy(tc.param_dtype, tc.reduce_dtype)
 
     if config.distributed.pp <= 1:
+        vision = config.vision_encoder
+        encoder_mp_policy = (
+            default_mp_policy(vision.compute_dtype or tc.param_dtype, vision.reduce_dtype)
+            if config.is_vlm and vision is not None
+            else None
+        )
         model = build_parallel_model(
             config.model,
             device,
@@ -111,11 +107,11 @@ def build_model(
             frames_per_clip=config.views_per_sample,
             ac_mode=tc.activation_checkpointing,
             mp_policy=mp_policy,
+            encoder_mp_policy=encoder_mp_policy,
             param_dtype=tc.master_dtype,
             compile_model=tc.compile_model,
             fp8=tc.is_fp8,
         )
-        _refuse_unused_grad_reduce_dtype(tc.grad_reduce_dtype, model)
         return model, None
 
     from kempnerforge.distributed.pipeline_parallel import (
@@ -155,7 +151,6 @@ def build_model(
         apply_ac(stage_mod, tc.activation_checkpointing)
         apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
 
-    _refuse_unused_grad_reduce_dtype(tc.grad_reduce_dtype, stage_mod)
     model: torch.nn.Module = stage_mod
     if tc.compile_model:
         logger.info("Compiling model with torch.compile...")
@@ -178,6 +173,7 @@ def build_model(
             batch_size=tc.batch_size,
             seq_len=tc.seq_len,
             param_dtype=tc.param_dtype if amp_dtype is None else tc.master_dtype,
+            reduce_every_microbatch=tc.reduces_every_micro_step,
         )
     pp_schedule = build_pipeline_schedule(
         stage=pp_stage,

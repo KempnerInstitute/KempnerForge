@@ -121,22 +121,39 @@ the all-reduce, run in bf16: half the traffic, at the cost of rounding
 before the sum. When the unit also computes in bf16 the gradients are
 bf16 already and FSDP2 casts nothing before the reduce.
 
+With `grad_accum_steps > 1`, `"bf16"` also changes when the reduce
+runs. With `"fp32"` the text and pipeline paths skip the gradient sync
+until the last micro-step: FSDP2 holds the running sum unsharded in the
+reduce dtype (fp32) and reduces once per step. With `"bf16"` every
+micro-step is reduced, one reduce-scatter per micro-step instead of one
+per step, and FSDP2 adds each reduced gradient into the sharded
+gradient, so the running sum is kept in `master_dtype` and never in
+bf16. A VLM step already reduces every micro-step (the wrapper is not
+an FSDP2 unit), whatever either reduce dtype is.
+
 What it does not change:
 
-- The dtype parameters are stored in, and gradients are accumulated in
-  and stepped from (`TrainConfig.master_dtype`). With
-  `fp32_master_weights` FSDP2 casts the reduced bf16 gradient back to
-  fp32 on the shard, so accumulation and the optimizer stay fp32.
+- The dtype parameters are stored in and gradients are stepped from
+  (`TrainConfig.master_dtype`). With `fp32_master_weights` FSDP2 casts
+  each reduced bf16 gradient back to fp32 on the shard, so accumulation
+  and the optimizer stay fp32.
 - A VLM's vision encoder. Its unit reduces in
   `[vision_encoder] grad_reduce_dtype`, set apart from
   `[vision_encoder] mixed_precision`, which is its compute dtype only.
-  An encoder with neither set shares the language model's policy only
-  when the two reduce dtypes agree.
+  In the training build the encoder's policy computes in
+  `mixed_precision` (else `param_dtype`) and reduces in its own
+  `grad_reduce_dtype`, whatever `train.grad_reduce_dtype` is.
+  `build_parallel_model` called directly gives the encoder the
+  `mp_policy` passed in, unchanged, unless one of the two encoder fields
+  asks for something else.
 
-A run FSDP2 does not wrap reduces nothing, so it refuses `"bf16"`:
-`train.grad_reduce_dtype` without a data-parallel mesh (1 GPU, a
-tp- or pp-only mesh), and `vision_encoder.grad_reduce_dtype` when the
-encoder is not wrapped (that, or no step of the run trains it).
+A run FSDP2 does not wrap reduces nothing, so it refuses `"bf16"`.
+`JobConfig.validate` refuses either field without a data-parallel mesh,
+which leaves only one GPU and a pp-only mesh: with `tp > 1` or
+`ep > 1` the mesh keeps a size-1 `dp_shard` dimension, so FSDP2 wraps
+the model and the setting acts. The build also refuses
+`vision_encoder.grad_reduce_dtype = "bf16"` when no step of the run
+trains the encoder.
 
 Pass a custom `MixedPrecisionPolicy` as the `mp_policy` kwarg if you
 need a different combination — most of the time the default is what

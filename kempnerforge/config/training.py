@@ -45,11 +45,15 @@ class TrainConfig:
     ``grad_reduce_dtype`` is the dtype FSDP2 reduces gradients in (reduce-scatter and, with
     replicas, all-reduce) for every unit the training build wraps with the language model's
     policy: the transformer, and on a VLM the adapter. ``"fp32"`` is the default; ``"bf16"``
-    halves the reduce traffic and rounds each rank's gradient to bf16 before the sum. It
-    changes neither the stored parameter dtype nor the dtype gradients are accumulated and
-    stepped in (``master_dtype``); a VLM's vision encoder takes
-    ``vision_encoder.grad_reduce_dtype`` instead. A run that FSDP2 does not wrap refuses
-    ``"bf16"``, since nothing would be reduced in it.
+    halves the reduce traffic and rounds each rank's gradient to bf16 before the sum. With
+    ``"bf16"`` and ``grad_accum_steps > 1`` every micro-step is reduced, one reduce-scatter
+    per micro-step instead of one per step, and FSDP2 adds each reduced gradient into the
+    sharded gradient, so the running sum is kept in ``master_dtype`` and never in bf16.
+    ``"fp32"`` keeps one reduce per step, at the last micro-step, with the running sum held
+    unsharded in fp32. Neither changes the stored parameter dtype or the dtype gradients
+    are stepped in (``master_dtype``); a VLM's vision encoder takes
+    ``vision_encoder.grad_reduce_dtype`` instead. ``JobConfig.validate`` refuses ``"bf16"``
+    on a run FSDP2 does not wrap (one GPU, a pp-only mesh), since nothing would be reduced.
 
     ``shutdown_timeout_sec`` bounds a rank's shutdown with a forced exit; ``0`` disables it,
     and left unset a ``SIGTERM``'s fits the launch script's signal lead (see
@@ -152,6 +156,11 @@ class TrainConfig:
         import torch
 
         return {"fp32": torch.float32, "bf16": torch.bfloat16}[self.grad_reduce_dtype]
+
+    @property
+    def reduces_every_micro_step(self) -> bool:
+        """Whether FSDP2 reduces every micro-step's gradients, not only the last one's."""
+        return self.grad_reduce_dtype == "bf16"
 
     @property
     def is_fp8(self) -> bool:
