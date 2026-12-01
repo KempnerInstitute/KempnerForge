@@ -77,8 +77,12 @@ Two fallbacks:
    the load applies the layout checks it applies to any checkpoint
    (see [Resharding § PP](resharding.md#pp-the-one-special-case)): a
    stage checkpoint of another `pp`, or one resumed without PP, is
-   refused, naming both layouts, and so is a checkpoint saved without
-   PP that holds optimizer state, since a resume restores it.
+   refused, naming both layouts, while each stage resumes its own
+   layers and their optimizer state from a checkpoint saved without
+   PP. Moving onto PP changes the world size or the data-parallel
+   layout, so that resume also needs
+   `checkpoint.ignore_rank_state_mismatch` (see
+   [Resharding § Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size)).
 
    A checkpoint saved before the degree was recorded takes `n` from
    `distributed.pp`. When no step has every stage, the newest one that
