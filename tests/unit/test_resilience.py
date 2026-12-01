@@ -127,7 +127,8 @@ def _check_again_in_a_new_world(rank: int, world: int, port: int, first: str) ->
     """Check, destroy the process group, start a new one and check again with one detector.
 
     The first world holds both ranks, or each rank alone. In the new one rank 1's loss is NaN,
-    which must fail the check on both ranks, voted over a group of the new world.
+    which must fail the check on both ranks, voted over a group of the new world that the next
+    check reuses.
     """
     voted: list = []
     reduce = dist.all_reduce
@@ -148,6 +149,8 @@ def _check_again_in_a_new_world(rank: int, world: int, port: int, first: str) ->
         dist.destroy_process_group()
     with gloo_group(rank, world, port):
         assert det.check_loss(float("nan") if rank == 1 else 1.0, step=2) is False
+        assert det.check_loss(1.0, step=3) is True
+        assert voted[-1] is voted[-2]
         assert voted[-1] in dist.distributed_c10d._world.pg_map
 
 
