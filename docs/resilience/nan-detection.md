@@ -188,13 +188,15 @@ stage group under pipeline parallelism, from a background thread, so the
 two do not meet. Without CUDA both would be gloo collectives on the
 default group, and a check made while a save is in flight could pair
 with one of the save's on another rank and deadlock. So without CUDA the
-detector votes over a gloo group of its own, made once with
-`new_control_group`: when the detector is constructed, or at its first
-check if the process group starts later. Making a group is collective,
-so without CUDA every rank must construct the detector, or make its
-first check when the process group starts later, in the same order
-relative to the other groups the ranks create. The group is left to
-process-group teardown, as the checkpoint manager's is.
+detector votes over a gloo group of its own, made with
+`new_control_group` for the current default process group: when the
+detector is constructed, or at its first check under a default group it
+has made none for, as when the process group starts after the detector,
+or is destroyed and started again. Every later check under that default
+group reuses it. Making a group is collective, so without CUDA every
+rank must construct the detector, or make that first check, in the same
+order relative to the other groups the ranks create. The group is left
+to process-group teardown, as the checkpoint manager's is.
 
 If `any_nan` is true but `local_nan` is false, the log line mentions
 "detected on another rank" so you can correlate which rank blew up from
