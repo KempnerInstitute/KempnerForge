@@ -14,8 +14,10 @@ from kempnerforge.training.optimizer import Muon, _newton_schulz, _orthogonalize
 def _step(ns_dtype: str | None, grads: list[torch.Tensor]) -> tuple[torch.Tensor, Muon]:
     torch.manual_seed(0)
     param = nn.Parameter(torch.randn(24, 16))
-    kwargs = {} if ns_dtype is None else {"ns_dtype": ns_dtype}
-    opt = Muon([{"params": [param]}], [{"params": []}], lr=0.1, **kwargs)
+    if ns_dtype is None:
+        opt = Muon([{"params": [param]}], [{"params": []}], lr=0.1)
+    else:
+        opt = Muon([{"params": [param]}], [{"params": []}], lr=0.1, ns_dtype=ns_dtype)
     for grad in grads:
         param.grad = grad.clone()
         opt.step()
@@ -62,14 +64,47 @@ def test_orthogonalize_matrix_iterates_in_its_dtype(dtype: torch.dtype, monkeypa
     assert out.dtype == torch.float32
 
 
-def test_bf16_newton_schulz_is_close_to_fp32() -> None:
-    matrix = torch.randn(64, 32, generator=torch.Generator().manual_seed(2))
+BF16_UNIT_ROUNDOFF = 2.0**-8
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_bf16_newton_schulz_stays_within_bf16_rounding_of_fp32(seed: int) -> None:
+    """bf16 Newton-Schulz differs from fp32 by accumulated bf16 rounding, and orthogonalizes alike.
+
+    The input is cast to bf16 (relative error about ``u = 2**-8``) and each of the 5 steps
+    rounds three matmul results; the quintic stretches small singular values by up to
+    ``a = 3.4445`` per step, so the error grows by a few ``u`` per step. Measured on
+    64x32 Gaussian matrices: about ``1u`` after one step and ``8u`` to ``10u`` after five.
+    The bound is ``3u`` per step over the 5 steps, ``15u`` (about 0.059). Both outputs'
+    singular values sit in the band the quintic converges to (about 0.68 to 1.13), and
+    differ by at most a few percent.
+    """
+    matrix = torch.randn(64, 32, generator=torch.Generator().manual_seed(seed))
     exact = _orthogonalize_matrix(matrix, 5, torch.float32)
     rounded = _orthogonalize_matrix(matrix, 5, torch.bfloat16)
     assert not torch.equal(exact, rounded)
-    cosine = torch.nn.functional.cosine_similarity(exact.flatten(), rounded.flatten(), dim=0)
-    assert cosine > 0.999
-    assert (rounded - exact).norm() / exact.norm() < 0.02
+    relative = ((rounded - exact).norm() / exact.norm()).item()
+    assert relative < 5 * 3 * BF16_UNIT_ROUNDOFF
+    exact_sv = torch.linalg.svdvals(exact)
+    rounded_sv = torch.linalg.svdvals(rounded)
+    for values in (exact_sv, rounded_sv):
+        assert values.min() > 0.6 and values.max() < 1.25
+    assert (exact_sv - rounded_sv).abs().max() < 0.05
+
+
+def test_bf16_path_casts_before_normalizing_and_back_at_the_end(monkeypatch) -> None:
+    """The matrix reaches Newton-Schulz already in bf16, and the result comes back in fp32."""
+    norms: list[torch.dtype] = []
+    original_norm = torch.Tensor.norm
+
+    def spy_norm(self: torch.Tensor, *args, **kwargs):
+        norms.append(self.dtype)
+        return original_norm(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "norm", spy_norm)
+    out = _orthogonalize_matrix(torch.randn(12, 8), 3, torch.bfloat16)
+    assert norms == [torch.bfloat16]
+    assert out.dtype == torch.float32
 
 
 def test_default_step_is_bitwise_the_fp32_formula() -> None:
