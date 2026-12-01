@@ -358,20 +358,24 @@ Momentum and update scale:
 
 Newton-Schulz coefficients (hard-coded): `a = 3.4445, b = -4.7750, c =
 2.0315`, Frobenius-normalized input — standard values from the Muon
-paper.
+paper. A tall matrix is iterated as its transpose, so the Gram matrix the
+iteration squares is `min(rows, cols)` on a side.
 
 `muon_ns_dtype` is the dtype Newton-Schulz iterates in: `"fp32"`
 (default) or `"bf16"`, the dtype `torch.optim.Muon` and Keller Jordan's
 reference use. It changes only that step. The momentum buffer stays in
 the parameter dtype, and the orthogonalized update is cast back to the
-momentum's dtype before it is scaled and applied. With `"bf16"` each
-update is cast to bf16 before Newton-Schulz, so under
+momentum's dtype before it is scaled and applied. Under
 `muon_orthogonalize = "exact"` the all-to-alls that gather and scatter
-the shards carry bf16, half the traffic of fp32 momentum. `train.tf32`
-does not touch a bf16 Newton-Schulz. A resume keeps the
+the shards carry the momentum's dtype with `"fp32"` and bf16 with
+`"bf16"`. With bf16 parameters, the default without
+`train.fp32_master_weights`, the momentum is already bf16, so the
+all-to-alls carry bf16 either way and `"bf16"` changes only the
+Newton-Schulz precision; with fp32 parameters (`fp32_master_weights =
+true` or `mixed_precision = "fp32"`) `"bf16"` also halves that traffic.
+`train.tf32` does not touch a bf16 Newton-Schulz. A resume keeps the
 `muon_ns_dtype` the checkpoint was saved with, and a checkpoint saved
-before the option existed resumes with `"fp32"`. A tall matrix is iterated as its transpose, so the Gram matrix the
-iteration squares is `min(rows, cols)` on a side.
+before the option existed resumes with `"fp32"`.
 
 The shipped
 [`7b_16gpu_muon.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_muon.toml)
