@@ -65,7 +65,8 @@ private function behind it that also says why not. Two fallbacks:
    shards but lost `train_state.pt` or `metadata.json`, it is resumed
    anyway, after an error log, instead of the run starting over from
    step 0: the load then refuses a target without `train_state.pt`,
-   and resumes one without `metadata.json` without its records.
+   and the optimizer state of one without `metadata.json`, the only
+   record of the weight-decay scope that state was saved under.
 2. **Newest complete `step_N` directory**: a safety net. If the symlink
    is missing (disk corruption, manual `rm`, never created because
    no save has completed), the resolver scans the `step_N` directories
@@ -76,9 +77,11 @@ private function behind it that also says why not. Two fallbacks:
    `train_state.pt` or `metadata.json` (a save cut short before rank 0
    wrote both, `metadata.json` last, or a copy that lost one). Resuming
    the second kind would continue its weights and optimizer moments from
-   step 0, or without the records its load checks. A directory whose
-   shards hold no optimizer state and that has no `train_state.pt`, such
-   as an `hf-to-dcp` import, needs neither file. A caller that loads
+   step 0, or, without `metadata.json`, stop the run on every requeue:
+   the load restores no optimizer state without the weight-decay scope
+   that file records. A directory whose shards hold no optimizer state
+   and that has no `train_state.pt`, such as an `hf-to-dcp` import,
+   needs neither file. A caller that loads
    the weights alone, such as `scripts/eval.py`, passes
    `require_train_state=False` and keeps the second kind.
 
@@ -425,8 +428,9 @@ committed and the save still succeeds on every rank.
   train state an exact resume restores). If not, it picks the newest
   complete `step_N` beside it and logs a warning; with none, it keeps
   the checkpoint as resolved, and the load fails on the stage that lacks
-  its shards, refuses the optimizer state that lacks its train state, or,
-  when only `metadata.json` is gone, resumes without its records.
+  its shards, or refuses the optimizer state that lacks its train state
+  or, when only `metadata.json` is gone, the record of the weight-decay
+  scope it was saved under.
   A stage that never
   created its directory is noticed here too, by the degree the
   checkpoint records or, for one saved before that record, by the

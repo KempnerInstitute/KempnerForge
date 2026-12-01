@@ -98,9 +98,10 @@ def resolve_resume_path(
     warning names it and why, and the scan below picks the checkpoint to resume. A ``latest``
     whose shards are all there but that lost ``train_state.pt`` or ``metadata.json`` is still
     returned when no checkpoint is complete, after an error log, instead of the run starting
-    over from step 0; the load then refuses one without ``train_state.pt``. Otherwise, when
-    ``step_N`` directories exist but none is complete, a run that meant to resume starts over,
-    so that is logged at ERROR.
+    over from step 0; the load then refuses one without ``train_state.pt``, and the optimizer
+    state of one without ``metadata.json``, the only record of the weight-decay scope that
+    state was saved under. Otherwise, when ``step_N`` directories exist but none is complete,
+    a run that meant to resume starts over, so that is logged at ERROR.
 
     Args:
         checkpoint_dir: Base checkpoint directory.
