@@ -51,6 +51,23 @@ def _pair_then_all(rank: int, world: int, port: int) -> None:
         assert total.item() == world * (world + 1) / 2
 
 
+def _late_in_a_name_joined_again(rank: int, world: int, port: int, out_dir: str) -> None:
+    """Join a group named ``g``, then a second one named ``g``, where rank 1 finishes late."""
+    with gloo_group(rank, world, port, name="g"):
+        pass
+    leave = dist.destroy_process_group
+
+    def recording_leave(*args, **kwargs):
+        Path(out_dir, f"left{rank}").write_text(repr(time.time()))
+        return leave(*args, **kwargs)
+
+    dist.destroy_process_group = recording_leave
+    with gloo_group(rank, world, port, name="g"):
+        if rank == 1:
+            time.sleep(2.0)
+        Path(out_dir, f"done{rank}").write_text(repr(time.time()))
+
+
 def _late_rank(rank: int, world: int, port: int, out_dir: str) -> None:
     leave = dist.destroy_process_group
 
@@ -277,6 +294,14 @@ class TestGlooGroup:
         """Rank 2 sits out the pair's group, so its count of joins differs from the pair's
         when all three join one group, and the joins meet by name instead."""
         spawn(_pair_then_all, 3)
+
+    def test_a_name_joined_again_waits_for_its_own_group(self, tmp_path):
+        """The second group named ``g`` has keys apart from the first one's, so rank 0 leaves
+        it only after rank 1's block ended, not on the first group's finished ranks."""
+        spawn(_late_in_a_name_joined_again, 2, str(tmp_path))
+        done_1 = float((tmp_path / "done1").read_text())
+        left_0 = float((tmp_path / "left0").read_text())
+        assert left_0 >= done_1
 
     def test_no_rank_leaves_before_every_rank_finished(self, tmp_path):
         """Rank 0 finishes first and still leaves only after rank 1's block ended."""
