@@ -1544,7 +1544,7 @@
           ],
           "methods": [
             "save(state_dict, checkpoint_id, process_group, planner)",
-            "wait() (raises a failed save's error once: the save stops being pending before its outcome is awaited, so the next save writes)"
+            "wait() (raises a failed save's error once: the save stops being pending only once its write has ended, so the next save writes; an interrupted wait keeps a running write pending and flushing)"
           ]
         }
       },
