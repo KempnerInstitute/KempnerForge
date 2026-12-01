@@ -452,9 +452,7 @@ again once the encoder has reported its token count.
 - `distributed.ep > 1` is refused for `mot` and `moma`.
 - `optimizer.lr_multipliers` may name only keys of `module_patterns`.
 
-A minimal VLM run sets `[vlm]` and `[vision_encoder]`; configs for every
-arch are in
-[`examples/vlm/configs/`](https://github.com/KempnerInstitute/KempnerForge/tree/main/examples/vlm/configs):
+A minimal VLM run sets `[vlm]` and `[vision_encoder]`:
 
 ```toml
 [vlm]
@@ -543,8 +541,13 @@ replaces what `freeze` or an earlier stage set; a resume applies `freeze` and
 every stage up to the step it resumes at. A stage may unfreeze a module that
 `freeze` froze: the module trains from that stage on, and its parameters are
 in the optimizer from the start. Each checkpoint records the freeze in
-effect, and loading it under a freeze that disagrees on a module both name
-fails unless `checkpoint.ignore_freeze_mismatch` is set (see
+effect at its step. A resume, or a warm start from `checkpoint.load_path`
+that loads the train state, compares that record with this run's freeze at
+the same step, and fails when a module both name is frozen in one and
+trained in the other, unless `checkpoint.ignore_freeze_mismatch` is set. A
+weights-only warm start
+(`checkpoint.exclude_from_loading = ["optimizer", "train_state"]`) skips the
+comparison and starts at step 0 under this run's freeze (see
 [`[checkpoint]`](#checkpoint-checkpointconfig)).
 
 Train the adapter alone first, then the transformer too from step 2000. A
@@ -583,7 +586,7 @@ patch features for the adapter. `[vlm]` requires this section; a run without
 | `path` | `str` | `""` | Hub id or local directory of the pretrained model; `JobConfig.validate` requires it for `"siglip2"` and `"clip"`, and `"random"` ignores it |
 | `feature_dim` | `int` | `0` | width of the features the encoder returns; `0` → read at build time (the Hugging Face tower config's `hidden_size`, or `768` for `"random"`); must be non-negative |
 | `num_tokens` | `int` | `0` | tokens the encoder returns per image; `0` → read at build time (`(image_size // patch_size)²` from the Hugging Face tower config, without CLIP's class token, or `16` for `"random"`); a positive value lets the config check the sequence length (see [`[vlm]`](#vlm-vlmconfig)); must be non-negative |
-| `mixed_precision` | `"bf16" \| "fp32" \| None` | `None` | dtype the encoder computes in, independent of `train.mixed_precision`, while its parameters keep the dtype they were loaded in; `None` (left out of the TOML) keeps the default, the language model's dtype for an FSDP2-wrapped encoder and the loaded dtype for an unwrapped one (see [FSDP2](../distributed/fsdp2.md#what-it-shards)) |
+| `mixed_precision` | `"bf16" \| "fp32" \| None` | `None` | dtype the encoder computes in, independent of `train.mixed_precision`, while its parameters keep the dtype they were loaded in; `None` (left out of the TOML) keeps the default: an encoder FSDP2 wraps computes in the language model's compute dtype, and one it does not wrap in its loaded dtype, except on one GPU with `train.fp32_master_weights`, where the forward runs under `torch.autocast` and the encoder's matmuls run in bf16 (see [FSDP2](../distributed/fsdp2.md#what-it-shards) and [fp32 master weights](../distributed/fsdp2.md#fp32-master-weights)) |
 
 On a VLM run, a Hugging Face encoder with `feature_dim` or `num_tokens` above
 `0` logs a warning when `JobConfig` is built: the values replace the ones the
@@ -673,10 +676,16 @@ and so `[vision_encoder]`. Decoding needs PyAV (`uv sync --group video`); see
 | `prompt` | `str` | `""` | instruction placed before every caption and masked from the loss; must leave room in `vlm.max_text_len` for a caption token, checked when the dataset is built |
 
 A `[video]` run keeps `vlm.tile_grid = 0`, and takes neither
-`data.pack_sequences` nor `data.hf_max_images != 1`. From `[data]` it reads
-`tokenizer_path` and the loader settings, and `JobConfig.validate` refuses a
-`data.hf_*` field set away from its default (see
-[Validation rules](validation-rules.md#video-and-the-data-hugging-face-fields)).
+`data.pack_sequences` nor `data.hf_max_images != 1`. It builds its dataset
+from `[video]`, and from `[data]` reads `tokenizer_path` and the loader
+settings (`num_workers`, `pin_memory`, `prefetch_factor`).
+`JobConfig.validate` refuses a `data.hf_*` field set away from its default
+(see
+[Validation rules](validation-rules.md#video-and-the-data-hugging-face-fields))
+and, as on every VLM run, `[[data.datasets]]`, a data phase's
+`dataset_weights` and the annealing shortcut, since the run builds no
+mixture; a phase's `lr_scale` still applies (see
+[Validation rules](validation-rules.md#a-mixture-on-a-vlm-run)).
 The residual stream holds `max_frames` times the adapter's tokens per frame,
 none under Cross-Attention, and with `vision_encoder.num_tokens > 0` the
 config checks that they fit with `vlm.max_text_len` (see
