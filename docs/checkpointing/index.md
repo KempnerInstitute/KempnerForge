@@ -54,7 +54,9 @@ To poll a live run, keep the default `require_train_state=True` and pass the run
 `distributed.pp` as `num_stages`, as above. A step then counts only once its save has written
 every file, except a save made before the optimizer's first step: its shards hold no optimizer
 state, so, like an import, it counts once its indexes are there, before `train_state.pt` and
-`metadata.json`. `require_train_state=False` leaves the train-state files out, for a reader of
+`metadata.json`. It then drops out while `train_state.pt` is there without `metadata.json`, and
+counts again once `metadata.json` lands, so count a step the first time the check accepts it.
+`require_train_state=False` leaves the train-state files out, for a reader of
 the weights alone, as `scripts/eval.py` reads a finished run.
 
 `num_stages` matters for a stage checkpoint that records no degree: one saved before the

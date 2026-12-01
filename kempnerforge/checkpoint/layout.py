@@ -240,7 +240,9 @@ def is_complete_checkpoint(
     With ``require_train_state`` and ``num_stages``, a process that polls a live run gets a step
     only once its save has written every file, except a save made before the optimizer's first
     step: its shards hold no optimizer state, so, like an import, it counts once its DCP indexes
-    are there, before rank 0 writes ``train_state.pt`` and ``metadata.json``. Without
+    are there, before rank 0 writes ``train_state.pt`` and ``metadata.json``. It then drops out
+    while ``train_state.pt`` is there without ``metadata.json``, and counts again once
+    ``metadata.json`` lands, so a poller counts a step the first time this accepts it. Without
     ``num_stages``, a pipeline-parallel save can count early too: it records its degree only in
     ``metadata.json``, which can land after the first stage's index, so it counts once the stage
     directories that exist hold their indexes, before a later stage has created its own.
