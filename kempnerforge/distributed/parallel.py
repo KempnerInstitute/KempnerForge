@@ -677,7 +677,11 @@ def _encoder_mp_policy(
     reduce = vision_config.reduce_dtype
     if compute is None and reduce == policy.reduce_dtype:
         return None
-    return default_mp_policy(compute if compute is not None else policy.param_dtype, reduce)
+    return MixedPrecisionPolicy(
+        param_dtype=compute if compute is not None else policy.param_dtype,
+        reduce_dtype=reduce,
+        cast_forward_inputs=True,
+    )
 
 
 def _build_vlm(

@@ -157,7 +157,7 @@ def test_build_without_a_mesh_refuses_a_bf16_encoder_reduce(linear_encoder: str)
 def _reduce_dtypes(model: nn.Module) -> dict[str, str]:
     """Each FSDP2 unit's policy reduce dtype, by the unit's module name."""
     return {
-        name: str(module._get_fsdp_state()._mp_policy.reduce_dtype)  # type: ignore[attr-defined]
+        name: str(module._get_fsdp_state()._mp_policy.reduce_dtype)
         for name, module in model.named_modules()
         if isinstance(module, FSDPModule)
     }
