@@ -9,9 +9,11 @@ import subprocess
 import sys
 import threading
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
@@ -119,6 +121,34 @@ def _check_loss_beside_async_saves(
         except BaseException as e:
             outcome = f"{type(e).__name__}: {e}"
         write_outcome(out_dir, rank, outcome)
+
+
+def _check_again_in_a_new_world(rank: int, world: int, port: int, first: str) -> None:
+    """Check, destroy the process group, start a new one and check again with one detector.
+
+    The first world holds both ranks, or each rank alone. In the new one rank 1's loss is NaN,
+    which must fail the check on both ranks, voted over a group of the new world.
+    """
+    voted: list = []
+    reduce = dist.all_reduce
+
+    def recording_reduce(flag, group=None):
+        voted.append(group)
+        return reduce(flag, group=group)
+
+    dist.all_reduce = recording_reduce
+    if first == "both ranks":
+        with gloo_group(rank, world, port):
+            det = NaNDetector(action="warn")
+            assert det.check_loss(1.0, step=1) is True
+    else:
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        det = NaNDetector(action="warn")
+        assert det.check_loss(1.0, step=1) is True
+        dist.destroy_process_group()
+    with gloo_group(rank, world, port):
+        assert det.check_loss(float("nan") if rank == 1 else 1.0, step=2) is False
+        assert voted[-1] in dist.distributed_c10d._world.pg_map
 
 
 _TRITON_COMPILE_CHILD = """
@@ -590,6 +620,36 @@ class TestNaNDetector:
         assert made == [{"backend": "gloo", "timeout": default_pg_timeout}]
         assert groups == ["own group"] * 3
 
+    def test_without_cuda_a_new_default_group_gets_a_new_group_of_its_own(self, monkeypatch):
+        """A detector that outlives its process group makes a group under the next one.
+
+        Its first check under the new default group makes the group, and every later check
+        votes over it. With no process group in between, a check reduces nothing.
+        """
+        import kempnerforge.resilience.health as health
+
+        made: list[str] = []
+        groups: list = []
+        default = SimpleNamespace(WORLD="first world")
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(health.dist, "group", default)
+        monkeypatch.setattr(health.dist, "is_initialized", lambda: default.WORLD is not None)
+        monkeypatch.setattr(
+            health.dist, "new_group", lambda **kw: made.append(default.WORLD) or f"g{len(made)}"
+        )
+        monkeypatch.setattr(
+            health.dist, "all_reduce", lambda flag, group=None: groups.append(group)
+        )
+        det = NaNDetector(action="warn")
+        assert det.check_loss(1.0, step=1) is True
+        default.WORLD = None
+        assert det.check_loss(float("nan"), step=2) is False
+        default.WORLD = "second world"
+        assert det.check_loss(1.0, step=3) is True
+        assert det.check_gradients(torch.nn.Linear(2, 2), step=3) is True
+        assert made == ["first world", "second world"]
+        assert groups == ["g1", "g2", "g2"]
+
     def test_last_good_loss_tracked(self):
         det = NaNDetector(action="warn")
         det.check_loss(3.0, step=1)
@@ -672,6 +732,15 @@ class TestNaNDetectorAcrossRanks:
         )
         expected = f"rounds={SAVE_ROUNDS} wrong=0 nans={SAVE_ROUNDS}"
         assert outcomes == {rank: expected for rank in range(2)}
+
+    @pytest.mark.parametrize("first", ["both ranks", "each rank alone"])
+    def test_a_detector_that_outlives_its_process_group_votes_over_the_next(self, first):
+        """A NaN in the next world reaches every rank, over a group of that world.
+
+        A destroyed world's gloo group still reduces between the same two processes, so with
+        both ranks in the first world only the group shows which world the vote spanned.
+        """
+        spawn(_check_again_in_a_new_world, 2, first)
 
 
 class TestParamsAreFinite:

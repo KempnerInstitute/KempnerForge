@@ -56,12 +56,14 @@ class NaNDetector:
     on the default group from a background thread, so a check made while a save
     is in flight could pair with one of them on another rank and deadlock. There
     the flag is reduced over a gloo group of the detector's own instead, made
-    once with ``new_control_group``: when the detector is constructed, or at its
-    first check if the process group starts later. Making a group is collective,
-    so without CUDA every rank must construct the detector, or make its first
-    check when the process group starts later, in the same order relative to the
-    other groups the ranks create. The group is left to process-group teardown,
-    as ``CheckpointManager``'s is.
+    with ``new_control_group`` for the current default process group: when the
+    detector is constructed, or at its first check under a default group it has
+    made none for, as when the process group starts after the detector, or is
+    destroyed and started again. Every later check under that default group
+    reuses it. Making a group is collective, so without CUDA every rank must
+    construct the detector, or make that first check, in the same order relative
+    to the other groups the ranks create. The group is left to process-group
+    teardown, as ``CheckpointManager``'s is.
 
     Args:
         action: What to do when NaN is detected.
@@ -82,21 +84,24 @@ class NaNDetector:
         self.max_history = max_history
         self.state = NaNState()
         self._group: dist.ProcessGroup | None = None
+        self._group_world: dist.ProcessGroup | None = None
         self._vote_group()
 
     def _vote_group(self) -> dist.ProcessGroup | None:
         """The group the checks reduce their flag over, ``None`` for the default group.
 
         ``None`` with CUDA or without a process group; otherwise the detector's own gloo
-        group, made by the first call that needs it with PyTorch's default timeout (see the
-        class docstring). ``new_control_group`` is imported only then, so importing
-        ``kempnerforge.resilience``, as the data loader does, does not import
-        ``kempnerforge.distributed`` and the model code it pulls in.
+        group for the current default group, made with PyTorch's default timeout by the first
+        call under that default group (see the class docstring).
         """
-        if self._group is None and dist.is_initialized() and not torch.cuda.is_available():
+        if not dist.is_initialized() or torch.cuda.is_available():
+            return None
+        world = dist.group.WORLD
+        if self._group is None or self._group_world is not world:
             from kempnerforge.distributed.utils import new_control_group
 
             self._group = new_control_group(default_pg_timeout.total_seconds())
+            self._group_world = world
         return self._group
 
     def check_loss(self, loss: float, step: int, grad_norm: float | None = None) -> bool:
