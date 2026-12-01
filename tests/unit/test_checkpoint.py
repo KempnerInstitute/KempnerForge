@@ -499,6 +499,25 @@ class TestAsyncCheckpointer:
         ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
         mock_future1.result.assert_called_once()
 
+    def test_is_flushing_until_the_write_ends(self, monkeypatch, tmp_path):
+        """The write's end clears ``is_flushing`` at once; the save stays pending until
+        ``wait()`` drains it."""
+        from concurrent.futures import Future
+        from unittest.mock import MagicMock
+
+        future: Future = Future()
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=future)
+        )
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        assert not ckpt.is_flushing
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        assert ckpt.is_flushing and ckpt.is_pending
+        future.set_result(None)
+        assert not ckpt.is_flushing and ckpt.is_pending
+        ckpt.wait()
+        assert not ckpt.is_flushing and not ckpt.is_pending
+
     @staticmethod
     def _recording_stager(monkeypatch) -> list:
         """Replace DefaultStager in async_save with a fake that records its options."""
@@ -1108,6 +1127,37 @@ class TestHasPendingSave:
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.disabled)
         mgr.save(step=1)
         assert not mgr.has_pending_save
+        assert not mgr.flushing
+
+    @pytest.mark.parametrize("fails", [False, True], ids=["succeeds", "fails"])
+    def test_flushing_lasts_as_long_as_this_ranks_write(self, tmp_path, monkeypatch, fails):
+        """``flushing`` turns False when the write ends, however it ends, while the save is
+        still pending; the drain then commits a write that succeeded and raises for one that
+        failed, leaving ``latest`` unset."""
+        from concurrent.futures import Future
+        from unittest.mock import MagicMock
+
+        future: Future = Future()
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=future)
+        )
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        assert not mgr.flushing
+        mgr.save(step=1)
+        assert mgr.flushing and mgr.has_pending_save
+        if fails:
+            future.set_exception(OSError(28, "No space left on device"))
+        else:
+            future.set_result(None)
+        assert not mgr.flushing and mgr.has_pending_save
+        if fails:
+            with pytest.raises(OSError, match="No space left on device"):
+                mgr.wait()
+            assert not (tmp_path / "latest").exists()
+        else:
+            mgr.wait()
+            assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
+            assert not mgr.has_pending_save
 
 
 class TestSaveVLMFreezeMetadata:
