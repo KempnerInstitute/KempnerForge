@@ -170,17 +170,20 @@ the LR it was saved at.
 while current_phase_idx < len(active_phases) \
         and step >= active_phases[current_phase_idx].start_step:
     phase = active_phases[current_phase_idx]
-    new_weights = [phase.dataset_weights.get(name, original_weights_dict[name])
-                   for name in mixture_dataset.dataset_names]
-    sampler.update_weights(new_weights, temperature=config.data.mix_temperature)
     phase_lr_scale = phase.lr_scale
+    if mixture_dataset is not None:
+        new_weights = [phase.dataset_weights.get(name, original_weights_dict[name])
+                       for name in mixture_dataset.dataset_names]
+        sampler.update_weights(new_weights, temperature=config.data.mix_temperature)
+        data_iter = None   # force refresh so new weights take effect
     current_phase_idx += 1
-    data_iter = None   # force refresh so new weights take effect
 ```
 
 `data_iter = None` forces a fresh iterator on the next microbatch —
 without it, the already-materialized iterator would keep emitting
-batches from the old weights for one more step.
+batches from the old weights for one more step. A run without a
+mixture, on one source or a VLM run, keeps its iterator: its phases
+set only `phase_lr_scale`.
 
 ## Metrics and hooks
 
@@ -242,6 +245,14 @@ the final flush and the teardown. An NCCL stop saves nothing and fails
 the run: once the last async save is drained, the loop raises
 `RuntimeError` on every rank.
 
+The shutdown vote's all-reduce also carries each rank's
+`ckpt_mgr.flushing`, whether its write of a pending async checkpoint is
+still running. When no rank was signaled and none is still writing,
+every rank calls `ckpt_mgr.wait()` there, which moves `latest` to that
+checkpoint, so a crash from then on resumes from it rather than from
+the checkpoint before it. The check adds nothing to the vote's one
+all-reduce per step.
+
 A step skipped for a NaN / Inf loss runs only the shutdown row, through
 the same `_shutdown_if_requested` helper. The checkpoint tick does not
 save a skipped step, so its shutdown writes its own emergency checkpoint,
@@ -259,7 +270,8 @@ and MFU leave it out. Each checkpoint save (startup, scheduled,
 emergency or final) logs the time the loop waited for it as
 `checkpoint/save_sec`, and each drain that finds an async save pending
 (the final `wait()`, the wait when a shutdown finds its step already
-saved, a freeze stage's flush) logs `checkpoint/wait_sec`; a drain with
+saved, the wait at the first step at which no rank is still writing a
+pending save, a freeze stage's flush) logs `checkpoint/wait_sec`; a drain with
 nothing pending logs nothing. A freeze stage's flush runs inside its
 step, so it is also in that step's `step_time`.
 
@@ -289,6 +301,10 @@ in order, then hands a `TrainingSession` to `run_training_loop`:
    then `restore_checkpoint(...)`, which resumes from the `latest` symlink.
 8. `MetricsTracker`, profiler, `build_data_pipeline`,
    `build_eval_dataloader`, `build_phase_state`, `HookRunner`.
+   `run_training(config, data_fn=...)` builds the training pipeline with
+   `data_fn` in place of `build_data_pipeline`, following the `DataFn`
+   contract in `kempnerforge/training/data_pipeline.py`; the eval loader
+   still comes from `build_eval_dataloader`.
 
 The full list with links lives in
 [Data flow § Startup, once](../architecture/data-flow.md#startup-once).

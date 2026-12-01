@@ -19,14 +19,17 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.utils.data import DataLoader
 
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.vlm import FreezeSpec
+from kempnerforge.data.dataloader import shutdown_workers
 from kempnerforge.distributed.expert_parallel import average_non_expert_grads_
 from kempnerforge.distributed.parallel import refresh_fsdp_dtypes
 from kempnerforge.distributed.utils import (
     any_rank,
+    any_rank_each,
     clip_grad_norm_,
     data_parallel_groups,
     dp_all_reduce_,
@@ -55,9 +58,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 LossFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
-
-
-_WORKER_KILL_TIMEOUT_S = 5.0
 
 
 class BatchStream:
@@ -98,38 +98,36 @@ class BatchStream:
         """Drop the iterator so the next step takes a fresh one from the loader.
 
         A ``StatefulDataLoader`` re-applies its recorded skip, so this picks up
-        inside the current epoch rather than restarting it.
+        inside the current epoch rather than restarting it. A loader with a
+        ``restart()``, as ``StatefulDataLoader`` and ``StreamingDataLoader``
+        have, is told, so a checkpoint saved before the next step records what
+        the iterator that step starts draws.
         """
         self._iter = None
+        restart = getattr(self.pipeline.dataloader, "restart", None)
+        if restart is not None:
+            restart()
 
     def close(self) -> None:
-        """Shut the loader's worker processes down explicitly.
+        """Drop the live iterator and shut the loader's worker processes down.
 
-        Workers ignore SIGTERM (see ``ignore_shutdown_signals_in_worker``) so a
-        preemption signal cannot kill them out from under an in-flight step.
-        The same shield means ``Process.terminate()``, which is SIGTERM, cannot
-        reap them either: left to the interpreter's exit hook, the process would
-        block forever joining daemonic children that refuse to die. Draining
-        them through the loader's own sentinel path avoids that.
+        Calls the loader's ``close()`` where it has one, as ``StatefulDataLoader``
+        and ``StreamingDataLoader`` do, and ``shutdown_workers`` for a plain
+        ``DataLoader``. Both stop the workers through the loader's own sentinel
+        path, since workers that ignore SIGTERM (see
+        ``ignore_shutdown_signals_in_worker``) cannot be stopped with it.
 
-        Rank-local and idempotent — it issues no collectives, so it is safe on
-        the exception path in ``train_loop``'s ``finally``.
+        Rank-local and idempotent, with no collective, so it is safe on the
+        exception path in ``train_loop``'s ``finally``.
         """
         self._iter = None
         self._source = None
         loader = self.pipeline.dataloader
-        if loader is None:
-            return
-        inner = getattr(loader, "_dataloader", loader)
-        iterator = getattr(inner, "_iterator", None)
-        if iterator is not None and hasattr(iterator, "_shutdown_workers"):
-            iterator._shutdown_workers()
-            for worker in getattr(iterator, "_workers", ()):
-                if worker.is_alive():
-                    worker.kill()
-                    worker.join(timeout=_WORKER_KILL_TIMEOUT_S)
-        if hasattr(inner, "_iterator"):
-            inner._iterator = None
+        close = getattr(loader, "close", None)
+        if close is not None:
+            close()
+        elif isinstance(loader, DataLoader):
+            shutdown_workers(loader)
 
     def next_batch(self) -> dict[str, torch.Tensor]:
         if self.dataloader is None:
@@ -900,8 +898,8 @@ def _apply_step_transitions(session: TrainingSession, step: int) -> None:
 
     Runs right after the step counter advances, on a step skipped for a
     non-finite loss too, so a transition lands on its configured step. A
-    phase that fires drops the data iterator, so the next batch is drawn
-    with the new sampler weights.
+    phase that reweights the mixture drops the data iterator, so the next
+    batch is drawn with the new sampler weights.
     """
     _apply_freeze_stages(session, step)
     if advance_phases(session.phases, session.data, step):
@@ -929,6 +927,12 @@ def _shutdown_if_requested(
     that ``run_training_loop`` ends with and the caller's teardown, and the
     caller calls ``finish()`` after both.
 
+    The same all-reduce tells whether any rank's write of a pending async
+    checkpoint is still running (``CheckpointManager.flushing``). When none is
+    and no rank was signaled, every rank drains the save with ``wait()``,
+    which checks every rank's write and moves ``latest`` to it, so auto-resume
+    finds it from this step on rather than only after the next save.
+
     Returns True when the loop must stop. With ``saved_this_step``, the
     scheduled save of ``step`` is the emergency checkpoint, so it is drained
     with ``wait()`` rather than written twice. A ``nan_skipped`` step is
@@ -940,12 +944,16 @@ def _shutdown_if_requested(
     """
     session.shutdown_handler.reinstall()
     requested_here = session.shutdown_handler.should_shutdown()
-    if not any_rank(requested_here, session.control_group):
+    ckpt_mgr = session.checkpointer
+    requested, flushing = any_rank_each([requested_here, ckpt_mgr.flushing], session.control_group)
+    if not requested:
+        if ckpt_mgr.has_pending_save and not flushing:
+            with _logged_time(session.tracker, "checkpoint/wait_sec", step):
+                ckpt_mgr.wait()
         return False
     if not requested_here:
         session.shutdown_handler.request()
         logger.warning(f"Shutdown requested on another rank at step {step}")
-    ckpt_mgr = session.checkpointer
     if saved_this_step:
         logger.warning(
             f"Shutdown requested at step {step}; "
@@ -986,8 +994,9 @@ def run_training_loop(
 ) -> tuple[int, int]:
     """Run the step loop from ``step`` to ``train.max_steps``.
 
-    Returns the final ``(step, tokens_seen)``. Drains any pending async
-    checkpoint before returning so the caller can tear down the process
+    Returns the final ``(step, tokens_seen)``. Drains an async checkpoint at
+    the first step boundary at which no rank is still writing it, and any
+    still pending before returning, so the caller can tear down the process
     group safely. ``session.data`` is read once and must stay fixed for the
     duration; only its ``dataloader`` may be swapped mid-run. An optimizer
     whose state ``session.checkpointer`` did not restore starts at the rate

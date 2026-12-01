@@ -127,7 +127,7 @@ if resume_path or config.checkpoint.load_path:
     warm_start_exclude = (
         (config.checkpoint.exclude_from_loading or None) if resume_path is None else None
     )
-    vlm_freeze_expected = ...  # VLM runs, unless a weights-only warm start
+    vlm_freeze_expected = partial(freeze_meta_at_step, config=config.vlm)  # VLM, not weights-only
     with _trainable_for_the_run(model, config) as unfrozen_later:
         step, tokens_seen, ckpt_extra_loaded = ckpt_mgr.load(
             path=str(resume_path) if resume_path else None,
@@ -216,9 +216,9 @@ streams restart. See
 
 A training checkpoint also holds `train_state.pt`, and `load_path` restores
 it: the step, token count, LR schedule, dataloader position and RNG state
-continue from the saved run, and the saved freeze metadata is compared with
-the new run's. To start a new stage from a previous stage's weights alone,
-add `"train_state"`:
+continue from the saved run, and the freeze the checkpoint records is compared
+with the new run's at the step it records. To start a new stage from a
+previous stage's weights alone, add `"train_state"`:
 
 ```toml
 [checkpoint]
@@ -235,12 +235,14 @@ freeze check; with the model excluded too, nothing would load. A MoT run
 with `mot_warm_start_from_text` keeps the loaded weights: the text warm
 start runs only when no checkpoint supplied the model, that is on a run
 with nothing to resume from or a warm start that excludes `"model"` and
-starts at step 0, and never on a resume. A weights-only warm start also skips the
-`metadata.json` probe for the freeze check, since the new run's own
-freeze applies, and the `plugins` comparison. Any other warm start, like
-a resume, compares the run's `plugins` list with the one `metadata.json`
-records before reading any state, and refuses another list unless
-`checkpoint.ignore_plugins_mismatch` is set.
+starts at step 0, and never on a resume. A weights-only warm start also skips
+the freeze check, since the new run's own freeze applies, and the `plugins`
+comparison. The freeze check takes the step and the freeze from rank 0's read
+of the `metadata.json` of the checkpoint `load` settles on, the one it falls
+back to included, so every rank compares the same record. Any other warm
+start, like a resume, compares the run's `plugins` list with the one
+`metadata.json` records before reading any state, and refuses another list
+unless `checkpoint.ignore_plugins_mismatch` is set.
 
 ## Symlink updates
 
@@ -272,17 +274,29 @@ Three details that matter:
   of this host, process and call, so no other writer removes or
   replaces it before the rename, and a rename that fails removes it.
 
-The symlink is updated **after** the DCP save completes (async save
-futures are resolved before the next save starts), so `latest` only
-ever points at a fully-flushed checkpoint. Under pipeline parallelism
-each stage saves through its own process group, so every rank first
-waits at a barrier until every stage's save has completed; only then
-does rank 0 move `latest` and prune.
+The symlink is updated **after** the DCP save completes, so `latest`
+only ever points at a fully-flushed checkpoint. A synchronous save
+moves it before `save()` returns. An async save moves it once its
+background write has ended on every rank: at the end of every step the
+training loop's shutdown vote also all-reduces each rank's
+`CheckpointManager.flushing`, which reads the write's future without
+blocking, and at the first step at which no rank is still writing,
+every rank calls `wait()`, which no longer blocks on the write and
+moves `latest`. The check adds no collective to the step, since it
+rides on the vote. The next `save()`, a freeze stage's flush and the
+loop's final `wait()` move `latest` too, if they come first. A crash
+after that step resumes from the async save rather than from the
+checkpoint before it. Under pipeline parallelism each stage saves
+through its own process group, so every rank first waits at a barrier
+until every stage's save has completed; only then does rank 0 move
+`latest` and prune.
 
 A save that fails on any rank (a DCP write or async flush, a rank's
 capture of its own dataloader and RNG state, or rank 0's
 `train_state.pt`, `metadata.json` or move of `latest`) fails on every
-rank, and `latest` never points at it. The barriers that end `save()`,
+rank, and `latest` never points at it. An async write that fails raises
+at the first step at which no rank is still writing, through the same
+`wait()`. The barriers that end `save()`,
 `wait()` and `flush_pending_save()` carry each rank's outcome: a rank
 whose own part failed raises that error, and every other rank raises a
 `RuntimeError` naming the ranks that failed, so no rank is left waiting

@@ -158,7 +158,7 @@ MoE expert kernels compute core's MLPs from the expert weights.
 
 ## Unknown keys
 
-`_apply_dict_to_dataclass` rejects keys not declared on the dataclass.
+The loader rejects keys not declared on the dataclass.
 A typo surfaces immediately:
 
 ```bash
@@ -168,10 +168,11 @@ Valid keys: ['activation', 'dim', ...]
 ```
 
 `--vlm.arch` is the one field an override cannot always change. Each
-arch has its own `[vlm]` config class, picked when the TOML's `[vlm]`
-section is built, and an override keeps that class; so when the TOML
-has a `[vlm]` section, `--vlm.arch` naming another arch is rejected with
-a `ValueError` that says to set `arch` in the TOML instead.
+arch has its own `[vlm]` config class, picked by the `arch` of the
+TOML's `[vlm]` section, whose other keys were written for it, and an
+override keeps that class; so when the TOML has a `[vlm]` section,
+`--vlm.arch` naming another arch is rejected with a `ValueError` that
+says to set `arch` in the TOML instead.
 
 ## Inspecting the final config
 
