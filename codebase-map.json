@@ -1630,7 +1630,7 @@
     "kempnerforge/resilience/health.py": {
       "classes": {
         "NaNDetector": {
-          "purpose": "Detect and track NaN/Inf in loss and gradients with configurable actions (train.nan_action, train.nan_max_consecutive); without CUDA its checks vote over a gloo group of its own (new_control_group), made for the current default group when it is constructed or at its first check under a default group it has none for (the process group started later, or was destroyed and started again), not the default group that async saves use",
+          "purpose": "Detect and track NaN/Inf in loss and gradients with configurable actions (train.nan_action, train.nan_max_consecutive); without CUDA its checks vote over a gloo group of its own, made for the current default group when it is constructed or at its first check under a default group it has none for (the process group started later, or was destroyed and started again), not the default group that async saves use; it holds that group and the default group only by weak reference, so it never keeps a destroyed process group or its store alive",
           "methods": [
             "check_loss(loss, step, grad_norm=None) -> bool (collective: one all-reduce of a flag, on CUDA over the default group or, without CUDA, on the CPU over the detector's own gloo group)",
             "check_gradients(model, step) -> bool (collective: each rank checks the gradients it holds, one all-reduce gives every rank the verdict)",
@@ -1840,12 +1840,12 @@
         "classes": [
           "TestShutdownHandler(16)",
           "TestNaNDetector(29)",
-          "TestNaNDetectorAcrossRanks(4)",
+          "TestNaNDetectorAcrossRanks(5)",
           "TestGPUHealth(2)",
           "TestSLURM(13)",
           "TestResumePathResolution(12)"
         ],
-        "count": 76
+        "count": 77
       },
       "tests/unit/test_shutdown_agreement.py": {
         "classes": [
