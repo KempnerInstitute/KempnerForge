@@ -1946,7 +1946,7 @@
           "TestBuildTrainState(4)",
           "TestRestoreTrainState(5)",
           "TestCheckpointRetention(9)",
-          "TestAsyncCheckpointer(21)",
+          "TestAsyncCheckpointer(20)",
           "TestDataloaderStatePersistence(9)",
           "TestIntersectFreezeMetaByModule(4)",
           "TestPeekSavedStep(5)",
@@ -1976,7 +1976,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 351
+        "count": 350
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [
