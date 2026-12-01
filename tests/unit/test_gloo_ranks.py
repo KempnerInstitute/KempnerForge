@@ -38,6 +38,19 @@ def _reduce(rank: int, world: int, port: int, joins: int) -> None:
             assert total.item() == world * (world + 1) / 2
 
 
+def _pair_then_all(rank: int, world: int, port: int) -> None:
+    """Ranks 0 and 1 reduce in a group of their own, then every rank reduces in one group."""
+    if rank < 2:
+        with gloo_group(rank, 2, port, name="pair"):
+            total = torch.tensor([rank + 1.0])
+            dist.all_reduce(total)
+            assert total.item() == 3
+    with gloo_group(rank, world, port, name="all"):
+        total = torch.tensor([rank + 1.0])
+        dist.all_reduce(total)
+        assert total.item() == world * (world + 1) / 2
+
+
 def _late_rank(rank: int, world: int, port: int, out_dir: str) -> None:
     leave = dist.destroy_process_group
 
@@ -259,6 +272,11 @@ class TestGlooGroup:
     @pytest.mark.parametrize("joins", [1, 2])
     def test_ranks_join_through_the_held_store_and_reduce(self, joins):
         spawn(_reduce, 2, joins)
+
+    def test_named_joins_meet_when_a_rank_skips_a_group(self):
+        """Rank 2 sits out the pair's group, so its count of joins differs from the pair's
+        when all three join one group, and the joins meet by name instead."""
+        spawn(_pair_then_all, 3)
 
     def test_no_rank_leaves_before_every_rank_finished(self, tmp_path):
         """Rank 0 finishes first and still leaves only after rank 1's block ended."""

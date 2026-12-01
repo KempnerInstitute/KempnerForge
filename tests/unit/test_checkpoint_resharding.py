@@ -1,12 +1,17 @@
 """Checkpoints loaded on another world size or parallel layout than the one that saved them.
 
 DCP reshards model and optimizer state on load. A small Transformer trains on one CPU gloo
-mesh and saves; a fresh run on a mesh of another world size or layout resumes it as auto-resume
+mesh and saves; a new run on a mesh of another world size or layout resumes it as auto-resume
 does, with ``checkpoint.ignore_rank_state_mismatch`` for the per-rank state, and holds every
 weight, every optimizer state tensor and every param group setting exactly as saved, then
 trains the next step as the saving run did. The saving run gives each param group a learning
 rate of its own, which only a load of the saved groups restores. A checkpoint loads only into
 the MoE expert layout that saved it.
+
+Starting the ranks costs far more than the runs, so each case starts its ranks once: the saving
+run's ranks join a group of their own and leave it, and the resuming run's ranks then join a
+new group, with a mesh, model, optimizer and checkpoint manager of their own, and read only
+what the save wrote.
 """
 
 from __future__ import annotations
@@ -141,42 +146,66 @@ def _set_group_rates(optimizer: torch.optim.Optimizer) -> None:
         group["lr"] = 2e-2 + 1e-2 * index
 
 
-def _save(rank: int, world: int, port: int, root: str, layouts: list[str]) -> None:
-    """Train ``STEPS`` steps on each layout, each param group at a rate of its own, and save,
-    then record the state saved and the loss and weights of one more step."""
-    with gloo_group(rank, world, port):
-        for layout in layouts:
-            mesh, _, model, optimizer, manager = _run(rank, world, layout, f"{root}/{layout}", 0)
-            _set_group_rates(optimizer)
-            for step in range(1, STEPS + 1):
-                _train_step(model, optimizer, mesh, step)
-            manager.save(STEPS, tokens_seen=TOKENS)
-            saved = _state(model, optimizer)
-            loss = _train_step(model, optimizer, mesh, STEPS + 1)
-            record = {"saved": saved, "loss": loss, "after": _weights(model)}
-            if rank == 0:
-                torch.save(record, Path(root) / f"{layout}.pt")
+def _layout_of(mesh: DeviceMesh) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    """The dimension names and sizes of ``mesh``, as ``LAYOUTS`` gives them."""
+    return tuple(mesh.mesh_dim_names or ()), tuple(mesh.shape)
 
 
-def _resume(rank: int, world: int, port: int, layout: str, ckpt_dir: str, out: str) -> None:
-    """Resume ``ckpt_dir`` on ``layout`` as training does; record what loaded and one more step."""
-    with gloo_group(rank, world, port):
-        mesh, config, model, optimizer, manager = _run(rank, world, layout, ckpt_dir, 1)
+def _save(rank: int, port: int, layout: str, root: str) -> None:
+    """Train ``STEPS`` steps on ``layout``, each param group at a rate of its own, and save,
+    then record the run's world and mesh, the state saved and the loss and weights of one more
+    step."""
+    world = _world(layout)
+    with gloo_group(rank, world, port, name="save"):
+        mesh, _, model, optimizer, manager = _run(rank, world, layout, f"{root}/ckpt", 0)
+        _set_group_rates(optimizer)
+        for step in range(1, STEPS + 1):
+            _train_step(model, optimizer, mesh, step)
+        manager.save(STEPS, tokens_seen=TOKENS)
+        saved = _state(model, optimizer)
+        loss = _train_step(model, optimizer, mesh, STEPS + 1)
+        record = {
+            "run": (dist.get_world_size(), _layout_of(mesh)),
+            "saved": saved,
+            "loss": loss,
+            "after": _weights(model),
+        }
+        if rank == 0:
+            torch.save(record, Path(root) / "saved.pt")
+
+
+def _resume(rank: int, port: int, layout: str, root: str) -> None:
+    """Resume the checkpoint on ``layout`` as training does; record the run's world and mesh,
+    what loaded and one more step."""
+    world = _world(layout)
+    with gloo_group(rank, world, port, name="resume"):
+        mesh, config, model, optimizer, manager = _run(rank, world, layout, f"{root}/ckpt", 1)
         resumed = restore_checkpoint(config, model, None, manager)
         loaded = _state(model, optimizer)
         loss = _train_step(model, optimizer, mesh, STEPS + 1)
-        record = {"resumed": resumed, "loaded": loaded, "loss": loss, "after": _weights(model)}
+        record = {
+            "run": (dist.get_world_size(), _layout_of(mesh)),
+            "resumed": resumed,
+            "loaded": loaded,
+            "loss": loss,
+            "after": _weights(model),
+        }
         if rank == 0:
-            torch.save(record, out)
+            torch.save(record, Path(root) / "resumed.pt")
 
 
-@pytest.fixture(scope="module")
-def saved(tmp_path_factory) -> Path:
-    """Checkpoints of every layout, each with the record of the run that saved it."""
-    root = tmp_path_factory.mktemp("resharding")
-    spawn(_save, 4, str(root), [name for name in LAYOUTS if _world(name) == 4])
-    spawn(_save, 2, str(root), [name for name in LAYOUTS if _world(name) == 2])
-    return root
+def _save_then_resume(
+    rank: int, world: int, port: int, saved_as: str, loaded_as: str, root: str
+) -> None:
+    """Save on the ranks of ``saved_as``, then resume on those of ``loaded_as`` as a new run.
+
+    Each run joins its group by name, since a rank outside the saving run has joined no group
+    before the resuming run's.
+    """
+    if rank < _world(saved_as):
+        _save(rank, port, saved_as, root)
+    if rank < _world(loaded_as):
+        _resume(rank, port, loaded_as, root)
 
 
 def _assert_same(loaded: dict, saved: dict, what: str) -> None:
@@ -192,12 +221,14 @@ class TestLoadOnAnotherLayout:
     @pytest.mark.parametrize(
         ("saved_as", "loaded_as"), CASES, ids=[f"{saved}-to-{loaded}" for saved, loaded in CASES]
     )
-    def test_the_state_loads_exactly_and_training_continues(self, saved, saved_as, loaded_as):
-        reference = torch.load(saved / f"{saved_as}.pt", weights_only=False)
-        out = saved / f"{saved_as}-to-{loaded_as}.pt"
-        spawn(_resume, _world(loaded_as), loaded_as, str(saved / saved_as), str(out))
-        resumed = torch.load(out, weights_only=False)
+    def test_the_state_loads_exactly_and_training_continues(self, tmp_path, saved_as, loaded_as):
+        world = max(_world(saved_as), _world(loaded_as))
+        spawn(_save_then_resume, world, saved_as, loaded_as, str(tmp_path))
+        reference = torch.load(tmp_path / "saved.pt", weights_only=False)
+        resumed = torch.load(tmp_path / "resumed.pt", weights_only=False)
 
+        assert reference["run"] == (_world(saved_as), LAYOUTS[saved_as])
+        assert resumed["run"] == (_world(loaded_as), LAYOUTS[loaded_as])
         assert resumed["resumed"] == (STEPS, TOKENS)
         _assert_same(resumed["loaded"]["weights"], reference["saved"]["weights"], "weights")
         _assert_same(resumed["loaded"]["optimizer"], reference["saved"]["optimizer"], "optimizer")

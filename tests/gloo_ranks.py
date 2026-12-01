@@ -125,7 +125,7 @@ def spawn(fn: Callable[..., Any], world: int, *args: Any) -> None:
 
 @contextlib.contextmanager
 def gloo_group(
-    rank: int, world: int, port: int, timeout: timedelta | None = None
+    rank: int, world: int, port: int, timeout: timedelta | None = None, *, name: str | None = None
 ) -> Iterator[None]:
     """Be ``rank`` of the ``world``-rank gloo group at ``port`` for the block.
 
@@ -135,10 +135,14 @@ def gloo_group(
     an async save's, before it returns. ``timeout`` bounds each collective, as in
     ``init_process_group``, and the wait, which otherwise gives up after ``LEAVE_TIMEOUT``; a
     wait that gives up raises naming the ranks still in their block. Each join in a process
-    uses keys of its own, so a rank function may join, leave and join again.
+    uses keys of its own, so a rank function may join, leave and join again. The keys follow
+    the count of the process's joins, so every rank must join the same groups in the same
+    order, unless each join gives a ``name`` to key it by instead: two ranks that save in a
+    group of their own and then resume with two more name both groups. A named join leaves
+    the count as it was.
     """
     client = dist.TCPStore(HOST, port, is_master=False, timeout=STORE_TIMEOUT)
-    join = f"join{next(_joins)}"
+    join = f"join{next(_joins)}" if name is None else name
     client.set(f"joined/{rank}", join)
     store = dist.PrefixStore(join, client)
     dist.init_process_group("gloo", store=store, rank=rank, world_size=world, timeout=timeout)
