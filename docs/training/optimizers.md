@@ -261,6 +261,7 @@ muon_ns_steps = 5
 muon_nesterov = false
 muon_adjust_lr = "original"
 muon_orthogonalize = "local"
+muon_ns_dtype = "fp32"
 muon_router = false
 # muon_adam_lr omitted -> the internal AdamW uses Muon's LR
 weight_decay = 0.1
@@ -357,7 +358,19 @@ Momentum and update scale:
 
 Newton-Schulz coefficients (hard-coded): `a = 3.4445, b = -4.7750, c =
 2.0315`, Frobenius-normalized input — standard values from the Muon
-paper. A tall matrix is iterated as its transpose, so the Gram matrix the
+paper.
+
+`muon_ns_dtype` is the dtype Newton-Schulz iterates in: `"fp32"`
+(default) or `"bf16"`, the dtype `torch.optim.Muon` and Keller Jordan's
+reference use. It changes only that step. The momentum buffer stays in
+the parameter dtype, and the orthogonalized update is cast back to the
+momentum's dtype before it is scaled and applied. With `"bf16"` each
+update is cast to bf16 before Newton-Schulz, so under
+`muon_orthogonalize = "exact"` the all-to-alls that gather and scatter
+the shards carry bf16, half the traffic of fp32 momentum. `train.tf32`
+does not touch a bf16 Newton-Schulz. A resume keeps the
+`muon_ns_dtype` the checkpoint was saved with, and a checkpoint saved
+before the option existed resumes with `"fp32"`. A tall matrix is iterated as its transpose, so the Gram matrix the
 iteration squares is `min(rows, cols)` on a side.
 
 The shipped
