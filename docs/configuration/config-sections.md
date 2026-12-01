@@ -445,6 +445,11 @@ again once the encoder has reported its token count.
 [Validation rules](validation-rules.md)):
 
 - `data.pack_sequences` and `data.hf_max_images != 1` need `joint_decoder`.
+- `[[data.datasets]]`, a data phase's `dataset_weights` and the annealing
+  shortcut (`data.anneal_start_step` with `data.anneal_weights`) are refused
+  for every arch: a VLM run reads its data from the `data.hf_*` fields or
+  `[video]` and builds no mixture. A phase's `lr_scale` still applies (see
+  [Validation rules](validation-rules.md#a-mixture-on-a-vlm-run)).
 - `distributed.pp > 1` is refused for every arch.
 - `distributed.tp > 1` is refused for `mot`, and for the other arches while
   sequence parallelism is on (see
@@ -587,12 +592,21 @@ patch features for the adapter. `[vlm]` requires this section; a run without
 | `feature_dim` | `int` | `0` | width of the features the encoder returns; `0` → read at build time (the Hugging Face tower config's `hidden_size`, or `768` for `"random"`); must be non-negative |
 | `num_tokens` | `int` | `0` | tokens the encoder returns per image; `0` → read at build time (`(image_size // patch_size)²` from the Hugging Face tower config, without CLIP's class token, or `16` for `"random"`); a positive value lets the config check the sequence length (see [`[vlm]`](#vlm-vlmconfig)); must be non-negative |
 | `mixed_precision` | `"bf16" \| "fp32" \| None` | `None` | dtype the encoder computes in, independent of `train.mixed_precision`, while its parameters keep the dtype they were loaded in; `None` (left out of the TOML) keeps the default: an encoder FSDP2 wraps computes in the language model's compute dtype, and one it does not wrap in its loaded dtype, except on one GPU with `train.fp32_master_weights`, where the forward runs under `torch.autocast` and the encoder's matmuls run in bf16 (see [FSDP2](../distributed/fsdp2.md#what-it-shards) and [fp32 master weights](../distributed/fsdp2.md#fp32-master-weights)) |
+| `drop_pooling_head` | `bool` | `False` | remove a SigLIP tower's attention-pooling head, whose pooled output the encoder never returns; only a `type` whose builder declares a `drop_pooling_head` parameter takes it (`"siglip2"` among the built-in ones), and any other is refused when the config loads; the build refuses a tower without a pooling head |
 
 On a VLM run, a Hugging Face encoder with `feature_dim` or `num_tokens` above
 `0` logs a warning when `JobConfig` is built: the values replace the ones the
 encoder reads from its model and can disagree with them. Leave both at `0`
 unless the model's config has no `hidden_size`, which the build then asks to
 be given as `feature_dim`.
+
+`drop_pooling_head` changes the encoder's tensors, which a checkpoint holds
+whether the encoder trains or not. Loading the model from a checkpoint saved
+with the head into a run that drops it is refused unless
+`checkpoint.ignore_extra_model_tensors` is set, which leaves the head's
+tensors unread. The other way round, from a checkpoint saved without the
+head into a run that keeps it, is refused, and that flag does not cover it
+(see [`[checkpoint]`](#checkpoint-checkpointconfig)).
 
 ## `[adapter]`: `AdapterConfig`
 
