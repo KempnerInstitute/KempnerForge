@@ -159,7 +159,7 @@ class TrainConfig:
 
     @property
     def reduces_every_micro_step(self) -> bool:
-        """Whether FSDP2 reduces every micro-step's gradients, not only the last one's."""
+        """Whether the transformer's FSDP2 units reduce every micro-step, as a pipeline stage."""
         return self.grad_reduce_dtype == "bf16"
 
     @property

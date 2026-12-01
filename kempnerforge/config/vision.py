@@ -38,8 +38,9 @@ Field summary:
   (``"fp32"``, the default, or ``"bf16"``), set apart from
   ``train.grad_reduce_dtype`` and from ``mixed_precision``: a bf16 reduce of an
   encoder that computes in fp32 rounds its gradients to bf16 for the reduce
-  only. A VLM step reduces every micro-step, so gradients are accumulated and
-  stepped in the encoder's parameter dtype either way. ``"bf16"`` is refused
+  only. With ``"bf16"`` the encoder's unit syncs on every micro-step (see
+  ``kempnerforge.training.grad.maybe_no_sync``), so gradients are accumulated
+  and stepped in the encoder's parameter dtype either way. ``"bf16"`` is refused
   where the encoder is not FSDP2-wrapped: by ``JobConfig.validate`` without a
   data-parallel mesh, and at build when no step of the run trains it.
 - ``drop_pooling_head`` removes a SigLIP tower's attention-pooling head, which

@@ -122,14 +122,18 @@ before the sum. When the unit also computes in bf16 the gradients are
 bf16 already and FSDP2 casts nothing before the reduce.
 
 With `grad_accum_steps > 1`, `"bf16"` also changes when the reduce
-runs. With `"fp32"` the text and pipeline paths skip the gradient sync
-until the last micro-step: FSDP2 holds the running sum unsharded in the
-reduce dtype (fp32) and reduces once per step. With `"bf16"` every
-micro-step is reduced, one reduce-scatter per micro-step instead of one
-per step, and FSDP2 adds each reduced gradient into the sharded
-gradient, so the running sum is kept in `master_dtype` and never in
-bf16. A VLM step already reduces every micro-step (the wrapper is not
-an FSDP2 unit), whatever either reduce dtype is.
+runs. `maybe_no_sync` skips the sync of a unit that reduces in fp32
+until the last micro-step: FSDP2 holds its running sum unsharded in
+fp32 and reduces once per step. A unit that reduces in bf16 is left
+syncing on every micro-step, one reduce-scatter per micro-step instead
+of one per step, and FSDP2 adds each reduced gradient into the sharded
+gradient, so its running sum is kept in `master_dtype` and never in
+bf16. The choice is per unit, read from the unit's policy: on a VLM the
+transformer and adapter follow `train.grad_reduce_dtype` and the
+encoder follows `vision_encoder.grad_reduce_dtype`, so one can sync
+every micro-step while the other syncs once. A pipeline stage does the
+same with `train.grad_reduce_dtype = "bf16"`: it is built as a stage
+that keeps FSDP2's sync on for each microbatch's backward.
 
 What it does not change:
 

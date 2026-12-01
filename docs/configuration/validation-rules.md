@@ -104,6 +104,7 @@ File:
 - `muon_ns_steps > 0`.
 - `muon_adjust_lr ∈ {"original", "match_rms_adamw", "spectral_unclamped"}`.
 - `muon_orthogonalize ∈ {"local", "exact"}`.
+- `muon_ns_dtype ∈ {"fp32", "bf16"}`.
 - `schedule_free_warmup_steps ≥ 0`.
 - `lr_multipliers` maps non-empty module names without `/` to finite numbers `> 0`. A non-empty one
   needs a `[vlm]` section whose `module_patterns` names every listed module; this is checked

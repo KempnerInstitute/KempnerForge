@@ -101,8 +101,8 @@ contributing normally or drifting. A rising `loss/code` while
 
 `mix_temperature` rescales the declared `weight` values before
 normalization. The math in
-[`MixtureSampler.__init__`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/sampler.py)
-is:
+[`_mixture_probs`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/sampler.py),
+which `MixtureSampler` runs at construction and in `update_weights`, is:
 
 ```python
 log_w  = [log(max(w, 1e-12)) / temperature for w in weights]

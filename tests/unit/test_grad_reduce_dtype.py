@@ -1,8 +1,8 @@
 """``train.grad_reduce_dtype`` and ``vision_encoder.grad_reduce_dtype``.
 
-The config fields, the refusals where FSDP2 wraps nothing to reduce, the no-sync decision of
-the text step, and the FSDP2 policies and pipeline stage the training build
-(``entry.build_model``) gives each unit, on gloo ranks on CPU. That a bf16 policy reduces in
+The config fields, the refusals where FSDP2 wraps nothing to reduce, and, on gloo ranks on
+CPU, the FSDP2 policies and pipeline stage the training build (``entry.build_model``) gives
+each unit and which units ``maybe_no_sync`` turns the sync off for. That a bf16 policy reduces in
 bf16, and that the running sum over micro-steps then stays in the master dtype, is checked on
 GPUs in ``tests/distributed/test_fsdp.py`` and ``tests/distributed/test_pp.py``.
 """
@@ -35,10 +35,8 @@ from kempnerforge.distributed.parallel import (
 )
 from kempnerforge.model.vision import VisionEncoder
 from kempnerforge.training.grad import maybe_no_sync
-from kempnerforge.training.loop import text_step
 from kempnerforge.training.runtime import RuntimeContext
 from tests.gloo_ranks import gloo_group, spawn
-from tests.unit.test_train_entry import TinyTextModel, make_config, make_session
 
 ENCODER = "test_grad_reduce_linear"
 TOKENS = 4
@@ -230,36 +228,6 @@ def test_validate_leaves_the_defaults_alone_on_one_gpu() -> None:
     _job(1, DistributedConfig(), "fp32", "fp32")
 
 
-class _RecordsSync(TinyTextModel):
-    """A text model that records ``set_requires_gradient_sync`` calls, as an FSDP2 root takes."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.sync_calls: list[bool] = []
-
-    def set_requires_gradient_sync(self, requires: bool) -> None:
-        self.sync_calls.append(requires)
-
-
-@pytest.mark.parametrize(("reduce", "calls"), [("fp32", [False, True]), ("bf16", [])])
-def test_text_step_skips_the_sync_only_with_an_fp32_reduce(reduce: str, calls: list[bool]) -> None:
-    """With ``"bf16"`` every micro-step syncs, so FSDP2 never holds a bf16 running sum."""
-    model = _RecordsSync()
-    config = make_config(max_steps=1, grad_accum_steps=2, grad_reduce_dtype=reduce)
-    text_step(make_session(config, model=model), 0)
-    assert model.sync_calls == calls
-
-
-def test_sync_every_step_keeps_the_sync_on() -> None:
-    model = _RecordsSync()
-    with maybe_no_sync(model, 0, 2, sync_every_step=True):
-        pass
-    assert model.sync_calls == []
-    with maybe_no_sync(model, 0, 2):
-        pass
-    assert model.sync_calls == [False, True]
-
-
 def test_build_without_a_mesh_refuses_a_bf16_encoder_reduce(linear_encoder: str) -> None:
     with pytest.raises(ValueError, match="vision_encoder.grad_reduce_dtype = 'bf16' has no effect"):
         _build(
@@ -280,6 +248,27 @@ def _policies(model: nn.Module) -> dict[str, dict[str, str]]:
                 "cast": str(policy.cast_forward_inputs),
             }
     return out
+
+
+def _sync_flags(model: nn.Module) -> dict[str, bool]:
+    """Whether each FSDP2 unit reduces its gradients after this backward, by module name."""
+    return {
+        name or "<root>": all(
+            group.reduce_grads for group in module._get_fsdp_state()._fsdp_param_groups
+        )
+        for name, module in model.named_modules()
+        if isinstance(module, FSDPModule)
+    }
+
+
+def _sync_during_early_micro_step(
+    wrapped: nn.Module, model: nn.Module | None = None
+) -> dict[str, Any]:
+    """Each unit's sync flag inside ``maybe_no_sync`` on the first of two micro-steps, and after."""
+    model = model or wrapped
+    with maybe_no_sync(wrapped, 0, 2):
+        inside = _sync_flags(model)
+    return {"inside": inside, "after": all(_sync_flags(model).values())}
 
 
 def _runtime(rank: int, world: int, mesh) -> RuntimeContext:
@@ -311,7 +300,11 @@ def _check_builds(rank: int, world: int, port: int, out: str) -> None:
             model, pipeline = build_model(config, runtime, lambda logits, labels: logits.sum())
             assert pipeline is None
             results[key] = _policies(model)
-            results[f"{key}_syncs_every_step"] = not hasattr(model, "set_requires_gradient_sync")
+            results[f"{key}_sync"] = _sync_during_early_micro_step(model)
+            if key == "vlm_train_bf16":
+                results[f"{key}_compiled_sync"] = _sync_during_early_micro_step(
+                    torch.compile(model), model
+                )
         probe = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16, output_dtype=torch.float32
         )
@@ -377,10 +370,31 @@ def test_training_build_gives_each_unit_its_reduce_dtype(
         assert parts["vision_encoder"] == {encoder}
 
 
-def test_training_build_keeps_a_text_root_that_skips_the_sync(builds: dict[str, Any]) -> None:
-    """The text root is an FSDP2 unit whose sync the step can turn off; the VLM wrapper is not."""
-    assert not builds["text_bf16_syncs_every_step"]
-    assert builds["vlm_default_syncs_every_step"]
+@pytest.mark.parametrize(
+    "case",
+    [
+        "text_fp32",
+        "text_bf16",
+        "vlm_default",
+        "vlm_train_bf16",
+        "vlm_encoder_bf16",
+        "vlm_both_bf16",
+    ],
+)
+def test_only_units_that_reduce_in_fp32_skip_the_sync(builds: dict[str, Any], case: str) -> None:
+    """A unit that reduces in bf16 syncs on every micro-step; one that reduces in fp32 skips."""
+    sync = builds[f"{case}_sync"]
+    assert set(sync["inside"]) == set(builds[case])
+    for name, synced in sync["inside"].items():
+        assert synced == (builds[case][name]["reduce"] == "torch.bfloat16"), (name, synced)
+    assert sync["after"]
+
+
+def test_a_compiled_vlm_switches_its_units_one_by_one(builds: dict[str, Any]) -> None:
+    assert builds["vlm_train_bf16_compiled_sync"] == builds["vlm_train_bf16_sync"]
+    inside = builds["vlm_train_bf16_sync"]["inside"]
+    assert not inside["vision_encoder"]
+    assert inside["adapter"] and inside["transformer"]
 
 
 def test_a_callers_policy_reaches_an_encoder_with_default_fields(builds: dict[str, Any]) -> None:
