@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, get_args
@@ -40,6 +41,10 @@ class TrainConfig:
 
     ``nan_action`` and ``nan_max_consecutive`` set the training loop's ``NaNDetector``:
     its response to a NaN/Inf step, and how many in a row stop the loop.
+
+    ``shutdown_timeout_sec`` bounds a rank's shutdown with a forced exit; ``0`` disables it,
+    and left unset a ``SIGTERM``'s fits the launch script's signal lead (see
+    ``kempnerforge.resilience.signal_handler.resolve_shutdown_timeouts``).
     """
 
     batch_size: int = 8
@@ -58,7 +63,7 @@ class TrainConfig:
     z_loss_weight: float = 0.0
     ce_chunk_size: int = 0
     fp32_cross_entropy: bool = False
-    shutdown_timeout_sec: float = 600.0
+    shutdown_timeout_sec: float | None = None
     nccl_health_check_interval: int = 0
     nan_action: NaNAction = "warn"
     nan_max_consecutive: int = 10
@@ -93,6 +98,11 @@ class TrainConfig:
             )
         if self.nan_max_consecutive <= 0:
             raise ValueError("nan_max_consecutive must be positive")
+        if self.shutdown_timeout_sec is not None and not 0 <= self.shutdown_timeout_sec < math.inf:
+            raise ValueError(
+                "shutdown_timeout_sec must be a finite number of seconds >= 0, where 0 disables "
+                f"the forced exit, or unset (got {self.shutdown_timeout_sec!r})"
+            )
 
     @property
     def param_dtype(self) -> torch.dtype:

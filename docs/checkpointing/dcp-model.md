@@ -238,8 +238,16 @@ the slowest rank stalled for 0.67 s on the first pinned save and 0.13 to
 0.18 s on later ones, against about 0.6 s for `"async"`.
 
 `dcp.async_save()` returns a future, and `wait()` calls its `.result()`,
-which blocks until the background writer has flushed to disk. Training calls `ckpt_mgr.wait()` once before shutdown
-(`training/loop.py::run_training_loop`) to flush any pending save.
+which blocks until the background writer has flushed to disk, then moves
+`latest` to the save. The training loop does not leave that to the next
+save: at the end of every step its shutdown vote also all-reduces each
+rank's `CheckpointManager.flushing`, which reads the future's `done()`
+without blocking, and at the first step at which no rank is still
+writing, every rank calls `ckpt_mgr.wait()`, which no longer blocks on
+the write (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)). The
+loop calls `ckpt_mgr.wait()` once more before shutdown
+(`training/loop.py::run_training_loop`) to flush a save still pending.
 
 ## Process groups
 

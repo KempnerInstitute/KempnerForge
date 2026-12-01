@@ -170,5 +170,14 @@ class AsyncCheckpointer:
 
     @property
     def is_pending(self) -> bool:
-        """Check if an async save is still in progress."""
+        """Whether an async save was started and ``wait()`` has not drained it yet."""
         return self._pending_future is not None
+
+    @property
+    def is_flushing(self) -> bool:
+        """Whether the pending save's background write is still running; never blocks.
+
+        False with nothing pending, and once the write has ended, whether it succeeded or
+        failed: ``wait()`` then returns, or raises the write's error, at once.
+        """
+        return self._pending_future is not None and not self._pending_future.done()
