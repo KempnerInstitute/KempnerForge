@@ -82,13 +82,16 @@
       ],
       "classes": {
         "TrainConfig": {
-          "purpose": "Training hyperparameters (steps, batch, seq_len, precision, loss, grad accum, NaN detector action and threshold)",
+          "purpose": "Training hyperparameters (steps, batch, seq_len, precision, loss, grad accum, NaN detector action and threshold, forced-exit timeout, unset to fit the launch script's signal lead)",
           "properties": [
             "param_dtype",
             "is_fp8"
           ]
         }
-      }
+      },
+      "tested_by": [
+        "tests/unit/test_shutdown_timeout.py::TestShutdownTimeoutConfig"
+      ]
     },
     "kempnerforge/config/optimizer.py": {
       "classes": {
@@ -1000,7 +1003,8 @@
         "_apply_stage_specs(model, specs, pattern_map) -> dict (one FreezeStage: refreshes the FSDP2 dtypes of what it unfreezes and resets a compiled model when it unfreezes parameters)",
         "_start_lr_schedule(session) (an optimizer the checkpointer did not restore starts at the scheduler's last rate times the active lr_scale)",
         "_batch_counts(batch, image_positions) -> (documents, image_tokens, text_tokens, encoder_images)",
-        "_step_counts(session, result) -> (tokens, documents, encoder_images) over the DP ranks"
+        "_step_counts(session, result) -> (tokens, documents, encoder_images) over the DP ranks",
+        "_shutdown_if_requested(session, step, tokens_seen, saved_this_step, nan_skipped) -> bool (the per-step vote, one all-reduce of the shutdown flag and CheckpointManager.flushing: a shutdown on any rank writes or drains the emergency checkpoint; otherwise a pending async save that no rank is still writing is drained, which moves latest)"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py::TestLoopPeriodicWork",
@@ -1019,7 +1023,9 @@
         "tests/unit/test_dp_info.py::TestLoggedMetricsOverDataParallel",
         "tests/e2e/test_training_e2e.py",
         "tests/unit/test_shutdown_agreement.py::TestLoopStopsOnEveryRank",
-        "tests/unit/test_schedule_state.py"
+        "tests/unit/test_schedule_state.py",
+        "tests/unit/test_train_entry.py::TestDrainAFinishedSave",
+        "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished"
       ]
     },
     "kempnerforge/training/entry.py": {
@@ -1041,7 +1047,9 @@
         "tests/unit/test_train_entry.py::TestNanCountAcrossResume",
         "tests/unit/test_schedule_state.py",
         "tests/e2e/test_training_e2e.py",
-        "tests/smoke/test_smoke.py"
+        "tests/smoke/test_smoke.py",
+        "tests/unit/test_slurm_scripts.py",
+        "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts"
       ]
     },
     "kempnerforge/data/dataset.py": {
@@ -1381,7 +1389,8 @@
         "dp_mean(value, groups, device) -> float",
         "clip_grad_norm_(model, max_norm, foreach, pp_group) -> Tensor",
         "new_control_group(timeout_sec) -> ProcessGroup | None",
-        "any_rank(flag, group) -> bool"
+        "any_rank(flag, group) -> bool",
+        "any_rank_each(flags, group) -> list[bool] (each flag reduced over the group, all in one MAX all-reduce)"
       ],
       "tested_by": [
         "tests/unit/test_distributed.py::TestClipGradNorm",
@@ -1426,6 +1435,7 @@
           "methods": [
             "save(step, tokens_seen, scheduler, dataloader, extra)",
             "has_pending_save (property: an async save to drain or a latest commit to make)",
+            "flushing (property: whether this rank's background write of the pending async save is still running, read without blocking; the loop reduces it with its shutdown vote and drains a save no rank is still writing, which moves latest)",
             "wait()",
             "flush_pending_save()",
             "peek_saved_step(path) -> int | None (this rank's read of a candidate's metadata.json step; None when absent, unreadable, not a JSON object or not a non-negative integer; load does not use it)",
@@ -1506,7 +1516,8 @@
         "tests/unit/test_checkpoint_per_rank.py",
         "tests/unit/test_data_position.py",
         "tests/unit/test_streaming_resume.py",
-        "tests/unit/test_pipeline_checkpoint_layouts.py"
+        "tests/unit/test_pipeline_checkpoint_layouts.py",
+        "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished"
       ]
     },
     "kempnerforge/checkpoint/layout.py": {
@@ -1536,7 +1547,8 @@
         "AsyncCheckpointer": {
           "purpose": "Non-blocking checkpoint saver using dcp.async_save()",
           "properties": [
-            "is_pending"
+            "is_pending",
+            "is_flushing"
           ],
           "methods": [
             "save(state_dict, checkpoint_id, process_group, planner)",
@@ -1715,7 +1727,7 @@
     "kempnerforge/resilience/signal_handler.py": {
       "classes": {
         "ShutdownHandler": {
-          "purpose": "Cooperative shutdown for SIGTERM/SIGUSR1 (SLURM preemption)",
+          "purpose": "Cooperative shutdown for SIGTERM/SIGUSR1 (SLURM preemption): a SIGTERM arms sigterm_timeout_sec, a SIGUSR1 or request() timeout_sec, and a later SIGTERM brings a longer deadline forward; timeout_sec=None resolves both as training does; the signal and forced-exit lines are logged on every rank; every change to the timer is queued and applied in order by one caller under a lock that is only tried, so a signal whose handler interrupts an arming only queues its own",
           "properties": [
             "shutdown_requested",
             "signal_received"
@@ -1732,7 +1744,16 @@
         }
       },
       "tested_by": [
-        "tests/unit/test_resilience.py::TestShutdownHandler"
+        "tests/unit/test_resilience.py::TestShutdownHandler",
+        "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts",
+        "tests/unit/test_shutdown_timeout.py::TestEachSignalsTimeout",
+        "tests/unit/test_shutdown_timeout.py::TestASignalWhileArming",
+        "tests/unit/test_shutdown_timeout.py::TestShutdownLinesOnEveryRank",
+        "tests/unit/test_slurm_scripts.py"
+      ],
+      "functions": [
+        "resolve_shutdown_timeouts(configured) -> (timeout_sec, sigterm_timeout_sec) (set, train.shutdown_timeout_sec is both, with a warning when it is not below KEMPNERFORGE_SHUTDOWN_LEAD_SEC; unset, a SIGUSR1 gets 600 s and a SIGTERM 3/4 of that lead, or 600 s without it; refuses a lead that is not a positive number of seconds)",
+        "ignore_shutdown_signals_in_worker(worker_id) (DataLoader worker_init_fn: workers ignore SIGTERM and SIGUSR1, so the step in flight can finish)"
       ]
     },
     "kempnerforge/resilience/elastic.py": {
@@ -1913,10 +1934,10 @@
       },
       "tests/unit/test_shutdown_agreement.py": {
         "classes": [
-          "TestAnyRank(4)",
+          "TestAnyRank(6)",
           "TestLoopStopsOnEveryRank(7)"
         ],
-        "count": 11
+        "count": 13
       },
       "tests/unit/test_schedule_state.py": {
         "classes": [
@@ -1934,11 +1955,12 @@
           "TestBuildTrainState(4)",
           "TestRestoreTrainState(5)",
           "TestCheckpointRetention(9)",
-          "TestAsyncCheckpointer(7)",
+          "TestAsyncCheckpointer(18)",
           "TestDataloaderStatePersistence(9)",
           "TestIntersectFreezeMetaByModule(4)",
           "TestPeekSavedStep(5)",
           "TestFlushPendingSave(1)",
+          "TestHasPendingSave(3)",
           "TestSaveVLMFreezeMetadata(3)",
           "TestSaveTrackingSidecar(24)",
           "TestSaveCheckpointRegistration(39)",
@@ -1963,7 +1985,27 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 329
+        "count": 343
+      },
+      "tests/unit/test_checkpoint_publish.py": {
+        "classes": [
+          "TestAFinishedAsyncSaveIsPublished(3)"
+        ],
+        "count": 3
+      },
+      "tests/unit/test_shutdown_timeout.py": {
+        "classes": [
+          "TestResolveShutdownTimeouts(9)",
+          "TestEachSignalsTimeout(8)",
+          "TestASignalWhileArming(1)",
+          "TestShutdownLinesOnEveryRank(1)",
+          "TestShutdownTimeoutConfig(3)"
+        ],
+        "count": 22
+      },
+      "tests/unit/test_slurm_scripts.py": {
+        "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, an srun script unless it is already set, so a lead set at submit time reaches the srun ranks but not singlenode.sh's, which keep torchrun's 30, and under each the default forced-exit timer fires before the launcher can kill the ranks",
+        "count": 9
       },
       "tests/unit/test_checkpoint_per_rank.py": {
         "classes": [
