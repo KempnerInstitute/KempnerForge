@@ -62,7 +62,7 @@ private function behind it that also says why not. Two fallbacks:
    `metadata.json` included, so one that lost files after it was
    committed is skipped with a warning and the scan picks the
    checkpoint. When nothing is complete and the target holds all its
-   shards but lost `train_state.pt` or `metadata.json`, it is resumed
+   shards but lost `train_state.pt` or `metadata.json`, it is chosen
    anyway, after an error log, instead of the run starting over from
    step 0: the load then refuses a target without `train_state.pt`,
    and the optimizer state of one without `metadata.json`, the only
@@ -428,9 +428,9 @@ committed and the save still succeeds on every rank.
   train state an exact resume restores). If not, it picks the newest
   complete `step_N` beside it and logs a warning; with none, it keeps
   the checkpoint as resolved, and the load fails on the stage that lacks
-  its shards, or refuses the optimizer state that lacks its train state
-  or, when only `metadata.json` is gone, the record of the weight-decay
-  scope it was saved under.
+  its shards, or refuses its optimizer state, which needs
+  `train_state.pt` for the step it was saved at and `metadata.json` for
+  the weight-decay scope it was saved under.
   A stage that never
   created its directory is noticed here too, by the degree the
   checkpoint records or, for one saved before that record, by the

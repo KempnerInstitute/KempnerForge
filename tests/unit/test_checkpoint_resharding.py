@@ -11,7 +11,9 @@ the MoE expert layout that saved it.
 Starting the ranks costs far more than the runs, so each case starts its ranks once: the saving
 run's ranks join a group of their own and leave it, and the resuming run's ranks then join a
 new group, with a mesh, model, optimizer and checkpoint manager of their own, and read only
-what the save wrote.
+what the save wrote. Each rank is one process for both runs, so a resuming rank below the
+saving run's world size resumes in the process that saved: every resuming rank does in the
+4-to-2 and 4-to-4 cases, and only the 2-to-4 cases resume on ranks, 2 and 3, that never saved.
 """
 
 from __future__ import annotations

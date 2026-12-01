@@ -406,7 +406,7 @@ restarting its warmup and the data stream starting over. So:
   none is complete, training starts from step 0 (or from
   `checkpoint.load_path`, if set), which it reports at ERROR level,
   unless `latest` names such a directory whose shards are all there:
-  that one is resumed after the ERROR, and the load refuses it as
+  that one is chosen after the ERROR, and the load refuses it as
   above when it has no `train_state.pt`. `scripts/eval.py` loads the
   weights alone, so its scan keeps such a directory
   (`require_train_state=False`).
