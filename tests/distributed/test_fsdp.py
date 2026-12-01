@@ -12,7 +12,12 @@ import torch
 import torch.distributed as dist
 
 from kempnerforge.config.schema import ActivationCheckpointing, ModelConfig
-from kempnerforge.distributed.parallel import apply_ac, apply_fsdp2, get_dp_mesh
+from kempnerforge.distributed.parallel import (
+    apply_ac,
+    apply_fsdp2,
+    default_mp_policy,
+    get_dp_mesh,
+)
 from kempnerforge.distributed.setup import get_world_info
 from kempnerforge.model.transformer import Transformer
 
@@ -102,6 +107,37 @@ class TestFSDP2:
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         assert torch.isfinite(grad_norm), f"Grad norm not finite: {grad_norm}"
+
+
+class TestGradReduceDtype:
+    """A bf16 ``reduce_dtype`` reduces in bf16 even when the parameters are stored in fp32."""
+
+    @staticmethod
+    def _local_grads(mesh, reduce_dtype: torch.dtype) -> list[torch.Tensor]:
+        torch.manual_seed(0)
+        model = Transformer(SMALL_CONFIG).cuda()
+        apply_fsdp2(model, mesh, mp_policy=default_mp_policy(torch.bfloat16, reduce_dtype))
+        torch.manual_seed(1 + dist.get_rank())
+        tokens = torch.randint(0, 1000, (2, 32), device="cuda")
+        model(tokens).float().mean().backward()
+        grads = []
+        for p in model.parameters():
+            assert p.dtype == torch.float32
+            assert p.grad is not None and p.grad.dtype == torch.float32
+            grads.append(p.grad.to_local().flatten())
+        return grads
+
+    def test_bf16_reduce_leaves_bf16_values_in_fp32_grads(self, distributed_env):
+        if dist.get_world_size() < 2:
+            pytest.skip("needs at least two ranks to reduce")
+        grads = torch.cat(self._local_grads(distributed_env, torch.bfloat16))
+        assert torch.equal(grads, grads.bfloat16().float())
+
+    def test_fp32_reduce_keeps_bits_bf16_cannot_hold(self, distributed_env):
+        if dist.get_world_size() < 2:
+            pytest.skip("needs at least two ranks to reduce")
+        grads = torch.cat(self._local_grads(distributed_env, torch.float32))
+        assert not torch.equal(grads, grads.bfloat16().float())
 
 
 class TestActivationCheckpointing:

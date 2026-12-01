@@ -30,6 +30,7 @@ from kempnerforge.distributed.parallel import (
     autocast_dtype,
     build_parallel_model,
     default_mp_policy,
+    is_fsdp_wrapped,
 )
 from kempnerforge.distributed.setup import destroy_distributed
 from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
@@ -72,6 +73,15 @@ from kempnerforge.training.scheduler import build_scheduler
 logger = get_logger(__name__)
 
 
+def _refuse_unused_grad_reduce_dtype(grad_reduce_dtype: str, model: torch.nn.Module) -> None:
+    """Refuse a non-default ``train.grad_reduce_dtype`` on a model FSDP2 did not wrap."""
+    if grad_reduce_dtype != "fp32" and not is_fsdp_wrapped(model):
+        raise ValueError(
+            f"train.grad_reduce_dtype = {grad_reduce_dtype!r} has no effect: FSDP2 does not "
+            "wrap this model (no data-parallel mesh), so no gradient is reduced. Leave it 'fp32'."
+        )
+
+
 def build_model(
     config: JobConfig, runtime: RuntimeContext, loss_fn: LossFn
 ) -> tuple[torch.nn.Module, PipelineBundle | None]:
@@ -88,7 +98,7 @@ def build_model(
     tc = config.train
     device = runtime.device
     device_mesh = runtime.device_mesh
-    mp_policy = default_mp_policy(tc.param_dtype)
+    mp_policy = default_mp_policy(tc.param_dtype, tc.reduce_dtype)
 
     if config.distributed.pp <= 1:
         model = build_parallel_model(
@@ -105,6 +115,7 @@ def build_model(
             compile_model=tc.compile_model,
             fp8=tc.is_fp8,
         )
+        _refuse_unused_grad_reduce_dtype(tc.grad_reduce_dtype, model)
         return model, None
 
     from kempnerforge.distributed.pipeline_parallel import (
@@ -144,6 +155,7 @@ def build_model(
         apply_ac(stage_mod, tc.activation_checkpointing)
         apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
 
+    _refuse_unused_grad_reduce_dtype(tc.grad_reduce_dtype, stage_mod)
     model: torch.nn.Module = stage_mod
     if tc.compile_model:
         logger.info("Compiling model with torch.compile...")

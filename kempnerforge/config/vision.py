@@ -34,6 +34,13 @@ Field summary:
   matmuls where it runs. It applies to the training build
   (``build_parallel_model``); ``build_vlm_wrapper`` leaves every dtype to
   its caller.
+- ``grad_reduce_dtype`` is the dtype FSDP2 reduces the encoder's gradients in
+  (``"fp32"``, the default, or ``"bf16"``), set apart from
+  ``train.grad_reduce_dtype`` and from ``mixed_precision``: a bf16 reduce of an
+  encoder that computes in fp32 rounds its gradients to bf16 for the reduce
+  only. Gradients are accumulated and stepped in the encoder's parameter dtype
+  either way. ``"bf16"`` is refused at build when the encoder is not
+  FSDP2-wrapped (no data-parallel mesh, or no step of the run trains it).
 - ``drop_pooling_head`` removes a SigLIP tower's attention-pooling head, which
   HF runs for a pooled output the encoder never returns. Only an encoder whose
   builder declares a ``drop_pooling_head`` parameter takes it (``siglip2``);
@@ -68,6 +75,7 @@ class VisionEncoderConfig:
     feature_dim: int = 0
     num_tokens: int = 0
     mixed_precision: Literal["bf16", "fp32"] | None = None
+    grad_reduce_dtype: Literal["fp32", "bf16"] = "fp32"
     drop_pooling_head: bool = False
 
     def __post_init__(self) -> None:
@@ -91,6 +99,11 @@ class VisionEncoderConfig:
                 "vision_encoder.mixed_precision must be one of ['bf16', 'fp32'] "
                 f"or unset (got {self.mixed_precision!r})"
             )
+        if self.grad_reduce_dtype not in ("fp32", "bf16"):
+            raise ValueError(
+                "vision_encoder.grad_reduce_dtype must be one of ['fp32', 'bf16'] "
+                f"(got {self.grad_reduce_dtype!r})"
+            )
         if self.drop_pooling_head and not _declares_drop_pooling_head(
             registry.get_vision_encoder(self.type)
         ):
@@ -107,6 +120,13 @@ class VisionEncoderConfig:
         import torch
 
         return {"bf16": torch.bfloat16, "fp32": torch.float32}[self.mixed_precision]
+
+    @property
+    def reduce_dtype(self) -> torch.dtype:
+        """Dtype FSDP2 reduces the encoder's gradients in."""
+        import torch
+
+        return {"bf16": torch.bfloat16, "fp32": torch.float32}[self.grad_reduce_dtype]
 
 
 def _declares_drop_pooling_head(builder: Callable[..., Any]) -> bool:

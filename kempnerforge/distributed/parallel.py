@@ -84,8 +84,10 @@ def get_dp_mesh(device_mesh: DeviceMesh) -> DeviceMesh:
         )
 
 
-def default_mp_policy(param_dtype: torch.dtype = torch.bfloat16) -> MixedPrecisionPolicy:
-    """Mixed-precision policy: param_dtype compute, fp32 gradient reduction.
+def default_mp_policy(
+    param_dtype: torch.dtype = torch.bfloat16, reduce_dtype: torch.dtype = torch.float32
+) -> MixedPrecisionPolicy:
+    """Mixed-precision policy: ``param_dtype`` compute, ``reduce_dtype`` gradient reduction.
 
     ``cast_forward_inputs=True`` ensures FSDP2 casts input tensors to the
     declared ``param_dtype`` at each wrapped module's forward boundary.
@@ -97,7 +99,7 @@ def default_mp_policy(param_dtype: torch.dtype = torch.bfloat16) -> MixedPrecisi
     """
     return MixedPrecisionPolicy(
         param_dtype=param_dtype,
-        reduce_dtype=torch.float32,
+        reduce_dtype=reduce_dtype,
         cast_forward_inputs=True,
     )
 
@@ -662,6 +664,22 @@ def _set_encoder_precision(
     encoder.forward = _ComputeInDtype(encoder, dtype, device_type)
 
 
+def _encoder_mp_policy(
+    mp_policy: MixedPrecisionPolicy | None, vision_config
+) -> MixedPrecisionPolicy | None:
+    """The encoder's own FSDP2 policy, or ``None`` to share the language model's.
+
+    It computes in ``vision_encoder.mixed_precision``, else the language model's dtype, and
+    reduces in ``vision_encoder.grad_reduce_dtype`` whatever the language model reduces in.
+    """
+    policy = mp_policy or default_mp_policy()
+    compute = vision_config.compute_dtype
+    reduce = vision_config.reduce_dtype
+    if compute is None and reduce == policy.reduce_dtype:
+        return None
+    return default_mp_policy(compute if compute is not None else policy.param_dtype, reduce)
+
+
 def _build_vlm(
     model_config,
     vision_config,
@@ -774,9 +792,15 @@ def _build_vlm(
             device_mesh,
             mp_policy,
             encoder_frozen=encoder_frozen,
-            encoder_mp_policy=(
-                default_mp_policy(encoder_dtype) if encoder_dtype is not None else None
-            ),
+            encoder_mp_policy=_encoder_mp_policy(mp_policy, vision_config),
+        )
+    if vision_config.grad_reduce_dtype != "fp32" and not isinstance(
+        wrapper.vision_encoder, FSDPModule
+    ):
+        raise ValueError(
+            f"vision_encoder.grad_reduce_dtype = {vision_config.grad_reduce_dtype!r} has no "
+            "effect: FSDP2 does not wrap the encoder (no data-parallel mesh, or no step of the "
+            "run trains it). Leave it 'fp32'."
         )
 
     if tp_enabled:

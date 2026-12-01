@@ -87,9 +87,9 @@ No shipped config sets `dp_replicate > 1`.
 ## Mixed precision policy
 
 ```python
-default_mp_policy(param_dtype=torch.bfloat16)
+default_mp_policy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
 # returns
-MixedPrecisionPolicy(param_dtype=bfloat16, reduce_dtype=float32)
+MixedPrecisionPolicy(param_dtype=bfloat16, reduce_dtype=float32, cast_forward_inputs=True)
 ```
 
 - **`param_dtype`** — the dtype FSDP2 casts parameters to during
@@ -100,7 +100,43 @@ MixedPrecisionPolicy(param_dtype=bfloat16, reduce_dtype=float32)
 - **`reduce_dtype = float32`** — gradient reductions happen in fp32
   regardless of param dtype. This is the standard "bf16 compute, fp32
   reduce" policy and the source of FSDP2's numerical stability
-  advantage over bare bf16 training.
+  advantage over bare bf16 training. `[train] grad_reduce_dtype`
+  sets it for the training build (see [Gradient reduce dtype](#gradient-reduce-dtype)).
+
+### Gradient reduce dtype
+
+```toml
+[train]
+grad_reduce_dtype = "bf16"      # transformer and adapter; default "fp32"
+
+[vision_encoder]
+grad_reduce_dtype = "bf16"      # the encoder's own unit; default "fp32"
+```
+
+`train.grad_reduce_dtype` is the `reduce_dtype` of the policy the
+training build wraps the transformer with (its blocks and root, every
+pipeline stage, and on a VLM the adapter). With `"bf16"`, each rank's
+gradient is rounded to bf16 and the reduce-scatter, and with replicas
+the all-reduce, run in bf16: half the traffic, at the cost of rounding
+before the sum. When the unit also computes in bf16 the gradients are
+bf16 already and FSDP2 casts nothing before the reduce.
+
+What it does not change:
+
+- The dtype parameters are stored in, and gradients are accumulated in
+  and stepped from (`TrainConfig.master_dtype`). With
+  `fp32_master_weights` FSDP2 casts the reduced bf16 gradient back to
+  fp32 on the shard, so accumulation and the optimizer stay fp32.
+- A VLM's vision encoder. Its unit reduces in
+  `[vision_encoder] grad_reduce_dtype`, set apart from
+  `[vision_encoder] mixed_precision`, which is its compute dtype only.
+  An encoder with neither set shares the language model's policy only
+  when the two reduce dtypes agree.
+
+A run FSDP2 does not wrap reduces nothing, so it refuses `"bf16"`:
+`train.grad_reduce_dtype` without a data-parallel mesh (1 GPU, a
+tp- or pp-only mesh), and `vision_encoder.grad_reduce_dtype` when the
+encoder is not wrapped (that, or no step of the run trains it).
 
 Pass a custom `MixedPrecisionPolicy` as the `mp_policy` kwarg if you
 need a different combination — most of the time the default is what
