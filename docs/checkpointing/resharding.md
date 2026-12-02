@@ -82,21 +82,33 @@ optimizer moments. The saved optimizer param groups are the whole
 model's, and a stage's groups need not stand at their positions: Muon
 keeps no empty group, so a middle stage, which holds neither the
 token embedding nor the output head, has one AdamW group fewer. Each
-group of a stage takes the settings of the saved group that lists its
-parameters instead. Before any tensor is read, every rank refuses the
+group of a stage instead takes, from the saved group that lists its
+parameters, the settings its own group has, as a load without PP
+reads them. Before any tensor is read, every rank refuses the
 optimizer state with a `RuntimeError` when a stage's groups do not
-split the saved ones: no saved group lists the parameters of one of
-its groups, or several do, or two of its groups hold parameters of
-the same saved group, as when the stage trains parameters the saved
-run did not. To continue from the weights with a fresh optimizer
-instead, set `checkpoint.load_path` to the checkpoint with
-`checkpoint.exclude_from_loading = ["optimizer"]` (add
+split the saved ones: no saved group lists some of the parameters of
+one of its groups (as when the stage trains parameters the saved run
+did not), or several do, or two of its groups hold parameters of the
+same saved group, or a group holding none of the saved run's
+parameters has no empty saved group in its place. Every rank also
+refuses it when a saved group lacks a setting of the stage's group
+that takes it, other than the ones an optimizer fills in for an older
+checkpoint, as a load without PP does, and when the checkpoint holds
+neither state nor a never-stepped record for one of a stage's
+parameters, as one saved before that record was kept does for a
+parameter that never stepped, whose read would otherwise fail on that
+stage alone while the others wait. To continue from the weights with
+a fresh optimizer instead, set `checkpoint.load_path` to the
+checkpoint with `checkpoint.exclude_from_loading = ["optimizer"]` (add
 `"train_state"` to also restart the step, schedule and data
 position), in a `checkpoint.dir` that holds no checkpoint yet. An
-auto-resume onto PP changes the world size or the data-parallel
-layout, so it also needs `checkpoint.ignore_rank_state_mismatch` (see
-[Scaling a run to a different world size](#scaling-a-run-to-a-different-world-size)),
-while a `checkpoint.load_path` warm start does not check the topology.
+auto-resume onto PP usually changes the world size or the
+data-parallel layout, and then it also needs
+`checkpoint.ignore_rank_state_mismatch` (see
+[Scaling a run to a different world size](#scaling-a-run-to-a-different-world-size));
+it does not when neither changes, as when a run without data
+parallelism moves from TP to PP on the same ranks. A
+`checkpoint.load_path` warm start does not check the topology.
 
 To change `pp`, or to load a PP checkpoint without PP, carry the
 weights over: `dcp-to-hf` exports the stages as one model (see

@@ -79,10 +79,12 @@ Two fallbacks:
    stage checkpoint of another `pp`, or one resumed without PP, is
    refused, naming both layouts, while each stage resumes its own
    layers and their optimizer state from a checkpoint saved without
-   PP. Moving onto PP changes the world size or the data-parallel
-   layout, so that resume also needs
+   PP. Moving onto PP usually changes the world size or the
+   data-parallel layout, and then that resume also needs
    `checkpoint.ignore_rank_state_mismatch` (see
-   [Resharding § Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size)).
+   [Resharding § Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size));
+   it does not when neither changes, as when a run without data
+   parallelism moves from TP to PP on the same ranks.
 
    A checkpoint saved before the degree was recorded takes `n` from
    `distributed.pp`. When no step has every stage, the newest one that

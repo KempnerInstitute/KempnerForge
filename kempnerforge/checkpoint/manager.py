@@ -1588,8 +1588,8 @@ class CheckpointManager:
         ``layout`` is the one rank 0 found (see ``_agreed_load_dir``), so every rank takes the
         same branch. A flat checkpoint is read at its top, also by a pipeline stage, which
         loads its own layers and their optimizer state from it, and a stage checkpoint in this
-        rank's ``pp{k}/``. With
-        no layout, the shards are read where this run's own layout keeps them.
+        rank's ``pp{k}/``. With no layout, the shards are read where this run's own layout keeps
+        them.
 
         Raises:
             ValueError: ``layout`` is a stage layout, and this run has no pipeline parallelism
@@ -2518,18 +2518,23 @@ class CheckpointManager:
                 param group fits it, or the checkpoint holds fewer param groups than the
                 optimizer and the missing ones are not groups of such names; or, for a
                 pipeline stage that loads a checkpoint saved without pipeline parallelism, no
-                saved param group, or several, hold the parameters of one of the stage's
-                groups, or two of its groups hold parameters of the same saved group. Also,
-                on every rank, when rank 0 could not read a DCP index to compare it with the
-                model.
+                saved param group lists some of the parameters of one of the stage's groups,
+                as when the stage trains parameters the saved run did not, or several do, or
+                two of its groups hold parameters of the same saved group, or a group holding
+                none of the saved run's parameters has no empty saved group in its position
+                (see ``_stage_group_sources``); or a saved group lacks a setting of the
+                stage's group that takes it (see ``_keep_stage_settings``); or the checkpoint
+                holds neither state nor a never-stepped record for one of the stage's
+                parameters (see ``_check_stage_state_saved``). Also, on every rank, when rank
+                0 could not read a DCP index to compare it with the model.
 
         A pipeline stage that loads the optimizer state of a checkpoint saved without pipeline
         parallelism finds the whole model's param groups there, not always at the positions
         of its own: Muon keeps no empty group, so a stage without the token embedding and the
         output head has a group fewer. The stage reads the saved groups first and gives each
-        of its groups the settings of the saved group that lists its parameters (see
-        ``_stage_view``); DCP then reads the per-parameter state of the stage's parameters
-        alone.
+        of its groups, from the saved group that lists its parameters, the settings its own
+        group has (see ``_stage_view``); DCP then reads the per-parameter state of the
+        stage's parameters alone.
 
         A load that restores optimizer state refuses it on every rank together, before any
         state is loaded: each rank checks its own part of the checkpoint, and one all-reduce
