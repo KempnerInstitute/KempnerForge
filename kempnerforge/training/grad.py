@@ -16,10 +16,14 @@ from torch.distributed.fsdp import FSDPModule
 def reduces_every_micro_step(unit: FSDPModule) -> bool:
     """Whether the FSDP2 unit ``unit`` reduces in bf16, and so syncs on every micro-step.
 
-    Skipping its sync would hold the unit's running sum unsharded in bf16; syncing adds each
-    micro-step's reduced gradient into the sharded gradient, in the parameters' dtype.
+    FSDP2 reduces in the policy's ``reduce_dtype``, else in its ``param_dtype``, else in the
+    parameters' own dtype; in the last case the running sum is kept in that dtype either way.
+    Skipping the sync of a unit that reduces in bf16 would hold its running sum unsharded in
+    bf16; syncing adds each micro-step's reduced gradient into the sharded gradient, in the
+    parameters' dtype.
     """
-    return unit._get_fsdp_state()._mp_policy.reduce_dtype == torch.bfloat16
+    policy = unit._get_fsdp_state()._mp_policy
+    return (policy.reduce_dtype or policy.param_dtype) == torch.bfloat16
 
 
 def _gradient_sync_switch(model: torch.nn.Module) -> Callable[[bool], None] | None:

@@ -56,7 +56,8 @@ Why:
   `FSDPModule` the model holds. `model.modules()` reaches them behind
   a `torch.compile` wrapper too.
 - A unit whose policy reduces in bf16 (`train.grad_reduce_dtype` or
-  `vision_encoder.grad_reduce_dtype` set to `"bf16"`) is left out and
+  `vision_encoder.grad_reduce_dtype` set to `"bf16"`; FSDP2 reduces in
+  the policy's `reduce_dtype`, else its `param_dtype`) is left out and
   syncs on every microbatch: skipping it would hold its running sum
   unsharded in bf16, while syncing adds each microbatch's reduced
   gradient into the sharded gradient, in the parameters' dtype. The

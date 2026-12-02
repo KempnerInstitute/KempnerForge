@@ -272,8 +272,13 @@ class JobConfig:
                 "sdpa_backend, such as 'auto'."
             )
 
-    def validate(self, world_size: int = 1) -> None:
-        """Run cross-config validations that depend on the world size."""
+    def validate(self, world_size: int = 1, *, training: bool = True) -> None:
+        """Run cross-config validations that depend on the world size.
+
+        ``training=False`` skips the checks that concern only a training run, such as a bf16
+        gradient reduce without a data-parallel mesh, for a job that computes no gradient
+        (``scripts/eval.py``).
+        """
         self.distributed.validate_world_size(world_size)
 
         if self.train.seq_len > self.model.max_seq_len:
@@ -373,7 +378,7 @@ class JobConfig:
             )
             if dtype != "fp32"
         ]
-        if unwrapped:
+        if training and unwrapped:
             resolved = self.distributed.resolve(world_size)
             if max(resolved.dp_replicate, resolved.dp_shard, resolved.tp, resolved.ep) == 1:
                 raise ValueError(

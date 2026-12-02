@@ -128,7 +128,10 @@ fp32 and reduces once per step. A unit that reduces in bf16 is left
 syncing on every micro-step, one reduce-scatter per micro-step instead
 of one per step, and FSDP2 adds each reduced gradient into the sharded
 gradient, so its running sum is kept in `master_dtype` and never in
-bf16. The choice is per unit, read from the unit's policy: on a VLM the
+bf16. The choice is per unit, read from the dtype the unit's policy
+reduces in (its `reduce_dtype`, else its `param_dtype`, as FSDP2
+resolves it, so `MixedPrecisionPolicy(param_dtype=torch.bfloat16)`
+counts as a bf16 reduce): on a VLM the
 transformer and adapter follow `train.grad_reduce_dtype` and the
 encoder follows `vision_encoder.grad_reduce_dtype`, so one can sync
 every micro-step while the other syncs once. A pipeline stage does the
@@ -152,7 +155,9 @@ What it does not change:
   asks for something else.
 
 A run FSDP2 does not wrap reduces nothing, so it refuses `"bf16"`.
-`JobConfig.validate` refuses either field without a data-parallel mesh,
+`JobConfig.validate` refuses either field without a data-parallel mesh
+(not for `scripts/eval.py`, which validates with `training=False` since
+it reduces no gradient),
 which leaves only one GPU and a pp-only mesh: with `tp > 1` or
 `ep > 1` the mesh keeps a size-1 `dp_shard` dimension, so FSDP2 wraps
 the model and the setting acts. The build also refuses

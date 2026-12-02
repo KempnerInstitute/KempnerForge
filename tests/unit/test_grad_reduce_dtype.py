@@ -223,6 +223,14 @@ def test_validate_takes_a_bf16_reduce_with_pipeline_and_data_parallelism() -> No
     _job(4, DistributedConfig(pp=2, dp_shard=2), "bf16")
 
 
+def test_validation_for_evaluation_takes_a_bf16_reduce_on_one_gpu() -> None:
+    """``scripts/eval.py`` reduces no gradient, so it may evaluate a run's training config."""
+    config = _job(2, DistributedConfig(), "bf16", "bf16")
+    config.validate(1, training=False)
+    with pytest.raises(ValueError, match="train.grad_reduce_dtype = 'bf16' and vision_encoder"):
+        config.validate(1)
+
+
 def test_validate_leaves_the_defaults_alone_on_one_gpu() -> None:
     _job(1, DistributedConfig())
     _job(1, DistributedConfig(), "fp32", "fp32")
@@ -310,6 +318,22 @@ def _check_builds(rank: int, world: int, port: int, out: str) -> None:
         )
         results["probe"] = _policies(
             _build(mesh, torch.bfloat16, VisionEncoderConfig(type=ENCODER), mp_policy=probe)
+        )
+        results["param_only_sync"] = _sync_during_early_micro_step(
+            _build(
+                mesh,
+                torch.bfloat16,
+                VisionEncoderConfig(type=ENCODER),
+                mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16),
+            )
+        )
+        results["no_cast_sync"] = _sync_during_early_micro_step(
+            _build(
+                mesh,
+                torch.float32,
+                VisionEncoderConfig(type=ENCODER),
+                mp_policy=MixedPrecisionPolicy(),
+            )
         )
         results["probe_expected"] = {
             "param": str(probe.param_dtype),
@@ -403,6 +427,14 @@ def test_a_callers_policy_reaches_an_encoder_with_default_fields(builds: dict[st
     assert encoder == [builds["probe_expected"]]
 
 
+def test_a_bf16_param_dtype_without_a_reduce_dtype_syncs_every_micro_step(
+    builds: dict[str, Any],
+) -> None:
+    """FSDP2 reduces in ``param_dtype`` when ``reduce_dtype`` is unset, so that is a bf16 reduce."""
+    assert all(builds["param_only_sync"]["inside"].values())
+    assert not any(builds["no_cast_sync"]["inside"].values())
+
+
 def test_frozen_encoder_refuses_a_bf16_reduce(builds: dict[str, Any]) -> None:
     assert "vision_encoder.grad_reduce_dtype = 'bf16' has no effect" in builds["frozen"]
 
@@ -441,3 +473,72 @@ def test_pipeline_build_reduces_each_microbatch_only_in_bf16(
     results = json.loads(out.read_text())
     assert results["fp32"] == {"reduces": ["torch.float32"], "per_microbatch": False}
     assert results["bf16"] == {"reduces": ["torch.bfloat16"], "per_microbatch": True}
+
+
+def _check_stage_backward(rank: int, world: int, port: int) -> None:
+    """Run two microbatch backwards through each stage class's ``backward_maybe_with_nosync``
+    and its ``perform_reduce_grad``: the per-microbatch stage reduce-scatters every FSDP2 unit
+    in each backward and nothing at the end, the stock stage nothing until the end, and both
+    leave the same gradients. The fp32 reduce keeps the collectives within what gloo runs; the
+    stage class, not the dtype, sets when they run."""
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.pipelining import PipelineStage
+    from torch.distributed.tensor.debug import CommDebugMode
+
+    from kempnerforge.distributed.pipeline_parallel import _ReduceEachMicrobatchStage
+
+    def reduce_scatters(comm: CommDebugMode) -> int:
+        return sum(n for op, n in comm.get_comm_counts().items() if "reduce_scatter" in str(op))
+
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        policy = default_mp_policy(torch.bfloat16, torch.float32)
+        grads = {}
+        for cls in (PipelineStage, _ReduceEachMicrobatchStage):
+            torch.manual_seed(0)
+            model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 4))
+            fully_shard(model[0], mesh=mesh, mp_policy=policy)
+            fully_shard(model, mesh=mesh, mp_policy=policy)
+            stage = object.__new__(cls)
+            stage.submod = model
+            gen = torch.Generator().manual_seed(rank)
+            per_backward = []
+            for _ in range(2):
+                inputs = torch.randn(4, 8, generator=gen, requires_grad=True)
+                loss = model(inputs).float().square().mean()
+                with CommDebugMode() as comm:
+                    input_grads, _ = stage.backward_maybe_with_nosync(
+                        "full",
+                        {"stage_output": loss, "output_grads": None, "input_values": [inputs]},
+                    )
+                per_backward.append(reduce_scatters(comm))
+                assert input_grads[0] is not None
+            with CommDebugMode() as comm:
+                stage.perform_reduce_grad(2)
+            at_end = reduce_scatters(comm)
+            if cls is _ReduceEachMicrobatchStage:
+                assert (per_backward, at_end) == ([2, 2], 0), (per_backward, at_end)
+            else:
+                assert (per_backward, at_end) == ([0, 0], 2), (per_backward, at_end)
+            grads[cls] = [p.grad.full_tensor() for p in model.parameters()]
+        for each, once in zip(grads[_ReduceEachMicrobatchStage], grads[PipelineStage], strict=True):
+            torch.testing.assert_close(each, once, rtol=1e-5, atol=1e-7)
+
+
+def test_the_per_microbatch_stage_reduces_in_each_backward() -> None:
+    spawn(_check_stage_backward, 2)
+
+
+def test_the_per_microbatch_stage_defers_a_module_fsdp2_does_not_wrap() -> None:
+    """Without an FSDP2 submodule the stage runs ``PipelineStage``'s own backward."""
+    from kempnerforge.distributed.pipeline_parallel import _ReduceEachMicrobatchStage
+
+    stage = object.__new__(_ReduceEachMicrobatchStage)
+    stage.submod = nn.Linear(4, 2)
+    inputs = torch.randn(3, 4, requires_grad=True)
+    loss = stage.submod(inputs).square().mean()
+    input_grads, _ = stage.backward_maybe_with_nosync(
+        "full", {"stage_output": loss, "output_grads": None, "input_values": [inputs]}
+    )
+    assert input_grads[0] is not None
+    assert all(p.grad is not None for p in stage.submod.parameters())
