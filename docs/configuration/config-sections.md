@@ -463,7 +463,14 @@ again once the encoder has reported its token count.
   shortcut (`data.anneal_start_step` with `data.anneal_weights`) are refused
   for every arch: a VLM run reads its data from the `data.hf_*` fields or
   `[video]` and builds no mixture. A phase's `lr_scale` still applies (see
-  [Validation rules](validation-rules.md#a-mixture-on-a-vlm-run)).
+  [Validation rules](validation-rules.md#a-mixture-on-a-vlm-run)). Either
+  shortcut field alone is refused too (see
+  [Validation rules](validation-rules.md#one-annealing-shortcut-field-without-the-other)),
+  and `data.dataset_path`, `data.file_pattern`, `data.token_dtype` and
+  `data.mix_temperature`, which describe token shards and a mixture, keep
+  their defaults, as does `data.hf_streaming` on an image VLM run, which
+  loads its whole split (see
+  [Validation rules](validation-rules.md#data-fields-a-vlm-run-never-reads)).
 - `distributed.pp > 1` is refused for every arch.
 - `distributed.tp > 1` is refused for `mot`, and for the other arches while
   sequence parallelism is on (see
@@ -714,6 +721,12 @@ and, as on every VLM run, `[[data.datasets]]`, a data phase's
 `dataset_weights` and the annealing shortcut, since the run builds no
 mixture; a phase's `lr_scale` still applies (see
 [Validation rules](validation-rules.md#a-mixture-on-a-vlm-run)).
+Either shortcut field alone is refused too (see
+[Validation rules](validation-rules.md#one-annealing-shortcut-field-without-the-other)),
+and `data.dataset_path`, `data.file_pattern`, `data.token_dtype` and
+`data.mix_temperature`, which describe token shards and a mixture, keep their
+defaults (see
+[Validation rules](validation-rules.md#data-fields-a-vlm-run-never-reads)).
 The residual stream holds `max_frames` times the adapter's tokens per frame,
 none under Cross-Attention, and with `vision_encoder.num_tokens > 0` the
 config checks that they fit with `vlm.max_text_len` (see
