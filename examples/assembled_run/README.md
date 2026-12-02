@@ -1,0 +1,151 @@
+# Assembled-run example
+
+A text-model training run assembled step by step from the pieces that
+`run_training` (`kempnerforge/training/entry.py`) builds, in the order it builds
+them, with the ordering constraints written down. `scripts/train.py` hands the
+whole job to `run_training`; `train.py` here builds the job itself, so an
+experiment that has to own one phase, such as how the model or the data is
+built, can start from a run that works and keep the order. `kempnerforge/`
+never imports this directory, so it can be deleted without touching the core.
+The [training loop](../../docs/training/training-loop.md#entry-point-setup)
+page describes the same phases from the core's side.
+
+The order is not evident from the pieces, and getting it wrong rarely crashes.
+The clearest case is the data position. The restore runs before the dataloader
+exists, so the checkpoint manager keeps the saved position, and a separate call
+applies it once the loader is built:
+
+```python
+data = build_data_pipeline(config, runtime)
+if data.dataloader is not None:
+    ckpt_mgr.apply_dataloader_state(data.dataloader)
+```
+
+Leave that call out and the model, optimizer and scheduler still resume, the
+run still logs that it resumed from step N and still exits 0, but the loader
+starts over and the run trains again on batches it has already seen. The only
+sign is a log line that is missing, `Applied stashed dataloader state`.
+
+## Layout
+
+```
+examples/assembled_run/
+├── README.md
+├── train.py              # the run, phase by phase; train.py <config.toml> [overrides]
+└── configs/
+    └── tiny_cpu.toml     # a model that trains on one CPU process
+```
+
+## Run it
+
+On one CPU process, on a shard of random tokens below the tiny model's
+vocabulary size of 256:
+
+```bash
+mkdir -p tokens
+uv run python -c "import numpy as np; np.save('tokens/shard_0.npy', \
+    np.random.default_rng(0).integers(0, 256, 1_000_000, dtype=np.uint16))"
+uv run python examples/assembled_run/train.py examples/assembled_run/configs/tiny_cpu.toml \
+    --data.dataset_path=tokens
+```
+
+It trains 2000 steps and saves a checkpoint every 500 to
+`checkpoints/assembled_run` (set `--checkpoint.dir` to keep runs apart). Send it
+`SIGUSR1` or `SIGTERM`, for example with `kill -USR1 <pid>` from another shell,
+and it saves an emergency checkpoint at the end of the step and exits; the same
+command then resumes from that checkpoint, at the data position it stopped at.
+Ctrl-C is not a shutdown signal: the run stops without an emergency checkpoint,
+and the next one resumes from the last checkpoint saved on the interval.
+
+On GPUs, `train.py` takes a text-model config as `scripts/train.py` does:
+
+```bash
+uv run torchrun --nproc_per_node=4 examples/assembled_run/train.py <config.toml> \
+    --data.dataset_path=<your shards>
+```
+
+## The ordering constraints
+
+`train()` builds the phases in this order. The docstring of the function named
+first in each item states the constraint again, with its reason, beside the
+code; the names after it are the core pieces it orders.
+
+1. **The shutdown timeouts before the process group** (`train`;
+   `resolve_shutdown_timeouts`). A malformed `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`
+   stops the run before any rank joins the process group.
+2. **The runtime before any other phase** (`start_runtime`;
+   `setup_distributed`). The config is checked for the world size before the
+   process group starts, and the model is built on the runtime's device and
+   mesh, its initial weights drawn from the RNGs seeded with `train.seed`.
+3. **The shutdown handler before the first build phase, and retired last**
+   (`train`; `ShutdownHandler`). A `SIGTERM` or `SIGUSR1` during the build does
+   not kill the process: the loop saves the emergency checkpoint at its first
+   step boundary. `run_training_loop` never retires the handler, and `train`
+   calls `finish()` only after the process group is destroyed, so a second
+   signal cannot cut the emergency checkpoint's flush or the teardown short.
+4. **The loss before the model** (`build_model_and_loss`; `build_loss_fn`,
+   `build_model`). With `distributed.pp > 1` the pipeline schedule, built with
+   the model, computes the loss.
+5. **The autocast dtype after the model** (`build_model_and_loss`;
+   `autocast_dtype`). With `train.fp32_master_weights`, forward passes run under
+   `torch.autocast` only where no FSDP2 wrap casts the weights, which only the
+   built model shows.
+6. **The optimizer after the model's parallel wrap, and the scheduler after the
+   optimizer** (`build_optimizer_and_scheduler`; `build_optimizer`,
+   `build_scheduler`). FSDP2 replaces each parameter with a sharded `DTensor`,
+   and the optimizer has to hold those.
+7. **The checkpoint manager after the model and the optimizer, and `claim_dir`
+   before the restore and any save** (`resume`; `build_checkpoint_manager`,
+   `CheckpointManager.claim_dir`). The manager holds both, and saves and loads
+   their state; the claim keeps two live runs out of one `checkpoint.dir`.
+8. **The restore after the model, the optimizer and the scheduler** (`resume`;
+   `restore_checkpoint`). It restores their state and the RNGs', refuses a
+   checkpoint that does not fit the built model before reading any of its
+   tensors, and returns the step the run starts from. An auto-resume also
+   writes the tracking run ids the checkpoint saved into `config.metrics`.
+9. **The tracking backends after the restore and before the first save**
+   (`start_tracking`; `MetricsTracker.init_backends`,
+   `CheckpointManager.set_tracking_source` and `set_checkpoint_registrar`). The
+   backends continue the runs the restore named, and every checkpoint records
+   them.
+10. **`apply_dataloader_state` after the restore and the loader, and before the
+    loader's first batch** (`build_data`;
+    `CheckpointManager.apply_dataloader_state`). The case above: the data is
+    built after the restore, as `run_training` builds it, so the load keeps the
+    position and this call applies it. Called before the restore it finds
+    nothing to apply. Every rank calls it, since the ranks check the position
+    together before any of them applies it.
+11. **The phases after the restore and the data** (`build_data`;
+    `build_phase_state`). It applies each data phase that starts at or before
+    the restored step, so the run starts in the phase it stopped in, at that
+    phase's `lr_scale` and, on a mixture, with its weights on the sampler.
+12. **The NaN count after the restore** (`train`; `NaNDetector`). The detector
+    continues the count of NaN steps in a row that the checkpoint saved, so a
+    resumed run stops at the step an uninterrupted one stops at.
+13. **The teardown on the success path only** (`train`;
+    `CheckpointManager.release_dir`, `destroy_distributed`,
+    `ShutdownHandler.finish`). The tracker closes on every path, since its
+    backends are rank-local. Releasing `checkpoint.dir`, destroying the process
+    group and retiring the shutdown handler run only once the loop has
+    returned: destroying the process group while an exception unwinds would
+    meet ranks still inside a collective. A run that raised leaves its claim,
+    which the next run takes over once it has ended, and its handler armed, so
+    the forced-exit timer still bounds its exit.
+
+## What it leaves out
+
+- **VLM runs**, which it refuses. `run_training` adds steps for them: the
+  optimizer built while the modules a freeze stage unfreezes later require
+  gradients, the model's `tokens_per_image` for the data, the dynamic
+  FlexAttention shapes of packed rows, and the restored count of documents
+  seen.
+- **The `step_fn` and `data_fn` arguments** of `run_training`: replace
+  `select_step_fn(config)` or `build_data_pipeline` in `train.py` instead. A
+  data builder of your own must return the `dp_rank` and `dp_size` of
+  `get_dp_info(runtime.device_mesh)`, which `run_training` checks of a
+  `data_fn`.
+
+`setup_distributed` needs a GPU even for one process, since it selects CUDA
+device 0. On a machine without one, `start_runtime` sets the single process up
+itself, as its docstring describes; with a GPU it calls `setup_distributed`, as
+`run_training` does.
