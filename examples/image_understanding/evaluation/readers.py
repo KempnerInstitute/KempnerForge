@@ -301,14 +301,26 @@ def mmlu(annotation_file: str | Path) -> TextRows:
     return _parquet(annotation_file, row)
 
 
+_EXTRACTORS: dict[str, Callable[[str, str], str]] = {}
+
+
+def _shared_extractor(device: str) -> Callable[[str, str], str]:
+    key = str(check_extractor_device(device))
+    if key not in _EXTRACTORS:
+        _EXTRACTORS[key] = bigbird_extractor(device)
+    return _EXTRACTORS[key]
+
+
 def mathvista(annotation_file: str | Path, extractor_device: str = "cpu") -> MathVistaRows:
     """MathVista: each problem's query asked of its image, scored by ``mathvista_accuracy``.
 
     ``annotation_file`` is a split's parquet file as published (``testmini``,
     the split with answers). A reply that needs its answer extracted is read by
-    ``bigbird_extractor`` on ``extractor_device``. The device is checked first,
-    then the split, and only then are the extractor's files fetched; its model
-    is loaded when a row first needs it.
+    the extractor ``bigbird_extractor`` makes on ``extractor_device``, one for
+    each device in a process, which every MathVista reader on that device
+    shares. The device is checked first, then the split, and only then are the
+    extractor's files fetched, by the first reader on that device; its model is
+    loaded when a row first needs it.
     """
     check_extractor_device(extractor_device)
-    return MathVistaRows(annotation_file, partial(bigbird_extractor, extractor_device))
+    return MathVistaRows(annotation_file, partial(_shared_extractor, extractor_device))

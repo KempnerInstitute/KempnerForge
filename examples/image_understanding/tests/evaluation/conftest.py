@@ -214,14 +214,19 @@ def write_task(tmp_path: Path) -> Callable[..., Path]:
 
 @pytest.fixture(autouse=True)
 def no_extractor_download(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Makes fetching or loading the real answer extractor fail, so no test downloads it."""
-    from evaluation import extraction
+    """Makes fetching or loading the real answer extractor fail, so no test downloads it.
+
+    Each test also starts with no extractor shared by the MathVista readers, so
+    none carries over from another test.
+    """
+    from evaluation import extraction, readers
 
     def refuse(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("the tests never fetch the real answer extractor; pass a stand-in")
 
     monkeypatch.setattr(extraction, "fetch_bigbird", refuse)
     monkeypatch.setattr(extraction, "load_bigbird", refuse)
+    monkeypatch.setattr(readers, "_EXTRACTORS", {})
 
 
 def _png_bytes(size: tuple[int, int], color: tuple[int, int, int] = (10, 200, 10)) -> bytes:

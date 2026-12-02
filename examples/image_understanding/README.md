@@ -775,7 +775,9 @@ scorer.
     (`EXTRACTOR_MODEL`, `EXTRACTOR_REVISION` and `EXTRACTOR_FILES` in
     `extraction.py`). Each rank loads the model from them when one of its rows
     first needs it, as each rank scores its own rows; a reply needing no
-    extraction loads nothing. A question over 3,964 tokens with a reply too long
+    extraction loads nothing, and MathVista tasks with the same
+    `extractor_device` share one extractor, so a process loads the model at
+    most once per device. A question over 3,964 tokens with a reply too long
     to fit one window beside it, on which the tokenizer would abort (or, from
     4,093 question tokens, raise its own truncation error), gets a plain error
     from the extractor instead (testmini's longest query is 281 tokens).

@@ -309,6 +309,44 @@ class TestMathVista:
         assert isinstance(extract, AnswerExtractor) and extract.device == torch.device("cpu")
         assert all(reader.reference(row).extract is extract for row in range(len(reader)))
 
+    def test_readers_on_one_device_share_its_extractor_and_fetch_once(
+        self, write_mathvista: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        fetched: list[Path] = []
+        monkeypatch.setattr(
+            extraction, "fetch_bigbird", lambda: fetched.append(tmp_path) or tmp_path
+        )
+        first = mathvista(write_mathvista(MATHVISTA_PROBLEMS, name="a.parquet"), "cpu")
+        second = mathvista(write_mathvista(MATHVISTA_PROBLEMS, name="b.parquet"), "cpu")
+        assert second.reference(0).extract is first.reference(0).extract
+        assert fetched == [tmp_path]
+
+    def test_a_reader_on_another_device_gets_that_devices_extractor(
+        self, write_mathvista: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(extraction, "fetch_bigbird", lambda: tmp_path)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+        split = write_mathvista(MATHVISTA_PROBLEMS)
+        on_cpu = mathvista(split, "cpu").reference(0).extract
+        on_cuda = mathvista(split, "cuda").reference(0).extract
+        assert isinstance(on_cuda, AnswerExtractor) and on_cuda.device == torch.device("cuda")
+        assert on_cuda is not on_cpu
+        assert mathvista(split, "cuda").reference(0).extract is on_cuda
+
+    def test_a_failed_fetch_leaves_no_extractor_to_share(
+        self, write_mathvista: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def offline() -> Path:
+            raise OSError("the hub cannot be reached")
+
+        split = write_mathvista(MATHVISTA_PROBLEMS)
+        monkeypatch.setattr(extraction, "fetch_bigbird", offline)
+        with pytest.raises(OSError, match="the hub cannot be reached"):
+            mathvista(split, "cpu")
+        monkeypatch.setattr(extraction, "fetch_bigbird", lambda: tmp_path)
+        assert isinstance(mathvista(split, "cpu").reference(0).extract, AnswerExtractor)
+
     def test_a_device_torch_cannot_read_is_refused_when_the_reader_is_built(
         self, write_mathvista: Callable[..., Path]
     ) -> None:
