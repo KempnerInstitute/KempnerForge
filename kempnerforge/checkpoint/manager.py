@@ -1,7 +1,12 @@
 """Checkpoint manager for distributed checkpointing.
 
 Uses PyTorch Distributed Checkpoint (DCP) for model and optimizer state,
-which supports automatic resharding (save with N GPUs, load with M GPUs).
+which supports automatic resharding: a checkpoint saved on N GPUs loads on M,
+under another ``dp_shard``, ``dp_replicate`` (HSDP), ``tp`` or ``ep`` layout,
+with the model and optimizer state as saved. A stage checkpoint loads only at
+the pipeline degree it was saved with (see ``SavedLayout``), and a checkpoint
+of an MoE model only into the expert layout, packed or not, that saved it (see
+``check_saved_experts``).
 
 Non-distributed state (scheduler, dataloader, training meta, RNG) is saved
 separately as a torch file written by rank 0 and broadcast from rank 0 on
@@ -75,7 +80,17 @@ from kempnerforge.checkpoint.expert_layout import (
     moe_layers,
     state_dict_name,
 )
-from kempnerforge.checkpoint.layout import PP_DEGREE_KEY, SavedLayout, saved_layout, stage_dir
+from kempnerforge.checkpoint.layout import (
+    METADATA_FILE,
+    PP_DEGREE_KEY,
+    TRAIN_STATE_FILE,
+    SavedLayout,
+    _holds_optimizer,
+    _incomplete_reason,
+    is_complete_checkpoint,
+    saved_layout,
+    stage_dir,
+)
 from kempnerforge.checkpoint.ownership import claim_checkpoint_dir, release_checkpoint_dir
 from kempnerforge.checkpoint.state import (
     PER_RANK_KEY,
@@ -97,13 +112,11 @@ from kempnerforge.data.dataloader import (
     StreamingDataLoader,
 )
 from kempnerforge.distributed.utils import agree_across_ranks
-from kempnerforge.resilience.elastic import _dcp_durable
 
 logger = logging.getLogger(__name__)
 
-_TRAIN_STATE_FILE = "train_state.pt"
-_METADATA_FILE = "metadata.json"
-_DCP_METADATA_FILE = ".metadata"
+_TRAIN_STATE_FILE = TRAIN_STATE_FILE
+_METADATA_FILE = METADATA_FILE
 _OPTIM_STATE_PREFIX = "optimizer.state."
 _OPTIM_PARAM_GROUPS_PREFIX = "optimizer.param_groups."
 _NEVER_STEPPED_KEY = "optimizer_never_stepped"
@@ -423,11 +436,6 @@ def _params_recorded_never_stepped(fqns: set[str], saved_keys: Iterable[str]) ->
     return recorded
 
 
-def _holds_optimizer(saved_keys: Iterable[str]) -> bool:
-    """Return whether a checkpoint's keys include the optimizer entry, in either layout."""
-    return any(key == "optimizer" or key.startswith(_OPTIM_PREFIX) for key in saved_keys)
-
-
 def _weights_route(ckpt_dir: Path) -> str:
     """How to carry the weights of a stage checkpoint into a run of another layout."""
     return (
@@ -437,43 +445,6 @@ def _weights_route(ckpt_dir: Path) -> str:
         f"checkpoint.load_path to that: a run at any pipeline degree, or none, starts from its "
         f"weights with a fresh optimizer, at step 0."
     )
-
-
-def missing_train_state(ckpt_dir: Path) -> bool:
-    """Whether checkpoint ``ckpt_dir`` holds optimizer state but no ``train_state.pt``.
-
-    ``save()`` writes ``train_state.pt`` with the DCP shards (after them in a synchronous save,
-    while an async save's shards still flush), so such a checkpoint is a save that stopped
-    before both were written, or one that lost the file, and ``load()`` refuses to
-    resume it. A checkpoint without optimizer state, such as an ``hf-to-dcp`` import, needs no
-    ``train_state.pt``. The DCP ``.metadata`` of ``ckpt_dir``, or of each ``pp{k}`` stage, is
-    read only when the file is absent. One that cannot be read is logged and counted as holding
-    no optimizer state, which leaves the load to report it.
-    """
-    if (ckpt_dir / _TRAIN_STATE_FILE).exists():
-        return False
-    if (ckpt_dir / _DCP_METADATA_FILE).exists():
-        dcp_dirs = [ckpt_dir]
-    elif ckpt_dir.is_dir():
-        dcp_dirs = sorted(
-            d
-            for d in ckpt_dir.iterdir()
-            if d.is_dir() and d.name.startswith("pp") and (d / _DCP_METADATA_FILE).exists()
-        )
-    else:
-        return False
-    for dcp_dir in dcp_dirs:
-        try:
-            saved_keys = dcp.FileSystemReader(str(dcp_dir)).read_metadata().state_dict_metadata
-        except Exception as e:
-            logger.warning(
-                f"Could not read {dcp_dir / _DCP_METADATA_FILE} to tell whether it holds "
-                f"optimizer state: {e}"
-            )
-            continue
-        if _holds_optimizer(saved_keys):
-            return True
-    return False
 
 
 def _dcp_keys(dcp_dir: Path) -> dict[str, Any]:
@@ -1508,10 +1479,6 @@ class CheckpointManager:
             f"load_path."
         )
 
-    def _dcp_complete(self, ckpt_dir: Path) -> bool:
-        """True once DCP has written its `.metadata` (all shards durable)."""
-        return (self._dcp_dir(ckpt_dir) / _DCP_METADATA_FILE).exists()
-
     def _commit_latest(self, step: int, ckpt_dir: Path) -> None:
         """Atomically point `latest` at a now-durable checkpoint, register it, then prune.
 
@@ -1624,9 +1591,10 @@ class CheckpointManager:
         Under expert parallelism each rank's experts are placed among all of them (see
         ``ExpertLayout``); otherwise ``dcp_state`` comes back with ``None``. Before a load
         from ``load_from``, a checkpoint whose MoE layers hold fewer experts than the
-        model's is refused (see ``check_saved_experts``), reading its DCP index unless
-        ``saved_keys`` holds it. Every rank must call this: they agree on the outcome
-        before DCP's collectives, so a rank that fails raises on every rank.
+        model's, or hold them in the other expert layout, packed or not, is refused (see
+        ``check_saved_experts``), reading its DCP index unless ``saved_keys`` holds it. Every
+        rank must call this: they agree on the outcome before DCP's collectives, so a rank
+        that fails raises on every rank.
         """
         layout = expert_layout(self.model)
         check = load_from is not None and any(True for _ in moe_layers(self.model))
@@ -2384,8 +2352,9 @@ class CheckpointManager:
                 train-state broadcasts or the layout gather, and with
                 ``exact_resume`` it raises. Every load takes the checkpoint rank 0 resolves
                 (see ``_agreed_load_dir``); an exact resume that reads DCP shards falls back,
-                when not every stage directory there holds them all, to the newest
-                ``step_N`` beside it whose does. Any other load takes its checkpoint as is.
+                when that checkpoint is not a complete save (see ``is_complete_checkpoint``),
+                to the newest ``step_N`` beside it that is. Any other load takes its
+                checkpoint as is.
                 Whichever it takes, a load that reads DCP shards reads them as the layout
                 rank 0 found there: a pipeline stage loads its model weights from a
                 checkpoint saved without pipeline parallelism too (see ``_shard_dir``).
@@ -3196,8 +3165,8 @@ class CheckpointManager:
         """Return the checkpoint rank 0 resolves for a load, and its layout, on every rank.
 
         Rank 0 resolves ``path`` (see ``_resolve_load_path``), following symlinks, and, with
-        ``fall_back`` (an exact resume that reads DCP shards), takes the newest ``step_N``
-        beside it whose every stage directory holds them when that one's do not (see
+        ``fall_back`` (an exact resume that reads DCP shards), takes the newest complete
+        ``step_N`` beside it when that one is not a complete save (see
         ``_newest_saved_beside``). It then reads the chosen checkpoint's ``metadata.json``, and
         how the checkpoint lays out its DCP shards (see ``saved_layout``), None for one that
         holds no DCP index. It broadcasts the directory and the layout, or why it could not
@@ -3252,32 +3221,32 @@ class CheckpointManager:
 
     @staticmethod
     def _newest_saved_beside(resolved: Path, num_stages: int | None = None) -> Path:
-        """``resolved``, or the newest ``step_N`` beside it with all its shards if it lacks some.
+        """``resolved``, or the newest ``step_N`` beside it that is complete if it is not.
 
-        A checkpoint's shards are all there when its ``.metadata`` is, or every stage
-        directory of its layout holds one (see ``_dcp_durable``). One that records its
-        pipeline degree has every stage of that degree; one saved before the degree was
-        recorded has every ``pp{k}`` stage directory it holds and, with ``num_stages``, the
-        run's pipeline degree, also ``pp0`` through ``pp{num_stages - 1}``. A switch is
-        logged, so resume degrades to the last good step instead of failing in ``dcp.load``
-        with "metadata is None"; ``resolved`` comes back when no step beside it qualifies.
+        A checkpoint is complete when ``is_complete_checkpoint`` accepts it with ``num_stages``,
+        the run's pipeline degree, and with the train state an exact resume restores: the rule
+        ``resolve_resume_path`` applies, so the two never disagree on a checkpoint. A switch is
+        logged, so resume degrades to the last complete step instead of failing in
+        ``dcp.load`` with "metadata is None" or on the missing train state; ``resolved`` comes
+        back when no step beside it qualifies.
         """
-        if _dcp_durable(resolved, num_stages):
+        reason = _incomplete_reason(resolved, num_stages)
+        if reason is None:
             return resolved
         saved = {
             int(number): d
             for d in resolved.parent.iterdir()
             if d.name.startswith("step_")
             and (number := d.name.removeprefix("step_")).isdigit()
-            and _dcp_durable(d, num_stages)
+            and is_complete_checkpoint(d, num_stages)
         }
         if not saved:
             return resolved
         fallback = saved[max(saved)]
         logger.warning(
-            f"Not every stage's DCP shards in {resolved} are durable, so the save that wrote it "
-            f"was likely cut short. Resuming from {fallback} instead, the newest checkpoint "
-            f"beside it whose save every stage completed."
+            f"{resolved} is not a complete save ({reason}), so the save that wrote it was "
+            f"likely cut short, or it lost a file since. Resuming from {fallback} instead, the "
+            f"newest checkpoint beside it whose save completed."
         )
         return fallback
 

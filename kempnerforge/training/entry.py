@@ -88,9 +88,15 @@ def build_model(
     tc = config.train
     device = runtime.device
     device_mesh = runtime.device_mesh
-    mp_policy = default_mp_policy(tc.param_dtype)
+    mp_policy = default_mp_policy(tc.param_dtype, tc.reduce_dtype)
 
     if config.distributed.pp <= 1:
+        vision = config.vision_encoder
+        encoder_mp_policy = (
+            default_mp_policy(vision.compute_dtype or tc.param_dtype, vision.reduce_dtype)
+            if config.is_vlm and vision is not None
+            else None
+        )
         model = build_parallel_model(
             config.model,
             device,
@@ -101,6 +107,7 @@ def build_model(
             frames_per_clip=config.views_per_sample,
             ac_mode=tc.activation_checkpointing,
             mp_policy=mp_policy,
+            encoder_mp_policy=encoder_mp_policy,
             param_dtype=tc.master_dtype,
             compile_model=tc.compile_model,
             fp8=tc.is_fp8,
@@ -166,6 +173,7 @@ def build_model(
             batch_size=tc.batch_size,
             seq_len=tc.seq_len,
             param_dtype=tc.param_dtype if amp_dtype is None else tc.master_dtype,
+            reduce_every_microbatch=tc.reduces_every_micro_step,
         )
     pp_schedule = build_pipeline_schedule(
         stage=pp_stage,
