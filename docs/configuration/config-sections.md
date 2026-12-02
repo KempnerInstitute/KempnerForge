@@ -108,18 +108,19 @@ Training-loop hyperparameters.
 | `mixed_precision` | `"bf16" \| "fp32" \| "fp8"` | `"bf16"` | compute dtype, and the master-weight dtype unless `fp32_master_weights` is set; `"fp8"` computes in fp8, with bf16 masters unless `fp32_master_weights` is set; `"fp16"` is rejected (no loss scaling) |
 | `fp32_master_weights` | `bool` | `False` | keep parameters, gradients and optimizer state in fp32 and compute in `param_dtype` through FSDP2's mixed precision; without an FSDP2 wrap (1 GPU, a pp-only mesh) the forward runs under `torch.autocast`; rejected with `mixed_precision = "fp32"`, and for MoE on a single GPU; see [FSDP2 § fp32 master weights](../distributed/fsdp2.md#fp32-master-weights) |
 | `tf32` | `bool` | `False` | run fp32 matmuls (a frozen fp32 vision encoder, `mixed_precision = "fp32"`) on TF32 tensor cores via `torch.set_float32_matmul_precision("high")`, applied at startup by training and `scripts/eval.py`; this also covers the matmuls that run in fp32 on purpose in a bf16 run, so Muon's Newton–Schulz step moves to TF32 (still more precise than the bf16 that `torch.optim.Muon` uses); `False` leaves torch's setting as it is |
+| `grad_reduce_dtype` | `"fp32" \| "bf16"` | `"fp32"` | dtype FSDP2 reduce-scatters (and with replicas all-reduces) the transformer's and adapter's gradients in; with `"bf16"` and `grad_accum_steps > 1` every micro-step is reduced (one reduce-scatter per micro-step instead of one per step) so the running sum stays in `master_dtype`; leaves the storage and optimizer dtype (`master_dtype`) and the vision encoder (its own `grad_reduce_dtype`) alone; refused without a data-parallel mesh (one GPU, a pp-only mesh); see [FSDP2 § Gradient reduce dtype](../distributed/fsdp2.md#gradient-reduce-dtype) |
 | `activation_checkpointing` | `"none" \| "full" \| "selective"` | `"none"` | AC policy |
 | `loss_fn` | `str` | `"cross_entropy"` | `loss` registry key (or `"chunked_cross_entropy"`) |
 | `z_loss_weight` | `float` | `0.0` | logit-magnitude regularizer (PaLM uses `1e-4`) |
 | `ce_chunk_size` | `int` | `0` | chunk size for `chunked_cross_entropy` (`0` → auto 4096) |
 | `fp32_cross_entropy` | `bool` | `False` | compute `cross_entropy` / `chunked_cross_entropy` and their gradient in fp32 from bf16 logits, without an fp32 copy of the logits; rejected for any other `loss_fn`; see [Losses § fp32 cross-entropy](../training/losses.md#fp32-cross-entropy) |
-| `shutdown_timeout_sec` | `float` | `600.0` | seconds a rank has, from the start of its shutdown (the signal, or for a rank the vote stops, the vote), to finish the step in flight, write and flush the emergency checkpoint and tear down, before a forced exit (`0` = disabled); under SLURM it fires first only if shorter than the signal lead |
+| `shutdown_timeout_sec` | `float \| None` | `None` | seconds a rank has, from the start of its shutdown (the signal, or for a rank the vote stops, the vote), to finish the step in flight, write and flush the emergency checkpoint and tear down, before a forced exit (`0` = disabled); unset, a `SIGTERM` gets three quarters of the `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` the launch script exports (90 s under the `srun` scripts, 22.5 s under `singlenode.sh`), so it fires before the launcher can kill the rank, and 600 s without one, while a `SIGUSR1`, which no kill follows, gets 600 s; a value you set applies to both, with a warning when it is at or above that lead; the timer starts when the signal handler runs, up to a step after the signal, and never while the main thread is stuck in a call that does not return; see [SLURM preemption § Forced-exit timer](../resilience/slurm-preemption.md#forced-exit-timer) |
 | `nccl_health_check_interval` | `int` | `0` | NCCL liveness all-reduce every N steps (`0` = disabled) |
 | `nan_action` | `"warn" \| "skip" \| "raise"` | `"warn"` | what the NaN detector does on a step whose loss or gradient norm is NaN / Inf on any rank: `"warn"` and `"skip"` log a warning and the loop skips the step (the two differ only in the warning), `"raise"` raises `RuntimeError` on every rank; see [NaN detection](../resilience/nan-detection.md#three-actions) |
 | `nan_max_consecutive` | `int` | `10` | NaN / Inf steps in a row after which the loop stops, without a checkpoint, for a manual rollback; must be positive; see [NaN detection § Rollback recommendation](../resilience/nan-detection.md#rollback-recommendation) |
 
 Computed properties: `param_dtype` (compute dtype), `master_dtype` (storage dtype: fp32 with
-`fp32_master_weights`, otherwise `param_dtype`), `is_fp8`.
+`fp32_master_weights`, otherwise `param_dtype`), `reduce_dtype` (from `grad_reduce_dtype`), `is_fp8`.
 
 ## `[optimizer]`: `OptimizerConfig`
 
@@ -141,6 +142,7 @@ are shared (AdamW/Lion) or optimizer-specific.
 | `muon_nesterov` | `bool` | `False` | Orthogonalize the Nesterov look-ahead instead of the momentum buffer |
 | `muon_adjust_lr` | `"original" \| "match_rms_adamw" \| "spectral_unclamped"` | `"original"` | Factor on each orthogonalized update |
 | `muon_orthogonalize` | `"local" \| "exact"` | `"local"` | Newton–Schulz on each rank's shard, or on the full matrix |
+| `muon_ns_dtype` | `"fp32" \| "bf16"` | `"fp32"` | dtype Newton–Schulz iterates in; the momentum and the applied update keep the parameter dtype, so with bf16 parameters (the default without `train.fp32_master_weights`) `"bf16"` changes only that precision, and with fp32 parameters it also halves the `"exact"` all-to-alls; see [Optimizers § Muon](../training/optimizers.md#muon) |
 | `muon_router` | `bool` | `False` | Orthogonalize MoE router gates with Muon instead of its AdamW fallback |
 | `schedule_free_warmup_steps` | `int` | `0` | internal warmup for schedule-free |
 | `weight_decay_scope` | `"exclude_norms_and_biases" \| "all"` | `"exclude_norms_and_biases"` | which parameters are decayed; `"all"` decays every parameter, as `torch.optim.AdamW` does by default. A resume that restores optimizer state saved under the other scope is refused |
@@ -186,11 +188,11 @@ Single dataset, HuggingFace source, or mixture; optional phase schedule.
 | `hf_max_images` | `int` | `1` | VLM only: images a document may hold; rows holding more are skipped when the dataset is loaded, and one warning counts them. `n ≥ 2` places a document's images' tokens before its text and, without packing, lays each document out on its own row of `train.seq_len` (Joint-Decoder only, not with `train.mixed_precision = "fp8"` or, under `attention_backend = "sdpa"`, `model.sdpa_backend = "flash"`) |
 | `hf_streaming` | `bool` | `False` | use `IterableDataset` for large corpora |
 | `pack_sequences` | `bool` | `False` | document-aware packing with cross-doc isolation (feeds `doc_ids` to attention); on a Joint-Decoder VLM run, packs `train.batch_size` image-text documents per micro-batch into rows of `train.seq_len`, each document's image tokens before its text, positions restarting per document |
-| `datasets` | `list[DatasetSource]` | `[]` | multi-dataset mixture (overrides `dataset_path`/`hf_dataset_name` when non-empty) |
+| `datasets` | `list[DatasetSource]` | `[]` | multi-dataset mixture of a text run (overrides `dataset_path`/`hf_dataset_name` when non-empty); refused on a VLM run |
 | `mix_temperature` | `float` | `1.0` | weight scaling; `1.0` → as-is, larger → more uniform |
-| `phases` | `list[TrainingPhase]` | `[]` | multi-phase schedule with weight/LR transitions |
-| `anneal_start_step` | `int` | `0` | syntactic sugar for a common 2-phase annealing pattern (`0` = disabled) |
-| `anneal_weights` | `dict[str, float]` | `{}` | per-dataset weights applied at `anneal_start_step` |
+| `phases` | `list[TrainingPhase]` | `[]` | multi-phase schedule: LR scaling on any run, weight transitions on a `datasets` mixture |
+| `anneal_start_step` | `int` | `0` | syntactic sugar for a common 2-phase annealing pattern of a `datasets` mixture (`0` = disabled) |
+| `anneal_weights` | `dict[str, float]` | `{}` | per-dataset weights applied at `anneal_start_step`, keyed by source name |
 
 A `[video]` run builds its dataset from `[video]`, so every `hf_*` field keeps
 its default there; see
@@ -202,23 +204,29 @@ its default there; see
 |-------|------|---------|---------|
 | `path` | `str` | `""` | pre-tokenized directory |
 | `weight` | `float` | `1.0` | relative sampling weight (must be `> 0`) |
-| `name` | `str` | `""` | name for per-dataset metrics (auto-derived if empty) |
+| `name` | `str` | `""` | name for per-dataset metrics and phase weights, one per source; if empty, the source goes by its `path`, else its `hf_name` |
 | `hf_name` | `str` | `""` | HF dataset id |
 | `hf_config` | `str` | `""` | HF dataset config |
 | `token_dtype` | `str` | `""` | dtype of this source's `.bin` shards; `""` uses `data.token_dtype` |
 
-Either `path` or `hf_name` must be set per source.
+Either `path` or `hf_name` must be set per source, and no two sources may go
+by one name; see
+[Validation rules](validation-rules.md#mixture-sources-that-share-a-name).
 
 ### `TrainingPhase`
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
 | `start_step` | `int` | `0` | step at which the phase activates |
-| `dataset_weights` | `dict[str, float]` | `{}` | per-dataset weights for this phase |
-| `lr_scale` | `float` | `1.0` | multiplier applied to scheduler LR |
+| `dataset_weights` | `dict[str, float]` | `{}` | per-dataset weights for this phase, keyed by source name; needs a `datasets` mixture |
+| `lr_scale` | `float` | `1.0` | multiplier applied to scheduler LR, with or without a mixture |
 
 `phases[*].start_step` must be strictly increasing; `phases` and
-`anneal_start_step` are mutually exclusive.
+`anneal_start_step` are mutually exclusive. A run without a `datasets`
+mixture, on one source or a VLM run, takes neither a phase's
+`dataset_weights` nor the annealing shortcut, and a VLM run takes no
+`datasets` either; every key of the weights must name a source. See
+[Validation rules](validation-rules.md#a-mixture-on-a-vlm-run).
 
 ## `[eval]`: `EvalConfig`
 
@@ -278,6 +286,7 @@ DCP-based checkpointing.
 | `ignore_freeze_mismatch` | `bool` | `False` | load a checkpoint whose VLM freeze metadata disagrees with the configured freeze specs, downgrading the error to a warning |
 | `ignore_rank_state_mismatch` | `bool` | `False` | resume when the saved per-rank dataloader/RNG state does not fit this run (changed world size or data-parallel layout, or an unreadable or incomplete envelope), with a warning instead of raising: step, model, optimizer and scheduler continue and the random streams restart fresh. On a changed world size or layout every rank keeps the data position the saved rank 0 reached, or for a stream on the saved data-parallel size the one its own data-parallel rank saved, where the loaders can place it on the new layout, and otherwise every rank starts the data at its first sample; an unreadable or incomplete envelope restarts the data too. On the topology that saved a sound envelope the flag changes nothing: each rank restores its own state, and a position its loader cannot place, such as a changed stream, still raises `DataPositionError`. A checkpoint saved before per-rank state was recorded gives this check nothing to refuse: without the flag every rank restores rank 0's data position and RNG state, and with it the resume treats the topology as changed, even the one that saved it, keeping rank 0's data position by the rule above and restarting the random streams (see [Resharding](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)) |
 | `ignore_plugins_mismatch` | `bool` | `False` | resume, or warm start with the train state, from a checkpoint saved with another `plugins` list, with a warning instead of raising; for plugins that build no part of the model (see [Registry](registry.md#the-plugins-config-key)) |
+| `ignore_extra_model_tensors` | `bool` | `False` | load a checkpoint that holds model tensors this run's model does not have, such as a deeper model's last layers, and leave them unread with a warning instead of refusing it; a tensor of another size, or one this run loads that the checkpoint lacks, is still refused (see [Resharding](../checkpointing/resharding.md#what-to-check-if-resharding-fails)) |
 
 ### `[checkpoint.dyn_ckpt_window]`: `DynamicCheckpointWindow`
 
@@ -407,10 +416,10 @@ checkpoint keys. `hidden_dim = 0` builds the single `Linear`, saved as
 `adapter.proj.weight` and `adapter.proj.bias`. A positive `hidden_dim` builds
 the MLP head, saved as `adapter.proj.proj1.*` and `adapter.proj.proj2.*`, plus
 `adapter.proj.ln_q.*` when `pre_norm` is set. A checkpoint loads only into
-the head it was saved with: the other head fails the load with `Missing key
-in checkpoint state_dict` naming one of its parameters. To resume a
-checkpoint saved with the single `Linear`, set `hidden_dim = 0` and leave
-`activation` and `pre_norm` at their defaults.
+the head it was saved with: the other head's load is refused before any
+tensor is read, naming the parameters of that head the checkpoint lacks. To
+resume a checkpoint saved with the single `Linear`, set `hidden_dim = 0` and
+leave `activation` and `pre_norm` at their defaults.
 
 A command-line override sets a value and never restores a default, so
 switching `adapter.type` on the command line keeps every other field the TOML
@@ -422,11 +431,10 @@ value sets the empty string. For a TOML with `type = "mlp_2layer"`,
 --adapter.type=attentional_pool --adapter.hidden_dim=0 --adapter.pre_norm=
 ```
 
-The TOML is checked on its own before the overrides apply, so its fields must
-fit its own `type`. A TOML with `type = "attentional_pool"` and
-`hidden_dim = 1152` fails to load even with `--adapter.type=avgpool`: set the
-type and its fields in the same layer, both in the TOML or both on the
-command line.
+The check reads the TOML with the overrides laid over it, so a field and the
+type that uses it may sit in different layers: a TOML with
+`type = "attentional_pool"` and `hidden_dim = 1152` loads with
+`--adapter.type=avgpool`, which uses `hidden_dim`.
 
 ## Where to read next
 

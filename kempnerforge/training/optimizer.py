@@ -29,7 +29,11 @@ from typing import Any, ClassVar
 import torch
 from torch.distributed._composable.fsdp import FSDPModule
 
-from kempnerforge.config.optimizer import MUON_ADJUST_LR_MODES, MUON_ORTHOGONALIZE_MODES
+from kempnerforge.config.optimizer import (
+    MUON_ADJUST_LR_MODES,
+    MUON_NS_DTYPES,
+    MUON_ORTHOGONALIZE_MODES,
+)
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import OptimizerConfig
 from kempnerforge.model.embedding import OutputHead
@@ -356,9 +360,14 @@ def _newton_schulz(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     return X.T if tall else X
 
 
-def _orthogonalize_matrix(matrix: torch.Tensor, steps: int) -> torch.Tensor:
-    """Newton-Schulz in fp32, returned in ``matrix``'s dtype."""
-    return _newton_schulz(matrix.float(), steps=steps).to(matrix.dtype)
+_NS_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
+
+
+def _orthogonalize_matrix(
+    matrix: torch.Tensor, steps: int, dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
+    """Newton-Schulz iterated in ``dtype``, returned in ``matrix``'s dtype."""
+    return _newton_schulz(matrix.to(dtype), steps=steps).to(matrix.dtype)
 
 
 def _muon_update_scale(adjust_lr: str, rows: int, cols: int) -> float:
@@ -431,6 +440,10 @@ class Muon(torch.optim.Optimizer):
             0.2 * sqrt(max(rows, cols)), or "spectral_unclamped" sqrt(rows/cols).
         orthogonalize: "local" runs Newton-Schulz on each rank's shard, "exact" on the full
             matrix.
+        ns_dtype: "fp32" or "bf16", the dtype Newton-Schulz iterates in. With "bf16" each
+            update is cast to bf16 before it is orthogonalized, so "exact" also gathers and
+            scatters bf16 shards, and the result is cast back to the update's dtype before
+            it is scaled and applied.
         adam_fused: Whether the AdamW fallback runs PyTorch's fused kernel; False runs its
             single-tensor loop. None fuses it when CUDA is available.
     """
@@ -439,6 +452,7 @@ class Muon(torch.optim.Optimizer):
         "orthogonalize": "local",
         "nesterov": False,
         "adjust_lr": "original",
+        "ns_dtype": "fp32",
     }
 
     def __init__(
@@ -455,6 +469,7 @@ class Muon(torch.optim.Optimizer):
         nesterov: bool = False,
         adjust_lr: str = "original",
         orthogonalize: str = "local",
+        ns_dtype: str = "fp32",
         adam_fused: bool | None = None,
     ):
         if adjust_lr not in MUON_ADJUST_LR_MODES:
@@ -463,6 +478,8 @@ class Muon(torch.optim.Optimizer):
             raise ValueError(
                 f"orthogonalize must be one of {MUON_ORTHOGONALIZE_MODES}, got {orthogonalize!r}"
             )
+        if ns_dtype not in MUON_NS_DTYPES:
+            raise ValueError(f"ns_dtype must be one of {MUON_NS_DTYPES}, got {ns_dtype!r}")
         self._adam_lr_given = adam_lr is not None
         adam_lr = adam_lr if adam_lr is not None else lr
         self._initial_lr = lr
@@ -491,6 +508,7 @@ class Muon(torch.optim.Optimizer):
             nesterov=nesterov,
             adjust_lr=adjust_lr,
             orthogonalize=orthogonalize,
+            ns_dtype=ns_dtype,
         )
         super().__init__(muon_params, defaults)
 
@@ -570,6 +588,7 @@ class Muon(torch.optim.Optimizer):
             nesterov = group["nesterov"]
             adjust_lr = group["adjust_lr"]
             orthogonalize = group["orthogonalize"]
+            ns_dtype = _NS_DTYPES[group["ns_dtype"]]
 
             params = [p for p in group["params"] if p.grad is not None]
             inputs = []
@@ -584,7 +603,9 @@ class Muon(torch.optim.Optimizer):
                 inputs.append(g_local.add(buf_local, alpha=momentum) if nesterov else buf_local)
 
             matrices = [x.flatten(1) for x in inputs]
-            newton_schulz = functools.partial(_orthogonalize_matrix, steps=ns_steps)
+            if ns_dtype != torch.float32:
+                matrices = [matrix.to(ns_dtype) for matrix in matrices]
+            newton_schulz = functools.partial(_orthogonalize_matrix, steps=ns_steps, dtype=ns_dtype)
             if orthogonalize == "exact":
                 orthos = orthogonalize_exact(params, matrices, newton_schulz)
             else:
@@ -592,7 +613,7 @@ class Muon(torch.optim.Optimizer):
 
             for p, x, ortho in zip(params, inputs, orthos, strict=True):
                 p_local = _get_local_tensor(p)
-                update = ortho.view(x.shape)
+                update = ortho.view(x.shape).to(x.dtype)
 
                 if orthogonalize == "exact":
                     m, n = p.shape[0], p.shape[1:].numel()
@@ -698,6 +719,7 @@ def _build_muon(
         nesterov=config.muon_nesterov,
         adjust_lr=config.muon_adjust_lr,
         orthogonalize=config.muon_orthogonalize,
+        ns_dtype=config.muon_ns_dtype,
         adam_fused=config.fused and torch.cuda.is_available(),
     )
 

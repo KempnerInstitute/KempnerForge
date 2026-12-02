@@ -32,10 +32,12 @@ restore saved optimizer state, on any rank, stops on every rank, before loading
 anything, when the checkpoint was saved under a different scope; the error names both
 scopes. A checkpoint that holds no optimizer state, such as one converted from Hugging
 Face or one saved before the first step, loads under either scope with a fresh
-optimizer. A checkpoint that does not record a scope was written under
-`"exclude_norms_and_biases"`, the only grouping that existed before the scope was
-recorded. To change the scope, continue from the checkpoint with a fresh
-optimizer: set `checkpoint.load_path` to it and
+optimizer. A checkpoint whose `metadata.json` does not record a scope was written
+under `"exclude_norms_and_biases"`, the only grouping that existed before the scope
+was recorded. A checkpoint without `metadata.json`, as one whose save stopped
+before writing it, records no scope, so such a resume is refused under either
+scope, naming the route below. To change the scope, continue from the checkpoint
+with a fresh optimizer: set `checkpoint.load_path` to it and
 `checkpoint.exclude_from_loading = ["optimizer"]` (add `"train_state"` to also
 restart the step, schedule and data position), with a `checkpoint.dir` that holds
 no checkpoint. Training auto-resumes from a checkpoint in `checkpoint.dir` in place of
@@ -262,6 +264,7 @@ muon_ns_steps = 5
 muon_nesterov = false
 muon_adjust_lr = "original"
 muon_orthogonalize = "local"
+muon_ns_dtype = "fp32"
 muon_router = false
 # muon_adam_lr omitted -> the internal AdamW uses Muon's LR
 weight_decay = 0.1
@@ -364,6 +367,22 @@ Newton-Schulz coefficients (hard-coded): `a = 3.4445, b = -4.7750, c =
 2.0315`, Frobenius-normalized input — standard values from the Muon
 paper. A tall matrix is iterated as its transpose, so the Gram matrix the
 iteration squares is `min(rows, cols)` on a side.
+
+`muon_ns_dtype` is the dtype Newton-Schulz iterates in: `"fp32"`
+(default) or `"bf16"`, the dtype `torch.optim.Muon` and Keller Jordan's
+reference use. It changes only that step. The momentum buffer stays in
+the parameter dtype, and the orthogonalized update is cast back to the
+momentum's dtype before it is scaled and applied. Under
+`muon_orthogonalize = "exact"` the all-to-alls that gather and scatter
+the shards carry the momentum's dtype with `"fp32"` and bf16 with
+`"bf16"`. With bf16 parameters, the default without
+`train.fp32_master_weights`, the momentum is already bf16, so the
+all-to-alls carry bf16 either way and `"bf16"` changes only the
+Newton-Schulz precision; with fp32 parameters (`fp32_master_weights =
+true` or `mixed_precision = "fp32"`) `"bf16"` also halves that traffic.
+`train.tf32` does not touch a bf16 Newton-Schulz. A resume keeps the
+`muon_ns_dtype` the checkpoint was saved with, and a checkpoint saved
+before the option existed resumes with `"fp32"`.
 
 The shipped
 [`7b_16gpu_muon.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_muon.toml)
