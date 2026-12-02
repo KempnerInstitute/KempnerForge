@@ -2407,6 +2407,13 @@
         ],
         "count": 19
       },
+      "tests/unit/test_checkpoint_numpy.py": {
+        "classes": [
+          "TestTrainStateFromNumpy2(2)"
+        ],
+        "note": "Loads tests/unit/data/train_state_numpy2.pt, a train_state.pt written under NumPy 2, and restores its RNG streams; numpy 1.26.0 cannot read it",
+        "count": 2
+      },
       "tests/unit/test_checkpoint_security.py": {
         "classes": [
           "TestLoadTrainStateOwnershipGate(4)",
