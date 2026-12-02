@@ -22,13 +22,14 @@ On all microbatches except the last, it turns gradient sync off for
 every FSDP2 unit of the model, and back on when the block exits:
 
 ```python
-if hasattr(model, "set_requires_gradient_sync"):
+units = [m for m in model.modules() if isinstance(m, FSDPModule)]
+skipping = [u for u in units if not reduces_every_micro_step(u)]
+if hasattr(model, "set_requires_gradient_sync") and skipping == units:
     switch = model.set_requires_gradient_sync
 else:
-    units = [m for m in model.modules() if isinstance(m, FSDPModule)]
 
     def switch(flag):
-        for unit in units:
+        for unit in skipping:
             unit.set_requires_gradient_sync(flag, recurse=False)
 
 switch(False)
@@ -54,8 +55,18 @@ Why:
   `set_requires_gradient_sync(False, recurse=False)` on each
   `FSDPModule` the model holds. `model.modules()` reaches them behind
   a `torch.compile` wrapper too.
-- Only a model with no FSDP2 module, as on one GPU, makes the context
-  a no-op, so it is safe to use unconditionally.
+- A unit whose policy reduces in bf16 (`train.grad_reduce_dtype` or
+  `vision_encoder.grad_reduce_dtype` set to `"bf16"`; FSDP2 reduces in
+  the policy's `reduce_dtype`, else its `param_dtype`) is left out and
+  syncs on every microbatch: skipping it would hold its running sum
+  unsharded in bf16, while syncing adds each microbatch's reduced
+  gradient into the sharded gradient, in the parameters' dtype. The
+  units that reduce in fp32 keep skipping, so a VLM with a bf16
+  transformer and an fp32 encoder reduces the transformer and adapter
+  every microbatch and the encoder once. See
+  [FSDP2 § Gradient reduce dtype](../distributed/fsdp2.md#gradient-reduce-dtype).
+- Only a model with no FSDP2 unit that skips, as on one GPU, makes the
+  context a no-op, so it is safe to use unconditionally.
 - On the last microbatch (`micro_step + 1 == grad_accum_steps`), the
   context skips straight to `yield` so the final backward triggers a
   normal reduce-scatter.
