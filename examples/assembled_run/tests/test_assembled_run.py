@@ -9,6 +9,7 @@ from that checkpoint.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import os
@@ -27,6 +28,7 @@ import kempnerforge.training.entry as entry
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.loader import load_config
 from kempnerforge.training.hooks import HookRunner, StepContext, TrainingHook
+from kempnerforge.training.loop import StepFn, StepResult, TrainingSession, text_step
 
 EXAMPLE_ROOT = Path(__file__).resolve().parents[1]
 CONFIG = EXAMPLE_ROOT / "configs" / "tiny_cpu.toml"
@@ -94,11 +96,14 @@ def _train(
     tokens: Path,
     run_dir: Path,
     stop_at: int | None = None,
+    *,
+    step_fn: StepFn | None = None,
 ) -> Run:
     """Train on ``tokens`` with checkpoints in ``run_dir``, signaled after step ``stop_at``.
 
-    ``train.shutdown_timeout_sec = 0`` turns the forced exit off, so a run that fails after
-    its signal cannot end the test process.
+    ``step_fn`` replaces the step body ``select_step_fn`` picks. The forced exit is off
+    (``train.shutdown_timeout_sec = 0``), so a run that fails after its signal cannot end
+    the test process.
     """
     batches: list[torch.Tensor] = []
 
@@ -108,6 +113,8 @@ def _train(
         return model, pipeline
 
     monkeypatch.setattr(example, "build_model", build_model)
+    if step_fn is not None:
+        monkeypatch.setattr(example, "select_step_fn", lambda _config: step_fn)
     config = load_config(
         CONFIG,
         cli_args=[
@@ -160,6 +167,29 @@ def test_without_the_loader_state_a_resume_silently_trains_on_the_first_batches_
     assert len(resumed.batches) == MAX_STEPS - STOP_AT
     assert _same(resumed.batches, full.batches[: MAX_STEPS - STOP_AT])
     assert resumed.losses != full.losses[STOP_AT:]
+
+
+def _reporting_documents(per_step: int) -> StepFn:
+    """``text_step`` reporting ``per_step`` documents, as a step body of your own may."""
+
+    def step_fn(session: TrainingSession, step: int) -> StepResult:
+        return dataclasses.replace(text_step(session, step), documents=per_step)
+
+    return step_fn
+
+
+def test_a_resumed_run_continues_the_documents_count_its_step_body_reports(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """The session takes the count the checkpoint saved, as ``run_training`` hands it; without
+    it the resumed run would count from zero."""
+    run_dir = tmp_path / "run"
+    step_fn = _reporting_documents(4)
+    _train(example, monkeypatch, tokens, run_dir, stop_at=STOP_AT, step_fn=step_fn)
+    _train(example, monkeypatch, tokens, run_dir, step_fn=step_fn)
+
+    state = torch.load(run_dir / "latest" / "train_state.pt", weights_only=False)
+    assert (state["step"], state["documents_seen"]) == (MAX_STEPS, 4 * MAX_STEPS)
 
 
 def test_a_signal_stops_the_run_at_an_emergency_checkpoint_and_tears_it_down(

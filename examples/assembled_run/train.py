@@ -238,9 +238,11 @@ def train(config: JobConfig, hooks: HookRunner | None = None) -> tuple[int, int]
       handler stays registered, its forced-exit timer armed, until the process group is
       destroyed, so a second signal cannot cut the emergency checkpoint's flush or the
       teardown short.
-    - The metrics tracker is made after the restore (see ``start_tracking``), and the NaN
+    - The metrics tracker is made after the restore (see ``start_tracking``). The NaN
       detector takes the count of NaN steps in a row from the restored checkpoint, so a
-      resumed run stops at the step an uninterrupted run stops at.
+      resumed run stops at the step an uninterrupted run stops at, and the session takes
+      the count of documents seen from it, so a step body that reports documents counts on
+      from where the saved run stopped.
     - Every rank runs the loop: it agrees over its control group whether any rank was
       signaled, so the ranks stop at the same step. The loop never retires the shutdown
       handler; its owner does, last.
@@ -305,6 +307,7 @@ def train(config: JobConfig, hooks: HookRunner | None = None) -> tuple[int, int]
             eval_dataloader=eval_dataloader,
             profiler=profiler,
             autocast_dtype=amp_dtype,
+            documents_seen=ckpt_mgr.restored_extra.get("documents_seen"),
         )
         ended = run_training_loop(session, step=step, tokens_seen=tokens_seen)
         finished = True

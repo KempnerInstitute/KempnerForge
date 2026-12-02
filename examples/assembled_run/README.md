@@ -121,9 +121,11 @@ code; the names after it are the core pieces it orders.
     `build_phase_state`). It applies each data phase that starts at or before
     the restored step, so the run starts in the phase it stopped in, at that
     phase's `lr_scale` and, on a mixture, with its weights on the sampler.
-12. **The NaN count after the restore** (`train`; `NaNDetector`). The detector
-    continues the count of NaN steps in a row that the checkpoint saved, so a
-    resumed run stops at the step an uninterrupted one stops at.
+12. **The NaN count and the documents seen after the restore** (`train`;
+    `NaNDetector`, `TrainingSession`). The detector continues the count of NaN
+    steps in a row that the checkpoint saved, so a resumed run stops at the step
+    an uninterrupted one stops at, and the session continues the count of
+    documents seen, for a step body that reports documents.
 13. **The teardown on the success path only** (`train`;
     `CheckpointManager.release_dir`, `destroy_distributed`,
     `ShutdownHandler.finish`). The tracker closes on every path, since its
@@ -138,9 +140,8 @@ code; the names after it are the core pieces it orders.
 
 - **VLM runs**, which it refuses. `run_training` adds steps for them: the
   optimizer built while the modules a freeze stage unfreezes later require
-  gradients, the model's `tokens_per_image` for the data, the dynamic
-  FlexAttention shapes of packed rows, and the restored count of documents
-  seen.
+  gradients, the model's `tokens_per_image` for the data, and the dynamic
+  FlexAttention shapes of packed rows.
 - **The `step_fn` and `data_fn` arguments** of `run_training`: replace
   `select_step_fn(config)` or `build_data_pipeline` in `train.py` instead. A
   data builder of your own must return the `dp_rank` and `dp_size` of
