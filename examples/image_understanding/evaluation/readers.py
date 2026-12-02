@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow.parquet as pq
+import torch
 from image_text.decode import decode_rgb
 from image_text.document import Document, Turn
 from image_text.points import format_point_answer
@@ -304,11 +305,19 @@ def mmlu(annotation_file: str | Path) -> TextRows:
 _EXTRACTORS: dict[str, Callable[[str, str], str]] = {}
 
 
+def _canonical_device(device: str) -> str:
+    resolved = check_extractor_device(device)
+    if resolved.type == "cpu":
+        return "cpu"
+    index = torch.cuda.current_device() if resolved.index is None else resolved.index
+    return f"cuda:{index}"
+
+
 def _shared_extractor(device: str) -> Callable[[str, str], str]:
-    key = str(check_extractor_device(device))
-    if key not in _EXTRACTORS:
-        _EXTRACTORS[key] = bigbird_extractor(device)
-    return _EXTRACTORS[key]
+    canonical = _canonical_device(device)
+    if canonical not in _EXTRACTORS:
+        _EXTRACTORS[canonical] = bigbird_extractor(canonical)
+    return _EXTRACTORS[canonical]
 
 
 def mathvista(annotation_file: str | Path, extractor_device: str = "cpu") -> MathVistaRows:
@@ -318,9 +327,10 @@ def mathvista(annotation_file: str | Path, extractor_device: str = "cpu") -> Mat
     the split with answers). A reply that needs its answer extracted is read by
     the extractor ``bigbird_extractor`` makes on ``extractor_device``, one for
     each device in a process, which every MathVista reader on that device
-    shares. The device is checked first, then the split, and only then are the
-    extractor's files fetched, by the first reader on that device; its model is
-    loaded when a row first needs it.
+    shares: every ``cpu`` device is the CPU, and a bare ``cuda`` is the CUDA
+    device current when the reader is built. The device is checked first, then
+    the split, and only then are the extractor's files fetched, by the first
+    reader on that device; its model is loaded when a row first needs it.
     """
     check_extractor_device(extractor_device)
     return MathVistaRows(annotation_file, partial(_shared_extractor, extractor_device))

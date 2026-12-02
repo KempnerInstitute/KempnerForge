@@ -321,18 +321,28 @@ class TestMathVista:
         assert second.reference(0).extract is first.reference(0).extract
         assert fetched == [tmp_path]
 
-    def test_a_reader_on_another_device_gets_that_devices_extractor(
+    def test_every_name_of_a_device_gets_that_devices_one_extractor(
         self, write_mathvista: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        monkeypatch.setattr(extraction, "fetch_bigbird", lambda: tmp_path)
+        fetched: list[Path] = []
+        monkeypatch.setattr(
+            extraction, "fetch_bigbird", lambda: fetched.append(tmp_path) or tmp_path
+        )
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
         split = write_mathvista(MATHVISTA_PROBLEMS)
-        on_cpu = mathvista(split, "cpu").reference(0).extract
-        on_cuda = mathvista(split, "cuda").reference(0).extract
-        assert isinstance(on_cuda, AnswerExtractor) and on_cuda.device == torch.device("cuda")
-        assert on_cuda is not on_cpu
-        assert mathvista(split, "cuda").reference(0).extract is on_cuda
+
+        def extractor(device: str) -> Any:
+            return mathvista(split, device).reference(0).extract
+
+        on_cpu, on_current = extractor("cpu"), extractor("cuda")
+        assert extractor("cpu:0") is on_cpu and extractor("cuda:1") is on_current
+        assert isinstance(on_current, AnswerExtractor)
+        assert on_current.device == torch.device("cuda", 1)
+        on_other = extractor("cuda:0")
+        assert on_other is not on_cpu and on_other is not on_current
+        assert len(fetched) == 3
 
     def test_a_failed_fetch_leaves_no_extractor_to_share(
         self, write_mathvista: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
