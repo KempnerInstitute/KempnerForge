@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import io
+import struct
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from exif_images import jpeg_with_exif, marked_image
 from image_text.decode import UnreadableImageError, decode_rgb, decode_upright
 from PIL import Image, ImageOps
 
@@ -51,14 +53,37 @@ class TestDecodeRgb:
         with pytest.raises(MemoryError):
             decode_rgb(b"\x00")
 
-    def test_exif_pillow_cannot_write_back_is_unreadable(self, malformed_exif_jpeg: bytes) -> None:
+    @pytest.mark.parametrize("image_format", ["JPEG", "PNG", "TIFF"])
+    @pytest.mark.parametrize("orientation", range(1, 9))
+    def test_turns_like_exif_transpose(self, orientation: int, image_format: str) -> None:
+        if image_format == "JPEG":
+            data = jpeg_with_exif(0x0128, 3, struct.pack("<H", 2), orientation)
+        else:
+            exif = Image.Exif()
+            exif[EXIF_ORIENTATION] = orientation
+            buffer = io.BytesIO()
+            marked_image().save(buffer, format=image_format, exif=exif)
+            data = buffer.getvalue()
+        with Image.open(io.BytesIO(data)) as image:
+            expected = ImageOps.exif_transpose(image).convert("RGB")
+        decoded = decode_upright(data)
+        assert decoded.orientation == orientation
+        assert decoded.image.size == expected.size
+        assert decoded.image.tobytes() == expected.tobytes()
+
+    def test_an_exif_pillow_cannot_write_back_keeps_the_upright_image(
+        self, bad_write_back_jpeg: bytes
+    ) -> None:
         with (
-            Image.open(io.BytesIO(malformed_exif_jpeg)) as image,
-            pytest.raises(TypeError, match="can't concat str to bytes"),
+            Image.open(io.BytesIO(bad_write_back_jpeg)) as image,
+            pytest.raises((TypeError, struct.error)),
         ):
-            ImageOps.exif_transpose(image, in_place=True)
-        with pytest.raises(UnreadableImageError, match="malformed EXIF: can't concat str"):
-            decode_upright(malformed_exif_jpeg)
+            ImageOps.exif_transpose(image)
+        with Image.open(io.BytesIO(bad_write_back_jpeg)) as image:
+            expected = image.convert("RGB").transpose(Image.Transpose.ROTATE_270)
+        decoded = decode_upright(bad_write_back_jpeg)
+        assert (decoded.orientation, decoded.stored_size, decoded.image.size) == (6, (8, 4), (4, 8))
+        assert decoded.image.tobytes() == expected.tobytes()
 
     def test_exif_orientation_turns_the_image_upright(self, tmp_path: Path) -> None:
         exif = Image.Exif()

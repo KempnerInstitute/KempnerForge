@@ -130,12 +130,9 @@ def test_ranks_and_workers_split_the_shards(tmp_path: Path) -> None:
     assert sorted(itertools.chain(*dealt)) == shard_names(tmp_path)
 
 
-def test_unusable_samples_and_a_broken_shard_are_passed_over(
-    tmp_path: Path, malformed_exif_jpeg: bytes
-) -> None:
+def test_unusable_samples_and_a_broken_shard_are_passed_over(tmp_path: Path) -> None:
     members = (
         _sample("0", jpg=b"not an image")
-        + _sample("0x", jpg=malformed_exif_jpeg)
         + [("1.jpg", _jpeg())]
         + _sample("2", json=b"[1, 2]")
         + _sample("3", caption="  ")
@@ -147,7 +144,19 @@ def test_unusable_samples_and_a_broken_shard_are_passed_over(
     stream = DataCompStream(tmp_path, PROMPT)
     stream.worker_shards = lambda epoch, worker: ["00000.tar", "00001.tar"]
     assert _captions(iter(stream), 2) == ["cap 4", "cap 4"]
-    assert stream.skipped >= 6
+    assert stream.skipped >= 5
+
+
+def test_an_image_whose_exif_pillow_cannot_write_back_is_kept(
+    tmp_path: Path, bad_write_back_jpeg: bytes
+) -> None:
+    _write_shard(tmp_path / "00000.tar", _sample("0") + _sample("1", jpg=bad_write_back_jpeg))
+    stream = DataCompStream(tmp_path, PROMPT)
+    stream.worker_shards = lambda epoch, worker: ["00000.tar"]
+    documents = [doc for _, doc in itertools.islice(iter(stream), 2)]
+    assert [doc.turns[0].answers[0] for doc in documents] == ["cap 0", "cap 1"]
+    assert documents[1].images[0].size == (4, 8)
+    assert stream.skipped == 0
 
 
 def test_a_damaged_header_after_the_first_raises(tmp_path: Path) -> None:
