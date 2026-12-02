@@ -547,3 +547,73 @@ class TestStageReshardPolicy:
         assert all(torch.equal(a, b) for a, b in zip(losses, ref_losses, strict=True))
         assert eval_loss == ref_eval_loss
         assert all(torch.equal(a, b) for a, b in zip(weights, ref_weights, strict=True))
+
+
+@pytest.mark.skipif(os.environ.get("WORLD_SIZE") != "4", reason="pp=2 x dp_shard=2 needs 4 ranks")
+class TestStageReduceDtype:
+    """With ``train.grad_reduce_dtype = "bf16"`` a stage reduces each microbatch on its own."""
+
+    @staticmethod
+    def _stage_grads() -> torch.Tensor:
+        """Sharded gradients after one schedule step of a pp=2 x dp_shard=2 stage."""
+        from kempnerforge.config.schema import DistributedConfig, JobConfig, TrainConfig
+        from kempnerforge.distributed.setup import init_distributed
+        from kempnerforge.training.entry import build_model
+        from kempnerforge.training.loss import build_loss_fn
+        from kempnerforge.training.runtime import RuntimeContext
+
+        rank = int(os.environ["RANK"])
+        device = torch.device(f"cuda:{rank}")
+        torch.cuda.set_device(device)
+        distributed = DistributedConfig(pp=2, dp_shard=2)
+        mesh = init_distributed(distributed, seed=42)
+        assert mesh is not None
+        config = JobConfig(
+            model=CONFIG,
+            train=TrainConfig(
+                batch_size=2,
+                seq_len=SEQ,
+                grad_accum_steps=4,
+                compile_model=False,
+                fp32_master_weights=True,
+                grad_reduce_dtype="bf16",
+            ),
+            distributed=distributed,
+        )
+        runtime = RuntimeContext(
+            rank=rank, local_rank=rank, world_size=4, device=device, device_mesh=mesh
+        )
+        torch.manual_seed(0)
+        model, pipeline = build_model(config, runtime, build_loss_fn(config.train))
+        assert pipeline is not None
+        gen = torch.Generator().manual_seed(7 + mesh.get_local_rank("dp_shard"))
+        tokens = torch.randint(0, CONFIG.vocab_size, (8, SEQ), generator=gen).to(device)
+        labels = torch.randint(0, CONFIG.vocab_size, (8, SEQ), generator=gen).to(device)
+        if mesh.get_local_rank("pp") == 0:
+            pipeline.schedule.step(tokens, target=labels, losses=[])
+        else:
+            pipeline.schedule.step(target=labels, losses=[])
+        grads = []
+        for p in model.parameters():
+            assert p.dtype == torch.float32
+            assert p.grad is not None and p.grad.dtype == torch.float32
+            grads.append(p.grad.to_local().flatten())
+        return torch.cat(grads)
+
+    def test_bf16_reduce_keeps_the_running_sum_out_of_bf16(self) -> None:
+        grads = self._stage_grads()
+        assert torch.isfinite(grads).all()
+        assert not torch.equal(grads, grads.bfloat16().float())
+
+    def test_a_skipped_sync_would_hold_the_running_sum_in_bf16(self, monkeypatch) -> None:
+        """The control: the stock stage reduces once, so only bf16 values reach the shard."""
+        import kempnerforge.distributed.pipeline_parallel as pipeline_parallel
+
+        build = pipeline_parallel.build_pipeline_stage
+        monkeypatch.setattr(
+            pipeline_parallel,
+            "build_pipeline_stage",
+            lambda *a, **k: build(*a, **{**k, "reduce_every_microbatch": False}),
+        )
+        grads = self._stage_grads()
+        assert torch.equal(grads, grads.bfloat16().float())
