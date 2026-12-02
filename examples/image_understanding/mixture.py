@@ -7,7 +7,7 @@ that holds an ``index.npz``, or those in ``subsets``, less those in ``exclude``,
 each repeated. A ``datacomp`` source streams ``DataCompStream``'s shards from
 ``shard_dir`` and is the mixture's only source, without repeats. ``[render]``
 holds ``ChatRenderer`` options: ``answer_only``, which it must set, and any other
-the run config does not set (``RUN_RENDER_OPTIONS``). ``[packing]`` holds
+the run does not set (``RUN_RENDER_OPTIONS``). ``[packing]`` holds
 ``PackedLoader`` options (``view_groups``). Before the run starts,
 ``check_mixture`` refuses any other table, an unknown reader, an argument its
 reader, the renderer or the packer does not take, or one they need that the file
