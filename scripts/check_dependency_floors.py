@@ -12,13 +12,17 @@ It checks ``[project].dependencies``, plus the optional dependencies of each
 ``--extra`` and the dependency group of each ``--group`` (following
 ``include-group`` entries). A requirement whose environment marker does not
 hold here is skipped, one with extras is looked up by its distribution name,
-and a local version label such as ``+cu130`` is ignored. A dependency declared
-more than once takes the highest of its lower bounds.
+and a local version label such as ``+cu130`` is ignored on either side. A
+dependency declared more than once takes the highest of its lower bounds. Only
+``>=``, ``~=`` and ``==`` give a lower bound: an exclusive ``>`` bound, or
+``===``, names no version the install could match exactly.
 
 Exit codes:
     0: every dependency is installed at its lower bound.
-    1: a dependency is installed at another version, is not installed, or declares no lower bound.
-    2: pyproject.toml cannot be read, or names no such group or extra.
+    1: a dependency is installed at another version, is not installed, or declares no
+       inclusive lower bound.
+    2: pyproject.toml cannot be read, holds an invalid requirement, names no such group
+       or extra, or has a group that includes itself.
 
 Usage:
     uv run --no-sync python scripts/check_dependency_floors.py --group video
@@ -90,9 +94,12 @@ def declared_requirements(
 
 
 def lower_bound(requirement: Requirement) -> Version | None:
-    """The highest inclusive lower bound among the requirement's specifiers, or None."""
+    """The highest inclusive lower bound among the requirement's specifiers, or None.
+
+    The bound drops any local version label, as the installed version does in ``check``.
+    """
     bounds = [
-        Version(spec.version.removesuffix(".*"))
+        Version(Version(spec.version.removesuffix(".*")).public)
         for spec in requirement.specifier
         if spec.operator in LOWER_BOUND_OPERATORS
     ]
@@ -132,7 +139,8 @@ def check(
     for name, bound in sorted(bounds.items()):
         version = installed(name)
         if bound is None:
-            results.append(Result(name, f"{name}: declares no lower bound", False))
+            message = f"{name}: declares no inclusive lower bound (>=, ~= or ==)"
+            results.append(Result(name, message, False))
         elif version is None:
             results.append(Result(name, f"{name}: not installed, lower bound {bound}", False))
         elif Version(Version(version).public) != bound:

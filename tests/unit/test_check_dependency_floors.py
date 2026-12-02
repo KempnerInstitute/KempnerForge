@@ -89,6 +89,7 @@ class TestLowerBound:
             ("pkg~=1.4.2", "1.4.2"),
             ("pkg==3.0", "3.0"),
             ("pkg==3.1.*", "3.1"),
+            ("torch==2.12.0+cu130", "2.12.0"),
             ("pkg>=1.0,>=1.5,<2", "1.5"),
             ("pkg", None),
             ("pkg<2", None),
@@ -126,9 +127,11 @@ class TestFloors:
 
 
 class TestCheck:
-    def test_a_dependency_at_its_bound_passes_whatever_its_local_label(self):
-        """``torch>=2.12`` installed from the CUDA index as ``2.12.0+cu130`` is at its bound."""
-        results = floors_script.check({"torch": Version("2.12")}, {"torch": "2.12.0+cu130"}.get)
+    @pytest.mark.parametrize("text", ["torch>=2.12", "torch==2.12.0+cu130"])
+    def test_a_dependency_at_its_bound_passes_whatever_its_local_label(self, text):
+        """torch installed from the CUDA index as ``2.12.0+cu130`` is at either bound."""
+        bounds = floors_script.floors([Requirement(text)])
+        results = floors_script.check(bounds, {"torch": "2.12.0+cu130"}.get)
         assert results == [
             floors_script.Result("torch", "torch: installed 2.12.0+cu130, at its lower bound", True)
         ]
@@ -144,12 +147,15 @@ class TestCheck:
         ]
         assert results[0].message == "tokenizers: installed 0.22.1, lower bound 0.20.0"
 
-    def test_a_missing_dependency_and_one_without_a_bound_are_named(self):
-        bounds = {"av": Version("17.1.0"), "pytest": None}
-        results = floors_script.check(bounds, {"pytest": "9.0.2"}.get)
+    def test_a_missing_dependency_and_one_without_an_inclusive_bound_are_named(self):
+        """``numpy>1.0`` excludes its own bound, so no install can be at it."""
+        requirements = [Requirement("av>=17.1.0"), Requirement("numpy>1.0"), Requirement("pytest")]
+        bounds = floors_script.floors(requirements)
+        results = floors_script.check(bounds, {"numpy": "2.4.4", "pytest": "9.0.2"}.get)
         assert [(result.message, result.ok) for result in results] == [
             ("av: not installed, lower bound 17.1.0", False),
-            ("pytest: declares no lower bound", False),
+            ("numpy: declares no inclusive lower bound (>=, ~= or ==)", False),
+            ("pytest: declares no inclusive lower bound (>=, ~= or ==)", False),
         ]
 
 
