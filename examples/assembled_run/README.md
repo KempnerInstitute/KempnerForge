@@ -52,10 +52,12 @@ uv run python examples/assembled_run/train.py examples/assembled_run/configs/tin
 ```
 
 It trains 2000 steps and saves a checkpoint every 500 to
-`checkpoints/assembled_run` (set `--checkpoint.dir` to keep runs apart). Send it
-`SIGUSR1` or `SIGTERM`, for example with `kill -USR1 <pid>` from another shell,
-and it saves an emergency checkpoint at the end of the step and exits; the same
-command then resumes from that checkpoint, at the data position it stopped at.
+`checkpoints/assembled_run` (set `--checkpoint.dir` to keep runs apart). Once it
+has logged `Shutdown handler registered`, send it `SIGUSR1` or `SIGTERM`, for
+example with `kill -USR1 <pid>` from another shell, and it saves an emergency
+checkpoint at the end of the step and exits; the same command then resumes from
+that checkpoint, at the data position it stopped at. A signal that arrives
+before that line, while Python starts up, ends the process with no checkpoint.
 Ctrl-C is not a shutdown signal: the run stops without an emergency checkpoint,
 and the next one resumes from the last checkpoint saved on the interval.
 
