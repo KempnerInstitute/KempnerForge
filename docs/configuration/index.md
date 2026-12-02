@@ -31,6 +31,13 @@ limits of VLM packing).
    layered dict. `ast.literal_eval` parses ints, floats, lists, tuples,
    and booleans; anything unparseable stays as a string.
 
+The config is built once, from the dataclass defaults and the merged
+layers, so every `__post_init__` check reads the TOML and the overrides
+together. A default that `__post_init__` derives from other fields
+follows them whichever layer sets them: an unset `model.n_kv_heads` takes
+the merged `model.n_heads`, and a `[vlm]` run without `[adapter]` gets
+the default adapter.
+
 ## Pages
 
 ```{toctree}
@@ -42,8 +49,8 @@ validation-rules
 registry
 ```
 
-- **[Config sections](config-sections.md)** — `JobConfig` and its 10
-  sub-configs, field by field.
+- **[Config sections](config-sections.md)** — `JobConfig` and its
+  sub-configs, the VLM and video sections included, field by field.
 - **[CLI overrides](cli-overrides.md)** — dotted-path syntax, booleans,
   lists, nested dataclasses.
 - **[Validation rules](validation-rules.md)** — per-dataclass

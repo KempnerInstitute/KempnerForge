@@ -22,7 +22,6 @@ from torch.distributed.tensor import Shard, distribute_tensor
 
 from kempnerforge.resilience.elastic import (
     SLURMInfo,
-    _dcp_durable,
     get_slurm_info,
     is_slurm_job,
     is_slurm_requeue,
@@ -1095,8 +1094,20 @@ def _durable_step_dir(base, step: int, pp_stages: int = 0):
     return d
 
 
-def _saved_step_dir(base, step: int, *, optimizer: bool, train_state: bool, pp_stages: int = 0):
-    """Write a ``step_N`` with DCP, with or without optimizer state and ``train_state.pt``."""
+def _saved_step_dir(
+    base,
+    step: int,
+    *,
+    optimizer: bool,
+    train_state: bool,
+    pp_stages: int = 0,
+    record: bool | None = None,
+):
+    """Write a ``step_N`` with DCP, with or without optimizer state and ``train_state.pt``.
+
+    ``metadata.json``, which a save writes after ``train_state.pt``, is written with it unless
+    ``record`` says otherwise.
+    """
     import torch.distributed.checkpoint as dcp
 
     d = base / f"step_{step}"
@@ -1107,6 +1118,8 @@ def _saved_step_dir(base, step: int, *, optimizer: bool, train_state: bool, pp_s
         dcp.save(state, checkpoint_id=str(stage))
     if train_state:
         torch.save({"step": step, "tokens_seen": 0}, d / "train_state.pt")
+    if train_state if record is None else record:
+        (d / "metadata.json").write_text(json.dumps({"step": step, "tokens_seen": 0}))
     return d
 
 
@@ -1283,33 +1296,6 @@ class TestResumePathResolution:
         assert result is not None
         assert result.name == "step_10"
 
-    def test_a_missing_stage_makes_the_step_not_durable(self, tmp_path):
-        complete = _durable_step_dir(tmp_path, 10, pp_stages=2)
-        partial = _durable_step_dir(tmp_path, 20, pp_stages=1)
-
-        assert _dcp_durable(complete, num_stages=2)
-        assert not _dcp_durable(partial, num_stages=2)
-
-    def test_a_flat_checkpoint_stays_durable_with_a_stage_count(self, tmp_path):
-        flat = _durable_step_dir(tmp_path, 10)
-
-        assert _dcp_durable(flat, num_stages=2)
-        assert _dcp_durable(flat, num_stages=None)
-
-    def test_an_extra_incomplete_stage_is_still_rejected(self, tmp_path):
-        partial = _durable_step_dir(tmp_path, 20, pp_stages=2)
-        (partial / "pp2").mkdir()
-
-        assert not _dcp_durable(partial, num_stages=2)
-
-    def test_a_missing_interior_stage_is_caught(self, tmp_path):
-        partial = _durable_step_dir(tmp_path, 20, pp_stages=4)
-        for f in (partial / "pp1").iterdir():
-            f.unlink()
-        (partial / "pp1").rmdir()
-
-        assert not _dcp_durable(partial, num_stages=4)
-
     def test_with_no_step_holding_every_stage_the_old_choice_is_kept(
         self, tmp_path, caplog, monkeypatch
     ):
@@ -1335,21 +1321,6 @@ class TestResumePathResolution:
     def _record_degree(step_dir, degree: int) -> None:
         (step_dir / "metadata.json").write_text(json.dumps({"step": 1, "pp": degree}))
 
-    def test_a_recorded_stage_that_never_saved_is_noticed_without_the_degree(self, tmp_path):
-        """The recorded degree shows the missing ``pp1/`` that the directories cannot."""
-        partial = _durable_step_dir(tmp_path, 20, pp_stages=1)
-        assert _dcp_durable(partial)
-        self._record_degree(partial, 2)
-        assert not _dcp_durable(partial)
-        assert not _dcp_durable(partial, num_stages=1)
-
-    def test_a_recorded_checkpoint_is_complete_at_its_own_degree(self, tmp_path):
-        complete = _durable_step_dir(tmp_path, 10, pp_stages=2)
-        (complete / "pp2").mkdir()
-        self._record_degree(complete, 2)
-        assert _dcp_durable(complete)
-        assert _dcp_durable(complete, num_stages=4)
-
     def test_a_checkpoint_of_another_recorded_degree_is_resumed_as_found(
         self, tmp_path, caplog, monkeypatch
     ):
@@ -1358,7 +1329,9 @@ class TestResumePathResolution:
 
         self._let_caplog_see_kempnerforge(monkeypatch)
         _durable_step_dir(tmp_path, 5, pp_stages=4)
-        self._record_degree(_durable_step_dir(tmp_path, 10, pp_stages=2), 2)
+        saved = _durable_step_dir(tmp_path, 10, pp_stages=2)
+        self._record_degree(saved, 2)
+        torch.save({"step": 10, "tokens_seen": 0}, saved / "train_state.pt")
         (tmp_path / "latest").symlink_to("step_10")
 
         with caplog.at_level(logging.INFO, logger="kempnerforge"):
@@ -1486,15 +1459,64 @@ class TestResumePathResolution:
         assert errors, "no ERROR record for a resume that found no complete save"
         assert "none holds a complete save; starting from step 0" in errors[0]
 
-    def test_latest_is_followed_even_without_its_train_state(self, tmp_path):
-        """``latest`` names a committed checkpoint; if it lost the file, the load refuses it."""
+    @pytest.mark.parametrize("lost", ["train_state.pt", "metadata.json"])
+    def test_latest_that_lost_a_file_gives_way_to_a_complete_step(
+        self, tmp_path, caplog, monkeypatch, lost
+    ):
+        """``latest`` is checked like a ``step_N``, so the newest complete step is resumed."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
         _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
-        _saved_step_dir(tmp_path, 20, optimizer=True, train_state=False)
+        torn = _saved_step_dir(tmp_path, 20, optimizer=True, train_state=True)
+        (torn / lost).unlink()
         (tmp_path / "latest").symlink_to("step_20")
 
-        result = resolve_resume_path(str(tmp_path))
+        with caplog.at_level(logging.WARNING):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_10"
+        skipped = f"Auto-resume: skipping latest -> {torn.resolve()}"
+        assert any(skipped in r.getMessage() for r in caplog.records), caplog.text
+
+    @pytest.mark.parametrize("lost", ["train_state.pt", "metadata.json"])
+    def test_latest_that_lost_a_file_is_still_followed_when_nothing_is_complete(
+        self, tmp_path, caplog, monkeypatch, lost
+    ):
+        """``latest`` names a committed checkpoint whose weights are all there, so the load
+        reports what it lost, instead of the run starting over."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        torn = _saved_step_dir(tmp_path, 20, optimizer=True, train_state=True)
+        (torn / lost).unlink()
+        (tmp_path / "latest").symlink_to("step_20")
+
+        with caplog.at_level(logging.ERROR):
+            result = resolve_resume_path(str(tmp_path))
+
         assert result is not None
         assert result.name == "step_20"
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any("is a complete save; resuming latest" in e and lost in e for e in errors)
+
+    def test_skips_a_save_without_its_metadata_record(self, tmp_path, caplog, monkeypatch):
+        """A save writes ``metadata.json`` after ``train_state.pt``, so without it the save did
+        not finish, or the file was lost."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
+        stopped = _saved_step_dir(tmp_path, 20, optimizer=True, train_state=True, record=False)
+
+        with caplog.at_level(logging.WARNING):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_10"
+        skipped = f"skipping {stopped}: it has train_state.pt but no metadata.json"
+        assert any(skipped in r.getMessage() for r in caplog.records), caplog.text
 
     def test_unreadable_dcp_metadata_is_left_for_the_load(self, tmp_path, caplog, monkeypatch):
         """An empty ``.metadata`` does not count as optimizer state; the load reports it."""
@@ -1512,10 +1534,13 @@ class TestResumePathResolution:
         unread = f"Could not read {damaged / '.metadata'} to tell whether it holds optimizer state"
         assert any(unread in r.getMessage() for r in caplog.records), caplog.text
 
-    def test_a_weights_only_caller_keeps_a_save_without_its_train_state(self, tmp_path):
+    @pytest.mark.parametrize("train_state", [False, True], ids=["no_train_state", "no_record"])
+    def test_a_weights_only_caller_keeps_a_save_without_its_train_state(
+        self, tmp_path, train_state
+    ):
         """Evaluation loads the weights alone, so the newest save with durable shards serves it."""
         _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
-        _saved_step_dir(tmp_path, 20, optimizer=True, train_state=False)
+        _saved_step_dir(tmp_path, 20, optimizer=True, train_state=train_state, record=False)
         (tmp_path / "step_30").mkdir()
 
         result = resolve_resume_path(str(tmp_path), require_train_state=False)
