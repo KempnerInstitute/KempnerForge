@@ -251,7 +251,7 @@ def _reference(
         if drop_last:
             indices = indices[: size - size % replicas]
         else:
-            indices += indices[: (replicas - size % replicas) % replicas]
+            indices += [indices[k % size] for k in range(-size % replicas)]
         share = indices[rank::replicas]
         if share:
             order.extend(offset + share[k % len(share)] for k in range(target))
@@ -264,8 +264,13 @@ def _reference(
 @pytest.mark.parametrize("drop_last", [True, False])
 @pytest.mark.parametrize("replicas", [1, 3])
 def test_weights_that_change_only_between_epochs_draw_the_same_lists(shuffle, drop_last, replicas):
-    """No change, a change at an epoch's first sample, and a skip: the fixed-weight lists."""
-    cumulative = [0, 1, 41, 41, 101]
+    """No change, a change at an epoch's first sample, and a skip: the fixed-weight lists.
+
+    Every weighted dataset has a sample for each rank, which the sampler
+    requires; without drop_last, datasets of 1 and 2 samples get theirs from
+    the padding.
+    """
+    cumulative = [0, 3, 43, 46, 106] if drop_last else [0, 1, 41, 43, 103]
     before, after = [1.0, 3.0, 1.0, 0.5], [0.0, 1.0, 2.0, 4.0]
     for rank in range(replicas):
         sampler = MixtureSampler(
@@ -355,17 +360,17 @@ def test_several_changes_never_repeat_a_dataset_no_weighting_oversamples():
     ("cumulative", "replicas", "drop_last", "position", "after", "lengths", "drawn"),
     [
         ([0, 60, 120, 180], 2, True, 30, [2.0, 2.0, 1.0], [90, 90], 24),
-        ([0, 1, 61, 121], 3, False, 5, [1.0, 1.0, 1.0], [41, 41, 20], 29),
+        ([0, 1, 61, 121], 3, False, 5, [1.0, 1.0, 1.0], [41, 41, 41], 36),
     ],
-    ids=["even", "uneven_lists"],
+    ids=["even", "one_sample_dataset"],
 )
 def test_a_dataset_entering_mid_epoch_draws_each_ranks_own_share(
     cumulative, replicas, drop_last, position, after, lengths, drawn
 ):
     """The last dataset has weight 0 until ``position``, then draws disjoint shares.
 
-    With one sample padded across three ranks, one rank's list is shorter than
-    the others', which must not change how the new dataset is split.
+    A dataset of one sample padded across three ranks gives every rank a share
+    of it, so the ranks' lists keep the same length through the change.
     """
     entering: list[int] = []
     for rank in range(replicas):
