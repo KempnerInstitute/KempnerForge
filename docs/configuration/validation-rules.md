@@ -463,7 +463,10 @@ run reads instead, `data.dataset_path`, else `data.hf_dataset_name`, else
 random tokens, and asks for the sources as `[[data.datasets]]` tables or the
 temperature back at 1.0. A mixture does not stream, so with
 `data.hf_streaming = true` it asks for the tables with `hf_streaming` back at
-false. A VLM run refuses it with the other fields it never reads.
+false; a run on `data.dataset_path`, which never streams, is refused for
+`hf_streaming` first (see
+[`hf_streaming` on a text run that does not stream](#hf_streaming-on-a-text-run-that-does-not-stream)).
+A VLM run refuses it with the other fields it never reads.
 
 ### `hf_streaming` on a text run that does not stream
 

@@ -394,6 +394,17 @@ class JobConfig:
                     f"would be ignored: {settings}. Leave them at their defaults ({reset})."
                 )
         else:
+            if self.data.hf_streaming and (self.data.datasets or self.data.dataset_path):
+                reads = (
+                    "builds a [[data.datasets]] mixture, which loads each hf_name source whole"
+                    if self.data.datasets
+                    else "reads data.dataset_path"
+                )
+                raise ValueError(
+                    "data.hf_streaming = True streams only a run on data.hf_dataset_name alone, "
+                    f"but this run {reads}, so it would be ignored. Leave data.hf_streaming at "
+                    "False."
+                )
             if not self.data.datasets and self.data.mix_temperature != 1.0:
                 if self.data.dataset_path:
                     reads = "reads data.dataset_path"
@@ -411,17 +422,6 @@ class JobConfig:
                     f"weights of a [[data.datasets]] mixture, but this run {reads} and builds "
                     "none, so it would be ignored. List the sources as [[data.datasets]] tables"
                     f"{streaming} or leave data.mix_temperature at 1.0."
-                )
-            if self.data.hf_streaming and (self.data.datasets or self.data.dataset_path):
-                reads = (
-                    "builds a [[data.datasets]] mixture, which loads each hf_name source whole"
-                    if self.data.datasets
-                    else "reads data.dataset_path"
-                )
-                raise ValueError(
-                    "data.hf_streaming = True streams only a run on data.hf_dataset_name alone, "
-                    f"but this run {reads}, so it would be ignored. Leave data.hf_streaming at "
-                    "False."
                 )
             shards = any(source.path for source in self.data.datasets) or (
                 not self.data.datasets and bool(self.data.dataset_path)

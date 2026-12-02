@@ -1099,7 +1099,9 @@ class TestMixTemperatureNeedsAMixture:
     def test_a_streaming_run_is_told_that_a_mixture_does_not_stream(self):
         """A mixture loads each ``hf_name`` source whole, so on a run with ``data.hf_streaming``
         the error asks for the ``[[data.datasets]]`` tables with streaming off: they pass, and
-        with streaming on they would be refused. The temperature back at 1.0 passes too."""
+        with streaming on they would be refused. The temperature back at 1.0 passes too. A run on
+        ``data.dataset_path`` never streams, so there ``data.hf_streaming`` is refused first, and
+        the temperature error that follows does not mention it."""
         streaming = DataConfig(hf_dataset_name="org/corpus", hf_streaming=True, mix_temperature=2.0)
         refusal = (
             r"^data\.mix_temperature = 2\.0 would scale the weights of a \[\[data\.datasets\]\] "
@@ -1117,6 +1119,14 @@ class TestMixTemperatureNeedsAMixture:
         JobConfig(data=DataConfig(datasets=sources, mix_temperature=2.0)).validate(world_size=1)
         streaming.mix_temperature = 1.0
         JobConfig(data=streaming).validate(world_size=1)
+
+        on_shards = DataConfig(dataset_path="/data/tokens", hf_streaming=True, mix_temperature=3.0)
+        not_streamed = r"^data\.hf_streaming = True streams only .* reads data\.dataset_path,"
+        with pytest.raises(ValueError, match=not_streamed):
+            JobConfig(data=on_shards).validate(world_size=1)
+        on_shards.hf_streaming = False
+        with pytest.raises(ValueError, match=self.REFUSAL):
+            JobConfig(data=on_shards).validate(world_size=1)
 
     def test_the_temperature_and_the_sources_may_come_from_the_command_line(self, tmp_path):
         """The check reads the config after the overrides: a TOML temperature on one source is
