@@ -83,6 +83,9 @@ The script then:
   two jobs on the same node don't collide)
 - Detects the first UP IB interface and binds both NCCL and Gloo to
   it
+- Exports `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`, the `--signal` lead, `120`
+  unless it is already set, so a `SIGTERM`'s forced-exit timer fires
+  within it (see below)
 - Launches `srun uv run python scripts/train.py $CONFIG`
 
 ### Why Gloo needs the same IB interface
@@ -90,7 +93,7 @@ The script then:
 Async DCP checkpointing uses a CPU-side Gloo process group for
 coordination. Without `GLOO_SOCKET_IFNAME` pointed at the IB
 interface, Gloo falls back to the management Ethernet (`em4` on
-Kempner nodes), which is on a different subnet — peer connections
+Kempner nodes), which is on a different subnet, so peer connections
 time out and the checkpoint never completes.
 
 ### NCCL environment the script sets
@@ -104,15 +107,14 @@ GLOO_SOCKET_IFNAME=ib0
 ```
 
 `NCCL_IB_GID_INDEX=3` is specific to the RoCE/IB fabric on Kempner
-H100/H200 nodes. On other clusters this may need to be 0 or 1 — check
+H100/H200 nodes. On other clusters this may need to be 0 or 1; check
 with your admins or `ibv_devinfo`.
 
 No environment variable bounds a hung collective: neither NCCL nor
 PyTorch reads `NCCL_TIMEOUT`. `distributed.nccl_timeout_sec` (default
-1800 seconds) is the timeout of the default process group, which plain
-FSDP uses; the groups `init_device_mesh` creates for TP, PP, EP, HSDP and
-other extra mesh dimensions keep PyTorch's 30-minute default. Set it in
-the config or with `--distributed.nccl_timeout_sec=<seconds>`.
+1800 seconds) is the timeout of the default process group and of the
+group of every mesh dimension (TP, PP, EP, HSDP). Set it in the config or
+with `--distributed.nccl_timeout_sec=<seconds>`.
 
 ## Interactive / existing allocation: `interactive.sh`
 
@@ -153,15 +155,27 @@ the short version:
   `checkpoint.dir` and resumes at the exact step / sample.
 
 The 120-second window is a design parameter: the step in flight and the
-emergency checkpoint must finish within it. At the time limit the ranks
-get `SIGTERM` again and may be killed at once rather than after
-`KillWait`, so plan for the save to finish before the limit. Async DCP
+emergency checkpoint must finish within it, and with the default
+forced-exit timer within three quarters of it, 90 seconds. At the time
+limit the ranks get `SIGTERM` again and may be killed at once rather
+than after `KillWait`, so plan for the save to finish before the timer
+fires. Async DCP
 save times depend on model size, FSDP degree, and filesystem, so measure
 them on your cluster with `checkpoint.async_mode = "async"` and a test run
 before trusting the default for 70B+. If your save consistently overruns,
-raise `#SBATCH --signal=SIGTERM@<seconds>` accordingly. Under
-`singlenode.sh`, `torchrun` gives its workers 30 seconds after the signal,
-whatever the lead.
+raise `#SBATCH --signal=SIGTERM@<seconds>` accordingly, and set
+`KEMPNERFORGE_SHUTDOWN_LEAD_SEC=<seconds>` with it, in the script or in
+the environment you submit from, since the script keeps a value already
+set: the forced-exit timer defaults to three quarters of that lead, so a hung
+save ends in its own `Graceful shutdown timed out` log line before the
+limit rather than in SLURM's kill. Under `singlenode.sh`, `torchrun`
+gives its workers its shutdown timeout after the signal, 30 seconds by
+default, whatever the lead, and the script always exports `30` to match, so the
+forced exit fires at 22.5 seconds. On torch 2.14, the version the lock
+file pins, `torchrun --shutdown-timeout` or `TORCH_ELASTIC_SHUTDOWN_TIMEOUT`
+raises that timeout; raise the script's export with it. The script sets
+neither, since neither is confirmed on torch 2.12 and 2.13, the oldest
+that `pyproject.toml` allows.
 
 ## Auto-resume in practice
 
@@ -190,12 +204,12 @@ periodic checkpoints are what it resumes from.
 
 First time you run on a new cluster, verify:
 
-1. **All ranks start** — the script's banner line should print once
+1. **All ranks start**: the script's banner line should print once
    per rank, and rank 0 log should show `world_size = N × M`.
-2. **NCCL talks over IB** — set `NCCL_DEBUG=INFO` in the script once
+2. **NCCL talks over IB**: set `NCCL_DEBUG=INFO` in the script once
    to see the negotiated transport. Each rank should log `NET/IB`
    (not `NET/Socket`).
-3. **First all-reduce succeeds** — rank 0 reports model build and
+3. **First all-reduce succeeds**: rank 0 reports model build and
    step 1 loss within a minute or two. A multi-minute hang at step 1
    usually means Gloo is on the wrong interface (DCP init fails) or
    IB GID is wrong.
@@ -209,25 +223,25 @@ export TORCH_DISTRIBUTED_DEBUG=DETAIL
 
 ## What the SLURM scripts don't do
 
-- **Tokenizer caching** — you still need to pre-cache HuggingFace
+- **Tokenizer caching**: you still need to pre-cache HuggingFace
   tokenizers on a login node (compute nodes are usually air-gapped).
   See
   [Prepare tokenized data § Cache the tokenizer first](prepare-tokenized-data.md#cache-the-tokenizer-first).
-- **Data staging** — `configs/train/*.toml` expects your dataset at
+- **Data staging**: `configs/train/*.toml` expects your dataset at
   `data.dataset_path`. Pre-copy or symlink before `sbatch`.
-- **Env mounts** — the scripts assume `uv run python` resolves the
+- **Env mounts**: the scripts assume `uv run python` resolves the
   repo's `.venv`. If your cluster uses different mount points, edit
   the `uv run` lines.
 
 ## See also
 
-- [Resilience § SLURM preemption](../resilience/slurm-preemption.md)
-  — the full `ShutdownHandler` timeline and SLURM requeue dance.
-- [Distributed § DeviceMesh](../distributed/device-mesh.md) — how
+- [Resilience § SLURM preemption](../resilience/slurm-preemption.md):
+  the full `ShutdownHandler` timeline and SLURM requeue dance.
+- [Distributed § DeviceMesh](../distributed/device-mesh.md): how
   `init_distributed` turns rank info into a mesh.
-- [End-to-end training run](end-to-end-training-run.md) — runs
+- [End-to-end training run](end-to-end-training-run.md): runs
   through the single-node path before this page scales it.
-- [Scaling guide](scaling-guide.md) — which parallelism combo to pick
+- [Scaling guide](scaling-guide.md): which parallelism combo to pick
   at each GPU count; this page tells you how to launch it.
-- [`scripts/slurm/multinode.sh`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/slurm/multinode.sh)
-  — the reference script this page documents.
+- [`scripts/slurm/multinode.sh`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/slurm/multinode.sh):
+  the reference script this page documents.

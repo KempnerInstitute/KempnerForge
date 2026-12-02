@@ -15,20 +15,29 @@ Application order when combining parallelisms:
   4. FSDP2 (per stage, via apply_fsdp2 with reshard_after_forward=False)
 
 Note on FSDP reshard policy:
-  When using PP, set reshard_after_forward=False in apply_fsdp2 to avoid
-  per-microbatch all-gathers. PP schedules send multiple microbatches through
-  each stage, so keeping gathered params avoids redundant communication.
+  The training entry wraps each stage with reshard_after_forward=False: the
+  schedule sends every microbatch of a step through the stage, and its units
+  stay gathered after each forward, so the next forward or backward through
+  them does not all-gather them again. A unit left gathered keeps what it
+  gathered last, so the training loop evaluates inside
+  evaluation_point(optimizer, model), which reshards the model around the
+  schedule-free swap; otherwise the next training step would see the
+  averaged weights x.
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from typing import cast
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.pipelining import PipelineStage
+from torch.distributed.pipelining._backward import stage_backward
 
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.model.embedding import OutputHead, TokenEmbedding
@@ -67,7 +76,9 @@ def get_pp_size(device_mesh: DeviceMesh) -> int:
     return pp_mesh.size()
 
 
-def build_stage_group(device_mesh: DeviceMesh) -> dist.ProcessGroup:
+def build_stage_group(
+    device_mesh: DeviceMesh, timeout_sec: float | None = None
+) -> dist.ProcessGroup:
     """Create one process group per pipeline stage and return the one holding this rank.
 
     A stage's group holds every rank at the same ``pp`` coordinate of ``device_mesh``,
@@ -76,6 +87,11 @@ def build_stage_group(device_mesh: DeviceMesh) -> dist.ProcessGroup:
     ``torch.distributed.new_group``, which is collective over the default process group:
     every rank must call this at the same point.
 
+    Args:
+        device_mesh: The mesh, with a ``pp`` dimension.
+        timeout_sec: Collective timeout of the stage groups, ``distributed.nccl_timeout_sec``
+            in training. None leaves PyTorch's default.
+
     Raises:
         ValueError: ``device_mesh`` has no ``pp`` dimension.
     """
@@ -83,7 +99,10 @@ def build_stage_group(device_mesh: DeviceMesh) -> dist.ProcessGroup:
     if "pp" not in dim_names:
         raise ValueError(f"build_stage_group needs a 'pp' mesh dimension, got dims {dim_names}")
     stages = device_mesh.mesh.unbind(dim_names.index("pp"))
-    group, _ = dist.new_subgroups_by_enumeration([stage.flatten().tolist() for stage in stages])
+    group, _ = dist.new_subgroups_by_enumeration(
+        [stage.flatten().tolist() for stage in stages],
+        timeout=None if timeout_sec is None else timedelta(seconds=timeout_sec),
+    )
     return cast("dist.ProcessGroup", group)
 
 
@@ -272,6 +291,31 @@ def build_stage_module(
     )
 
 
+class _ReduceEachMicrobatchStage(PipelineStage):
+    """A ``PipelineStage`` whose FSDP2 module reduces each microbatch's gradients.
+
+    ``PipelineStage`` turns FSDP2's gradient sync off for every microbatch's backward and
+    reduces once in ``perform_reduce_grad``, so the running sum is held unsharded in the
+    reduce dtype. Here each full backward keeps the sync on: FSDP2 reduce-scatters that
+    microbatch's gradients and adds them into the sharded gradient, in its dtype, and
+    ``perform_reduce_grad`` only finishes the step.
+    """
+
+    def backward_maybe_with_nosync(
+        self, backward_type, bwd_kwargs: dict, last_backward: bool = False
+    ) -> tuple[tuple[torch.Tensor | None, ...], list[dict] | None]:
+        """Run a full backward with FSDP2's gradient sync on; defer anything else."""
+        if backward_type != "full" or not isinstance(self.submod, FSDPModule):
+            return super().backward_maybe_with_nosync(backward_type, bwd_kwargs, last_backward)
+        self.submod.set_is_last_backward(False)
+        self.submod.set_reshard_after_backward(False)
+        self.submod.set_requires_gradient_sync(True)
+        grads = stage_backward(
+            bwd_kwargs["stage_output"], bwd_kwargs["output_grads"], bwd_kwargs["input_values"]
+        )
+        return grads, None
+
+
 def build_pipeline_stage(
     stage_module: PipelineStageModule,
     device_mesh: DeviceMesh,
@@ -279,7 +323,8 @@ def build_pipeline_stage(
     batch_size: int,
     seq_len: int,
     param_dtype: torch.dtype = torch.bfloat16,
-) -> torch.distributed.pipelining.PipelineStage:  # type: ignore[reportAttributeAccessIssue]
+    reduce_every_microbatch: bool = False,
+) -> PipelineStage:
     """Wrap a stage module in a PipelineStage for schedule execution.
 
     Args:
@@ -289,12 +334,12 @@ def build_pipeline_stage(
         batch_size: Micro-batch size (for shape inference).
         seq_len: Sequence length (for shape inference).
         param_dtype: Dtype for intermediate activations (matches mixed precision).
+        reduce_every_microbatch: Reduce an FSDP2-wrapped stage's gradients after each
+            microbatch's backward instead of once after the last (``_ReduceEachMicrobatchStage``).
 
     Returns:
         A PipelineStage ready for use with a pipeline schedule.
     """
-    from torch.distributed.pipelining import PipelineStage
-
     pp_mesh = get_pp_mesh(device_mesh)
     pp_group = pp_mesh.get_group() if pp_mesh is not None else None
 
@@ -311,7 +356,8 @@ def build_pipeline_stage(
             ),
         )
 
-    return PipelineStage(
+    stage_cls = _ReduceEachMicrobatchStage if reduce_every_microbatch else PipelineStage
+    return stage_cls(
         submodule=stage_module,
         stage_index=stage_module.stage_id,
         num_stages=stage_module.num_stages,

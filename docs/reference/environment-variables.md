@@ -5,6 +5,7 @@ Authoritative locations in the tree:
 [`kempnerforge/distributed/setup.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/setup.py),
 [`kempnerforge/resilience/elastic.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py),
 [`kempnerforge/metrics/logger.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/metrics/logger.py),
+[`kempnerforge/resilience/signal_handler.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/signal_handler.py),
 and the helper launch scripts under
 [`scripts/slurm/`](https://github.com/KempnerInstitute/KempnerForge/tree/main/scripts/slurm).
 
@@ -37,7 +38,7 @@ The SLURM launch helpers
 ([`scripts/slurm/multinode.sh`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/slurm/multinode.sh),
 [`_run_training.sh`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/slurm/_run_training.sh))
 export both before `srun` so every rank agrees. `init_distributed()`
-only fills in missing values — it never overwrites.
+only fills in missing values; it never overwrites.
 
 ## NCCL / Gloo (auto-set by `_set_nccl_env()`)
 
@@ -49,32 +50,49 @@ interface (`ls /sys/class/net | grep '^ib'`) and populates defaults:
 | `NCCL_SOCKET_IFNAME` | detected IB interface (e.g. `ib0`) | NCCL bootstrap transport |
 | `GLOO_SOCKET_IFNAME` | same as above | Gloo (used by DCP async checkpoint coordination) |
 | `NCCL_IB_DISABLE` | `0` | Keep InfiniBand RDMA enabled |
-| `NCCL_NET_GDR_LEVEL` | `2` | GPUDirect RDMA level — enables GPU→NIC DMA |
+| `NCCL_NET_GDR_LEVEL` | `2` | GPUDirect RDMA level: enables GPU→NIC DMA |
 
 All four use `setdefault`, so anything you export before launch wins.
 The launch scripts also set `NCCL_IB_GID_INDEX=3`, which NCCL reads and
 the Python code does not. There is no `NCCL_TIMEOUT` setting: neither NCCL
 nor PyTorch reads that variable. `distributed.nccl_timeout_sec` sets the
-default process group's timeout; the groups `init_device_mesh` creates
-for other mesh dimensions keep PyTorch's 30-minute default.
+timeout of the default process group and of the group of every mesh
+dimension.
 
 ## SLURM metadata (resilience)
 
-Read by `get_slurm_context()` and `running_under_slurm()` in
-[`kempnerforge/resilience/elastic.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py).
-Purely informational — used to populate logs and decide whether a job
-is a restart.
+Read by `get_slurm_info()`, `is_slurm_job()` and `is_slurm_requeue()` in
+[`kempnerforge/resilience/elastic.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py),
+to populate logs and decide whether a job is a restart, and by
+`this_run()` in
+[`kempnerforge/checkpoint/ownership.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/checkpoint/ownership.py),
+whose record in `<checkpoint.dir>/.owner` decides whether the run that
+owns a checkpoint directory has ended (see
+[Auto-resume § One run per checkpoint directory](../checkpointing/auto-resume.md#one-run-per-checkpoint-directory)).
 
 | Variable | Purpose |
 |----------|---------|
-| `SLURM_JOB_ID` | Job identifier; also used to derive `MASTER_PORT` |
+| `SLURM_JOB_ID` | Job identifier; also used to derive `MASTER_PORT`, and the owner record's job |
+| `SLURM_ARRAY_JOB_ID` | With `SLURM_ARRAY_TASK_ID`, names a job array element in the owner record as `<array job>_<task>` |
+| `SLURM_CLUSTER_NAME` | The owner record's cluster: a job is checked with `squeue` only on its own cluster |
 | `SLURM_JOB_NAME` | Job name (logged) |
 | `SLURM_JOB_NODELIST` | Nodelist; parsed by `scontrol show hostnames` to find `MASTER_ADDR` |
 | `SLURM_NNODES` | Node count (logged) |
 | `SLURM_NTASKS_PER_NODE` | Tasks per node (logged) |
-| `SLURM_RESTART_COUNT` | Non-zero means this is a requeue (used to detect restarts) |
+| `SLURM_RESTART_COUNT` | Non-zero means this is a requeue (used to detect restarts); in the owner record, an earlier attempt of this job has ended |
 | `SLURM_JOB_PARTITION` | Partition name (logged) |
-| `SLURM_ARRAY_TASK_ID` | Array index when applicable (logged) |
+| `SLURM_ARRAY_TASK_ID` | Array index when applicable (logged); part of the owner record's job |
+
+## Shutdown lead (forced-exit timer)
+
+Read by `resolve_shutdown_timeouts()` in
+[`kempnerforge/resilience/signal_handler.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/signal_handler.py),
+which sets the forced-exit timer of a rank that is shutting down (see
+[SLURM preemption § Forced-exit timer](../resilience/slurm-preemption.md#forced-exit-timer)).
+
+| Variable | Set by | Purpose |
+|----------|--------|---------|
+| `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` | `multinode.sh`, `7b_requeue.sh` and `13b_validation.sh` (`120`, their `--signal` lead, unless it is already set, as it must be for a `--signal` lead raised at submit time), `singlenode.sh` (always `30`, to match `torchrun`'s default shutdown timeout, which a `--signal` lead does not change) | Seconds the ranks have from the shutdown `SIGTERM` until they may be killed. With `train.shutdown_timeout_sec` unset a `SIGTERM`'s forced exit fires at three quarters of it, and at 600 s without it; a `SIGUSR1`'s stays at 600 s, since no kill follows it. A timeout set at or above it gets a startup warning. A value that is not a positive number of seconds stops the run at startup; an empty one counts as unset |
 
 ## Logging
 
@@ -134,17 +152,18 @@ not by any Python module:
 | `torchrun` | `RANK`, `LOCAL_RANK`, `WORLD_SIZE`, `MASTER_ADDR`, `MASTER_PORT` |
 | `srun` (SLURM) | `SLURM_*` (incl. `SLURM_PROCID`, `SLURM_LOCALID`, `SLURM_NTASKS`, `SLURM_JOB_*`) |
 | `scripts/slurm/_run_training.sh` | Exports `RANK`, `LOCAL_RANK`, `WORLD_SIZE`, `MASTER_ADDR`, `MASTER_PORT`, `NCCL_*`, `GLOO_*` before calling the trainer |
+| `scripts/slurm/multinode.sh`, `7b_requeue.sh`, `13b_validation.sh`, `singlenode.sh` | `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`, the lead their ranks get after the shutdown signal |
 | `init_distributed()` | Fills missing `RANK`/`LOCAL_RANK`/`WORLD_SIZE` from `SLURM_*`, missing `MASTER_ADDR`/`MASTER_PORT`, and all four `NCCL_*`/`GLOO_*` defaults |
 | MLflow backend, eval publisher | `DATABRICKS_CONFIG_PROFILE` (from a `databricks://<profile>` URI) and `DATABRICKS_TOKEN` (from `DATABRICKS_API_TOKEN`) when unset or empty; the backend also fills the three `MLFLOW_*` HTTP defaults and `MLFLOW_DISABLE_TELEMETRY` above |
 
 ## See also
 
-- [SLURM launch scripts](https://github.com/KempnerInstitute/KempnerForge/tree/main/scripts/slurm)
-  — how `multinode.sh`, `_run_training.sh`, and friends assemble these
+- [SLURM launch scripts](https://github.com/KempnerInstitute/KempnerForge/tree/main/scripts/slurm):
+  how `multinode.sh`, `_run_training.sh`, and friends assemble these
   variables end-to-end.
-- [Architecture § One-slide overview](../architecture/index.md) —
+- [Architecture § One-slide overview](../architecture/index.md):
   where `RANK`/`LOCAL_RANK`/`WORLD_SIZE` feed into the mesh
   construction.
-- [Benchmarks § MoE Expert Parallelism](benchmarks.md#moe-expert-parallelism)
-  — where `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` is
+- [Benchmarks § MoE Expert Parallelism](benchmarks.md#moe-expert-parallelism):
+  where `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` is
   load-bearing.

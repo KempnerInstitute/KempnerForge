@@ -22,7 +22,6 @@ import contextlib
 import os
 import re
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -40,13 +39,6 @@ TRAIN_SCRIPT = str(PROJECT_ROOT / "scripts" / "train.py")
 DEBUG_CONFIG = str(PROJECT_ROOT / "configs" / "train" / "debug.toml")
 DEBUG_MOE_CONFIG = str(PROJECT_ROOT / "configs" / "train" / "debug_moe.toml")
 BENCH_CONFIG = str(PROJECT_ROOT / "configs" / "train" / "7b.toml")
-
-
-def _find_free_port() -> int:
-    """Find a free TCP port by binding to port 0 and letting the OS assign one."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
 
 
 def _run_training(
@@ -69,13 +61,13 @@ def _run_training(
         env.update(env_extra)
 
     if nproc > 1:
-        port = _find_free_port()
         cmd = [
             sys.executable,
             "-m",
             "torch.distributed.run",
+            "--standalone",
+            "--local-addr=127.0.0.1",
             f"--nproc_per_node={nproc}",
-            f"--master_port={port}",
             TRAIN_SCRIPT,
             *args,
         ]
@@ -265,7 +257,7 @@ def test_config_error_stops_a_4gpu_run_before_the_device_mesh(tmp_path: Path) ->
     )
     output = result.stdout + result.stderr
     assert result.returncode != 0, f"the run was not rejected:\n{output[-2000:]}"
-    message = "ValueError: train.seq_len (4096) exceeds model.max_seq_len (512)"
+    message = "train.seq_len (4096) exceeds model.max_seq_len (512)"
     assert message in output, output[-2000:]
     assert "DeviceMesh:" not in output, output[-2000:]
 
@@ -492,23 +484,23 @@ def _check_resume_determinism(tmp_path, nproc: int, overrides: tuple[str, ...] =
 
 
 _MUON_OVERRIDES = ("--optimizer.name=muon", "--optimizer.lr=0.02", "--model.vocab_size=4096")
-_RESUMABLE_OPTIMIZERS = [
-    pytest.param(
-        name, marks=pytest.mark.xfail(strict=True, reason="#236: schedule_free_adamw cannot resume")
-    )
-    if name == "schedule_free_adamw"
-    else name
-    for name in sorted(registry.list("optimizer"))
-]
+_SCHEDULE_FREE_OVERRIDES = ("--optimizer.name=schedule_free_adamw", "--scheduler.name=none")
 
 
 def _optimizer_overrides(name: str) -> tuple[str, ...]:
-    """Overrides that train with the registered optimizer ``name``."""
-    return _MUON_OVERRIDES if name == "muon" else (f"--optimizer.name={name}",)
+    """Overrides that train with the registered optimizer ``name``.
+
+    Schedule-free AdamW runs under the ``none`` scheduler, the pairing its docs require.
+    """
+    if name == "muon":
+        return _MUON_OVERRIDES
+    if name == "schedule_free_adamw":
+        return _SCHEDULE_FREE_OVERRIDES
+    return (f"--optimizer.name={name}",)
 
 
 @pytest.mark.e2e
-@pytest.mark.parametrize("name", _RESUMABLE_OPTIMIZERS)
+@pytest.mark.parametrize("name", sorted(registry.list("optimizer")))
 def test_resume_determinism_single_gpu(tmp_path, name):
     """Single GPU: resumed run must match the uninterrupted reference bit-for-bit."""
     _check_resume_determinism(tmp_path, nproc=1, overrides=_optimizer_overrides(name))
@@ -516,7 +508,7 @@ def test_resume_determinism_single_gpu(tmp_path, name):
 
 @pytest.mark.e2e
 @requires_gpus(2)
-@pytest.mark.parametrize("name", _RESUMABLE_OPTIMIZERS)
+@pytest.mark.parametrize("name", sorted(registry.list("optimizer")))
 def test_resume_determinism_2gpu_fsdp(tmp_path, name):
     """2 GPU FSDP: resumed run must match the uninterrupted reference bit-for-bit."""
     _check_resume_determinism(tmp_path, nproc=2, overrides=_optimizer_overrides(name))
@@ -621,6 +613,7 @@ def test_pp_checkpoint_save_and_resume(tmp_path, pp, layout):
 def test_sigterm_triggers_emergency_checkpoint(tmp_path):
     """Send SIGTERM during training — verify emergency checkpoint is saved."""
     ckpt_dir = str(tmp_path / "sigterm_ckpt")
+    log = tmp_path / "train.log"
 
     env = os.environ.copy()
     env.setdefault("WORLD_SIZE", "1")
@@ -637,26 +630,27 @@ def test_sigterm_triggers_emergency_checkpoint(tmp_path):
         "--checkpoint.interval=1000",
     ]
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-        cwd=str(PROJECT_ROOT),
-    )
-
-    time.sleep(10)
-    proc.send_signal(signal.SIGTERM)
+    with log.open("w") as out:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            env=env,
+            cwd=str(PROJECT_ROOT),
+        )
 
     try:
-        stdout, stderr = proc.communicate(timeout=30)
-    except subprocess.TimeoutExpired:
+        _wait_for_log(log, "Shutdown handler registered", proc, timeout=600)
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pytest.fail("Process did not exit within 30s after SIGTERM")
+    finally:
         proc.kill()
-        stdout, stderr = proc.communicate()
-        pytest.fail("Process did not exit within 30s after SIGTERM")
+        proc.wait()
 
-    output = stdout + stderr
+    output = log.read_text()
     assert "Shutdown requested" in output, (
         f"Signal handler did not trigger:\n{traceback_or_tail(output, 2000)}"
     )
@@ -754,8 +748,9 @@ def test_sigusr1_to_one_rank_stops_every_rank(tmp_path):
         sys.executable,
         "-m",
         "torch.distributed.run",
+        "--standalone",
+        "--local-addr=127.0.0.1",
         "--nproc_per_node=2",
-        f"--master_port={_find_free_port()}",
         TRAIN_SCRIPT,
         DEBUG_CONFIG,
         "--train.max_steps=100000",
@@ -968,8 +963,7 @@ def test_moe_ep_resume_matches_uninterrupted(tmp_path, packed):
     """An ep=2 run resumed from its own step-20 checkpoint goes on as the run did.
 
     The resume has the run's schedule, data and RNG, so with each EP rank's experts back
-    the losses match up to GPU nondeterminism: EP runs are not bit-reproducible, and a
-    checkpoint keeps one of the EP copies of the other weights, which drift apart (#482).
+    the losses match up to GPU nondeterminism, since EP runs are not bit-reproducible.
     One rank's experts on every rank lands far outside the tolerance.
     """
     common = _ep_moe_args(
@@ -1147,6 +1141,34 @@ def test_fp8_moe_fsdp_4gpu(tmp_path):
     _assert_training_complete(result, expected_steps=10)
     output = result.stdout + result.stderr
     assert "Float8" in output, "Float8 conversion was not applied"
+
+
+@pytest.mark.e2e
+@requires_gpus(1)
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        ["--model.dim=64", "--model.n_heads=8", "--model.n_kv_heads=1"],
+        ["--model.vocab_size=50257"],
+    ],
+    ids=["kv-8x64", "vocab-50257"],
+)
+def test_fp8_unaligned_linears_stay_bf16_single_gpu(tmp_path, geometry):
+    """A Linear with a dim not divisible by 16 stays bf16 instead of failing in _scaled_mm."""
+    result = _run_training(
+        [
+            DEBUG_CONFIG,
+            "--train.max_steps=3",
+            "--metrics.log_interval=1",
+            "--train.mixed_precision=fp8",
+            *geometry,
+            f"--checkpoint.dir={tmp_path}/ckpt",
+        ],
+        nproc=1,
+    )
+    _assert_training_complete(result, expected_steps=3)
+    output = result.stdout + result.stderr
+    assert "Float8 kept" in output, traceback_or_tail(output, 2000)
 
 
 @pytest.mark.e2e

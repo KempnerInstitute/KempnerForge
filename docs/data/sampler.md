@@ -12,6 +12,10 @@ Both expose `set_epoch(epoch)`, `set_skip(samples)`, and `state_dict()`
 / `load_state_dict()` — the contract that `StatefulDataLoader`
 assumes.
 
+`DistributedSampler` also has `set_position(position)`, which resumes at
+a position in the epoch's global order, the same on any number of ranks
+(see [Resume position](#resume-position)).
+
 ## `DistributedSampler`
 
 Indices are partitioned across DP ranks with a stride pattern, not a
@@ -77,10 +81,25 @@ if self._skip > 0:
 ```
 
 `set_skip(k)` tells the sampler "drop the first `k` samples from
-this epoch's index list". `StatefulDataLoader` computes
-`k = batches_yielded * batch_size` on resume and passes it in. The
-reset after application is important: on the *next* epoch, no skip
-is applied, and iteration starts from index 0.
+this epoch's index list". On resume `StatefulDataLoader` passes a
+`MixtureSampler` this rank's consumed sample count this way; with a
+`DistributedSampler` it calls `set_position` instead (see
+[Resume position](#resume-position)). The reset after application is
+important: on the *next* epoch, no skip is applied, and iteration
+starts from index 0.
+
+### Resume position
+
+`set_skip(k)` counts this rank's samples, so it is right only on the
+data-parallel size that saved it. `set_position(G)` counts the samples of
+the epoch's global order that all ranks consumed together, which means
+the same on any `num_replicas`. With `G = q * num_replicas + m`, rank `r`
+skips its `q + (1 if r < m else 0)` samples that come before position `G`,
+and every rank yields `samples_after(G) = num_samples - q - (1 if m else 0)`
+samples, so no rank runs out of batches early. Like the skip, the position
+applies to the next pass only. `StatefulDataLoader` uses it for every
+resume with a `DistributedSampler`; see
+[Stateful dataloader § Resuming on another data-parallel size](stateful-dataloader.md#resuming-on-another-data-parallel-size).
 
 ## `MixtureSampler`
 
@@ -107,20 +126,36 @@ Each `__iter__()` then does:
    offset so the final list indexes into the parent `MixtureDataset`.
 7. **Final shuffle** — the assembled index list is shuffled once more
    so samples from different sources are interleaved, not grouped.
+8. **Weights changed inside the epoch**: when the weights changed after
+   the epoch began and the pass starts at a skip inside the epoch, the
+   list keeps its first `skip` entries and draws the rest under the new
+   weights, from the samples not drawn in the epoch first. A second
+   generator, seeded from the seed and the epoch alone, splits the datasets the
+   epoch's start did not draw from across ranks and shuffles the rest, so
+   every rank splits them the same way. Every earlier change of the epoch
+   is replayed the same way, in order (see
+   [Mixing and annealing § Phase changes inside an epoch](mixing-and-annealing.md#phase-changes-inside-an-epoch)).
 
 ### `update_weights(weights, temperature)`
 
 Called by the training loop at phase boundaries. Recomputes
 probabilities and `_target_counts`; takes effect on the next
-`__iter__()` call. The sampler's internal `seed + epoch` behavior is
+`__iter__()` call, which draws a new epoch with them, or the rest of
+the current one when it starts inside it (step 8). The sampler's
+internal `seed + epoch` behavior is
 unchanged — weight changes don't re-seed.
 
 ### Skip-ahead behavior
 
 Same as `DistributedSampler`: `set_skip(k)` drops the first `k`
-entries of the assembled (final, shuffled) index list. Resumes are
-robust if the weights and `num_replicas` match between save and load;
-a phase change between save and load would shift the index list.
+entries of the assembled (final, shuffled) index list. The state dict
+records the weights the epoch drew with from its start and from each
+position where they changed, so a resume rebuilds the same list, phase
+changes before the saved position included, and weights that differ at
+the resume apply from the saved position as a change of their own. Each
+rank's list depends on `num_replicas`, so there is no global position to
+carry over: `StatefulDataLoader` refuses to resume a mixture position on
+another data-parallel size.
 
 ## What's in `state_dict`
 
@@ -135,11 +170,24 @@ Both samplers return the same keys:
 }
 ```
 
-`load_state_dict` restores **only** `epoch`. The other fields are
-recorded for diagnostic purposes — `num_replicas` and `rank` are
-local to this process and must be re-derived from the current world
-size, not transplanted from the save. `seed` is already in
-`TrainConfig` and doesn't change across resume.
+`MixtureSampler` adds `epoch_weights` from its epoch's first pass on:
+the sampling probabilities the epoch drew with, as
+`[position, probabilities]` pairs from position 0, such as
+`[[0, [0.5, 0.5]]]` for an epoch without a change and
+`[[0, [0.5, 0.5]], [1000, [0.6, 0.4]]]` after one. Its `load_state_dict`
+restores that record with `epoch`, and drops it with a warning when it
+covers another number of datasets. A state without it draws the epoch
+with the current weights from its start.
+
+Apart from that record, `load_state_dict` restores **only** `epoch`.
+`num_replicas` and `rank` are local to this process and are re-derived
+from the current world size, not transplanted from the save;
+`StatefulDataLoader` compares the saved `num_replicas` with the current
+one to decide whether a per-rank position still applies. `seed` comes
+from `TrainConfig`;
+`StatefulDataLoader` logs a warning when the saved seed or the dataset
+length differs from the run's, since its position counts samples of the
+saved order.
 
 ## Eval sampler
 

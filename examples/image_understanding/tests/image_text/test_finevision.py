@@ -7,6 +7,7 @@ import importlib.util
 import io
 import os
 import pickle
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -72,6 +73,12 @@ def _converter() -> Any:
     return module
 
 
+def _listing(directory: Path) -> list[str]:
+    """The sorted names in ``directory``, without the ``.nfs*`` entries an NFS client can keep
+    for a removed file for a moment after the removal."""
+    return sorted(p.name for p in directory.iterdir() if not p.name.startswith(".nfs"))
+
+
 @pytest.fixture
 def subset(tmp_path: Path) -> Path:
     src, dst = tmp_path / "parquet", tmp_path / "arrow"
@@ -116,6 +123,16 @@ class TestConversion:
         _run("index", "--src", str(root / "parquet"), "--dst", str(root / "arrow"))
         assert np.load(subset / "index.npz")["num_images"].tolist() == [1, 2, 1, 1, 1]
 
+    def test_index_recomputes_keep_flags_of_an_earlier_rule(self, subset: Path) -> None:
+        for meta in subset.glob("*.meta.npz"):
+            arrays = dict(np.load(meta))
+            del arrays["keep_rule"]
+            arrays["keep"] = np.zeros_like(arrays["keep"])
+            np.savez(meta, **arrays)
+        root = subset.parents[1]
+        _run("index", "--src", str(root / "parquet"), "--dst", str(root / "arrow"))
+        assert np.load(subset / "index.npz")["keep"].tolist() == [True, True, False, True, True]
+
     def test_an_empty_row_group_keeps_its_batch(self, tmp_path: Path) -> None:
         src, dst = tmp_path / "parquet", tmp_path / "arrow"
         _write_parquet(
@@ -131,7 +148,12 @@ class TestConversion:
         reader = FineVisionArrow(dst / "demo")
         assert [reader[i].turns[0].user for i in range(len(reader))] == ["Q0", "Q1"]
 
-    def test_a_stale_claim_is_taken_over_and_a_live_one_respected(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("nfs_held", [False, True])
+    def test_a_stale_claim_is_taken_over_and_a_live_one_respected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nfs_held: bool
+    ) -> None:
+        """With ``nfs_held`` each removed claim stays under a ``.nfs`` name, as an NFS client
+        can keep a removed file for a moment; the listing leaves those entries out."""
         src, dst = tmp_path / "parquet", tmp_path / "arrow"
         parquet = src / "demo" / "train-00000-of-00001.parquet"
         _write_parquet(parquet, [[_row(1, [("Q0", "A0")], 5)]])
@@ -143,8 +165,23 @@ class TestConversion:
         assert converter._convert_job((parquet, arrow, 3600.0)) == 0
         assert not arrow.exists() and claim.read_text() == "otherhost-1 0\n"
         os.utime(claim, (0, 0))
+        held: list[Path] = []
+        if nfs_held:
+            unlink = Path.unlink
+
+            def keep_under_nfs_name(path: Path, missing_ok: bool = False) -> None:
+                if path.exists():
+                    held.append(path.with_name(f".nfs{len(held) + 1:024x}"))
+                    os.link(path, held[-1])
+                unlink(path, missing_ok=missing_ok)
+
+            monkeypatch.setattr(Path, "unlink", keep_under_nfs_name)
         assert converter._convert_job((parquet, arrow, 3600.0)) > 0
-        assert sorted(p.name for p in (dst / "demo").iterdir()) == [
+        tag = f"{socket.gethostname()}-{os.getpid()}"
+        assert [p.read_text().split()[0] for p in held] == (
+            ["otherhost-1", tag] if nfs_held else []
+        )
+        assert _listing(dst / "demo") == [
             "train-00000-of-00001.arrow",
             "train-00000-of-00001.meta.npz",
         ]
@@ -184,6 +221,109 @@ class TestConversion:
         nulls = pa.RecordBatch.from_pydict({"images": pa.array([None, None], type=pa.null())})
         assert converter.image_counts(nulls).tolist() == [0, 0]
 
+    def test_image_counts_leave_out_entries_without_bytes(self) -> None:
+        """A blank, null or path-only entry is no image, in a whole batch or a slice."""
+        converter = _converter()
+        struct = SCHEMA.field("images").type.value_type
+        real, blank = {"bytes": b"x", "path": None}, {"bytes": None, "path": None}
+        by_path = {"bytes": None, "path": "a.png"}
+        lists = [[real], [blank, real], [blank], [None, real], [], None, [by_path]]
+        batch = pa.RecordBatch.from_pydict({"images": pa.array(lists, pa.list_(struct))})
+        assert converter.image_counts(batch).tolist() == [1, 1, 0, 1, 0, 0, 0]
+        assert converter.image_counts(batch.slice(1, 6)).tolist() == [1, 0, 1, 0, 0, 0]
+
+    def test_image_counts_skip_the_entries_under_a_null_row(self) -> None:
+        """A null row whose offsets still span entries, as Arrow allows, holds no image."""
+        converter = _converter()
+        struct = SCHEMA.field("images").type.value_type
+        values = pa.array([{"bytes": b"x", "path": None}] * 4, struct)
+        offsets = pa.array([0, 1, 3, 4], pa.int32())
+        images = pa.ListArray.from_arrays(offsets, values, mask=pa.array([False, True, False]))
+        batch = pa.RecordBatch.from_pydict({"images": images})
+        assert converter.image_counts(batch).tolist() == [1, 0, 1]
+
+    def test_index_recounts_images_on_request(self, subset: Path) -> None:
+        """Counts a sidecar already holds are kept unless index is asked to recount."""
+        for meta in subset.glob("*.meta.npz"):
+            arrays = dict(np.load(meta))
+            arrays["num_images"] = arrays["num_images"] + 1
+            np.savez(meta, **arrays)
+        root = subset.parents[1]
+        args = ("index", "--src", str(root / "parquet"), "--dst", str(root / "arrow"))
+        _run(*args)
+        assert np.load(subset / "index.npz")["num_images"].tolist() == [2, 3, 2, 2, 2]
+        _run(*args, "--recount-images")
+        assert np.load(subset / "index.npz")["num_images"].tolist() == [1, 2, 1, 1, 1]
+        _run(*args)
+        assert np.load(subset / "index.npz")["num_images"].tolist() == [1, 2, 1, 1, 1]
+        assert sorted(p.name for p in subset.glob("*.tmp.npz")) == []
+
+    def test_each_sidecar_rewrite_has_a_temp_file_of_its_own(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two writers of one sidecar never share a temp file, and a failed write keeps the
+        sidecar and removes only its own temp file."""
+        converter = _converter()
+        sidecar = tmp_path / "train.meta.npz"
+        np.savez(sidecar, num_images=np.array([1, 2]))
+        temps: list[str] = []
+        savez = np.savez
+
+        def recording(path, **arrays):
+            temps.append(Path(path).name)
+            savez(path, **arrays)
+
+        monkeypatch.setattr(converter.np, "savez", recording)
+        converter._write_npz(sidecar, {"num_images": np.array([1, 1])})
+        converter._write_npz(sidecar, {"num_images": np.array([1, 0])})
+        assert len(set(temps)) == 2 and all(t.endswith(".tmp.npz") for t in temps)
+        assert np.load(sidecar)["num_images"].tolist() == [1, 0]
+
+        def failing(path, **arrays):
+            savez(path, **arrays)
+            raise OSError("disk full")
+
+        other = tmp_path / "train.meta.another-writer.tmp.npz"
+        other.write_bytes(b"in progress")
+        monkeypatch.setattr(converter.np, "savez", failing)
+        with pytest.raises(OSError, match="disk full"):
+            converter._write_npz(sidecar, {"num_images": np.array([0, 0])})
+        assert np.load(sidecar)["num_images"].tolist() == [1, 0]
+        assert sorted(p.name for p in tmp_path.glob("train.meta*")) == [other.name, sidecar.name]
+
+    @pytest.mark.parametrize("step", ["savez", "replace"])
+    def test_a_failed_index_write_keeps_the_index_and_removes_its_temp_file(
+        self, subset: Path, monkeypatch: pytest.MonkeyPatch, step: str
+    ) -> None:
+        """A failed write of index.npz keeps the old index and the sidecars, and removes only
+        the temp file of the run that failed."""
+        converter = _converter()
+        before = {p.name: p.read_bytes() for p in subset.glob("*.npz")}
+        other = subset / "index.another-writer.tmp.npz"
+        other.write_bytes(b"in progress")
+        calls: list[str] = []
+        savez = np.savez
+
+        def failing_savez(path, **arrays):
+            calls.append(Path(path).name)
+            savez(path, **arrays)
+            raise OSError("disk full")
+
+        def failing_replace(source, target):
+            calls.append(Path(source).name)
+            raise OSError("disk full")
+
+        if step == "savez":
+            monkeypatch.setattr(converter.np, "savez", failing_savez)
+        else:
+            monkeypatch.setattr(converter.os, "replace", failing_replace)
+        root = subset.parents[1]
+        with pytest.raises(OSError, match="disk full"):
+            converter._subset_index((root / "parquet", root / "arrow", subset.name, False))
+        assert len(calls) == 1 and calls[0].startswith("index.")
+        assert {p.name: p.read_bytes() for p in subset.glob("*.npz") if p != other} == before
+        assert sorted(p.name for p in subset.glob("*.tmp.npz")) == [other.name]
+
     def test_a_failed_file_is_reported_and_leaves_nothing_behind(self, tmp_path: Path) -> None:
         src, dst = tmp_path / "parquet", tmp_path / "arrow"
         _write_parquet(
@@ -193,7 +333,7 @@ class TestConversion:
         stderr = _run_failing("convert", "--src", str(src), "--dst", str(dst))
         assert "train-00001-of-00002.parquet" in stderr and "1 files failed" in stderr
         assert (dst / "demo" / "train-00000-of-00002.meta.npz").exists()
-        assert sorted(p.name for p in (dst / "demo").iterdir()) == [
+        assert _listing(dst / "demo") == [
             "train-00000-of-00002.arrow",
             "train-00000-of-00002.meta.npz",
         ]
@@ -297,11 +437,11 @@ class TestConversion:
         finally:
             (dst / "locked").chmod(0o755)
         assert "PermissionError" in stderr and "1 files failed" in stderr
-        assert sorted(p.name for p in (dst / "demo").iterdir()) == [
+        assert _listing(dst / "demo") == [
             "train-00000-of-00001.arrow",
             "train-00000-of-00001.meta.npz",
         ]
-        assert list((dst / "locked").iterdir()) == []
+        assert _listing(dst / "locked") == []
 
     def test_a_failed_claim_write_leaves_no_claim(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -321,7 +461,7 @@ class TestConversion:
 
         monkeypatch.setattr(converter.os, "write", full_once)
         assert "Disk quota exceeded" in converter._convert_job((parquet, arrow, 3600.0))
-        assert list((dst / "demo").iterdir()) == []
+        assert _listing(dst / "demo") == []
         assert converter._convert_job((parquet, arrow, 3600.0)) > 0
 
     def test_the_recorded_source_size_is_the_converted_file(self, tmp_path: Path) -> None:
@@ -344,6 +484,28 @@ class TestConversion:
 
 
 class TestFineVisionArrow:
+    def test_multi_image_rows_render_with_the_default_renderer(
+        self, subset: Path, tokenizer: Any
+    ) -> None:
+        reader = FineVisionArrow(subset)
+        renderer = ChatRenderer(tokenizer, max_text_len=None, image_size=8, answer_only=True)
+        dataset = RenderedDataset(reader, renderer)
+        samples = [dataset[i] for i in range(len(dataset))]
+        shapes = [tuple(s["pixel_values"].shape) for s in samples]
+        assert shapes == [(3, 8, 8), (2, 3, 8, 8), (3, 8, 8), (3, 8, 8)]
+        assert len({tuple(s["input_ids"].tolist()) for s in samples}) == 4
+        assert dataset.skipped == 0
+
+    def test_a_renderer_capped_below_the_reader_is_refused(
+        self, subset: Path, tokenizer: Any
+    ) -> None:
+        renderer = ChatRenderer(
+            tokenizer, max_text_len=None, image_size=8, answer_only=True, max_images=1
+        )
+        with pytest.raises(ValueError, match="max_images=1"):
+            RenderedDataset(FineVisionArrow(subset), renderer)
+        assert len(RenderedDataset(FineVisionArrow(subset, max_images=1), renderer)) == 3
+
     def test_reads_kept_rows_across_files_and_batches(self, subset: Path) -> None:
         reader = FineVisionArrow(subset, max_images=None)
         assert len(reader) == 4
@@ -472,7 +634,7 @@ class TestFineVisionArrow:
         )
         dataset = RenderedDataset(FineVisionArrow(dst / "demo", max_images=2), renderer)
         shapes = [tuple(dataset[i]["pixel_values"].shape) for i in range(len(dataset))]
-        assert shapes == [(0, 3, 8, 8), (2, 3, 8, 8), (1, 3, 8, 8)]
+        assert shapes == [(0, 3, 8, 8), (2, 3, 8, 8), (3, 8, 8)]
         assert dataset.skipped == 0
 
     def test_counts_are_needed_only_to_filter_by_them(self, subset: Path) -> None:
@@ -501,9 +663,51 @@ class TestFineVisionArrow:
         reader = FineVisionArrow(dst / "demo")
         assert reader.rows.tolist() == [0, 1, 2, 4]
         assert reader[0].turns[0].user == "Q0" and reader[0].images == ()
-        assert reader[1].turns[0].user == "Q4" and reader.skipped == 2
+        assert reader[1].turns[0].user == "Q1" and reader[1].images == ()
+        assert reader[2].turns[0].user == "Q4" and reader.skipped == 1
         text = FineVisionArrow(dst / "demo", text_only=True)
-        assert text.rows.tolist() == [0] and text[0].images == ()
+        assert text.rows.tolist() == [0, 1]
+        assert text[0].images == () and text[1].images == ()
+
+    def test_a_blank_or_null_entry_is_not_an_image(self, tmp_path: Path) -> None:
+        """Each row with one image is read with it, and a row whose only entry is blank is a
+        text-only document."""
+        src, dst = tmp_path / "parquet", tmp_path / "arrow"
+        rows = [_row(1, [(f"Q{i}", f"A{i}")], 5) for i in range(5)]
+        blank = {"bytes": None, "path": None}
+        rows[1]["images"] = [blank, *rows[1]["images"]]
+        rows[2]["images"] = [blank]
+        rows[3]["images"] = [None, *rows[3]["images"]]
+        rows[4]["images"] = []
+        _write_parquet(src / "demo" / "train-00000-of-00001.parquet", [rows])
+        _run("convert", "--src", str(src), "--dst", str(dst))
+        _run("index", "--src", str(src), "--dst", str(dst))
+        assert np.load(dst / "demo" / "index.npz")["num_images"].tolist() == [1, 1, 0, 1, 0]
+        reader = FineVisionArrow(dst / "demo")
+        documents = [reader[i] for i in range(len(reader))]
+        assert [d.turns[0].user for d in documents] == ["Q0", "Q1", "Q2", "Q3", "Q4"]
+        assert [len(d.images) for d in documents] == [1, 1, 0, 1, 0] and reader.skipped == 0
+        with_images = FineVisionArrow(dst / "demo", min_images=1)
+        assert with_images.rows.tolist() == [0, 1, 3]
+        text = FineVisionArrow(dst / "demo", text_only=True)
+        assert text.rows.tolist() == [2, 4]
+        assert [text[i].images for i in range(2)] == [(), ()]
+
+    def test_a_row_counted_before_blank_entries_stopped_counting_is_passed_over(
+        self, tmp_path: Path
+    ) -> None:
+        src, dst = tmp_path / "parquet", tmp_path / "arrow"
+        blank_only, good = _row(1, [("Blank", "x")], 5), _row(1, [("Good", "y")], 5)
+        blank_only["images"] = [{"bytes": None, "path": None}]
+        _write_parquet(src / "demo" / "train-00000-of-00001.parquet", [[blank_only, good]])
+        _run("convert", "--src", str(src), "--dst", str(dst))
+        _run("index", "--src", str(src), "--dst", str(dst))
+        reader = FineVisionArrow(dst / "demo", num_images=np.array([1, 1]), min_images=1)
+        assert reader.rows.tolist() == [0, 1]
+        assert reader[0].turns[0].user == "Good" and reader.skipped == 1
+        default = FineVisionArrow(dst / "demo", num_images=np.array([1, 1]))
+        assert default[0].turns[0].user == "Blank" and default[0].images == ()
+        assert default.skipped == 0
 
     def test_an_undecodable_image_steps_to_the_next_row(self, tmp_path: Path) -> None:
         src, dst = tmp_path / "parquet", tmp_path / "arrow"

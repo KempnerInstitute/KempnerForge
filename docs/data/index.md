@@ -16,7 +16,7 @@ or multi-source mixture.
 | `data.dataset_path = "..."` | `MemoryMappedDataset` | `DistributedSampler` | Pre-tokenized `.npy` / `.bin` shards. Fastest path. |
 | `data.hf_dataset_name = "..."` (+ `hf_streaming=false`) | `HuggingFaceDataset` | `DistributedSampler` | Eager download, tokenize once, pack into RAM. |
 | `data.hf_dataset_name = "..."` + `hf_streaming=true` | `StreamingHuggingFaceDataset` | (none — `IterableDataset`) | On-the-fly tokenization from a streaming Hub dataset. |
-| `data.datasets = [...]` (non-empty) | `MixtureDataset` over sub-datasets | `MixtureSampler` | Weighted mixing across multiple sources; phase transitions rebalance weights. |
+| `data.datasets = [...]` (non-empty) | `MixtureDataset` over sub-datasets | `MixtureSampler` | Weighted mixing across multiple sources on a text run (a VLM run refuses it); phase transitions rebalance weights. |
 
 All of the map-style datasets and samplers implement `state_dict()` /
 `load_state_dict()`. `StatefulDataLoader` wraps them and tracks the
@@ -73,10 +73,10 @@ sampler
 ## See also
 
 - [Checkpointing § Train state](../checkpointing/train-state.md#dataloader-state):
-  every checkpoint records the `StatefulDataLoader` position (the
-  memory-mapped, HF eager, mixture and VLM paths), and resume continues
-  from it rather than restarting the epoch. The streaming path's plain
-  `DataLoader` keeps no position and restarts.
+  every checkpoint records the data position, the `StatefulDataLoader`'s
+  on the memory-mapped, HF eager, mixture and VLM paths and the
+  `StreamingDataLoader`'s on the streaming path, and resume continues
+  from it rather than restarting the epoch or the stream.
 - [Training § Training loop](../training/training-loop.md) — where
   the dataloader is consumed step by step.
 - [Configuration § `[data]` — DataConfig](../configuration/config-sections.md) —

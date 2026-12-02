@@ -29,11 +29,13 @@ from kempnerforge.checkpoint.manager import _DCP_METADATA_FILE, CheckpointManage
 from kempnerforge.checkpoint.state import (
     PER_RANK_KEY,
     PER_RANK_VERSION,
+    RankStateMismatchError,
     build_per_rank_envelope,
     build_train_state,
     capture_rank_state,
     get_rng_state,
     restore_train_state,
+    saved_data_position,
     select_rank_state,
     set_rng_state,
 )
@@ -89,6 +91,22 @@ class _FakeScheduler:
         self.last_lr = state["last_lr"]
 
 
+def _mock_dcp_reads(monkeypatch) -> None:
+    """Mock out ``dcp.load`` and the reads of the DCP index before it, which a mocked save
+    never wrote: the index of the ``torch.nn.Linear`` the mocked managers hold, with optimizer
+    state."""
+    reader = MagicMock()
+    reader.read_metadata.return_value.state_dict_metadata = {
+        "optimizer": None,
+        "model.weight": None,
+        "model.bias": None,
+    }
+    monkeypatch.setattr(
+        "kempnerforge.checkpoint.manager.dcp.FileSystemReader", MagicMock(return_value=reader)
+    )
+    monkeypatch.setattr("kempnerforge.checkpoint.manager.dcp.load", MagicMock())
+
+
 def _mock_mgr(tmp_path, monkeypatch, dp_info=None, **cfg_kwargs) -> CheckpointManager:
     """CheckpointManager with DCP calls mocked out (same seam as test_checkpoint)."""
     model = torch.nn.Linear(4, 4)
@@ -96,12 +114,7 @@ def _mock_mgr(tmp_path, monkeypatch, dp_info=None, **cfg_kwargs) -> CheckpointMa
     config = CheckpointConfig(dir=str(tmp_path), keep_last_n=5, **cfg_kwargs)
     mgr = CheckpointManager(config, model, opt, dp_info=dp_info)
     monkeypatch.setattr(mgr._async_ckpt, "save", MagicMock())
-    reader = MagicMock()
-    reader.read_metadata.return_value.state_dict_metadata = {"optimizer": None}
-    monkeypatch.setattr(
-        "kempnerforge.checkpoint.manager.dcp.FileSystemReader", MagicMock(return_value=reader)
-    )
-    monkeypatch.setattr("kempnerforge.checkpoint.manager.dcp.load", MagicMock())
+    _mock_dcp_reads(monkeypatch)
     return mgr
 
 
@@ -162,16 +175,27 @@ def _save_four_rank_ckpt(
     return events
 
 
+def _model_check_gather(world: int):
+    """A ``gather_object`` that hands rank 0 the calling rank's object as every rank's."""
+
+    def gather(obj, object_gather_list=None, dst=0, group=None):
+        if object_gather_list is not None:
+            object_gather_list[:] = [obj] * world
+
+    return gather
+
+
 def _install_fake_load_world(
     m, rank: int, layout: dict | None, ckpt_dir: Path, gathers: list, world: int = WORLD
 ):
     """Simulate global rank ``rank`` of a ``world``-rank job during ``load()``.
 
-    Broadcasts deliver rank 0's values (the file-existence flag, then the
-    train state rank 0 reads). The gather delivers every rank's current
+    Broadcasts deliver rank 0's values (the checkpoint it picks, the file-existence
+    flag, then the train state rank 0 reads). The gather delivers every rank's current
     ``(global_rank, dp_coordinates)`` from ``layout`` and records what this
     rank contributed and on which group. The load's agreement reports no
-    failure on any other rank.
+    failure on any other rank. The model check hands rank 0 this rank's model as every
+    rank's, and its verdict delivers nothing to refuse.
     """
     m.setattr(mgr_mod.dist, "is_initialized", lambda: True)
     m.setattr(mgr_mod.dist, "get_rank", lambda group=None: rank)
@@ -180,11 +204,14 @@ def _install_fake_load_world(
     m.setattr(mgr_mod.dist, "all_reduce", lambda tensor, group=None: None)
     ts_path = ckpt_dir / "train_state.pt"
 
-    def fake_broadcast(obj_list, src=0):
+    def fake_broadcast(obj_list, src=0, group=None):
+        if isinstance(obj_list[0], dict) and obj_list[0].keys() == {"dir", "layout", "error"}:
+            obj_list[0] = {"dir": str(ckpt_dir), "layout": None, "error": None}
+            return
         if obj_list[0] is False:
             obj_list[0] = ts_path.exists()
-        elif obj_list[0] is None:
-            obj_list[0] = torch.load(ts_path, weights_only=False)
+        elif obj_list[0] == (None, None):
+            obj_list[0] = (torch.load(ts_path, weights_only=False), None)
 
     def fake_all_gather(obj_list, obj, group=None):
         gathers.append((obj, group))
@@ -193,6 +220,7 @@ def _install_fake_load_world(
 
     m.setattr(mgr_mod.dist, "broadcast_object_list", fake_broadcast)
     m.setattr(mgr_mod.dist, "all_gather_object", fake_all_gather)
+    m.setattr(mgr_mod.dist, "gather_object", _model_check_gather(world))
 
 
 def _load_in_layout(
@@ -287,9 +315,59 @@ class TestPerRankEnvelopeSchema:
     def test_select_refuses_world_size_change(self):
         payloads, _ = _mk_payloads(seed_base=10, cursor_base=100)
         env = build_per_rank_envelope(payloads, world_size=WORLD)
-        with pytest.raises(ValueError, match="world_size=4.*world_size=2") as exc:
+        with pytest.raises(RankStateMismatchError, match="world_size=4.*world_size=2") as exc:
             select_rank_state(env, rank=0, world_size=2)
         assert "ignore_rank_state_mismatch" in str(exc.value)
+
+    def test_saved_data_position_is_rank_zeros_loader_state(self):
+        """The position a resume onto another topology keeps, read on any rank."""
+        payloads, _ = _mk_payloads(seed_base=10, cursor_base=100)
+        env = build_per_rank_envelope(payloads, world_size=WORLD, data_parallel=DP4)
+        assert saved_data_position(env) == {"cursor": 100, "prefetch_depth": 1}
+        for p in payloads.values():
+            del p["dataloader"]
+        assert saved_data_position(build_per_rank_envelope(payloads, world_size=WORLD)) is None
+
+    def test_saved_data_position_gives_a_stream_its_own_data_parallel_ranks_position(self):
+        """A stream's parts differ in length, so a rank on the saved data-parallel size
+        resumes from the position its own data-parallel rank saved.
+
+        Saved as dp 2 x tp 2: global ranks 0 and 1 hold data-parallel rank 0's count,
+        2 and 3 rank 1's. On another data-parallel size, or with no coordinates, every
+        rank gets rank 0's, which the streaming loader then refuses or replays as
+        before. A map-style position is rank 0's for every rank.
+        """
+        payloads, _ = _mk_payloads(seed_base=10, cursor_base=100)
+        for r, p in payloads.items():
+            p["dataloader"] = {
+                "epoch": 1,
+                "batches_yielded": 19 if r < 2 else 5,
+                "stream": {"data_parallel_size": 2},
+                "data_parallel_rank": r // 2,
+            }
+        env = build_per_rank_envelope(payloads, world_size=WORLD, data_parallel=DP2_TP2)
+        assert saved_data_position(env, (0, 2))["batches_yielded"] == 19
+        assert saved_data_position(env, (1, 2))["batches_yielded"] == 5
+        for other in [(1, 4), (0, 1), None]:
+            assert saved_data_position(env, other)["batches_yielded"] == 19, other
+        mapped, _ = _mk_payloads(seed_base=10, cursor_base=100)
+        env = build_per_rank_envelope(mapped, world_size=WORLD, data_parallel=DP2_TP2)
+        assert saved_data_position(env, (1, 2)) == {"cursor": 100, "prefetch_depth": 1}
+
+    @pytest.mark.parametrize(
+        ("defect", "reason"),
+        [
+            ("missing_entry", r"no payload for ranks \[2\] of world_size=4"),
+            ("no_rng", r"entry for rank 0 lacks a complete 'rng' capture"),
+            ("dataloader_on_some_ranks", r"no 'dataloader' state for ranks \[1\] while"),
+        ],
+        ids=["missing_entry", "no_rng", "dataloader_on_some_ranks"],
+    )
+    def test_saved_data_position_refuses_an_unsound_envelope(self, defect, reason):
+        """The envelope is checked on the topology that saved it, so no rank keeps a guess."""
+        with pytest.raises(ValueError, match=reason) as exc:
+            saved_data_position(_defective_envelope(defect))
+        assert not isinstance(exc.value, RankStateMismatchError)
 
     def test_select_refuses_newer_version(self):
         env = {"version": PER_RANK_VERSION + 1, "world_size": 1, "ranks": {0: {}}}
@@ -789,6 +867,84 @@ class TestLegacyAndTopology:
             assert mgr._pending_dataloader_state == {"epoch": 2, "batches_yielded": 50}
             assert _draw() == expected
 
+    def test_legacy_checkpoint_under_the_flag_keeps_the_position_and_drops_rng(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """Without per-rank state a changed topology cannot be seen, so the flag assumes one.
+
+        The warning says why, what was kept and what was dropped. The manager is built
+        before the reference draw because module init itself consumes torch RNG. The
+        ``kempnerforge`` logger stops propagation once configured, so the test lets
+        records reach ``caplog``.
+        """
+        import logging
+
+        self._write_legacy_ckpt(tmp_path, step=3)
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        for r in (0, 1):
+            mgr = _mock_mgr(tmp_path, monkeypatch, ignore_rank_state_mismatch=True)
+            mgr._rank = r
+            mgr._world_size = 2
+            _seed_all(555)
+            fresh = _draw()
+            _seed_all(555)
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
+                step, tokens, _ = mgr.load(path=str(Path(tmp_path) / "step_3"), exact_resume=True)
+            assert (step, tokens) == (3, 99)
+            assert mgr._pending_dataloader_state == {"epoch": 2, "batches_yielded": 50}
+            assert mgr._pending_dataloader_carried
+            assert _draw() == fresh, f"rank {r} restored rank 0's RNG under the flag"
+            assert "The checkpoint holds no per-rank state" in caplog.text
+            assert "resumes it as if they did" in caplog.text
+            assert "Kept: rank 0's data position" in caplog.text
+            assert "Dropped: rank 0's saved RNG state" in caplog.text
+
+    @pytest.mark.parametrize("lenient", [True, False], ids=["flag", "no_flag"])
+    def test_legacy_position_that_cannot_carry_over(self, tmp_path, monkeypatch, caplog, lenient):
+        """A pre-envelope position saved on 4 ranks, resumed on 2: restarts under the flag.
+
+        Without the flag the loader's ``DataPositionError`` stops the resume, as for any
+        resume of the run's own checkpoint. The ``kempnerforge`` logger stops propagation
+        once configured, so the test lets records reach ``caplog``.
+        """
+        import logging
+
+        from kempnerforge.config.schema import DataConfig
+        from kempnerforge.data.dataloader import DataPositionError, StatefulDataLoader
+        from kempnerforge.data.sampler import DistributedSampler
+
+        d = Path(tmp_path) / "step_3"
+        d.mkdir(parents=True)
+        legacy_loader = {
+            "epoch": 0,
+            "batches_yielded": 5,
+            "sampler": {"epoch": 0, "seed": 1, "num_replicas": 4, "rank": 0},
+        }
+        torch.save(
+            {"step": 3, "tokens_seen": 99, "rng": get_rng_state(), "dataloader": legacy_loader},
+            d / "train_state.pt",
+        )
+        dataset = list(range(64))
+
+        def loader() -> StatefulDataLoader:
+            sampler = DistributedSampler(dataset, num_replicas=2, rank=1, seed=1)
+            config = DataConfig(num_workers=0, pin_memory=False)
+            return StatefulDataLoader(dataset, batch_size=2, sampler=sampler, config=config)
+
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        cfg = {"ignore_rank_state_mismatch": True} if lenient else {}
+        mgr, _ = _load_as_rank(tmp_path, monkeypatch, rank=1, step=3, world_size=2, **cfg)
+        resumed = loader()
+        if not lenient:
+            with pytest.raises(DataPositionError, match="predates the saved batch size"):
+                mgr.apply_dataloader_state(resumed)
+            return
+        with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
+            mgr.apply_dataloader_state(resumed)
+        assert "does not carry over to the changed topology" in caplog.text
+        assert next(iter(resumed)).tolist() == next(iter(loader())).tolist()
+
     def test_new_checkpoint_keeps_legacy_single_copy_keys(self, tmp_path, monkeypatch):
         """Old readers keep working: the single-copy keys sit beside the envelope.
 
@@ -807,12 +963,14 @@ class TestLegacyAndTopology:
     def test_world_size_mismatch_refused_with_actionable_error(self, tmp_path, monkeypatch):
         payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
         _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
-        with pytest.raises(ValueError, match="world_size=4.*world_size=2") as exc:
+        with pytest.raises(RankStateMismatchError, match="world_size=4.*world_size=2") as exc:
             _load_as_rank(tmp_path, monkeypatch, rank=1, step=7, world_size=2)
         assert "ignore_rank_state_mismatch" in str(exc.value)
 
-    def test_world_size_mismatch_ignored_discards_loader_and_rng(self, tmp_path, monkeypatch):
-        """The override discards the saved loader/RNG state and leaves RNG untouched.
+    def test_world_size_mismatch_ignored_keeps_the_position_and_discards_rng(
+        self, tmp_path, monkeypatch
+    ):
+        """The override keeps the saved rank 0's data position and leaves RNG untouched.
 
         The manager is built before the reference draw because module init
         itself consumes torch RNG.
@@ -828,8 +986,51 @@ class TestLegacyAndTopology:
         _seed_all(555)
         step, tokens, _ = mgr.load(path=str(Path(tmp_path) / "step_7"), exact_resume=True)
         assert (step, tokens) == (7, 448)
-        assert mgr._pending_dataloader_state is None
-        assert _draw() == untouched, "RNG must stay untouched when per-rank state is discarded"
+        assert mgr._pending_dataloader_state == {"cursor": 100, "prefetch_depth": 1}
+        assert mgr._pending_dataloader_carried
+        assert _draw() == untouched, "RNG must stay untouched on a changed topology"
+
+    def test_the_kept_position_warning_does_not_ask_for_the_flag(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The warning names the mismatch, what was kept and dropped, not the way out.
+
+        The ``kempnerforge`` logger stops propagation once configured, so the test lets
+        records reach ``caplog``.
+        """
+        import logging
+
+        payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
+        _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
+            _load_as_rank(
+                tmp_path, monkeypatch, rank=1, step=7, world_size=2, ignore_rank_state_mismatch=True
+            )
+        assert "world_size=4 but this run has world_size=2. Kept: the saved data position" in (
+            caplog.text
+        )
+        assert "to resume anyway" not in caplog.text
+
+    @pytest.mark.parametrize("defect", ["missing_entry", "empty_entry"])
+    def test_world_size_mismatch_ignored_on_an_unsound_envelope_discards_both(
+        self, tmp_path, monkeypatch, defect
+    ):
+        """An envelope unsound on the topology that saved it keeps no data position."""
+        payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
+        _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
+        _corrupt_saved_entry(tmp_path, step=7, defect=defect)
+        for r in range(2):
+            mgr = _mock_mgr(tmp_path, monkeypatch, ignore_rank_state_mismatch=True)
+            mgr._rank = r
+            mgr._world_size = 2
+            _seed_all(555)
+            untouched = _draw()
+            _seed_all(555)
+            step, _, _ = mgr.load(path=str(Path(tmp_path) / "step_7"), exact_resume=True)
+            assert step == 7
+            assert mgr._pending_dataloader_state is None, f"rank {r} kept a data position"
+            assert _draw() == untouched, f"rank {r} restored RNG from an unsound envelope"
 
     def test_single_process_round_trip(self, tmp_path, monkeypatch):
         """The default non-distributed path uses the envelope end to end."""
@@ -856,7 +1057,7 @@ class TestLegacyAndTopology:
 
         mgr = _mock_mgr(tmp_path, monkeypatch)
         mgr.save(step=2, dataloader=Loader())
-        with pytest.raises(ValueError, match="world_size=1"):
+        with pytest.raises(RankStateMismatchError, match="world_size=1"):
             _load_as_rank(tmp_path, monkeypatch, rank=3, step=2, world_size=WORLD)
 
 
@@ -897,13 +1098,16 @@ class TestDataParallelLayout:
         _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7, layout=saved)
         reasons = []
         for r in range(WORLD):
-            with pytest.raises(ValueError, match="data-parallel layout") as exc:
+            with pytest.raises(RankStateMismatchError, match="data-parallel layout") as exc:
                 _load_in_layout(tmp_path, monkeypatch, rank=r, step=7, layout=current)
             reasons.append(str(exc.value))
         assert len(set(reasons)) == 1, f"ranks disagree: {reasons}"
         assert "ignore_rank_state_mismatch" in reasons[0]
 
-    def test_layout_change_override_discards_on_every_rank(self, tmp_path, monkeypatch):
+    def test_layout_change_override_keeps_rank_zeros_position_on_every_rank(
+        self, tmp_path, monkeypatch
+    ):
+        """Every rank takes the saved rank 0's data position and no rank's RNG state."""
         payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
         _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7, layout=DP4)
         _seed_all(555)
@@ -918,15 +1122,111 @@ class TestDataParallelLayout:
                 ignore_rank_state_mismatch=True,
             )
             assert (step, tokens) == (7, 448)
-            assert mgr._pending_dataloader_state is None, f"rank {r} restored a loader cursor"
+            assert mgr._pending_dataloader_state == {"cursor": 100, "prefetch_depth": 1}
             assert _draw() == fresh, f"rank {r} restored RNG across a layout change"
 
-    def test_override_keeps_step_scheduler_and_extras(self, tmp_path, monkeypatch):
-        """Discarding the per-rank state drops only the loader and RNG keys.
+    def test_only_a_position_checking_loader_takes_a_carried_position(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """Another loader's saved state may be rank 0's own, so it is dropped with a warning.
 
-        Step, tokens, scheduler state and the extras must still restore, which
-        is what makes the override a usable way to move a run to a new
-        topology rather than a restart.
+        The ``kempnerforge`` logger stops propagation once configured, so the test lets
+        records reach ``caplog``.
+        """
+        import logging
+
+        from kempnerforge.config.schema import DataConfig
+        from kempnerforge.data.dataloader import StatefulDataLoader
+        from kempnerforge.data.sampler import DistributedSampler
+
+        class CursorLoader:
+            def __init__(self) -> None:
+                self.restored: dict | None = None
+
+            def load_state_dict(self, state: dict) -> None:
+                self.restored = state
+
+        dataset = list(range(64))
+        saved = StatefulDataLoader(
+            dataset,
+            batch_size=2,
+            sampler=DistributedSampler(dataset, num_replicas=4, rank=0, seed=1),
+            config=DataConfig(num_workers=0, pin_memory=False),
+        )
+        iterator = iter(saved)
+        for _ in range(3):
+            next(iterator)
+        payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
+        for p in payloads.values():
+            p["dataloader"] = saved.state_dict()
+        _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7, layout=DP4)
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+
+        mgr, _, _ = _load_in_layout(
+            tmp_path, monkeypatch, rank=1, step=7, layout=DP2_TP2, ignore_rank_state_mismatch=True
+        )
+        cursor = CursorLoader()
+        with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
+            mgr.apply_dataloader_state(cursor)
+        assert cursor.restored is None
+        assert "Dropping the saved data position" in caplog.text
+
+        mgr, _, _ = _load_in_layout(
+            tmp_path, monkeypatch, rank=1, step=7, layout=DP2_TP2, ignore_rank_state_mismatch=True
+        )
+        resumed = StatefulDataLoader(
+            dataset,
+            batch_size=2,
+            sampler=DistributedSampler(dataset, num_replicas=2, rank=0, seed=1),
+            config=DataConfig(num_workers=0, pin_memory=False),
+        )
+        mgr.apply_dataloader_state(resumed)
+        assert resumed.state_dict()["global_position"] == 4 * 2 * 3
+
+    def test_override_on_the_saved_layout_still_raises_a_position_that_does_not_fit(
+        self, tmp_path, monkeypatch
+    ):
+        """On the layout that saved it each rank resumes its own position, flag or not.
+
+        On a sound envelope the flag lets only a changed topology through, so a position
+        the loader cannot place, here a stream's in a map-style run, still raises. Each
+        rank saved its own count, so the pending state shows whose position it holds.
+        """
+        from kempnerforge.config.schema import DataConfig
+        from kempnerforge.data.dataloader import DataPositionError, StatefulDataLoader
+        from kempnerforge.data.sampler import DistributedSampler
+
+        payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
+        for r, p in payloads.items():
+            p["dataloader"] = {"stream": {}, "epoch": 0, "batches_yielded": 3 + r}
+        _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7, layout=DP4)
+        dataset = list(range(64))
+        for r in range(WORLD):
+            mgr, (step, _, _), _ = _load_in_layout(
+                tmp_path, monkeypatch, rank=r, step=7, layout=DP4, ignore_rank_state_mismatch=True
+            )
+            assert step == 7
+            assert not mgr._pending_dataloader_carried
+            assert mgr._pending_dataloader_state == {
+                "stream": {},
+                "epoch": 0,
+                "batches_yielded": 3 + r,
+            }, f"rank {r} did not get its own position"
+            loader = StatefulDataLoader(
+                dataset,
+                batch_size=2,
+                sampler=DistributedSampler(dataset, num_replicas=4, rank=r, seed=1),
+                config=DataConfig(num_workers=0, pin_memory=False),
+            )
+            with pytest.raises(DataPositionError, match="streaming data position"):
+                mgr.apply_dataloader_state(loader)
+
+    def test_override_keeps_step_scheduler_and_extras(self, tmp_path, monkeypatch):
+        """Resuming past the per-rank state drops only the RNG keys and the own loader state.
+
+        Step, tokens, scheduler state and the extras must still restore, with
+        the saved rank 0's data position, which is what makes the override a
+        usable way to move a run to a new topology rather than a restart.
         """
         payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
         _save_four_rank_ckpt(
@@ -950,7 +1250,7 @@ class TestDataParallelLayout:
                 ignore_rank_state_mismatch=True,
             )
             assert (step, tokens) == (7, 448)
-            assert mgr._pending_dataloader_state is None
+            assert mgr._pending_dataloader_state == {"cursor": 100, "prefetch_depth": 1}
             assert scheduler.restored == {"last_lr": 0.5}, f"rank {r} lost the scheduler"
             assert extra == {"phase_idx": 2}, f"rank {r} lost the extras"
 
@@ -1076,7 +1376,7 @@ class TestLoadsThatAreNotAResume:
             )
             with monkeypatch.context() as m:
                 _install_fake_load_world(m, r, layout, ckpt_dir, gathers, world=world)
-                m.setattr("kempnerforge.checkpoint.manager.dcp.load", MagicMock())
+                _mock_dcp_reads(m)
                 model = torch.nn.Linear(4, 4)
                 opt = torch.optim.SGD(model.parameters(), lr=0.1)
                 mgr = CheckpointManager(config.checkpoint, model, opt, dp_info=layout[r])
@@ -1095,21 +1395,38 @@ TOPOLOGIES = pytest.mark.parametrize(
 )
 
 
-def _install_recording_world(m, rank: int, world: int, calls: list) -> None:
+def _install_recording_world(
+    m, rank: int, world: int, calls: list, resolved: Path | None = None
+) -> None:
     """Simulate global rank ``rank`` of a ``world``-rank job whose collectives only record.
 
     Every broadcast, gather and all-reduce appends ``(rank, collective, the object it
-    carries)`` to ``calls`` and changes nothing.
+    carries)`` to ``calls`` and changes nothing, except that rank 0's broadcast of the
+    checkpoint it resolved delivers ``resolved`` to the other ranks. The model check's
+    gather records the index the rank reads and hands rank 0 this rank's model as every
+    rank's.
     """
+    model_check = _model_check_gather(world)
+
+    def gather_object(obj, object_gather_list=None, dst=0, group=None):
+        calls.append((rank, "gather_object", obj[0]))
+        model_check(obj, object_gather_list, dst, group)
+
+    def broadcast(obj_list, src=0, group=None):
+        calls.append((rank, "broadcast", obj_list[0]))
+        if (
+            rank != 0
+            and isinstance(obj_list[0], dict)
+            and obj_list[0].keys() == {"dir", "layout", "error"}
+        ):
+            obj_list[0] = {"dir": str(resolved), "layout": None, "error": None}
+
     m.setattr(mgr_mod.dist, "is_initialized", lambda: True)
     m.setattr(mgr_mod.dist, "get_rank", lambda group=None: rank)
     m.setattr(mgr_mod.dist, "get_world_size", lambda group=None: world)
     m.setattr(mgr_mod.dist, "new_group", lambda backend=None: "GLOO_PG")
-    m.setattr(
-        mgr_mod.dist,
-        "broadcast_object_list",
-        lambda obj_list, src=0: calls.append((rank, "broadcast", obj_list[0])),
-    )
+    m.setattr(mgr_mod.dist, "broadcast_object_list", broadcast)
+    m.setattr(mgr_mod.dist, "gather_object", gather_object)
     m.setattr(
         mgr_mod.dist,
         "all_gather_object",
@@ -1120,6 +1437,12 @@ def _install_recording_world(m, rank: int, world: int, calls: list) -> None:
         "all_reduce",
         lambda tensor, group=None: calls.append((rank, "all_reduce", None)),
     )
+
+
+def _model_check_calls(rank: int, ckpt_dir: Path) -> list[tuple]:
+    """The model check's collectives on ``rank``: the index it reads, gathered on rank 0,
+    and rank 0's verdict, which refuses nothing."""
+    return [(rank, "gather_object", str(ckpt_dir)), (rank, "broadcast", None)]
 
 
 def _per_rank_checkpoint(tmp_path, monkeypatch) -> Path:
@@ -1146,13 +1469,15 @@ class TestWeightsOnlyWarmStart:
 
     No rank restores loader or RNG state, its own entry or rank 0's copy, and no rank
     enters a collective of the train-state path (the existence and train-state broadcasts,
-    the data-parallel layout gather), so the ranks cannot disagree on one. Nothing is
+    the data-parallel layout gather), so the ranks cannot disagree on one; the only
+    collectives are rank 0's broadcast of the checkpoint it resolved and the model check,
+    which gathers each rank's model on rank 0 and broadcasts its verdict. Nothing is
     checked against the saved topology: the warm start begins a new run on any world size
     or layout without ``checkpoint.ignore_rank_state_mismatch``.
     """
 
     @TOPOLOGIES
-    def test_no_rank_restores_state_or_enters_a_collective(
+    def test_no_rank_restores_state_or_enters_a_train_state_collective(
         self, tmp_path, monkeypatch, world, layout
     ):
         ckpt_dir = _per_rank_checkpoint(tmp_path, monkeypatch)
@@ -1161,7 +1486,7 @@ class TestWeightsOnlyWarmStart:
             scheduler = _FakeScheduler(0.1)
             loader = MagicMock(spec=["load_state_dict"])
             with monkeypatch.context() as m:
-                _install_recording_world(m, r, world, calls)
+                _install_recording_world(m, r, world, calls, resolved=ckpt_dir)
                 mgr = _mock_mgr(tmp_path, m, dp_info=layout[r])
                 dcp_load = mgr_mod.dcp.load
                 fresh = _fresh_draw(r)
@@ -1178,12 +1503,21 @@ class TestWeightsOnlyWarmStart:
             assert mgr._pending_dataloader_state is None
             dcp_load.assert_called_once()
             assert set(dcp_load.call_args.args[0]) == {"model"}
-        assert calls == []
+        chosen = [
+            {"dir": str(ckpt_dir) if r == 0 else None, "layout": None, "error": None}
+            for r in range(world)
+        ]
+        assert calls == [
+            call
+            for r in range(world)
+            for call in [(r, "broadcast", chosen[r]), *_model_check_calls(r, ckpt_dir)]
+        ]
 
     @TOPOLOGIES
     def test_training_entry_warm_start(self, tmp_path, monkeypatch, world, layout):
-        """Through ``restore_checkpoint``, every rank's only collective is the broadcast
-        of the resume path, which finds nothing to resume in the new run's directory."""
+        """Through ``restore_checkpoint``, every rank's only collectives are the broadcast
+        of the resume path, which finds nothing to resume in the new run's directory, the
+        load's broadcast of the checkpoint rank 0 resolved, and the model check."""
         from kempnerforge.config.job import JobConfig
         from kempnerforge.training.entry import restore_checkpoint
 
@@ -1199,8 +1533,8 @@ class TestWeightsOnlyWarmStart:
             )
             scheduler = _FakeScheduler(0.1)
             with monkeypatch.context() as m:
-                _install_recording_world(m, r, world, calls)
-                m.setattr("kempnerforge.checkpoint.manager.dcp.load", MagicMock())
+                _install_recording_world(m, r, world, calls, resolved=ckpt_dir)
+                _mock_dcp_reads(m)
                 model = torch.nn.Linear(4, 4)
                 opt = torch.optim.SGD(model.parameters(), lr=0.1)
                 mgr = CheckpointManager(config.checkpoint, model, opt, dp_info=layout[r])
@@ -1209,7 +1543,20 @@ class TestWeightsOnlyWarmStart:
             assert _draw() == fresh, f"rank {r} restored saved RNG state"
             assert scheduler.restored is None
             assert mgr._pending_dataloader_state is None
-        assert calls == [(r, "broadcast", "") for r in range(world)]
+        nothing = {"path": None, "error": None}
+        chosen = [
+            {"dir": str(ckpt_dir) if r == 0 else None, "layout": None, "error": None}
+            for r in range(world)
+        ]
+        expected = [
+            [
+                (r, "broadcast", nothing),
+                (r, "broadcast", chosen[r]),
+                *_model_check_calls(r, ckpt_dir),
+            ]
+            for r in range(world)
+        ]
+        assert calls == [call for calls_of_rank in expected for call in calls_of_rank]
 
     def test_an_exact_resume_that_skips_it_is_refused_before_any_collective(
         self, tmp_path, monkeypatch

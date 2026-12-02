@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -25,6 +27,7 @@ from evaluation.scorers import (
     normalize_mathvista_answer,
     parse_points,
     points_in_masks,
+    realworldqa_accuracy,
     relaxed_accuracy,
     stated_count,
     vqa_accuracy,
@@ -37,7 +40,11 @@ TEXT_SCORERS = {
     "final_number": final_number,
     "relaxed_accuracy": relaxed_accuracy,
     "vqa_accuracy": vqa_accuracy,
+    "realworldqa_accuracy": realworldqa_accuracy,
 }
+LMMS_EVAL_SCORES = json.loads(
+    Path(__file__).with_name("realworldqa_lmms_eval_scores.json").read_text(encoding="utf-8")
+)
 
 
 def _votes(matching: int, total: int) -> list[str]:
@@ -332,6 +339,10 @@ class TestCountAccuracy:
     )
     def test_the_stated_count_prefers_the_counting_phrase(self, text: str, count: int) -> None:
         assert stated_count(text) == count
+
+    def test_a_tag_cut_before_its_end_is_read_as_the_board_reads_it(self) -> None:
+        assert stated_count('<points x1="12.5" y1="40.2" x2="7') == 7
+        assert stated_count('<points x1="1" y1="2"/>Counting the cats, I count 2.') == 2
 
     def test_the_count_scores_accuracy_and_error(self) -> None:
         assert count_accuracy("I count 5.", ["5"]) == {"accuracy": 1.0, "mae": 0.0}
@@ -671,3 +682,117 @@ class TestLookup:
         scores = [count_error("3", 3), count_error("5", 2)]
         assert Scorer(count_error).aggregate(scores) == {"correct": 0.5, "error": 1.5}
         assert Scorer(count_error, aggregate=worst).aggregate(scores) == {"worst_error": 3.0}
+
+
+class TestRealWorldQAAccuracy:
+    """``realworldqa_accuracy`` against the scores lmms-eval 0.7.4 gives.
+
+    ``realworldqa_lmms_eval_scores.json`` is a fixed table built from the 222
+    reviewed cases of lmms-eval's extractor corpus whose choices are A to D; its
+    ``source`` names the file, tag and sha256, and ``license`` is that file's MIT
+    notice. A row is a case's response and its score against each reference
+    letter, which is what lmms-eval's ``realworldqa_process_results`` gives: 1
+    for the letter the case expects ``extract_mcq_answer`` to return and 0 for
+    the others, so 0 for every letter when it expects no answer. The one null
+    response is scored as the empty string, as lmms-eval scores it.
+    """
+
+    def test_the_table_holds_every_case_with_the_four_letters(self) -> None:
+        rows = LMMS_EVAL_SCORES["rows"]
+        assert len(rows) == len({row["case"] for row in rows}) == 222
+        assert sum(max(row["scores"].values()) == 1.0 for row in rows) == 113
+        assert all(list(row["scores"]) == ["A", "B", "C", "D"] for row in rows)
+
+    @pytest.mark.parametrize("row", LMMS_EVAL_SCORES["rows"], ids=lambda row: row["case"])
+    def test_a_letter_reference_scores_as_in_lmms_eval(self, row: dict[str, Any]) -> None:
+        scores = {
+            letter: realworldqa_accuracy(row["prediction"], [letter]) for letter in row["scores"]
+        }
+        assert scores == row["scores"]
+
+    @pytest.mark.parametrize(
+        ("prediction", "answer", "expected"),
+        [
+            ("B. Left", "B", 1.0),
+            ("(B)", "B", 1.0),
+            ("**B**", "B", 1.0),
+            ("The answer is B", "B", 1.0),
+            ("B. Left", "C", 0.0),
+            ("**B. dog**", "B", 1.0),
+            ("**(C) Red**", "C", 1.0),
+            ("<answer>C</answer>", "C", 1.0),
+            ("\\boxed{D}", "D", 1.0),
+            ("Answer: B. Final answer: Z", "B", 0.0),
+            ("A or B", "A", 0.0),
+            ("A or B", "B", 0.0),
+            ("b", "B", 1.0),
+            ("Answer: c", "C", 1.0),
+            ("Answer: Option B", "B", 1.0),
+            ("B,", "B", 1.0),
+            ("Left", "B", 0.0),
+            ("", "A", 0.0),
+        ],
+    )
+    def test_the_option_letter_is_extracted_from_the_reply(
+        self, prediction: str, answer: str, expected: float
+    ) -> None:
+        assert realworldqa_accuracy(prediction, [answer]) == expected
+
+    @pytest.mark.parametrize(
+        ("prediction", "answer"),
+        [
+            ("**B**ecause it is red.", "B"),
+            ("A-list", "A"),
+            ("B's", "B"),
+            ("B.com", "B"),
+            ("C:/path", "C"),
+            ("<answer B", "B"),
+        ],
+    )
+    def test_a_letter_inside_a_word_or_a_broken_tag_names_no_option(
+        self, prediction: str, answer: str
+    ) -> None:
+        assert realworldqa_accuracy(prediction, [answer]) == 0.0
+
+    @pytest.mark.parametrize(
+        ("prediction", "answer", "expected"),
+        [("B", "b", 1.0), ("(b)", "b", 1.0), ("C", " C ", 1.0), ("C", "c\n", 1.0)],
+    )
+    def test_a_letter_reference_is_stripped_and_read_in_either_case(
+        self, prediction: str, answer: str, expected: float
+    ) -> None:
+        assert realworldqa_accuracy(prediction, [answer]) == expected
+
+    @pytest.mark.parametrize(
+        ("prediction", "answer", "expected"),
+        [
+            ("Downhill", "Downhill", 1.0),
+            ("downhill", "Downhill", 1.0),
+            ("Downhill.", "Downhill", 1.0),
+            ("Downhill..", "Downhill", 1.0),
+            (" Downhill. \n", "Downhill", 1.0),
+            ("Downhill", " Downhill ", 1.0),
+            ("Downhill!", "Downhill", 0.0),
+            ("Downhill?", "Downhill", 0.0),
+            ("Downhill .", "Downhill", 0.0),
+            ("It is downhill.", "Downhill", 0.0),
+            ("Downhill", "Downhill.", 0.0),
+            ("2", "2", 1.0),
+            ("2.", "2", 1.0),
+            ("2.0", "2", 0.0),
+            ("two", "2", 0.0),
+            ("E", "E", 1.0),
+            ("e.", "E", 1.0),
+            ("(E)", "E", 0.0),
+            ("", "No", 0.0),
+        ],
+    )
+    def test_any_other_reference_is_matched_as_text_without_trailing_periods(
+        self, prediction: str, answer: str, expected: float
+    ) -> None:
+        assert realworldqa_accuracy(prediction, [answer]) == expected
+
+    def test_any_matching_reference_counts(self) -> None:
+        assert realworldqa_accuracy("B", ["A", "B"]) == 1.0
+        assert realworldqa_accuracy("Downhill.", ("A", "Downhill")) == 1.0
+        assert realworldqa_accuracy("C", ("A", "B")) == 0.0

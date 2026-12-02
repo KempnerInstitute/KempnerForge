@@ -16,7 +16,7 @@ set -euo pipefail
 
 CONFIG="${1:?Usage: launch.sh <config.toml> [overrides...]}"
 shift
-OVERRIDES="$@"
+OVERRIDES=("$@")
 
 NGPUS="${SLURM_GPUS_PER_NODE:-4}"
 
@@ -29,6 +29,7 @@ export NCCL_NET_GDR_LEVEL=2
 export NCCL_IB_GID_INDEX=3
 
 export GLOO_SOCKET_IFNAME="${IB_IFNAME}"
+export KEMPNERFORGE_SHUTDOWN_LEAD_SEC=30
 
 mkdir -p logs
 
@@ -38,13 +39,13 @@ echo "Node:       $(hostname)"
 echo "GPUs:       ${NGPUS}"
 echo "IB iface:   ${IB_IFNAME}"
 echo "Config:     ${CONFIG}"
-echo "Overrides:  ${OVERRIDES}"
+echo "Overrides:  ${OVERRIDES[*]}"
 echo "============================"
 
 uv run torchrun \
     --standalone \
     --nproc_per_node="${NGPUS}" \
-    scripts/train.py "${CONFIG}" ${OVERRIDES} &
+    scripts/train.py "${CONFIG}" "${OVERRIDES[@]}" &
 launcher=$!
 forwarded=0
 trap '[ "$forwarded" = 1 ] || { forwarded=1; kill -TERM "${launcher}" 2>/dev/null || true; }' TERM USR1

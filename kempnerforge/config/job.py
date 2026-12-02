@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
 from kempnerforge.config.adapter import AdapterConfig
 from kempnerforge.config.checkpoint import CheckpointConfig
@@ -14,21 +14,38 @@ from kempnerforge.config.model import FLEX_BLOCK_SIZE, ModelConfig
 from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.profiling import ProfilingConfig
 from kempnerforge.config.scheduler import SchedulerConfig
-from kempnerforge.config.training import TrainConfig
+from kempnerforge.config.training import FP8_DIM_MULTIPLE, TrainConfig
 from kempnerforge.config.video import VideoConfig
 from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import MoMaConfig, MoTConfig, VLMConfig
 
 _HF_VISION_ENCODER_TYPES = frozenset({"siglip2", "clip"})
 
+_VIDEO_INSTEAD_OF_DATA_HF_FIELDS = {
+    "hf_dataset_name": "set video.data_root and video.dataset_name instead",
+    "hf_dataset_config": "no [video] counterpart",
+    "hf_dataset_split": "set video.split instead",
+    "hf_dataset_text_field": "no [video] counterpart",
+    "hf_dataset_image_field": "no [video] counterpart",
+    "hf_dataset_prompt_field": "set video.prompt instead, one instruction for every clip",
+    "hf_image_size": "set video.frame_size instead",
+    "hf_streaming": "no [video] counterpart",
+}
+
+
+def _set_away_from_default(value: object, default: object) -> bool:
+    """Whether ``value`` departs from ``default``; ``""`` is unset where the default is ``None``."""
+    return bool(value) if default is None else value != default
+
 
 def _arch_of(vlm: VLMConfig) -> str:
     """The arch of ``vlm``'s class, which is what the parallelism checks act on.
 
-    The instance's ``arch`` field can name another arch, for example after a
-    ``--vlm.arch`` override, which keeps the class the TOML section built.
+    The instance's ``arch`` field can name another arch after an assignment to
+    it, which ``__post_init__`` does not see; the loader rejects a ``--vlm.arch``
+    override that would need another class.
     """
-    return type(vlm).arch
+    return type(vlm).declared_arch()
 
 
 @dataclass
@@ -65,7 +82,9 @@ class JobConfig:
         ``validate(world_size)`` covers checks that depend on the
         distributed world size; everything that is decidable from the
         config alone runs here so loader-time mistakes surface before
-        any distributed init.
+        any distributed init. ``load_config`` builds the config once, from
+        the TOML with the command-line overrides laid over it, so these
+        checks read both layers together.
         """
         if not isinstance(self.plugins, list) or not all(isinstance(p, str) for p in self.plugins):
             raise ValueError(f"plugins must be a list of module paths (got {self.plugins!r})")
@@ -122,7 +141,8 @@ class JobConfig:
                 logging.getLogger(__name__).warning(
                     "vision_encoder.type=%r is HF-backed and probes its own dims; "
                     "setting %s overrides the probe and may desync from the loaded "
-                    "model. Leave both at 0 to use the probed values.",
+                    "model. Leave both at 0 to use the probed values; feature_dim is "
+                    "needed only for a model whose config has no hidden_size.",
                     self.vision_encoder.type,
                     " and ".join(overrides),
                 )
@@ -153,7 +173,7 @@ class JobConfig:
                     "data.pack_sequences on a VLM run does not support "
                     "train.mixed_precision='fp8': the packed head runs over the batch's text "
                     "tokens, whose count is the inner dimension of the head's FP8 "
-                    "weight-gradient GEMM and must be a multiple of 16"
+                    f"weight-gradient GEMM and must be a multiple of {FP8_DIM_MULTIPLE}"
                 )
 
         if self.optimizer.lr_multipliers:
@@ -201,8 +221,64 @@ class JobConfig:
             return self.vlm.views_per_image
         return 1
 
-    def validate(self, world_size: int = 1) -> None:
-        """Run cross-config validations that depend on the world size."""
+    def masks_frames_in_backend_attention(self) -> bool:
+        """Whether a frame mask reaches self-attention that runs under ``model.sdpa_backend``.
+
+        The modality strategy, which the vlm section's ``arch`` picks, masks padded frames in
+        self-attention under Joint-Decoder, MoT and MoMa; Cross-Attention masks them in its
+        cross-attention layers only. The model's attention, which the section's class picks,
+        runs SDPA under the configured backend except under MoT. A section whose ``arch`` an
+        override changed is judged by both.
+        """
+        if self.vlm is None:
+            return False
+        masks = self.vlm.arch in ("joint_decoder", "mot", "moma")
+        return masks and _arch_of(self.vlm) != "mot"
+
+    def check_flash_attention_masks(self) -> None:
+        """Refuse ``sdpa_backend="flash"`` for a training run whose batches carry a mask.
+
+        PyTorch's CUDA FlashAttention kernel takes no attention mask. Packed rows mask
+        their documents from each other under ``attention_backend="sdpa"``, where a run
+        reads them from a dataset (flex turns them into a block mask), and the padded
+        frames of a video run are masked under either backend where
+        ``masks_frames_in_backend_attention`` says so: Joint-Decoder and MoMa. The training
+        setup calls this on CUDA, after the CLI overrides and before the process group
+        starts. Evaluation and generation are not checked at setup: on CUDA, a forward
+        there that passes a dense mask to ``Attention``, such as video evaluation's frame
+        mask under Joint-Decoder or MoMa, raises the ``ValueError`` from
+        ``Attention.forward``.
+
+        Raises:
+            ValueError: The run would train with ``sdpa_backend="flash"`` and a mask.
+        """
+        if self.model.sdpa_backend != "flash":
+            return
+        data = self.data
+        masked = None
+        if (
+            data.pack_sequences
+            and self.model.attention_backend == "sdpa"
+            and (self.is_vlm or data.datasets or data.dataset_path or data.hf_dataset_name)
+        ):
+            masked = "data.pack_sequences, which masks the documents of a row from each other"
+        elif self.video is not None and self.masks_frames_in_backend_attention():
+            assert self.vlm is not None
+            masked = f"[video] on vlm.arch={self.vlm.arch!r}, which masks padded frames"
+        if masked is not None:
+            raise ValueError(
+                f"model.sdpa_backend='flash' is not supported with {masked}: PyTorch's "
+                "FlashAttention kernel takes no attention mask on CUDA. Use another "
+                "sdpa_backend, such as 'auto'."
+            )
+
+    def validate(self, world_size: int = 1, *, training: bool = True) -> None:
+        """Run cross-config validations that depend on the world size.
+
+        ``training=False`` skips the checks that concern only a training run, such as a bf16
+        gradient reduce without a data-parallel mesh, for a job that computes no gradient
+        (``scripts/eval.py``).
+        """
         self.distributed.validate_world_size(world_size)
 
         if self.train.seq_len > self.model.max_seq_len:
@@ -233,6 +309,52 @@ class JobConfig:
                 f"({self.train.grad_accum_steps}) under pipeline parallelism: eval runs its "
                 f"batches through the training schedule, grad_accum_steps at a time."
             )
+
+        weighted = self.data.mixture_weight_fields()
+        if self.is_vlm:
+            unread = (["data.datasets"] if self.data.datasets else []) + weighted
+            if unread:
+                source = (
+                    "[video]"
+                    if self.is_video
+                    else "data.hf_dataset_name and the other data.hf_* fields"
+                )
+                lr_scale = "; a data phase's lr_scale applies without a mixture" if weighted else ""
+                raise ValueError(
+                    "A VLM run never builds a [[data.datasets]] mixture (it reads its data from "
+                    f"{source}), so these [data] fields would be ignored: {', '.join(unread)}. "
+                    f"Remove them{lr_scale}."
+                )
+        elif weighted and not self.data.datasets:
+            raise ValueError(
+                f"{', '.join(weighted)} would reweight a [[data.datasets]] mixture, but this run "
+                "has none (data.datasets is empty), so the weights would be ignored. List the "
+                "sources as [[data.datasets]] tables or remove the weights; a data phase's "
+                "lr_scale applies without a mixture."
+            )
+        shared = [
+            " and ".join(f"data.datasets[{i}]" for i in indices) + f" share the name {name!r}"
+            for name, indices in self.data.duplicate_mixture_names().items()
+        ]
+        if shared:
+            raise ValueError(
+                f"{', '.join(shared)}; the mixture knows each [[data.datasets]] source by its "
+                "name (a source without a name goes by its path or hf_name), so these sources "
+                "would take one weight once a data phase starts, and their per-source metrics "
+                "would share one name. Give each source its own name."
+            )
+        unknown = self.data.unknown_mixture_weight_keys()
+        if unknown:
+            named = ", ".join(
+                f"{field} names unknown sources {keys}" for field, keys in unknown.items()
+            )
+            sources = [source.mixture_name for source in self.data.datasets]
+            raise ValueError(
+                f"{named}; the [[data.datasets]] sources are {sources} (a source without a name "
+                "goes by its path or hf_name), and a weight for an unknown source would be "
+                "ignored."
+            )
+
         if self.train.fp32_master_weights and self.model.is_moe:
             resolved = self.distributed.resolve(world_size)
             if max(resolved.dp_replicate, resolved.dp_shard, resolved.tp, resolved.ep) == 1:
@@ -241,6 +363,28 @@ class JobConfig:
                     "(more than one GPU): without one the forward runs under torch.autocast, "
                     "the expert inputs stay fp32 and the experts lose grouped GEMM. Turn "
                     "fp32_master_weights off or train on more than one GPU."
+                )
+
+        unwrapped = [
+            f"{field} = 'bf16'"
+            for field, dtype in (
+                ("train.grad_reduce_dtype", self.train.grad_reduce_dtype),
+                (
+                    "vision_encoder.grad_reduce_dtype",
+                    self.vision_encoder.grad_reduce_dtype
+                    if self.is_vlm and self.vision_encoder is not None
+                    else "fp32",
+                ),
+            )
+            if dtype != "fp32"
+        ]
+        if training and unwrapped:
+            resolved = self.distributed.resolve(world_size)
+            if max(resolved.dp_replicate, resolved.dp_shard, resolved.tp, resolved.ep) == 1:
+                raise ValueError(
+                    f"{' and '.join(unwrapped)} has no effect: FSDP2 does not wrap the model "
+                    "without a data-parallel mesh (one GPU, or a pp-only mesh), so no gradient "
+                    "is reduced. Leave it 'fp32'."
                 )
 
         if self.model.is_moe and self.train.compile_model:
@@ -297,20 +441,22 @@ class JobConfig:
                 "does not compose with DTensor sharding). Use FP8 with FSDP only, "
                 "or TP without FP8."
             )
-
-        if (
-            self.model.is_moe
-            and self.model.moe_router == "sigmoid_topk"
-            and self.train.activation_checkpointing == "full"
-        ):
+        if self.train.is_fp8 and self.model.dim % FP8_DIM_MULTIPLE:
             raise ValueError(
-                "model.moe_router = 'sigmoid_topk' does not support "
-                "train.activation_checkpointing = 'full': the sigmoid router updates its expert "
-                "bias in place in every training forward, so the backward's replay of a "
-                "checkpointed block routes with a moved bias, can pick other experts than the "
-                "forward did, and then raises CheckpointError. Use activation_checkpointing = "
-                "'selective', which checkpoints attention only and leaves the MoE layers out "
-                "of the replay."
+                f"train.mixed_precision='fp8' needs model.dim divisible by {FP8_DIM_MULTIPLE} "
+                f"(got {self.model.dim}): torch._scaled_mm needs both dimensions of an FP8 "
+                f"weight divisible by {FP8_DIM_MULTIPLE}, and every attention and MLP "
+                "projection and the output head has model.dim on one side, so no layer would "
+                f"run in FP8. Use a multiple of {FP8_DIM_MULTIPLE} or train in bf16."
+            )
+        tokens = self.train.batch_size * self.train.seq_len
+        if self.train.is_fp8 and self.vlm is None and tokens % FP8_DIM_MULTIPLE:
+            raise ValueError(
+                "train.mixed_precision='fp8' needs train.batch_size * train.seq_len divisible "
+                f"by {FP8_DIM_MULTIPLE} (got {self.train.batch_size} * {self.train.seq_len} = "
+                f"{tokens}): the FP8 weight gradient multiplies over the micro-batch's tokens, "
+                f"and torch._scaled_mm needs that dimension divisible by {FP8_DIM_MULTIPLE}, so "
+                "the first backward would fail. Change batch_size or seq_len, or train in bf16."
             )
 
         if self.model.is_moe and self.distributed.pp > 1:
@@ -353,6 +499,34 @@ class JobConfig:
         if self.is_vlm:
             assert self.vlm is not None
             assert self.vision_encoder is not None
+            if (
+                self.vision_encoder.type in _HF_VISION_ENCODER_TYPES
+                and not self.vision_encoder.path
+            ):
+                raise ValueError(
+                    f"vision_encoder.type = {self.vision_encoder.type!r} loads a pretrained "
+                    "Hugging Face model, but vision_encoder.path is empty; set "
+                    "vision_encoder.path to the model's Hub id or local directory"
+                )
+            if self.video is not None:
+                defaults = {f.name: f.default for f in fields(DataConfig)}
+                unread = [
+                    name
+                    for name in _VIDEO_INSTEAD_OF_DATA_HF_FIELDS
+                    if _set_away_from_default(getattr(self.data, name), defaults[name])
+                ]
+                if unread:
+                    settings = "; ".join(
+                        f"data.{name} = {getattr(self.data, name)!r} "
+                        f"({_VIDEO_INSTEAD_OF_DATA_HF_FIELDS[name]})"
+                        for name in unread
+                    )
+                    reset = ", ".join(f"{name} = {defaults[name]!r}" for name in unread)
+                    raise ValueError(
+                        "[video] is set, so the dataset comes from [video] and these [data] "
+                        f"fields would be ignored: {settings}. Leave them at their defaults "
+                        f"({reset})."
+                    )
             if self.vision_encoder.num_tokens > 0:
                 assert self.adapter is not None
                 per_frame = self.adapter.output_num_tokens(self.vision_encoder.num_tokens)

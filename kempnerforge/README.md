@@ -7,7 +7,7 @@
   <a href="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/docs.yml"><img src="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/docs.yml/badge.svg" alt="Docs"/></a>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"/></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.12+-blue.svg" alt="Python 3.12+"/></a>
-  <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/pytorch-2.4+-ee4c2c.svg" alt="PyTorch 2.4+"/></a>
+  <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/pytorch-2.12+-ee4c2c.svg" alt="PyTorch 2.12+"/></a>
   <a href="../docs/claude-ready.md"><img src="https://img.shields.io/badge/agent--ready-v0.1-4c8eda.svg" alt="Agent-ready v0.1"/></a>
 </p>
 
@@ -16,10 +16,10 @@ PyTorch-native framework for fault-tolerant distributed training of foundation m
 ## AI / NeuroAI use cases
 
 - **Scaling law experiments**: train the same architecture at different sizes by changing `dim`, `n_layers` and the head counts in a TOML config; the training presets in `configs/train/` range from a 20M-parameter debug model to 70B. FSDP, tensor, expert, and pipeline parallelism are set in the same config.
-- **Mechanistic interpretability**: activation extraction hooks at any layer with CPU offload; attention weight capture records each head's softmax(QK^T/√d) matrix.
+- **Mechanistic interpretability**: activation extraction hooks at any layer with CPU offload (under tensor parallelism, each capture is gathered to the full tensor, projections included; `q_norm` and `k_norm`, which see only a rank's heads, are refused); attention weight capture records each head's softmax(QK^T/√d) matrix.
 - **Sparse architecture research**: switch between dense and MoE by setting `num_experts` (0 for dense, >0 for MoE). Softmax top-k or DeepSeek-V3 sigmoid routing, shared experts, configurable MoE frequency.
 - **Optimizer and scheduler comparison**: 4 optimizers (AdamW, Muon, Lion, Schedule-Free AdamW) × 6 LR schedulers, composable via config. Data annealing phases for curriculum learning.
-- **Long-running jobs on shared clusters**: SLURM preemption handling, async DCP checkpointing, auto-resume, NaN detection, GPU/NCCL health monitoring.
+- **Long-running jobs on shared clusters**: SLURM preemption handling, async DCP checkpointing, auto-resume, NaN detection, opt-in NCCL liveness checks.
 - **Representation analysis for NeuroAI**: batch activation extraction via `ActivationStore` and `extract_representations()`, saved to `.npz` for downstream comparison against neural recordings.
 
 ## Features
@@ -39,7 +39,7 @@ PyTorch-native framework for fault-tolerant distributed training of foundation m
 - DCP async checkpointing with auto-resume
 - Stateful data pipeline, multi-dataset mixing, data annealing, HuggingFace integration (eager + streaming)
 - SLURM preemption, multi-node launch, `TrainingHook` extensibility
-- NaN / GPU / NCCL health monitoring, MFU tracking, WandB / TensorBoard backends
+- NaN detection, opt-in NCCL liveness checks, an on-demand GPU health check, MFU tracking, WandB / TensorBoard backends
 
 **Interpretability**
 - Activation hooks with CPU offload for probing, CKA, SVCCA
@@ -117,7 +117,7 @@ Full 14-configuration sweep: [`benchmarks/mfu_scaling/`](../benchmarks/mfu_scali
 
 ## Quick start
 
-Prerequisites: Python ≥ 3.12 (auto-fetched by uv via `.python-version` if not present), PyTorch ≥ 2.4 (CUDA), [uv](https://docs.astral.sh/uv/).
+Prerequisites: Python ≥ 3.12 (auto-fetched by uv via `.python-version` if not present), PyTorch ≥ 2.12 (CUDA), [uv](https://docs.astral.sh/uv/).
 
 ```bash
 # Install
@@ -173,19 +173,19 @@ The [documentation site](../docs/index.md) is the canonical reference. Key entry
 
 ## MoE engineering roadmap
 
-Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, FSDP2 compatibility, and FP8 are complete and validated at multi-node scale. Remaining work toward DeepSeek-V3 production quality:
+Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, and FSDP2 compatibility are complete and validated at multi-node scale. FP8 training is complete for FSDP runs and tested on one node; it does not run with tensor parallelism. Remaining work toward DeepSeek-V3 production quality:
 
 | Feature | Status | Impact |
 |---------|:------:|--------|
 | Router improvements (sequence aux loss, gradient scaling, adaptive bias) | **Done** | Training quality |
-| FP8 mixed precision | **Done** | 2x compute throughput |
+| FP8 mixed precision (FSDP, no TP) | **Done** | 2x compute throughput |
 | Pipeline parallelism for MoE (PP+EP+TP composition) | Blocked | Required for 100B+ |
 | Communication-computation overlap (async EP dispatch) | Planned | 15-30% throughput |
 | Node-limited expert routing (bounded cross-node traffic) | Planned | Scale to 64+ GPUs |
 | Multi-token prediction (MTP) | Planned | 10-15% sample efficiency |
 | Large-scale EP (hierarchical all-to-all, 256+ experts) | Planned | 1000+ GPU scale |
 
-> Pipeline parallelism runs dense models with the 1F1B or GPipe schedule; 4-GPU end-to-end tests train and resume PP=4, PP=2 with FSDP=2, and PP=2 with TP=2; tied embeddings, VLMs and MoE are rejected with PP at config validation time. MoE data-dependent routing is incompatible with static pipeline stage splitting, so use FSDP, TP, or EP for MoE models.
+> Pipeline parallelism runs dense models with the 1F1B or GPipe schedule; 4-GPU end-to-end tests train and resume PP=4, PP=2 with FSDP=2, and PP=2 with TP=2; tied embeddings, VLMs and MoE are rejected with PP at config validation time. MoE data-dependent routing is incompatible with static pipeline stage splitting, so use FSDP, TP, or EP for MoE models (FSDP alone for MoT, which runs neither TP nor EP).
 
 ## Project structure
 

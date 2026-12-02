@@ -32,7 +32,6 @@ from kempnerforge.training.optimizer import Muon, build_optimizer, module_learni
 from kempnerforge.training.scheduler import build_scheduler
 
 REGISTERED_OPTIMIZERS = sorted(registry.list("optimizer"))
-RESUMABLE_OPTIMIZERS = [name for name in REGISTERED_OPTIMIZERS if name != "schedule_free_adamw"]
 
 VLM_PATTERNS = {
     "transformer": ["transformer", "transformer.*"],
@@ -754,7 +753,7 @@ class TestResume:
         step_dir = self._save(tmp_path, {})
         assert "lr_multipliers" not in json.loads((step_dir / "metadata.json").read_text())
 
-    @pytest.mark.parametrize("name", RESUMABLE_OPTIMIZERS)
+    @pytest.mark.parametrize("name", REGISTERED_OPTIMIZERS)
     def test_the_same_multipliers_resume_exactly(self, tmp_path, name):
         multipliers = {"layer0": 0.5, "head": 2.0}
         model, optimizer, scheduler = self._build(name, multipliers, seed=0)
@@ -840,6 +839,47 @@ class TestResume:
         assert step == 3
         assert any(not torch.equal(b, p) for b, p in zip(before, model.parameters(), strict=True))
 
+    @staticmethod
+    def _record_plugins(step_dir):
+        """Record an empty plugins list in ``step_dir``'s metadata, as a training save does."""
+        meta = json.loads((step_dir / "metadata.json").read_text())
+        (step_dir / "metadata.json").write_text(json.dumps({**meta, "plugins": []}))
+
+    @pytest.mark.parametrize(
+        ("steps", "exclude"),
+        [(3, None), (3, ["optimizer"]), (0, None)],
+        ids=["resume", "no-optimizer", "unstepped"],
+    )
+    def test_the_plugins_check_leaves_the_multipliers_guard_on(self, tmp_path, steps, exclude):
+        """The plugins check reads metadata.json first, and other multipliers are still refused
+        before the scheduler is restored, also when no optimizer state is loaded."""
+        self._record_plugins(self._save(tmp_path, {"head": 2.0}, steps=steps))
+        _, scheduler, manager = self._resume(tmp_path, {})
+        with pytest.raises(ValueError, match="but this run uses"):
+            manager.load(scheduler=scheduler, exclude_keys=exclude, plugins_expected=[])
+        assert scheduler.last_epoch == 0
+
+    @pytest.mark.parametrize(
+        ("steps", "exclude"),
+        [(3, None), (3, ["optimizer"]), (0, None)],
+        ids=["resume", "no-optimizer", "unstepped"],
+    )
+    def test_the_plugins_and_multipliers_checks_share_one_metadata_read(
+        self, tmp_path, monkeypatch, steps, exclude
+    ):
+        self._record_plugins(self._save(tmp_path, {"head": 2.0}, steps=steps))
+        _, scheduler, manager = self._resume(tmp_path, {"head": 2.0})
+        reads, checks = [], []
+        read, check = manager._broadcast_metadata, manager._check_lr_multipliers
+        monkeypatch.setattr(manager, "_broadcast_metadata", lambda *a: reads.append(a) or read(*a))
+        monkeypatch.setattr(
+            manager, "_check_lr_multipliers", lambda *a: checks.append(a) or check(*a)
+        )
+        assert (
+            manager.load(scheduler=scheduler, exclude_keys=exclude, plugins_expected=[])[0] == steps
+        )
+        assert len(reads) == 1 and len(checks) == 1
+
     WEIGHTS_ONLY = ["optimizer", "train_state"]
 
     @pytest.mark.parametrize("record", ["other", "unreadable"])
@@ -879,11 +919,12 @@ class TestResume:
         assert scheduler.last_epoch == 0
 
     @pytest.mark.parametrize("rank", [0, 1])
-    def test_a_weights_only_warm_start_issues_no_collective_of_its_own(
+    def test_a_weights_only_warm_start_issues_only_the_path_broadcast_and_the_model_check(
         self, tmp_path, monkeypatch, rank
     ):
-        """Every rank skips the same checks, so only the model load, which every rank enters,
-        remains."""
+        """Every rank skips the same checks, so besides the model load, which every rank enters,
+        the only collectives are rank 0's broadcast of the checkpoint it resolved and the model
+        check, which gathers every rank's model on rank 0 and broadcasts its verdict."""
         import kempnerforge.checkpoint.manager as mgr_mod
 
         self._save(tmp_path, {"head": 2.0})
@@ -893,7 +934,11 @@ class TestResume:
         monkeypatch.setattr(mgr_mod.dcp, "load", lambda state, **_: loaded.append(sorted(state)))
         monkeypatch.setattr(mgr_mod, "set_model_state_dict", lambda *_: None)
         assert manager.load(scheduler=scheduler, exclude_keys=self.WEIGHTS_ONLY) == (0, 0, {})
-        assert calls == []
+        step_dir = str((tmp_path / "step_3").resolve())
+        assert self._past_the_path(calls) == [
+            ("gather", "GLOO_GROUP", step_dir),
+            ("broadcast", 0, [None]),
+        ]
         assert loaded == [["model"]]
 
     @pytest.mark.parametrize("train_state", ["without_scheduler", "absent"])
@@ -929,12 +974,18 @@ class TestResume:
         assert manager.load(scheduler=scheduler)[0] == 0
         assert not any(o.state for o in manager.checkpointed_optimizers)
 
-    def test_a_checkpoint_without_metadata_counts_as_saved_without_multipliers(self, tmp_path):
+    def test_a_checkpoint_without_metadata_is_not_taken_as_saved_without_multipliers(
+        self, tmp_path
+    ):
+        """It records no multipliers, so a run with some cannot check them and refuses it, and a
+        run without any loads it as one saved without them."""
         (self._save(tmp_path, {}) / "metadata.json").unlink()
         _, scheduler, manager = self._resume(tmp_path, {})
         assert manager.load(scheduler=scheduler)[0] == 3
         _, scheduler, manager = self._resume(tmp_path, {"head": 2.0})
-        with pytest.raises(ValueError, match=r"saved with optimizer.lr_multipliers=\{\}"):
+        with pytest.raises(
+            ValueError, match="Cannot check the lr_multipliers.*has no metadata.json"
+        ):
             manager.load(scheduler=scheduler)
 
     def test_a_record_of_a_module_name_with_a_slash_is_read(self, tmp_path):
@@ -1073,27 +1124,40 @@ class TestResume:
     def _as_rank(monkeypatch, manager, rank, sent=()):
         """Run ``manager`` as ``rank`` of two, the other rank adding nothing to the all-reduce.
 
-        ``sent`` lists what rank 0's broadcasts deliver to any other rank, in order. Returns the
-        collectives issued, in order.
+        ``sent`` lists what rank 0's other broadcasts deliver to any other rank, in order; its
+        broadcast of the checkpoint it resolved delivers the one the manager resolves, and the
+        model check, which gathers on the manager's gloo group, finds nothing to refuse.
+        Returns the collectives issued, in order.
         """
         import kempnerforge.checkpoint.manager as mgr_mod
 
         calls: list[tuple] = []
         delivered = iter(sent)
+        resolved = manager._resolve_load_path(None)
 
         def all_reduce(flags, group=None):
             calls.append(("all_reduce", group, flags.tolist()))
 
-        def broadcast_object_list(objects, src):
+        def broadcast_object_list(objects, src, group=None):
             calls.append(("broadcast", src, list(objects)))
-            if rank != 0:
+            if rank == 0 or group is not None:
+                return
+            if isinstance(objects[0], dict) and objects[0].keys() == {"dir", "layout", "error"}:
+                objects[0] = {"dir": str(resolved), "layout": None, "error": None}
+            else:
                 objects[0] = next(delivered)
+
+        def gather_object(obj, object_gather_list=None, dst=0, group=None):
+            calls.append(("gather", group, obj[0]))
+            if object_gather_list is not None:
+                object_gather_list[:] = [obj, obj]
 
         monkeypatch.setattr(mgr_mod.dist, "is_initialized", lambda: True)
         monkeypatch.setattr(mgr_mod.dist, "get_rank", lambda group=None: rank)
         monkeypatch.setattr(mgr_mod.dist, "get_world_size", lambda group=None: 2)
         monkeypatch.setattr(mgr_mod.dist, "all_reduce", all_reduce)
         monkeypatch.setattr(mgr_mod.dist, "broadcast_object_list", broadcast_object_list)
+        monkeypatch.setattr(mgr_mod.dist, "gather_object", gather_object)
         manager._rank = rank
         manager._sync_group = "GLOO_GROUP"
         return calls
@@ -1108,6 +1172,14 @@ class TestResume:
 
         monkeypatch.setattr(mgr_mod, "get_model_state_dict", reached)
 
+    @staticmethod
+    def _past_the_path(calls: list[tuple]) -> list[tuple]:
+        """The collectives after the first, rank 0's broadcast of the checkpoint it resolved."""
+        kind, src, objects = calls[0]
+        assert (kind, src) == ("broadcast", 0), calls[0]
+        assert objects[0].keys() == {"dir", "layout", "error"}, calls[0]
+        return calls[1:]
+
     RECORD = {"lr_multipliers": {"head": 2.0}, "lr_module_patterns": {"head": ["output_head.*"]}}
 
     def test_rank_zero_reads_the_record_and_broadcasts_it(self, tmp_path, monkeypatch):
@@ -1119,7 +1191,7 @@ class TestResume:
         self._stop_at_the_model_load(monkeypatch)
         with pytest.raises(_ReachedTheModel):
             manager.load(scheduler=scheduler)
-        assert calls == [
+        assert self._past_the_path(calls) == [
             ("all_reduce", "GLOO_GROUP", [[0, 0], [1, 0]]),
             ("broadcast", 0, [(meta, None)]),
             ("broadcast", 0, [True]),
@@ -1202,16 +1274,16 @@ class TestResume:
         step_dir = self._save(tmp_path, {"head": 2.0})
         train_state = torch.load(step_dir / "train_state.pt", weights_only=False)
         _, scheduler, manager = self._resume(tmp_path, {})
-        sent = [True, train_state, (self.RECORD, None)]
+        sent = [True, (train_state, None), (self.RECORD, None)]
         calls = self._as_rank(monkeypatch, manager, 1, sent=sent)
         with pytest.raises(ValueError, match="but this run uses"):
             manager.load(scheduler=scheduler, exclude_keys=["model", "optimizer"])
-        assert len(calls) == 3
+        assert len(self._past_the_path(calls)) == 3
         assert scheduler.last_epoch == 0
         without_scheduler = {k: v for k, v in train_state.items() if k != "scheduler"}
-        calls = self._as_rank(monkeypatch, manager, 1, sent=[True, without_scheduler])
+        calls = self._as_rank(monkeypatch, manager, 1, sent=[True, (without_scheduler, None)])
         assert manager.load(scheduler=scheduler, exclude_keys=["model", "optimizer"])[0] == 3
-        assert len(calls) == 2
+        assert len(self._past_the_path(calls)) == 2
 
 
 class TestLayoutChange:
@@ -1291,7 +1363,7 @@ class TestLayoutChange:
             )
 
     @pytest.mark.parametrize("scenario", sorted(SCENARIOS))
-    @pytest.mark.parametrize("name", RESUMABLE_OPTIMIZERS)
+    @pytest.mark.parametrize("name", REGISTERED_OPTIMIZERS)
     def test_a_warm_start_resumes_each_group_at_its_module_rate(self, tmp_path, name, scenario):
         saved, resumed = self.SCENARIOS[scenario]
         model, optimizer, scheduler = self._build(name, *saved)
@@ -1308,7 +1380,7 @@ class TestLayoutChange:
         self._train(model, optimizer, scheduler, 1)
         self._assert_module_rates(optimizer, scheduler)
 
-    @pytest.mark.parametrize("name", RESUMABLE_OPTIMIZERS)
+    @pytest.mark.parametrize("name", REGISTERED_OPTIMIZERS)
     def test_groups_of_no_module_that_change_in_number_resume_at_their_rate(self, tmp_path, name):
         """With every listed module frozen no group names a module, and the scope sets how
         many groups hold the rest."""
@@ -1335,7 +1407,7 @@ class TestLayoutChange:
     }
 
     @pytest.mark.parametrize("change", sorted(LR_CHANGES))
-    @pytest.mark.parametrize("name", RESUMABLE_OPTIMIZERS)
+    @pytest.mark.parametrize("name", REGISTERED_OPTIMIZERS)
     def test_a_warm_start_with_another_lr_keeps_the_saved_peak_in_every_group(
         self, tmp_path, name, change
     ):
@@ -1357,6 +1429,26 @@ class TestLayoutChange:
         for _ in range(3):
             self._train(model, optimizer, scheduler, 1)
             self._assert_module_rates(optimizer, scheduler, adam_lr=self.LR)
+
+    @pytest.mark.parametrize("adam_lr", [ADAM_LR, None], ids=["muon_adam_lr", "unset"])
+    @pytest.mark.parametrize("exclude", [None, ["optimizer"]], ids=["resume", "warm-start"])
+    def test_a_load_with_another_lr_keeps_the_muon_fallback_rate(self, tmp_path, exclude, adam_lr):
+        """Under the restored schedule Muon's AdamW fallback runs at ``muon_adam_lr`` times the
+        schedule's factor, not at that rate scaled by the saved ``lr`` over the new one, with
+        or without the optimizer state. Unset, it runs at Muon's rate, the saved peak's."""
+        model, optimizer, scheduler = self._build(
+            "muon", set(), self.DEFAULT_SCOPE, adam_lr=adam_lr
+        )
+        self._train(model, optimizer, scheduler, 4)
+        self._manager(tmp_path, model, optimizer).save(step=4, scheduler=scheduler)
+
+        model, optimizer, scheduler = self._build(
+            "muon", set(), self.DEFAULT_SCOPE, lr=self.LR / 10, adam_lr=adam_lr
+        )
+        self._manager(tmp_path, model, optimizer).load(scheduler=scheduler, exclude_keys=exclude)
+        for _ in range(3):
+            self._train(model, optimizer, scheduler, 1)
+            self._assert_module_rates(optimizer, scheduler, adam_lr=adam_lr or self.LR)
 
     def test_the_load_logs_the_peak_each_module_resumes_at(self, tmp_path, caplog, monkeypatch):
         monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
@@ -1596,6 +1688,95 @@ class TestLayoutChange:
         assert meta["lr_multipliers"] == self.MULTIPLIERS
         assert "lr_group_modules" not in meta
 
+    ENCODER = [
+        "vision_encoder.0.weight",
+        "vision_encoder.0.bias",
+        "vision_encoder.1.weight",
+        "vision_encoder.1.bias",
+    ]
+
+    @classmethod
+    def _staged(cls, name, multipliers):
+        """A run whose stage unfreezes the encoder: built with the encoder trainable, so the
+        optimizer holds its groups, then frozen until the stage."""
+        model, optimizer, scheduler = cls._build(name, set(), cls.DEFAULT_SCOPE, multipliers)
+        model.vision_encoder.requires_grad_(False)
+        return model, optimizer, scheduler
+
+    @pytest.mark.parametrize("at_once", [False, True], ids=["before-the-stage", "at-the-stage"])
+    @pytest.mark.parametrize("name", REGISTERED_OPTIMIZERS)
+    def test_a_save_without_a_staged_module_resumes_like_an_unbroken_run(
+        self, tmp_path, name, at_once
+    ):
+        """A run that built the encoder frozen saved no group for it. A run whose stage
+        unfreezes the encoder holds its groups, loads with the encoder trainable as training
+        does, takes the groups out of the load and continues as a run that held them from the
+        start, at the rates its schedule gives them, also when the encoder trains in the first
+        step after the load."""
+        multipliers = {"vision_encoder": 0.1}
+
+        def finish(model, optimizer, scheduler):
+            self._train(model, optimizer, scheduler, 0 if at_once else 1)
+            model.vision_encoder.requires_grad_(True)
+            self._train(model, optimizer, scheduler, 2)
+            return model
+
+        reference = self._staged(name, multipliers)
+        self._train(*reference, 2)
+        expected = finish(*reference)
+
+        model, optimizer, scheduler = self._build(
+            name, {"vision_encoder"}, self.DEFAULT_SCOPE, multipliers
+        )
+        self._train(model, optimizer, scheduler, 2)
+        self._manager(tmp_path, model, optimizer, multipliers).save(step=2, scheduler=scheduler)
+
+        model, optimizer, scheduler = self._staged(name, multipliers)
+        model.vision_encoder.requires_grad_(True)
+        step, _, _ = self._manager(tmp_path, model, optimizer, multipliers).load(
+            scheduler=scheduler, fresh_if_unheld=self.ENCODER
+        )
+        model.vision_encoder.requires_grad_(False)
+        assert step == 2
+        resumed = finish(model, optimizer, scheduler)
+        for (n, p), q in zip(resumed.named_parameters(), expected.parameters(), strict=True):
+            assert torch.equal(p, q), n
+
+    @pytest.mark.parametrize("name", REGISTERED_OPTIMIZERS)
+    def test_a_module_unfrozen_without_a_stage_is_refused_by_the_group_check(self, tmp_path, name):
+        """With no stage the encoder's parameters do not resume fresh, so its groups are not
+        taken, and the refusal is the one that names the layout change and the way out."""
+        multipliers = {"vision_encoder": 0.1}
+        model, optimizer, scheduler = self._build(
+            name, {"vision_encoder"}, self.DEFAULT_SCOPE, multipliers
+        )
+        self._train(model, optimizer, scheduler, 2)
+        self._manager(tmp_path, model, optimizer, multipliers).save(step=2, scheduler=scheduler)
+
+        model, optimizer, scheduler = self._build(name, set(), self.DEFAULT_SCOPE, multipliers)
+        with pytest.raises(RuntimeError, match="laid out otherwise than at the save") as raised:
+            self._manager(tmp_path, model, optimizer, multipliers).load(scheduler=scheduler)
+        assert "cannot be matched" not in str(raised.value)
+
+    def test_a_scheduler_other_than_a_lambda_lr_keeps_the_groups_of_its_optimizer(self, tmp_path):
+        """A StepLR restores its rates by position, so the load takes none of the encoder's
+        groups out of the optimizer it drives and refuses instead."""
+        multipliers = {"vision_encoder": 0.1}
+        model, optimizer, _ = self._build(
+            "adamw", {"vision_encoder"}, self.DEFAULT_SCOPE, multipliers
+        )
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=5)
+        self._train(model, optimizer, scheduler, 2)
+        self._manager(tmp_path, model, optimizer, multipliers).save(step=2, scheduler=scheduler)
+
+        model, optimizer, _ = self._staged("adamw", multipliers)
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=5)
+        model.vision_encoder.requires_grad_(True)
+        with pytest.raises(RuntimeError, match="laid out otherwise than at the save"):
+            self._manager(tmp_path, model, optimizer, multipliers).load(
+                scheduler=scheduler, fresh_if_unheld=self.ENCODER
+            )
+
 
 class TestSchedulerStateLayout:
     """The train state records each scheduled group's module and restores by it."""
@@ -1663,6 +1844,17 @@ class TestSchedulerStateLayout:
         resumed = self._scheduler([(None, 0.1), ("b", 0.1 * 3.0)])
         restore_train_state(state, scheduler=resumed, lr_multipliers={"b": 3.0})
         assert resumed.base_lrs == [0.1, 0.1 * 3.0]
+
+    def test_each_group_takes_the_rate_the_restored_schedule_runs_it_from_as_initial_lr(self):
+        """Building a scheduler sets each group's ``initial_lr`` to its base rate, and the
+        restore keeps them equal when the restored base rates are others."""
+        saved = self._scheduler([(None, 0.1), ("a", 0.5)])
+        saved.step()
+        state = build_train_state(step=1, tokens_seen=0, scheduler=saved)
+        resumed = self._scheduler([(None, 0.01), ("b", 0.03), ("a", 0.05)])
+        restore_train_state(state, scheduler=resumed, lr_multipliers={"a": 5.0, "b": 3.0})
+        assert resumed.base_lrs == pytest.approx([0.1, 0.3, 0.5], rel=1e-15)
+        assert [g["initial_lr"] for g in resumed.optimizer.param_groups] == resumed.base_lrs
 
     @pytest.mark.parametrize("multipliers", [None, {"b": 3.0}], ids=["none", "without-a"])
     def test_a_layout_that_needs_a_missing_multiplier_restores_nothing(self, multipliers):

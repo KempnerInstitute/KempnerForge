@@ -19,15 +19,21 @@ All optimizers:
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import functools
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar
 
 import torch
+from torch.distributed._composable.fsdp import FSDPModule
 
-from kempnerforge.config.optimizer import MUON_ADJUST_LR_MODES, MUON_ORTHOGONALIZE_MODES
+from kempnerforge.config.optimizer import (
+    MUON_ADJUST_LR_MODES,
+    MUON_NS_DTYPES,
+    MUON_ORTHOGONALIZE_MODES,
+)
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import OptimizerConfig
 from kempnerforge.model.embedding import OutputHead
@@ -138,6 +144,11 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
     and a running average ``x``.  Parameters are set to the interpolated
     point ``y = (1 - beta1) * z + beta1 * x`` for gradient computation.
 
+    Each parameter's ``step`` counts the steps it had a gradient in, and its warmup,
+    second-moment bias correction and average all run on that count, so a parameter
+    whose first gradient comes late starts as a fresh one does. The count is optimizer
+    state, which ``get_optimizer_state_dict`` keeps, so a checkpoint resumes it.
+
     Use with ``scheduler.name = "none"`` — no LR schedule is needed.
 
     Args:
@@ -161,18 +172,21 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
         super().__init__(params, defaults)
         self.warmup_steps = warmup_steps
-        self._k = 0
-
-    def state_dict(self) -> dict:
-        sd = super().state_dict()
-        sd["_k"] = self._k
-        sd["_warmup_steps"] = self.warmup_steps
-        return sd
 
     def load_state_dict(self, state_dict: dict) -> None:
-        self._k = state_dict.pop("_k", 0)
+        """Load ``state_dict``, also one saved before each parameter kept its own ``step``.
+
+        Such a state carries one optimizer-wide count as ``_k``, which every parameter with
+        state resumes from, and its warmup as ``_warmup_steps``.
+        """
+        state_dict = dict(state_dict)
+        legacy_k = state_dict.pop("_k", None)
         self.warmup_steps = state_dict.pop("_warmup_steps", self.warmup_steps)
         super().load_state_dict(state_dict)
+        if legacy_k is not None:
+            for state in self.state.values():
+                if state and "step" not in state:
+                    state["step"] = torch.tensor(float(legacy_k), dtype=torch.float32)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -181,18 +195,10 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        self._k += 1
-        k = self._k
-
-        warmup = min(1.0, k / max(self.warmup_steps, 1)) if self.warmup_steps > 0 else 1.0
-
         for group in self.param_groups:
-            lr = group["lr"] * warmup
             beta1, beta2 = group["betas"]
             eps = group["eps"]
             wd = group["weight_decay"]
-
-            weight = lr * (1 - beta1)
 
             for p in group["params"]:
                 if p.grad is None:
@@ -202,9 +208,16 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
                 state = self.state[p]
 
                 if len(state) == 0:
+                    state["step"] = torch.tensor(0.0, dtype=torch.float32)
                     state["z"] = p.data.clone()
                     state["v"] = torch.zeros_like(p.data)
                     state["weight_sum"] = 0.0
+
+                state["step"] += 1
+                k = state["step"].item()
+                warmup = min(1.0, k / self.warmup_steps) if self.warmup_steps > 0 else 1.0
+                lr = group["lr"] * warmup
+                weight = lr * (1 - beta1)
 
                 z = state["z"]
                 v = state["v"]
@@ -220,7 +233,7 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
                     z.mul_(1 - lr * wd)
 
                 state["weight_sum"] += weight
-                ck = weight / state["weight_sum"]
+                ck = weight / state["weight_sum"] if state["weight_sum"] > 0 else 0.0
 
                 if "x" not in state:
                     state["x"] = z.clone()
@@ -239,20 +252,64 @@ class ScheduleFreeAdamW(torch.optim.Optimizer):
         """
         for group in self.param_groups:
             for p in group["params"]:
-                if p in self.state and "x" in self.state[p]:
-                    p.data.copy_(self.state[p]["x"])
+                state = self.state.get(p)
+                if state and "x" in state:
+                    p.data.copy_(state["x"])
 
     def train_params(self) -> None:
-        """Restore parameters to the training point (interpolated y).
+        """Restore parameters to the training point (interpolated y), bit for bit.
 
-        Call after :meth:`eval_params` to resume training.
+        Call after :meth:`eval_params` to resume training. A parameter without state
+        stays as it is, and no state is created for it.
         """
         for group in self.param_groups:
             beta1 = group["betas"][0]
             for p in group["params"]:
-                state = self.state[p]
-                if "z" in state and "x" in state:
+                state = self.state.get(p)
+                if state and "z" in state and "x" in state:
                     p.data.copy_(state["z"]).lerp_(state["x"], beta1)
+
+
+def _reshard(model: torch.nn.Module | None) -> None:
+    """Reshard every FSDP2 unit in ``model``, so its next forward gathers the shards anew."""
+    if model is None:
+        return
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.reshard()
+
+
+@contextlib.contextmanager
+def evaluation_point(
+    optimizer: torch.optim.Optimizer, model: torch.nn.Module | None = None
+) -> Iterator[None]:
+    """Hold the parameters at ``optimizer``'s evaluation point inside the block.
+
+    An optimizer that evaluates at another point than it trains at, as
+    :class:`ScheduleFreeAdamW` does, has ``eval_params`` and ``train_params``: the block
+    runs between them, and the parameters leave it at the training point again, bit for
+    bit, also when the swap or the block raises. Any other optimizer leaves them as they
+    are.
+
+    The swap writes the sharded parameters. An FSDP2 unit that does not reshard after its
+    forward (``reshard_after_forward`` False or an int, or the root under the default
+    None) stays gathered after a forward in the block, holding ``x``, and the next
+    training forward would reuse it. So pass ``model`` whenever the block runs a forward:
+    every FSDP2 unit in it is resharded before the swap in and after the swap back, and
+    each forward gathers the point it should see. Resharding a resharded unit does nothing.
+    """
+    to_eval = getattr(optimizer, "eval_params", None)
+    to_train = getattr(optimizer, "train_params", None)
+    if to_eval is None or to_train is None:
+        yield
+        return
+    _reshard(model)
+    try:
+        to_eval()
+        yield
+    finally:
+        to_train()
+        _reshard(model)
 
 
 @registry.register_optimizer("schedule_free_adamw")
@@ -303,9 +360,14 @@ def _newton_schulz(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     return X.T if tall else X
 
 
-def _orthogonalize_matrix(matrix: torch.Tensor, steps: int) -> torch.Tensor:
-    """Newton-Schulz in fp32, returned in ``matrix``'s dtype."""
-    return _newton_schulz(matrix.float(), steps=steps).to(matrix.dtype)
+_NS_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
+
+
+def _orthogonalize_matrix(
+    matrix: torch.Tensor, steps: int, dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
+    """Newton-Schulz iterated in ``dtype``, returned in ``matrix``'s dtype."""
+    return _newton_schulz(matrix.to(dtype), steps=steps).to(matrix.dtype)
 
 
 def _muon_update_scale(adjust_lr: str, rows: int, cols: int) -> float:
@@ -344,21 +406,31 @@ class Muon(torch.optim.Optimizer):
     For the rest (embeddings, the output head, norms, biases): uses
     standard AdamW.
 
-    FSDP2 note: Newton-Schulz operates on each rank's local shard
-    independently — an approximation, not mathematically equivalent to
-    orthogonalizing the full weight matrix. This is the standard approach
-    for distributed Muon and works well in practice.
+    FSDP2 note: with ``orthogonalize="local"``, the default, Newton-Schulz
+    runs on each rank's shard of a weight on its own. That approximates the
+    full-matrix update, and the gap changes with the shard count and the
+    matrix. Split by rows into 2, 4 and 8 shards, as FSDP2 splits a weight,
+    1024x512, 512x1024 and 1024x1024 Gaussian matrices get local updates with
+    a cosine similarity of 0.84 to 0.94 to the full-matrix update and 0.80 to
+    1.05 times its RMS. With singular values that fall geometrically over
+    three decades, the cosine similarity drops to 0.62 to 0.91, at 0.97 to
+    1.21 times the RMS. ``orthogonalize="exact"`` gives the full-matrix update.
 
     The AdamW fallback follows Muon's schedule: each step sets every AdamW
     group's rate to its base rate, its own ``lr`` or else ``adam_lr``, times
     the ratio of Muon's first group's current rate to that group's base rate.
+    Without ``adam_lr`` the fallback's base rates are Muon's, and that group's
+    base rate is the one it was built with. With ``adam_lr`` it is the peak a
+    scheduler runs the group from, its ``initial_lr``, when one set it, so a
+    load that restores a schedule saved under another ``lr`` keeps ``adam_lr``.
 
     Args:
         muon_params: Parameter groups for Muon (the hidden ``nn.Linear`` weights).
         adam_params: Parameter groups for AdamW fallback (every other parameter).
         lr: Learning rate for Muon.
         momentum: Momentum coefficient (default 0.95).
-        weight_decay: Decoupled weight decay.
+        weight_decay: Decoupled weight decay of every param group, Muon's or the AdamW
+            fallback's, that sets no ``weight_decay`` of its own.
         adam_betas: Betas for the AdamW fallback.
         adam_eps: Epsilon for the AdamW fallback.
         ns_steps: Newton-Schulz iteration steps (default 5).
@@ -368,12 +440,17 @@ class Muon(torch.optim.Optimizer):
             0.2 * sqrt(max(rows, cols)), or "spectral_unclamped" sqrt(rows/cols).
         orthogonalize: "local" runs Newton-Schulz on each rank's shard, "exact" on the full
             matrix.
+        ns_dtype: "fp32" or "bf16", the dtype Newton-Schulz iterates in. With "bf16" each
+            update is cast to bf16 before it is orthogonalized, so "exact" also gathers and
+            scatters bf16 shards, and the result is cast back to the update's dtype before
+            it is scaled and applied.
     """
 
     LEGACY_GROUP_DEFAULTS: ClassVar[dict[str, Any]] = {
         "orthogonalize": "local",
         "nesterov": False,
         "adjust_lr": "original",
+        "ns_dtype": "fp32",
     }
 
     def __init__(
@@ -390,6 +467,7 @@ class Muon(torch.optim.Optimizer):
         nesterov: bool = False,
         adjust_lr: str = "original",
         orthogonalize: str = "local",
+        ns_dtype: str = "fp32",
     ):
         if adjust_lr not in MUON_ADJUST_LR_MODES:
             raise ValueError(f"adjust_lr must be one of {MUON_ADJUST_LR_MODES}, got {adjust_lr!r}")
@@ -397,6 +475,9 @@ class Muon(torch.optim.Optimizer):
             raise ValueError(
                 f"orthogonalize must be one of {MUON_ORTHOGONALIZE_MODES}, got {orthogonalize!r}"
             )
+        if ns_dtype not in MUON_NS_DTYPES:
+            raise ValueError(f"ns_dtype must be one of {MUON_NS_DTYPES}, got {ns_dtype!r}")
+        self._adam_lr_given = adam_lr is not None
         adam_lr = adam_lr if adam_lr is not None else lr
         self._initial_lr = lr
         self._initial_adam_lr = adam_lr
@@ -409,6 +490,7 @@ class Muon(torch.optim.Optimizer):
                 lr=adam_lr,
                 betas=adam_betas,
                 eps=adam_eps,
+                weight_decay=weight_decay,
                 fused=torch.cuda.is_available(),
             )
             if any(len(g["params"]) > 0 for g in adam_params)
@@ -423,6 +505,7 @@ class Muon(torch.optim.Optimizer):
             nesterov=nesterov,
             adjust_lr=adjust_lr,
             orthogonalize=orthogonalize,
+            ns_dtype=ns_dtype,
         )
         super().__init__(muon_params, defaults)
 
@@ -502,6 +585,7 @@ class Muon(torch.optim.Optimizer):
             nesterov = group["nesterov"]
             adjust_lr = group["adjust_lr"]
             orthogonalize = group["orthogonalize"]
+            ns_dtype = _NS_DTYPES[group["ns_dtype"]]
 
             params = [p for p in group["params"] if p.grad is not None]
             inputs = []
@@ -515,8 +599,10 @@ class Muon(torch.optim.Optimizer):
                 buf_local.mul_(momentum).add_(g_local)
                 inputs.append(g_local.add(buf_local, alpha=momentum) if nesterov else buf_local)
 
-            matrices = [x.view(x.shape[0], -1) for x in inputs]
-            newton_schulz = functools.partial(_orthogonalize_matrix, steps=ns_steps)
+            matrices = [x.flatten(1) for x in inputs]
+            if ns_dtype != torch.float32:
+                matrices = [matrix.to(ns_dtype) for matrix in matrices]
+            newton_schulz = functools.partial(_orthogonalize_matrix, steps=ns_steps, dtype=ns_dtype)
             if orthogonalize == "exact":
                 orthos = orthogonalize_exact(params, matrices, newton_schulz)
             else:
@@ -524,7 +610,7 @@ class Muon(torch.optim.Optimizer):
 
             for p, x, ortho in zip(params, inputs, orthos, strict=True):
                 p_local = _get_local_tensor(p)
-                update = ortho.view(x.shape)
+                update = ortho.view(x.shape).to(x.dtype)
 
                 if orthogonalize == "exact":
                     m, n = p.shape[0], p.shape[1:].numel()
@@ -545,9 +631,16 @@ class Muon(torch.optim.Optimizer):
         return loss
 
     def _fallback_lrs(self) -> list[float]:
-        """The rate each AdamW fallback group steps at, from Muon's current schedule."""
+        """The rate each AdamW fallback group steps at, from Muon's current schedule.
+
+        With ``adam_lr`` given, the schedule's factor is taken from the peak a scheduler runs
+        Muon's first group from, its ``initial_lr``, which ``restore_train_state`` sets to the
+        restored peak, not from the rate this optimizer was built with.
+        """
         assert self._adam is not None
         lead_lr = self._initial_lr if self._lead_group_lr is None else self._lead_group_lr
+        if self._adam_lr_given:
+            lead_lr = self.param_groups[0].get("initial_lr", lead_lr)
         if lead_lr <= 0:
             return [group["lr"] for group in self._adam.param_groups]
         scale = self.param_groups[0]["lr"] / lead_lr
@@ -623,6 +716,7 @@ def _build_muon(
         nesterov=config.muon_nesterov,
         adjust_lr=config.muon_adjust_lr,
         orthogonalize=config.muon_orthogonalize,
+        ns_dtype=config.muon_ns_dtype,
     )
 
 

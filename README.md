@@ -8,7 +8,7 @@
   <a href="https://codecov.io/gh/KempnerInstitute/KempnerForge"><img src="https://codecov.io/gh/KempnerInstitute/KempnerForge/graph/badge.svg?token=JvU079LEsl" alt="codecov"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"/></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.12+-blue.svg" alt="Python 3.12+"/></a>
-  <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/pytorch-2.4+-ee4c2c.svg" alt="PyTorch 2.4+"/></a>
+  <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/pytorch-2.12+-ee4c2c.svg" alt="PyTorch 2.12+"/></a>
   <a href="docs/claude-ready.md"><img src="https://img.shields.io/badge/agent--ready-v0.1-4c8eda.svg" alt="Agent-ready v0.1"/></a>
 </p>
 
@@ -17,10 +17,10 @@ PyTorch-native framework for fault-tolerant distributed training of foundation m
 ## AI / NeuroAI use cases
 
 - **Scaling law experiments**: train the same architecture at different sizes by changing `dim`, `n_layers` and the head counts in a TOML config; the training presets in `configs/train/` range from a 20M-parameter debug model to 70B. FSDP, tensor, expert, and pipeline parallelism are set in the same config.
-- **Mechanistic interpretability**: activation extraction hooks at any layer with CPU offload; attention weight capture records each head's softmax(QK^T/√d) matrix.
+- **Mechanistic interpretability**: activation extraction hooks at any layer with CPU offload (under tensor parallelism, each capture is gathered to the full tensor, projections included; `q_norm` and `k_norm`, which see only a rank's heads, are refused); attention weight capture records each head's softmax(QK^T/√d) matrix.
 - **Sparse architecture research**: switch between dense and MoE by setting `num_experts` (0 for dense, >0 for MoE). Softmax top-k or DeepSeek-V3 sigmoid routing, shared experts, fine-grained experts, configurable MoE frequency.
 - **Optimizer and scheduler comparison**: 4 optimizers (AdamW, Muon, Lion, Schedule-Free AdamW) × 6 LR schedulers, composable via config. Data annealing phases for curriculum learning.
-- **Long-running jobs on shared clusters**: SLURM preemption handling, async DCP checkpointing, auto-resume, NaN detection, GPU/NCCL health monitoring.
+- **Long-running jobs on shared clusters**: SLURM preemption handling, async DCP checkpointing, auto-resume, NaN detection, opt-in NCCL liveness checks.
 - **Representation analysis for NeuroAI**: batch activation extraction via `ActivationStore` and `extract_representations()`, saved to `.npz` for downstream comparison against neural recordings.
 
 ## Features
@@ -40,7 +40,7 @@ PyTorch-native framework for fault-tolerant distributed training of foundation m
 - DCP async checkpointing with auto-resume
 - Stateful data pipeline, multi-dataset mixing, data annealing, HuggingFace integration (eager + streaming)
 - SLURM preemption, multi-node launch, `TrainingHook` extensibility
-- NaN / GPU / NCCL health monitoring, MFU tracking, WandB / TensorBoard / MLflow backends
+- NaN detection, opt-in NCCL liveness checks, an on-demand GPU health check, MFU tracking, WandB / TensorBoard / MLflow backends
 
 **Interpretability**
 - Activation hooks with CPU offload for probing, CKA, SVCCA
@@ -107,7 +107,7 @@ Benchmarking and performance studies live in [`benchmarks/`](benchmarks): MFU an
 
 ## Quick start
 
-Prerequisites: Python ≥ 3.12 (auto-fetched by uv via `.python-version` if not present), PyTorch ≥ 2.4 (CUDA), [uv](https://docs.astral.sh/uv/).
+Prerequisites: Python ≥ 3.12 (auto-fetched by uv via `.python-version` if not present), PyTorch ≥ 2.12 (CUDA), [uv](https://docs.astral.sh/uv/).
 
 ```bash
 # Install
@@ -169,14 +169,19 @@ uv run torchrun --nproc_per_node=4 examples/vlm/train.py examples/vlm/configs/vl
 
 Configs set `[vlm]` with `arch` and a freeze list (`FreezeSpec`), and `[vision_encoder]` with the encoder registry key (`type`) and the number of image tokens (`num_tokens`). For Cross-Attention, set `cross_attention_every_n_layers` and optionally `cross_attention_n_kv_heads` (0 → MHA; positive → GQA on the cross path). For MoT, set `mot_modalities` (must include both `"image"` and `"text"`); `mot_image_n_heads` / `mot_image_n_kv_heads` are forward-looking per-modality head fields (v1 enforces equality with the text-side counts since the operator runs a single global SDPA). For MoMa, set `moma_experts_per_modality = {image = N, text = M}` as a nested TOML table (the paper's optimal balanced default is `4t4i`; unbalanced allocations like `{image = 1, text = 7}` match the paper's `moe_7t1i` ablation), and optionally `moma_capacity_factor` (defaults to `1/|E^M|` per modality — the paper's perfect-balance setting) and `moma_gumbel_noise` (`true` by default for paper-faithful EC routing). `model.num_experts` must be `0` when `arch = "moma"`; the per-modality counts supersede it, and JobConfig.validate rejects the combination. The vision encoder's parameters stay in the dtype they were loaded in; the transformer, adapter, and CA / MoT / MoMa blocks are cast to `param_dtype`. Pipeline Parallel + VLM is not supported on this branch (raises at startup). Tensor parallelism (`tp > 1`) runs a VLM only with sequence parallelism off, which an MoE model or tied embeddings give, and never runs MoT, whose blocks the TP plan does not cover; expert parallelism (`ep > 1`) is rejected for MoT and MoMa. `JobConfig.validate` names the arch and the reason. Video is supported across all four archs via the `[video]` section (a clip is decoded into frames, pooled by the connector, and fed like image tokens); multi-image inputs and video *grounding* (point/track outputs with per-frame timestamps) are reserved for follow-up work.
 
-To compute the vision encoder in its own dtype, independent of `train.mixed_precision`, set `[vision_encoder] mixed_precision = "bf16"` or `"fp32"`; it holds for image and video runs alike, on any number of GPUs. The encoder's parameters, gradients and optimizer state keep the dtype it was loaded in; its floating-point buffers are cast to the set one, and checkpoints store them in it. Under FSDP2 a trainable encoder gets its own `MixedPrecisionPolicy`; an encoder FSDP2 does not wrap (frozen, or on one GPU) runs each forward on copies of its parameters cast to that dtype, with its inputs cast too, outside the `torch.autocast` that `train.fp32_master_weights` uses there. Unset, a trainable encoder under FSDP2 computes in `param_dtype` and an unwrapped one in its loaded dtype, with that autocast reaching its matmuls when it is on.
+A vision encoder whose parameters are all frozen, by `vlm.freeze` (the default), a `FreezeStage` or a resume past one, runs in eval mode while the rest of the model trains, which turns off its mode-dependent randomness, such as dropout and drop path, and stops its BatchNorm running statistics from updating; a stage that unfreezes it puts it back in training mode. An encoder without parameters follows the model's mode.
 
-**Adding a new VLM arch.** The discriminated-union dispatch is registry-driven, so a new arch is four small additions, with no edits to existing call sites unless it cannot run tensor or expert parallelism (see the `JobConfig.validate` note below):
+To compute the vision encoder in its own dtype, independent of `train.mixed_precision`, set `[vision_encoder] mixed_precision = "bf16"` or `"fp32"`; it holds for image and video runs alike, on any number of GPUs. The encoder's parameters, gradients and optimizer state keep the dtype it was loaded in; its floating-point buffers are cast to the set one, and checkpoints store them in it. Under FSDP2 a trainable encoder gets its own `MixedPrecisionPolicy`; an encoder FSDP2 does not wrap (frozen for the whole run, one without parameters that `vlm.freeze` freezes, or any encoder in a run without a `dp_shard` or `dp_replicate` dimension, such as one GPU) runs each forward on copies of its parameters cast to that dtype, with its inputs cast too, outside the `torch.autocast` that `train.fp32_master_weights` uses there. Unset, a trainable encoder under FSDP2 computes in `param_dtype` and an unwrapped one in its loaded dtype, with that autocast reaching its matmuls when it is on.
 
-1. Add a `VLMConfig` subclass in `kempnerforge/config/vlm.py` decorated with `@registry.register_vlm_config("<arch_name>")`. Override `residual_stream_image_tokens()` if the arch's residual stream is not text-only-plus-prefix.
+To reduce the vision encoder's gradients in bf16 under FSDP2, set `[vision_encoder] grad_reduce_dtype = "bf16"`; `[train] grad_reduce_dtype` does the same for the transformer and adapter. Both default to `"fp32"` and set the reduce-scatter and all-reduce dtype, not the dtype gradients are accumulated and stepped in: with `"bf16"` and `grad_accum_steps > 1` every micro-step is reduced, so the running sum stays in that dtype. Both are refused where FSDP2 does not wrap that part of the model.
+
+To remove a SigLIP tower's attention-pooling head, which the encoder runs but never returns, set `[vision_encoder] drop_pooling_head = true`. Only an encoder whose builder declares the option takes it (`siglip2`); any other type is refused when the config loads. A checkpoint saved with the head loads into a model built without it, since the head's tensors are not requested; one saved without the head does not load into a model that has it.
+
+**Adding a new VLM arch.** The discriminated-union dispatch is registry-driven, so a new arch is three small additions, with no edits to existing call sites unless it cannot run tensor or expert parallelism (see the `JobConfig.validate` note below):
+
+1. Add a `VLMConfig` subclass in `kempnerforge/config/vlm.py` decorated with `@registry.register_vlm_config("<arch_name>")`, with `arch: str = "<arch_name>"` as its field default: a config whose `arch` is not its class's is rejected. Override `residual_stream_image_tokens()` if the arch's residual stream is not text-only-plus-prefix.
 2. Add a `ModalityStrategy` class (in `kempnerforge/model/vlm.py` for in-tree arches, or any module imported at startup) decorated with `@registry.register_modality_strategy("<arch_name>")`. Implement `prepare(wrapper, pixel_values, input_ids) -> ModalityContext` and `num_image_tokens(wrapper) -> int`.
 3. If the arch needs new modules (e.g. `CrossAttentionBlock` for Cross-Attention), add them under `kempnerforge/model/` and wire them into `Transformer.__init__` behind an `isinstance(config.vlm, MyConfig)` guard so non-arch builds stay zero-cost.
-4. Drop the arch name from `_RESERVED_ARCHS` in `kempnerforge/config/vlm.py` if it was reserved.
 
 The TOML loader picks up the new arch automatically — `[vlm]` with `arch = "<arch_name>"` instantiates the right subclass. `VLMWrapper.forward` is unchanged. `JobConfig.validate` rejects tensor parallelism for any VLM while sequence parallelism is on, and otherwise only for the arches it names (MoT under tensor parallelism, MoT and MoMa under expert parallelism). If a new arch cannot run tensor parallelism with sequence parallelism off, or expert parallelism, add its rejection there next to those.
 
@@ -211,19 +216,19 @@ The [documentation site](docs/index.md) is the canonical reference. Key entry po
 
 ## MoE engineering roadmap
 
-Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, FSDP2 compatibility, and FP8 are complete and validated at multi-node scale. Remaining work toward DeepSeek-V3 production quality:
+Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, and FSDP2 compatibility are complete and validated at multi-node scale. FP8 training is complete for FSDP runs and tested on one node; it does not run with tensor parallelism. Remaining work toward DeepSeek-V3 production quality:
 
 | Feature | Status | Impact |
 |---------|:------:|--------|
 | Router improvements (sequence aux loss, gradient scaling, adaptive bias, z-loss) | **Done** | Training quality |
-| FP8 mixed precision | **Done** | 2x compute throughput |
+| FP8 mixed precision (FSDP, no TP) | **Done** | 2x compute throughput |
 | Pipeline parallelism for MoE (PP+EP+TP composition) | Blocked | Required for 100B+ |
 | Communication-computation overlap (async EP dispatch) | Planned | 15-30% throughput |
 | Node-limited expert routing (bounded cross-node traffic) | Planned | Scale to 64+ GPUs |
 | Multi-token prediction (MTP) | Planned | 10-15% sample efficiency |
 | Large-scale EP (hierarchical all-to-all, 256+ experts) | Planned | 1000+ GPU scale |
 
-> Pipeline parallelism runs dense models with the 1F1B or GPipe schedule; 4-GPU end-to-end tests train and resume PP=4, PP=2 with FSDP=2, and PP=2 with TP=2; tied embeddings, VLMs and MoE are rejected with PP at config validation time. MoE data-dependent routing is incompatible with static pipeline stage splitting, so use FSDP, TP, or EP for MoE models.
+> Pipeline parallelism runs dense models with the 1F1B or GPipe schedule; 4-GPU end-to-end tests train and resume PP=4, PP=2 with FSDP=2, and PP=2 with TP=2; tied embeddings, VLMs and MoE are rejected with PP at config validation time. MoE data-dependent routing is incompatible with static pipeline stage splitting, so use FSDP, TP, or EP for MoE models (FSDP alone for MoT, which runs neither TP nor EP).
 
 ## Project structure
 

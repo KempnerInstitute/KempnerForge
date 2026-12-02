@@ -18,6 +18,7 @@ attention_backend = "flex"
 [vision_encoder]
 type = "siglip2"
 path = "google/siglip2-so400m-patch16-512"
+drop_pooling_head = true
 mixed_precision = "bf16"
 
 [adapter]
@@ -80,7 +81,7 @@ dir = "path-to-output-dir"
 load_path = "path-to-converted-stage-1-checkpoint"
 exclude_from_loading = ["optimizer", "train_state"]
 interval = 1000
-keep_last_n = 0
+keep_last_n = 3
 
 [metrics]
 log_interval = 20

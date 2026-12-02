@@ -30,8 +30,8 @@ Run all three checks that CI will run on your PR:
 
 ```bash
 # Lint + format + type check
-uv run ruff check kempnerforge/ tests/ scripts/
-uv run ruff format --check kempnerforge/ tests/ scripts/
+uv run ruff check .
+uv run ruff format --check .
 uv run pyright kempnerforge/
 
 # Unit tests (no GPU needed)
@@ -115,10 +115,10 @@ Write your code. Write tests. Then run the pre-push checklist:
 
 ```bash
 # 1. Format (auto-fix)
-uv run ruff format kempnerforge/ tests/ scripts/
+uv run ruff format .
 
 # 2. Lint (auto-fix what it can)
-uv run ruff check --fix kempnerforge/ tests/ scripts/
+uv run ruff check --fix .
 
 # 3. Type check
 uv run pyright kempnerforge/
@@ -185,10 +185,10 @@ Include `Closes #N` to auto-close the issue on merge.
 
 ```bash
 # Auto-fix lint issues
-uv run ruff check --fix kempnerforge/ tests/ scripts/
+uv run ruff check --fix .
 
 # Auto-format
-uv run ruff format kempnerforge/ tests/ scripts/
+uv run ruff format .
 
 # Type check (must be zero errors)
 uv run pyright kempnerforge/
@@ -201,11 +201,11 @@ CI runs on every push to `main` and every PR. All jobs must pass before merge.
 | Job | What it checks | Runs on |
 |-----|----------------|---------|
 | `lint` | `ruff check` + `ruff format --check` + `pyright` | Every push/PR |
-| `unit-tests` | `pytest tests/unit/ -v --timeout=60` | Every push/PR |
+| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg) | Every push/PR |
 | `gpu-tests` | `pytest tests/integration/` | Manual dispatch |
-| `<example>-tests` | `examples/<example>/tests` in one pytest session, manual-only tiers excluded | Pushes/PRs touching `examples/<example>/` |
+| `<example>-tests` | `examples/<example>/tests` in one pytest session, manual-only tiers excluded | Pushes/PRs touching `examples/<example>/`, `kempnerforge/`, `pyproject.toml`, `uv.lock` or the workflow |
 
-The most common CI failure is `ruff format --check`. Run `uv run ruff format --check kempnerforge/ tests/ scripts/` locally before pushing.
+The most common CI failure is `ruff format --check`. Run `uv run ruff format --check .` locally before pushing.
 
 ## Testing
 
@@ -260,6 +260,8 @@ class TestMyFeature:
 - Every config field with constraints needs both a default-value test and a rejection test.
 - Use `pytest.raises(ValueError, match="...")` with a match pattern for validation tests.
 
+**Multi-process tests** run real collectives on CPU ranks over gloo. Use `tests/gloo_ranks.py`: `spawn(fn, world, *args)` starts `fn(rank, world, port, *args)` on every rank, and the rank does its work inside `with gloo_group(rank, world, port):`. The test process holds the rendezvous port open until the ranks finish, and a rank leaves the group only once every rank has finished its block (a block that raises leaves at once). The wait to leave gives up after 45 s, or the `timeout` given to `gloo_group`, and names the ranks still in their block. Leaving tears the group down, so finish background collectives, such as an async save's, before the block returns. Never pick a free port and release it for the ranks to bind later: another process can take it in between. To time one part of the ranks' work, such as a save, without counting their start-up and exit, use `run_to_outcomes`.
+
 ### Running Specific Tests
 
 ```bash
@@ -310,7 +312,7 @@ tests/
 
 ## Where to Contribute
 
-- **Examples (`examples/<name>/`) are the place for most new work:** an experiment's configs, its own `train.py`, data-preparation and conversion scripts, evaluation, and any custom components it registers through the config's `plugins` list, as long as a plain-string config field selects them; the enum-backed selectors (the scheduler name, the model norm and activation) accept only their built-in values. Keep each example self-contained, with its own README and tests.
+- **Examples (`examples/<name>/`) are the place for most new work:** an experiment's configs, its own `train.py`, data-preparation and conversion scripts, evaluation, and any custom components it registers through the config's `plugins` list, as long as a config field selects them by name; the enum-backed selectors (the scheduler name, the model norm and activation) accept a registered name as well as their built-in values. Keep each example self-contained, with its own README and tests.
 - **Core (`kempnerforge/`) takes only general building blocks that any model can use:** an optimizer, a scheduler, a norm, router or MLP, a parallelism axis, or a general model option. A new building block enters through the registry or a general config field, and every code change in core, bug fixes included, comes with tests. Core contains no reference to `examples/`; example modules reach it only through the `plugins` list the config names. Anything that goes into core needs a PR labeled `core`, and it is merged only after the KempnerForge team approves it.
 - **When in doubt, start in an example.** Move something into core once a second, unrelated use needs it.
 
@@ -323,7 +325,7 @@ tests/
 3. Add validation in `__post_init__` if the field has constraints.
 4. If it needs to be in `schema.py` re-exports, add it there.
 5. Add unit tests in `tests/unit/test_config.py`: default value, valid values, rejection of invalid values.
-6. Cross-section validation (e.g., "MoE + PP is not supported") goes in `JobConfig.validate(world_size)` in `kempnerforge/config/job.py`.
+6. Cross-section validation goes in `kempnerforge/config/job.py`: `JobConfig.__post_init__` runs when the config loads (e.g., the video and VLM packing checks), and `JobConfig.validate(world_size)` runs at launch, once the world size is known (e.g., "MoE + PP is not supported").
 
 ### New model component
 
@@ -396,7 +398,7 @@ uv run python scripts/train.py configs/train/debug.toml \
 Config rules:
 - New fields must default to disabled/off so existing configs keep working.
 - Validate in `__post_init__` — fail fast with a clear `ValueError`.
-- Cross-section validation (e.g., "EP requires MoE") goes in `JobConfig.validate(world_size)`.
+- Cross-section validation goes in `JobConfig.__post_init__`, which runs when the config loads (e.g., the video and VLM packing checks), or in `JobConfig.validate(world_size)`, which runs at launch (e.g., "EP requires MoE").
 
 ## Writing Docs
 
@@ -488,6 +490,8 @@ uv add --group dev <package>
 
 Always use `uv`, never pip, conda, or venv. PyTorch is pinned to the CUDA 13.0 index in `pyproject.toml`.
 
+Every runtime dependency needs a lower bound (`uv add` writes one at the version it resolves). The `unit-tests (dependency floors)` CI leg installs each runtime dependency at its lower bound and runs the unit tests, so a bound must be a version the code works with, and a dependency without one would be installed at its oldest release. Lower a bound only after that leg passes with it.
+
 ## Quick Reference
 
 ```bash
@@ -495,8 +499,8 @@ Always use `uv`, never pip, conda, or venv. PyTorch is pinned to the CUDA 13.0 i
 uv sync
 
 # Pre-push checklist (run all before every push)
-uv run ruff format kempnerforge/ tests/ scripts/
-uv run ruff check kempnerforge/ tests/ scripts/
+uv run ruff format .
+uv run ruff check .
 uv run pyright kempnerforge/
 uv run pytest tests/unit/ -v --timeout=60
 

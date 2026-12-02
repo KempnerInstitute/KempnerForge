@@ -7,7 +7,9 @@ FSDP2 and multi-dimensional parallelism.
 from __future__ import annotations
 
 import logging
+import math
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import cast
 
@@ -45,6 +47,54 @@ def get_dp_info(device_mesh: DeviceMesh | None) -> tuple[int, int]:
             dp_rank = dp_rank * size + device_mesh.get_local_rank(name)
             dp_size *= size
     return dp_rank, dp_size
+
+
+def data_parallel_groups(device_mesh: DeviceMesh | None) -> tuple[dist.ProcessGroup, ...]:
+    """The process groups whose sums, taken in turn, total a value over the DP ranks.
+
+    One group for each of ``dp_shard`` and ``dp_replicate`` with more than one rank,
+    taken from the mesh, so none is created. Ranks that differ only in ``pp``, ``ep``
+    or ``tp`` share a DP rank, hold the same data, and are in none of them. Empty
+    without a mesh or with one DP rank.
+
+    Args:
+        device_mesh: Full DeviceMesh, or None for single-GPU.
+
+    Returns:
+        The groups, for ``dp_all_reduce_`` and ``dp_mean``.
+    """
+    if device_mesh is None:
+        return ()
+    names = device_mesh.mesh_dim_names or ()
+    groups = []
+    for name in ("dp_shard", "dp_replicate"):
+        if name in names:
+            submesh = device_mesh[name]
+            if submesh.size() > 1:
+                groups.append(submesh.get_group())
+    return tuple(groups)
+
+
+def dp_all_reduce_(tensor: torch.Tensor, groups: Sequence[dist.ProcessGroup]) -> torch.Tensor:
+    """Sum ``tensor`` in place over the DP ranks that ``groups`` span, and return it.
+
+    ``groups`` comes from ``data_parallel_groups``; every rank in them must call this.
+    """
+    for group in groups:
+        dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=group)
+    return tensor
+
+
+def dp_mean(value: float, groups: Sequence[dist.ProcessGroup], device: torch.device) -> float:
+    """Mean of ``value`` over the DP ranks that ``groups`` span; ``value`` itself when empty.
+
+    The sum is taken in float64. Every rank in ``groups`` must call this.
+    """
+    if not groups:
+        return value
+    total = torch.tensor([value], dtype=torch.float64, device=device)
+    dp_size = math.prod(dist.get_world_size(group) for group in groups)
+    return dp_all_reduce_(total, groups).item() / dp_size
 
 
 def clip_grad_norm_(
@@ -209,11 +259,27 @@ def any_rank(flag: bool, group: dist.ProcessGroup | None) -> bool:
     Returns:
         ``flag`` reduced over ``group``, or ``flag`` itself when ``group`` is ``None``.
     """
+    return any_rank_each([flag], group)[0]
+
+
+def any_rank_each(flags: Sequence[bool], group: dist.ProcessGroup | None) -> list[bool]:
+    """Whether each of ``flags`` is True on any rank of ``group``, all in one all-reduce.
+
+    One MAX all-reduce of a CPU tensor holding every flag, so ``group`` needs a CPU
+    backend, and every rank of it must call with as many flags, in the same order.
+
+    Args:
+        flags: This rank's flags.
+        group: The group to reduce over, or ``None`` for this rank alone.
+
+    Returns:
+        Each flag reduced over ``group``, or the flags themselves when ``group`` is ``None``.
+    """
     if group is None:
-        return flag
-    t = torch.tensor([int(flag)], dtype=torch.int32)
+        return [bool(flag) for flag in flags]
+    t = torch.tensor([int(flag) for flag in flags], dtype=torch.int32)
     dist.all_reduce(t, op=dist.ReduceOp.MAX, group=group)
-    return bool(t.item())
+    return [bool(value) for value in t.tolist()]
 
 
 def agree_across_ranks(
