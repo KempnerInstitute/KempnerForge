@@ -35,6 +35,9 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.pipelining import PipelineStage
+from torch.distributed.pipelining._backward import stage_backward
 
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.model.embedding import OutputHead, TokenEmbedding
@@ -288,6 +291,31 @@ def build_stage_module(
     )
 
 
+class _ReduceEachMicrobatchStage(PipelineStage):
+    """A ``PipelineStage`` whose FSDP2 module reduces each microbatch's gradients.
+
+    ``PipelineStage`` turns FSDP2's gradient sync off for every microbatch's backward and
+    reduces once in ``perform_reduce_grad``, so the running sum is held unsharded in the
+    reduce dtype. Here each full backward keeps the sync on: FSDP2 reduce-scatters that
+    microbatch's gradients and adds them into the sharded gradient, in its dtype, and
+    ``perform_reduce_grad`` only finishes the step.
+    """
+
+    def backward_maybe_with_nosync(
+        self, backward_type, bwd_kwargs: dict, last_backward: bool = False
+    ) -> tuple[tuple[torch.Tensor | None, ...], list[dict] | None]:
+        """Run a full backward with FSDP2's gradient sync on; defer anything else."""
+        if backward_type != "full" or not isinstance(self.submod, FSDPModule):
+            return super().backward_maybe_with_nosync(backward_type, bwd_kwargs, last_backward)
+        self.submod.set_is_last_backward(False)
+        self.submod.set_reshard_after_backward(False)
+        self.submod.set_requires_gradient_sync(True)
+        grads = stage_backward(
+            bwd_kwargs["stage_output"], bwd_kwargs["output_grads"], bwd_kwargs["input_values"]
+        )
+        return grads, None
+
+
 def build_pipeline_stage(
     stage_module: PipelineStageModule,
     device_mesh: DeviceMesh,
@@ -295,7 +323,8 @@ def build_pipeline_stage(
     batch_size: int,
     seq_len: int,
     param_dtype: torch.dtype = torch.bfloat16,
-) -> torch.distributed.pipelining.PipelineStage:  # type: ignore[reportAttributeAccessIssue]
+    reduce_every_microbatch: bool = False,
+) -> PipelineStage:
     """Wrap a stage module in a PipelineStage for schedule execution.
 
     Args:
@@ -305,12 +334,12 @@ def build_pipeline_stage(
         batch_size: Micro-batch size (for shape inference).
         seq_len: Sequence length (for shape inference).
         param_dtype: Dtype for intermediate activations (matches mixed precision).
+        reduce_every_microbatch: Reduce an FSDP2-wrapped stage's gradients after each
+            microbatch's backward instead of once after the last (``_ReduceEachMicrobatchStage``).
 
     Returns:
         A PipelineStage ready for use with a pipeline schedule.
     """
-    from torch.distributed.pipelining import PipelineStage
-
     pp_mesh = get_pp_mesh(device_mesh)
     pp_group = pp_mesh.get_group() if pp_mesh is not None else None
 
@@ -327,7 +356,8 @@ def build_pipeline_stage(
             ),
         )
 
-    return PipelineStage(
+    stage_cls = _ReduceEachMicrobatchStage if reduce_every_microbatch else PipelineStage
+    return stage_cls(
         submodule=stage_module,
         stage_index=stage_module.stage_id,
         num_stages=stage_module.num_stages,
