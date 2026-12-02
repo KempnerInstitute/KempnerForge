@@ -54,9 +54,11 @@ class Decoded(NamedTuple):
 def decode_upright(source: str | Path | bytes) -> Decoded:
     """Decode an image file or byte string as RGB, turned upright by its EXIF orientation.
 
-    Data that does not decode raises ``UnreadableImageError``; a file the system
-    cannot open (missing, unreadable) raises its own ``OSError``, which carries an
-    errno where a decoding failure does not. Any other error propagates.
+    Data that does not decode raises ``UnreadableImageError``, as does an image whose
+    EXIF Pillow cannot write back after turning it upright (a ``TypeError`` there);
+    a file the system cannot open (missing, unreadable) raises its own ``OSError``,
+    which carries an errno where a decoding failure does not. Any other error
+    propagates.
     """
     try:
         with Image.open(io.BytesIO(source) if isinstance(source, bytes) else source) as image:
@@ -66,7 +68,10 @@ def decode_upright(source: str | Path | bytes) -> Decoded:
                 if isinstance(image, TiffImageFile)
                 else image.size
             )
-            ImageOps.exif_transpose(image, in_place=True)
+            try:
+                ImageOps.exif_transpose(image, in_place=True)
+            except TypeError as exc:
+                raise ValueError(f"malformed EXIF: {exc}") from exc
             return Decoded(image.convert("RGB"), orientation, stored_size)
     except DECODE_ERRORS as exc:
         if isinstance(exc, OSError) and exc.errno is not None:

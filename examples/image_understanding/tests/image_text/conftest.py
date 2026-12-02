@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import struct
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -21,6 +23,19 @@ def tokenizer() -> Any:
     from transformers import AutoTokenizer
 
     return AutoTokenizer.from_pretrained(QWEN)
+
+
+@pytest.fixture
+def malformed_exif_jpeg() -> bytes:
+    """A JPEG turned by EXIF whose XMP tag is stored as text, so Pillow cannot write it back."""
+    text = b"<x:xmpmeta/>\x00"
+    exif = b"Exif\x00\x00II*\x00" + struct.pack("<IH", 8, 2)
+    exif += struct.pack("<HHIH2x", 0x0112, 3, 1, 6)
+    exif += struct.pack("<HHII", 700, 2, len(text), 8 + 2 + 2 * 12 + 4)
+    exif += struct.pack("<I", 0) + text
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 4)).save(buffer, format="JPEG", exif=exif)
+    return buffer.getvalue()
 
 
 @pytest.fixture

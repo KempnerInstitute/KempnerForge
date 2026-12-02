@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from image_text.decode import UnreadableImageError, decode_rgb, decode_upright
-from PIL import Image
+from PIL import Image, ImageOps
 
 EXIF_ORIENTATION = 0x0112
 
@@ -50,6 +50,15 @@ class TestDecodeRgb:
         monkeypatch.setattr(Image, "open", out_of_memory)
         with pytest.raises(MemoryError):
             decode_rgb(b"\x00")
+
+    def test_exif_pillow_cannot_write_back_is_unreadable(self, malformed_exif_jpeg: bytes) -> None:
+        with (
+            Image.open(io.BytesIO(malformed_exif_jpeg)) as image,
+            pytest.raises(TypeError, match="can't concat str to bytes"),
+        ):
+            ImageOps.exif_transpose(image, in_place=True)
+        with pytest.raises(UnreadableImageError, match="malformed EXIF: can't concat str"):
+            decode_upright(malformed_exif_jpeg)
 
     def test_exif_orientation_turns_the_image_upright(self, tmp_path: Path) -> None:
         exif = Image.Exif()
