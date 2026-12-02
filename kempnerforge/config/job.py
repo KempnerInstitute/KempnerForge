@@ -401,11 +401,16 @@ class JobConfig:
                     reads = "reads data.hf_dataset_name"
                 else:
                     reads = "trains on random tokens, with no data source,"
+                streaming = (
+                    " with data.hf_streaming at False, since a mixture does not stream,"
+                    if self.data.hf_streaming
+                    else ""
+                )
                 raise ValueError(
                     f"data.mix_temperature = {self.data.mix_temperature!r} would scale the "
                     f"weights of a [[data.datasets]] mixture, but this run {reads} and builds "
-                    "none, so it would be ignored. List the sources as [[data.datasets]] tables "
-                    "or leave data.mix_temperature at 1.0."
+                    "none, so it would be ignored. List the sources as [[data.datasets]] tables"
+                    f"{streaming} or leave data.mix_temperature at 1.0."
                 )
             if self.data.hf_streaming and (self.data.datasets or self.data.dataset_path):
                 reads = (

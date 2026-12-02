@@ -1034,8 +1034,9 @@ class TestAnnealingShortcutNeedsBothFields:
 class TestMixTemperatureNeedsAMixture:
     """``data.mix_temperature`` scales the weights of a ``[[data.datasets]]`` mixture and nothing
     else, so ``JobConfig.validate`` refuses a value other than 1.0 on a text run without one,
-    naming what the run reads instead. A VLM run refuses it with the other ``[data]`` fields it
-    never reads (see ``TestVlmRunsNeverReadTokenShards``)."""
+    naming what the run reads instead, and on a run that streams, that a mixture does not. A VLM
+    run refuses it with the other ``[data]`` fields it never reads (see
+    ``TestVlmRunsNeverReadTokenShards``)."""
 
     REFUSAL = (
         r"^data\.mix_temperature = 3\.0 would scale the weights of a \[\[data\.datasets\]\] "
@@ -1094,6 +1095,28 @@ class TestMixTemperatureNeedsAMixture:
             )
             with pytest.raises(ValueError, match=refusal):
                 JobConfig(data=data).validate(world_size=1)
+
+    def test_a_streaming_run_is_told_that_a_mixture_does_not_stream(self):
+        """A mixture loads each ``hf_name`` source whole, so on a run with ``data.hf_streaming``
+        the error asks for the ``[[data.datasets]]`` tables with streaming off: they pass, and
+        with streaming on they would be refused. The temperature back at 1.0 passes too."""
+        streaming = DataConfig(hf_dataset_name="org/corpus", hf_streaming=True, mix_temperature=2.0)
+        refusal = (
+            r"^data\.mix_temperature = 2\.0 would scale the weights of a \[\[data\.datasets\]\] "
+            r"mixture, but this run reads data\.hf_dataset_name and builds none, so it would be "
+            r"ignored\. List the sources as \[\[data\.datasets\]\] tables with "
+            r"data\.hf_streaming at False, since a mixture does not stream, or leave "
+            r"data\.mix_temperature at 1\.0\.$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            JobConfig(data=streaming).validate(world_size=1)
+        sources = [DatasetSource(hf_name="org/corpus")]
+        still_streaming = DataConfig(datasets=sources, hf_streaming=True, mix_temperature=2.0)
+        with pytest.raises(ValueError, match=r"^data\.hf_streaming = True streams only"):
+            JobConfig(data=still_streaming).validate(world_size=1)
+        JobConfig(data=DataConfig(datasets=sources, mix_temperature=2.0)).validate(world_size=1)
+        streaming.mix_temperature = 1.0
+        JobConfig(data=streaming).validate(world_size=1)
 
     def test_the_temperature_and_the_sources_may_come_from_the_command_line(self, tmp_path):
         """The check reads the config after the overrides: a TOML temperature on one source is

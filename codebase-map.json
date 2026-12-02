@@ -2262,12 +2262,12 @@
           "TestMixtureSourcesHaveDistinctNames(4)",
           "TestVlmRunsBuildNoMixture(4)",
           "TestAnnealingShortcutNeedsBothFields(5)",
-          "TestMixTemperatureNeedsAMixture(3)",
+          "TestMixTemperatureNeedsAMixture(4)",
           "TestVlmRunsNeverReadTokenShards(5)",
           "TestHfStreamingNeedsAHubSourceAlone(4)",
           "TestShardFieldsNeedTokenShards(4)"
         ],
-        "count": 75
+        "count": 76
       },
       "tests/unit/test_hooks.py": {
         "classes": [
