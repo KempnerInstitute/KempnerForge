@@ -34,7 +34,7 @@ Once installed, run these in order:
 /kempnerforge:cluster-config
 ```
 
-`install-and-verify` runs `uv sync`, confirms the venv is on Python ≥ 3.12 (per `.python-version`), then runs the same four checks CI runs on every PR (`ruff check`, `ruff format --check`, `pyright`, `pytest tests/unit/`). A green pass means your environment matches what CI gates against. Skip it only if you have already run those four locally on this checkout.
+`install-and-verify` runs `uv sync`, confirms the venv is on Python ≥ 3.12 (per `.python-version`), then runs the same four checks CI runs on a PR that changes code (`ruff check`, `ruff format --check`, `pyright`, `pytest tests/unit/`). A green pass means your environment matches what CI gates against. Skip it only if you have already run those four locally on this checkout.
 
 `cluster-config` calls `scripts/check_env.py --init`, which reads `SLURM_*` env vars as defaults, prompts for each field, and writes `configs/cluster/local.toml` atomically. The file is gitignored. Every other skill reads from it. Run this whenever you onboard onto a new SLURM cluster (skip it on CPU-only or non-SLURM dev boxes).
 
