@@ -272,8 +272,13 @@ class JobConfig:
                 "sdpa_backend, such as 'auto'."
             )
 
-    def validate(self, world_size: int = 1) -> None:
-        """Run cross-config validations that depend on the world size."""
+    def validate(self, world_size: int = 1, *, training: bool = True) -> None:
+        """Run cross-config validations that depend on the world size.
+
+        ``training=False`` skips the checks that concern only a training run, such as a bf16
+        gradient reduce without a data-parallel mesh, for a job that computes no gradient
+        (``scripts/eval.py``).
+        """
         self.distributed.validate_world_size(world_size)
 
         if self.train.seq_len > self.model.max_seq_len:
@@ -306,16 +311,48 @@ class JobConfig:
             )
 
         weighted = self.data.mixture_weight_fields()
-        if weighted and (self.is_vlm or not self.data.datasets):
-            if self.is_vlm:
-                reason, remedy = "a VLM run never builds one", "Remove the weights"
-            else:
-                reason = "this run has none (data.datasets is empty)"
-                remedy = "List the sources as [[data.datasets]] tables or remove the weights"
+        if self.is_vlm:
+            unread = (["data.datasets"] if self.data.datasets else []) + weighted
+            if unread:
+                source = (
+                    "[video]"
+                    if self.is_video
+                    else "data.hf_dataset_name and the other data.hf_* fields"
+                )
+                lr_scale = "; a data phase's lr_scale applies without a mixture" if weighted else ""
+                raise ValueError(
+                    "A VLM run never builds a [[data.datasets]] mixture (it reads its data from "
+                    f"{source}), so these [data] fields would be ignored: {', '.join(unread)}. "
+                    f"Remove them{lr_scale}."
+                )
+        elif weighted and not self.data.datasets:
             raise ValueError(
-                f"{', '.join(weighted)} would reweight a [[data.datasets]] mixture, but "
-                f"{reason}, so the weights would be ignored. {remedy}; a data phase's "
+                f"{', '.join(weighted)} would reweight a [[data.datasets]] mixture, but this run "
+                "has none (data.datasets is empty), so the weights would be ignored. List the "
+                "sources as [[data.datasets]] tables or remove the weights; a data phase's "
                 "lr_scale applies without a mixture."
+            )
+        shared = [
+            " and ".join(f"data.datasets[{i}]" for i in indices) + f" share the name {name!r}"
+            for name, indices in self.data.duplicate_mixture_names().items()
+        ]
+        if shared:
+            raise ValueError(
+                f"{', '.join(shared)}; the mixture knows each [[data.datasets]] source by its "
+                "name (a source without a name goes by its path or hf_name), so these sources "
+                "would take one weight once a data phase starts, and their per-source metrics "
+                "would share one name. Give each source its own name."
+            )
+        unknown = self.data.unknown_mixture_weight_keys()
+        if unknown:
+            named = ", ".join(
+                f"{field} names unknown sources {keys}" for field, keys in unknown.items()
+            )
+            sources = [source.mixture_name for source in self.data.datasets]
+            raise ValueError(
+                f"{named}; the [[data.datasets]] sources are {sources} (a source without a name "
+                "goes by its path or hf_name), and a weight for an unknown source would be "
+                "ignored."
             )
 
         if self.train.fp32_master_weights and self.model.is_moe:
@@ -326,6 +363,28 @@ class JobConfig:
                     "(more than one GPU): without one the forward runs under torch.autocast, "
                     "the expert inputs stay fp32 and the experts lose grouped GEMM. Turn "
                     "fp32_master_weights off or train on more than one GPU."
+                )
+
+        unwrapped = [
+            f"{field} = 'bf16'"
+            for field, dtype in (
+                ("train.grad_reduce_dtype", self.train.grad_reduce_dtype),
+                (
+                    "vision_encoder.grad_reduce_dtype",
+                    self.vision_encoder.grad_reduce_dtype
+                    if self.is_vlm and self.vision_encoder is not None
+                    else "fp32",
+                ),
+            )
+            if dtype != "fp32"
+        ]
+        if training and unwrapped:
+            resolved = self.distributed.resolve(world_size)
+            if max(resolved.dp_replicate, resolved.dp_shard, resolved.tp, resolved.ep) == 1:
+                raise ValueError(
+                    f"{' and '.join(unwrapped)} has no effect: FSDP2 does not wrap the model "
+                    "without a data-parallel mesh (one GPU, or a pp-only mesh), so no gradient "
+                    "is reduced. Leave it 'fp32'."
                 )
 
         if self.model.is_moe and self.train.compile_model:

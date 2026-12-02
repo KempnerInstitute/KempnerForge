@@ -70,6 +70,8 @@ class TinyTextModel(nn.Module):
 
 
 class FakeCheckpointManager:
+    """A pending save stays ``flushing`` until a test sets ``write_ended``."""
+
     def __init__(self) -> None:
         self.ownership: list[str] = []
         self.saves: list[tuple[int, int, dict]] = []
@@ -78,8 +80,13 @@ class FakeCheckpointManager:
         self.tracking_source = None
         self.checkpoint_registrar = None
         self.has_pending_save = False
+        self.write_ended = False
         self.restored_extra: dict = {}
         self.restored_optimizer = False
+
+    @property
+    def flushing(self) -> bool:
+        return self.has_pending_save and not self.write_ended
 
     def save(self, step, tokens_seen=0, scheduler=None, dataloader=None, extra=None) -> None:
         self.saves.append((step, tokens_seen, dict(extra or {})))
@@ -97,6 +104,9 @@ class FakeCheckpointManager:
     def flush_pending_save(self) -> None:
         self.flushes += 1
         self.has_pending_save = False
+
+    def apply_dataloader_state(self, dataloader) -> None:
+        pass
 
     @property
     def saved_steps(self) -> list[int]:
@@ -282,6 +292,28 @@ class TestBatchStream:
         stream = BatchStream(DataPipeline(dataloader=_fake_batches(3)))
         assert int(stream.next_batch()["input_ids"]) == 0
         stream.reset()
+        assert int(stream.next_batch()["input_ids"]) == 0
+
+    def test_reset_hands_the_restart_to_the_loader(self):
+        """A loader with ``restart()`` drops its own iterator, so its saved state follows."""
+
+        class _Loader:
+            def __init__(self):
+                self.restarted = 0
+
+            def __iter__(self):
+                return iter(_fake_batches(3))
+
+            def restart(self):
+                self.restarted += 1
+
+        loader = _Loader()
+        stream = BatchStream(DataPipeline(dataloader=loader))
+        stream.next_batch()
+
+        stream.reset()
+
+        assert loader.restarted == 1
         assert int(stream.next_batch()["input_ids"]) == 0
 
     def test_close_is_safe_without_a_loader(self):
@@ -1435,13 +1467,104 @@ class TestRunTraining:
             pack_vlm_samples([doc(30, 4), doc(24, 5)], seq_len=64, tokens_per_image=8, pad_id=0),
         ]
         assert [b["input_ids"].shape[0] for b in batches] == [1, 2]
-        ckpt = _stub_entry(monkeypatch, model)
-        ckpt.apply_dataloader_state = lambda _loader: None
+        _stub_entry(monkeypatch, model)
         monkeypatch.setattr(
             entry, "build_data_pipeline", lambda *_a, **_k: DataPipeline(dataloader=batches)
         )
         run_training(config)
         assert not torch.equal(before, next(model.transformer.parameters()))
+
+    def test_injected_data_fn_replaces_the_data_pipeline(self, monkeypatch):
+        """A data_fn builds the pipeline in place of build_data_pipeline, with tokens_per_image."""
+        import kempnerforge.training.entry as entry
+        from kempnerforge.data.vlm_dataset import pack_vlm_samples
+        from kempnerforge.model.vlm import build_vlm_wrapper, packed_tokens_per_image
+        from kempnerforge.training.entry import run_training
+
+        config = _vlm_config()
+        config.data.pack_sequences = True
+        config.train.max_steps = 2
+        assert config.vision_encoder is not None and config.adapter is not None
+        assert config.vlm is not None
+        model = build_vlm_wrapper(config.model, config.vision_encoder, config.adapter, config.vlm)
+        before = next(model.transformer.parameters()).detach().clone()
+        tokens = packed_tokens_per_image(model)
+        gen = torch.Generator().manual_seed(0)
+        ids = torch.randint(0, 256, (12,), generator=gen)
+        doc = {
+            "pixel_values": torch.randn(3, 16, 16, generator=gen),
+            "input_ids": ids,
+            "labels": torch.cat([ids[1:], torch.tensor([-100])]),
+            "text_len": torch.tensor(12),
+        }
+        batch = pack_vlm_samples([doc, doc], seq_len=64, tokens_per_image=tokens, pad_id=0)
+        _stub_entry(monkeypatch, model)
+        monkeypatch.setattr(
+            entry, "build_data_pipeline", lambda *_a, **_k: pytest.fail("default pipeline built")
+        )
+        calls: list[tuple] = []
+
+        def data_fn(cfg, runtime, *, tokens_per_image=None):
+            calls.append((cfg, runtime.rank, tokens_per_image))
+            return DataPipeline(dataloader=[batch, batch])
+
+        run_training(config, data_fn=data_fn)
+        assert calls == [(config, 0, tokens)]
+        assert not torch.equal(before, next(model.transformer.parameters()))
+
+    def test_a_saved_loader_position_reaches_an_injected_loader(self, monkeypatch):
+        """The stashed loader state is loaded into data_fn's loader before its first batch."""
+        from typing import cast
+
+        import kempnerforge.training.entry as entry
+        from kempnerforge.checkpoint.manager import CheckpointManager
+        from kempnerforge.training.entry import run_training
+
+        class Restoring(FakeCheckpointManager):
+            def __init__(self) -> None:
+                super().__init__()
+                self._pending_dataloader_state: dict | None = {"position": 7}
+                self._pending_dataloader_warm_start = False
+                self._pending_dataloader_carried = False
+                self._pending_dataloader_missing = False
+
+            def apply_dataloader_state(self, dataloader) -> None:
+                CheckpointManager.apply_dataloader_state(cast(CheckpointManager, self), dataloader)
+
+        _stub_entry(monkeypatch, nn.Linear(4, 4))
+        ckpt = Restoring()
+        monkeypatch.setattr(entry, "build_checkpoint_manager", lambda *_a, **_k: ckpt)
+
+        class Loader:
+            def __init__(self) -> None:
+                self.loaded: list[dict] = []
+
+            def load_state_dict(self, state: dict) -> None:
+                self.loaded.append(state)
+
+            def __iter__(self):
+                raise RuntimeError(f"iterated after loading {self.loaded}")
+
+        loader = Loader()
+        config = _vlm_config()
+        with pytest.raises(RuntimeError, match=r"iterated after loading \[\{'position': 7\}\]"):
+            run_training(config, data_fn=lambda _c, _r, **_k: DataPipeline(dataloader=loader))
+        assert loader.loaded == [{"position": 7}]
+        assert ckpt._pending_dataloader_state is None
+
+    @pytest.mark.parametrize("partition", [(1, 1), (0, 2)])
+    def test_a_data_fn_with_another_partition_is_refused(self, monkeypatch, partition):
+        """A builder whose dp_rank/dp_size differ from the mesh's is refused before training."""
+        from kempnerforge.training.entry import run_training
+
+        _stub_entry(monkeypatch, nn.Linear(4, 4))
+        rank, size = partition
+
+        def data_fn(cfg, runtime, *, tokens_per_image=None):
+            return DataPipeline(dp_rank=rank, dp_size=size)
+
+        with pytest.raises(ValueError, match=rf"dp_rank={rank}, dp_size={size}, but"):
+            run_training(_vlm_config(), data_fn=data_fn)
 
     def test_defaults_to_the_registry_selected_step_body(self, monkeypatch):
         from kempnerforge.training.entry import run_training
@@ -5728,6 +5851,86 @@ class TestCheckpointTiming:
         monkeypatch.setattr(session.tracker, "end_step", record)
         run_training_loop(session)
         assert step_times == [0.0, 0.0]
+
+
+class TestDrainAFinishedSave:
+    """An async save is drained, which moves ``latest`` to it, at the first step boundary
+    at which no rank is still writing it, not at the next save (#490). Each save of
+    ``TestCheckpointTiming``'s session stays pending, and its write running until the test
+    ends it; each drain logs ``checkpoint/wait_sec`` at its step."""
+
+    @staticmethod
+    def _writes_end(session, monkeypatch, at_step: int | None) -> None:
+        """Start each save's write running, and end the one in flight in the step ``at_step``."""
+        ckpt = session.checkpointer
+        save, step_fn = ckpt.save, session.step_fn
+
+        def save_and_write(*args: Any, **kwargs: Any) -> None:
+            save(*args, **kwargs)
+            ckpt.write_ended = False
+
+        def step_and_end(s: TrainingSession, step: int):
+            if step + 1 == at_step:
+                ckpt.write_ended = True
+            return step_fn(s, step)
+
+        monkeypatch.setattr(ckpt, "save", save_and_write)
+        session.step_fn = step_and_end
+
+    def test_a_write_that_ended_is_drained_at_that_steps_vote(self, monkeypatch):
+        config = make_config(max_steps=3)
+        config.checkpoint.interval = 2
+        session, logged = TestCheckpointTiming._session(monkeypatch, config)
+        session.checkpointer.write_ended = True
+        run_training_loop(session)
+        assert TestCheckpointTiming._times(logged, "checkpoint/wait_sec") == [(2, 2.0), (3, 2.0)]
+
+    def test_a_write_still_running_is_drained_at_the_first_vote_after_it_ends(self, monkeypatch):
+        """Step 2's write ends in step 3; step 4's never does, and the final wait drains it."""
+        config = make_config(max_steps=6)
+        config.checkpoint.interval = 2
+        session, logged = TestCheckpointTiming._session(monkeypatch, config)
+        self._writes_end(session, monkeypatch, at_step=3)
+        run_training_loop(session)
+        ckpt = session.checkpointer
+        assert isinstance(ckpt, FakeCheckpointManager)
+        assert ckpt.saved_steps == [2, 4, 6]
+        assert TestCheckpointTiming._times(logged, "checkpoint/wait_sec") == [(3, 2.0), (6, 2.0)]
+
+    def test_a_shutdown_saves_its_checkpoint_rather_than_draining(self, monkeypatch):
+        """A shutdown at step 3 writes the emergency checkpoint, whose save drains step 2's."""
+        config = make_config(max_steps=6)
+        config.checkpoint.interval = 2
+        session, logged = TestCheckpointTiming._session(
+            monkeypatch, config, shutdown_handler=FakeShutdownHandler(after_steps=3)
+        )
+        self._writes_end(session, monkeypatch, at_step=3)
+        run_training_loop(session)
+        ckpt = session.checkpointer
+        assert isinstance(ckpt, FakeCheckpointManager)
+        assert ckpt.saved_steps == [2, 3]
+        assert TestCheckpointTiming._times(logged, "checkpoint/wait_sec") == [(3, 2.0)]
+
+    def test_the_drain_adds_no_reduction_to_the_step(self, monkeypatch):
+        """Both flags ride on the one all-reduce the shutdown vote makes at every step."""
+        import kempnerforge.training.loop as loop
+
+        reductions: list[list[bool]] = []
+        any_rank_each = loop.any_rank_each
+
+        def counted(flags, group):
+            reductions.append(list(flags))
+            return any_rank_each(flags, group)
+
+        monkeypatch.setattr(loop, "any_rank_each", counted)
+        monkeypatch.setattr(loop, "any_rank", lambda *_a: pytest.fail("a second reduction"))
+        config = make_config(max_steps=4)
+        config.checkpoint.interval = 2
+        session, logged = TestCheckpointTiming._session(monkeypatch, config)
+        session.checkpointer.write_ended = True
+        run_training_loop(session)
+        assert reductions == [[False, False]] * 4
+        assert TestCheckpointTiming._times(logged, "checkpoint/wait_sec") == [(2, 2.0), (4, 2.0)]
 
 
 class TestFreezeStageFence:

@@ -42,6 +42,18 @@ def _check_any_rank(rank: int, world: int, port: int, flags: tuple[bool, ...]) -
         assert any_rank(flags[rank], group) is any(flags)
 
 
+def _check_any_rank_each(
+    rank: int, world: int, port: int, flags: tuple[tuple[bool, ...], ...]
+) -> None:
+    from kempnerforge.distributed.utils import any_rank_each, new_control_group
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=PG_TIMEOUT_S)):
+        group = new_control_group(PG_TIMEOUT_S)
+        assert any_rank_each(flags[rank], group) == [
+            any(column) for column in zip(*flags, strict=True)
+        ]
+
+
 def _vote_beside_async_saves(
     rank: int, world: int, port: int, case: str, root: str, out_dir: str
 ) -> None:
@@ -236,6 +248,24 @@ class TestAnyRank:
     @pytest.mark.parametrize("flags", [(False, False), (False, True), (True, True)], ids=str)
     def test_every_rank_gets_the_same_answer(self, flags):
         spawn(_check_any_rank, WORLD, flags)
+
+    def test_each_flag_without_a_group_is_the_local_flag(self):
+        from kempnerforge.distributed.utils import any_rank_each
+
+        assert any_rank_each([True, False], None) == [True, False]
+
+    @pytest.mark.parametrize(
+        "flags",
+        [
+            ((False, False), (False, False)),
+            ((True, False), (False, False)),
+            ((False, True), (True, False)),
+        ],
+        ids=str,
+    )
+    def test_each_flag_is_reduced_on_its_own(self, flags):
+        """One all-reduce answers every flag, each over every rank's value of it."""
+        spawn(_check_any_rank_each, WORLD, flags)
 
     @pytest.mark.timeout(360)
     def test_votes_stay_right_while_async_saves_run(self, tmp_path):

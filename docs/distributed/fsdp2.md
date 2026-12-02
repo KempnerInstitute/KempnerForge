@@ -87,9 +87,9 @@ No shipped config sets `dp_replicate > 1`.
 ## Mixed precision policy
 
 ```python
-default_mp_policy(param_dtype=torch.bfloat16)
+default_mp_policy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
 # returns
-MixedPrecisionPolicy(param_dtype=bfloat16, reduce_dtype=float32)
+MixedPrecisionPolicy(param_dtype=bfloat16, reduce_dtype=float32, cast_forward_inputs=True)
 ```
 
 - **`param_dtype`** — the dtype FSDP2 casts parameters to during
@@ -100,7 +100,69 @@ MixedPrecisionPolicy(param_dtype=bfloat16, reduce_dtype=float32)
 - **`reduce_dtype = float32`** — gradient reductions happen in fp32
   regardless of param dtype. This is the standard "bf16 compute, fp32
   reduce" policy and the source of FSDP2's numerical stability
-  advantage over bare bf16 training.
+  advantage over bare bf16 training. `[train] grad_reduce_dtype`
+  sets it for the training build (see [Gradient reduce dtype](#gradient-reduce-dtype)).
+
+### Gradient reduce dtype
+
+```toml
+[train]
+grad_reduce_dtype = "bf16"      # transformer and adapter; default "fp32"
+
+[vision_encoder]
+grad_reduce_dtype = "bf16"      # the encoder's own unit; default "fp32"
+```
+
+`train.grad_reduce_dtype` is the `reduce_dtype` of the policy the
+training build wraps the transformer with (its blocks and root, every
+pipeline stage, and on a VLM the adapter). With `"bf16"`, each rank's
+gradient is rounded to bf16 and the reduce-scatter, and with replicas
+the all-reduce, run in bf16: half the traffic, at the cost of rounding
+before the sum. When the unit also computes in bf16 the gradients are
+bf16 already and FSDP2 casts nothing before the reduce.
+
+With `grad_accum_steps > 1`, `"bf16"` also changes when the reduce
+runs. `maybe_no_sync` skips the sync of a unit that reduces in fp32
+until the last micro-step: FSDP2 holds its running sum unsharded in
+fp32 and reduces once per step. A unit that reduces in bf16 is left
+syncing on every micro-step, one reduce-scatter per micro-step instead
+of one per step, and FSDP2 adds each reduced gradient into the sharded
+gradient, so its running sum is kept in `master_dtype` and never in
+bf16. The choice is per unit, read from the dtype the unit's policy
+reduces in (its `reduce_dtype`, else its `param_dtype`, as FSDP2
+resolves it, so `MixedPrecisionPolicy(param_dtype=torch.bfloat16)`
+counts as a bf16 reduce): on a VLM the
+transformer and adapter follow `train.grad_reduce_dtype` and the
+encoder follows `vision_encoder.grad_reduce_dtype`, so one can sync
+every micro-step while the other syncs once. A pipeline stage does the
+same with `train.grad_reduce_dtype = "bf16"`: it is built as a stage
+that keeps FSDP2's sync on for each microbatch's backward.
+
+What it does not change:
+
+- The dtype parameters are stored in and gradients are stepped from
+  (`TrainConfig.master_dtype`). With `fp32_master_weights` FSDP2 casts
+  each reduced bf16 gradient back to fp32 on the shard, so accumulation
+  and the optimizer stay fp32.
+- A VLM's vision encoder. Its unit reduces in
+  `[vision_encoder] grad_reduce_dtype`, set apart from
+  `[vision_encoder] mixed_precision`, which is its compute dtype only.
+  In the training build the encoder's policy computes in
+  `mixed_precision` (else `param_dtype`) and reduces in its own
+  `grad_reduce_dtype`, whatever `train.grad_reduce_dtype` is.
+  `build_parallel_model` called directly gives the encoder the
+  `mp_policy` passed in, unchanged, unless one of the two encoder fields
+  asks for something else.
+
+A run FSDP2 does not wrap reduces nothing, so it refuses `"bf16"`.
+`JobConfig.validate` refuses either field without a data-parallel mesh
+(not for `scripts/eval.py`, which validates with `training=False` since
+it reduces no gradient),
+which leaves only one GPU and a pp-only mesh: with `tp > 1` or
+`ep > 1` the mesh keeps a size-1 `dp_shard` dimension, so FSDP2 wraps
+the model and the setting acts. The build also refuses
+`vision_encoder.grad_reduce_dtype = "bf16"` when no step of the run
+trains the encoder.
 
 Pass a custom `MixedPrecisionPolicy` as the `mp_policy` kwarg if you
 need a different combination — most of the time the default is what
