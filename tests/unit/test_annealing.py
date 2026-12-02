@@ -880,8 +880,16 @@ class TestAnnealingShortcutNeedsBothFields:
     """The annealing shortcut makes its phase only from ``data.anneal_start_step > 0`` together
     with ``data.anneal_weights``, and ``data.phases`` take its place, so ``JobConfig.validate``
     refuses either field without the other, and ``data.anneal_weights`` next to
-    ``data.phases``, naming both fields and how to fix the config."""
+    ``data.phases``. On a ``[[data.datasets]]`` mixture the error names both fields and how to
+    fix the config; on a run that builds no mixture, a VLM run or a text run without
+    ``[[data.datasets]]``, it says that the shortcut reweights a mixture the run does not build
+    and asks for the field's removal."""
 
+    WEIGHTS_WITHOUT_A_MIXTURE = (
+        r"^data\.anneal_weights would be ignored: the annealing shortcut reweights a "
+        r"\[\[data\.datasets\]\] mixture, which this run does not build\. Remove "
+        r"data\.anneal_weights\.$"
+    )
     WEIGHTS_ALONE = (
         r"^data\.anneal_weights would be ignored: data\.anneal_start_step is 0, and the annealing "
         r"shortcut makes its phase only from both fields\. Set data\.anneal_start_step to the "
@@ -901,6 +909,34 @@ class TestAnnealingShortcutNeedsBothFields:
             r"data\.anneal_weights to the weights that apply from that step, or leave "
             r"data\.anneal_start_step at 0\.$"
         )
+
+    @staticmethod
+    def _step_without_a_mixture(step: int) -> str:
+        return (
+            rf"^data\.anneal_start_step = {step} would be ignored: the annealing shortcut "
+            r"reweights a \[\[data\.datasets\]\] mixture, which this run does not build\. "
+            r"Remove data\.anneal_start_step\.$"
+        )
+
+    @staticmethod
+    def _runs_without_a_mixture(tiny_video_configs, **data) -> list[JobConfig]:
+        """A text run on ``data.dataset_path``, one on ``data.hf_dataset_name``, one with no data
+        source, an image VLM run and a ``[video]`` run, each with the ``[data]`` fields ``data``."""
+        model, vision, adapter, vlm, video = tiny_video_configs
+        towers = {
+            "model": model,
+            "train": TrainConfig(batch_size=1, seq_len=64),
+            "vision_encoder": vision,
+            "adapter": adapter,
+            "vlm": vlm,
+        }
+        return [
+            JobConfig(data=DataConfig(dataset_path="/data/tokens", **data)),
+            JobConfig(data=DataConfig(hf_dataset_name="org/corpus", **data)),
+            JobConfig(data=DataConfig(**data)),
+            JobConfig(data=DataConfig(**data), **towers),
+            JobConfig(data=DataConfig(**data), video=video, **towers),
+        ]
 
     def test_the_issue_reproduction(self, tmp_path):
         """Two sources of one size at equal weights, and the shortcut setting ``code`` to 9.0 from
@@ -923,7 +959,7 @@ class TestAnnealingShortcutNeedsBothFields:
 
     def test_the_weights_beside_phases_are_refused(self):
         """The phases run instead of the shortcut, so its weights would never apply, even beside
-        phases that set only ``lr_scale``."""
+        phases that set only ``lr_scale``; given to a phase's ``dataset_weights``, they pass."""
         sources = [DatasetSource(name="web", path="/data/web"), DatasetSource(path="/data/code")]
         data = DataConfig(
             datasets=sources,
@@ -932,29 +968,49 @@ class TestAnnealingShortcutNeedsBothFields:
         )
         with pytest.raises(ValueError, match=self.BESIDE_PHASES):
             JobConfig(data=data).validate(world_size=1)
+        data.phases[0].dataset_weights = data.anneal_weights
+        data.anneal_weights = {}
+        JobConfig(data=data).validate(world_size=1)
 
-    def test_a_run_without_a_mixture_refuses_one_field_alone_too(self, tiny_vlm_configs):
-        """A run on one source and a VLM run refuse the whole shortcut as mixture weights (see
-        ``TestMixtureWeightsNeedAMixture``), and either field alone as on a mixture."""
-        model, vision, adapter, vlm = tiny_vlm_configs
+    def test_a_run_without_a_mixture_refuses_one_field_alone_too(self, tiny_video_configs):
+        """A text run without ``[[data.datasets]]`` and a VLM run build no mixture, so they refuse
+        the whole shortcut as mixture weights (see ``TestMixtureWeightsNeedAMixture``), and
+        either field alone with an error that asks for its removal, not for the other field, which
+        would make the whole shortcut. Without the field, they pass."""
         halves = [
-            ({"anneal_weights": {"a": 2.0}}, self.WEIGHTS_ALONE),
-            ({"anneal_start_step": 7}, self._step_alone(7)),
+            ({"anneal_weights": {"a": 2.0}}, self.WEIGHTS_WITHOUT_A_MIXTURE),
+            ({"anneal_start_step": 7}, self._step_without_a_mixture(7)),
         ]
         for half, refusal in halves:
-            single = JobConfig(data=DataConfig(dataset_path="/data/tokens", **half))
-            with pytest.raises(ValueError, match=refusal):
-                single.validate(world_size=1)
-            vlm_run = JobConfig(
-                model=model,
-                train=TrainConfig(batch_size=1, seq_len=64),
-                data=DataConfig(**half),
-                vision_encoder=vision,
-                adapter=adapter,
-                vlm=vlm,
-            )
-            with pytest.raises(ValueError, match=refusal):
-                vlm_run.validate(world_size=1)
+            for run in self._runs_without_a_mixture(tiny_video_configs, **half):
+                with pytest.raises(ValueError, match=refusal):
+                    run.validate(world_size=1)
+        both = {"anneal_start_step": 7, "anneal_weights": {"a": 2.0}}
+        whole_shortcut = r"data\.anneal_start_step and data\.anneal_weights"
+        for run in self._runs_without_a_mixture(tiny_video_configs, **both):
+            with pytest.raises(ValueError, match=whole_shortcut):
+                run.validate(world_size=1)
+        for run in self._runs_without_a_mixture(tiny_video_configs):
+            run.validate(world_size=1)
+
+    def test_a_run_without_a_mixture_refuses_the_weights_beside_lr_scale_phases(
+        self, tiny_video_configs
+    ):
+        """Phases that set only ``lr_scale`` need no mixture, but the shortcut's weights beside
+        them would be ignored on a run that builds none, and as a phase's ``dataset_weights``
+        they would be refused as mixture weights, so the error asks for their removal. The
+        phases pass alone."""
+        lr_only = [TrainingPhase(start_step=5, lr_scale=0.5)]
+        beside = {"phases": lr_only, "anneal_weights": {"a": 2.0}}
+        for run in self._runs_without_a_mixture(tiny_video_configs, **beside):
+            with pytest.raises(ValueError, match=self.WEIGHTS_WITHOUT_A_MIXTURE):
+                run.validate(world_size=1)
+        weighted = [TrainingPhase(start_step=5, lr_scale=0.5, dataset_weights={"a": 2.0})]
+        for run in self._runs_without_a_mixture(tiny_video_configs, phases=weighted):
+            with pytest.raises(ValueError, match=r"data\.phases\[0\]\.dataset_weights"):
+                run.validate(world_size=1)
+        for run in self._runs_without_a_mixture(tiny_video_configs, phases=lr_only):
+            run.validate(world_size=1)
 
     def test_the_fields_may_come_from_the_command_line(self, tmp_path):
         """The check reads the config after the overrides: TOML weights are refused alone and

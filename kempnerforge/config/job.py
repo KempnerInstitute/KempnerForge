@@ -432,6 +432,19 @@ class JobConfig:
                     f"These [data] fields describe token shards, but this run {reads}, so they "
                     f"would be ignored: {settings}. Leave them at their defaults ({reset})."
                 )
+        if self.is_vlm or not self.data.datasets:
+            if self.data.anneal_weights:
+                raise ValueError(
+                    "data.anneal_weights would be ignored: the annealing shortcut reweights a "
+                    "[[data.datasets]] mixture, which this run does not build. Remove "
+                    "data.anneal_weights."
+                )
+            if self.data.anneal_start_step > 0:
+                raise ValueError(
+                    f"data.anneal_start_step = {self.data.anneal_start_step} would be ignored: "
+                    "the annealing shortcut reweights a [[data.datasets]] mixture, which this run "
+                    "does not build. Remove data.anneal_start_step."
+                )
         if self.data.anneal_weights and self.data.phases:
             raise ValueError(
                 "data.anneal_weights would be ignored: data.phases take the place of the "

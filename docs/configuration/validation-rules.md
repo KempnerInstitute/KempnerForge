@@ -506,10 +506,17 @@ data.anneal_weights is nonempty && data.phases is nonempty
 The annealing shortcut makes its phase only from `anneal_start_step > 0`
 together with `anneal_weights`, and `data.phases` run instead of it, so either
 field alone, or the weights beside `data.phases`, would be dropped silently.
-The error names both fields and asks for the missing one or the removal of
-the other; beside `data.phases`, it asks for the weights in a phase's
-`dataset_weights`. `data.phases` with `anneal_start_step > 0` is refused when
-`DataConfig` is built (see [`DataConfig`](#dataconfig-and-nested-types)).
+On a `[[data.datasets]]` mixture, the error names both fields and asks for the
+missing one or the removal of the other; beside `data.phases`, it asks for the
+weights in a phase's `dataset_weights`. A VLM run, or a text run without
+`[[data.datasets]]`, builds no mixture for the shortcut to reweight, and
+refuses the whole shortcut and a phase's `dataset_weights` as mixture weights
+(see [Mixture weights without a mixture](#mixture-weights-without-a-mixture)
+and [A mixture on a VLM run](#a-mixture-on-a-vlm-run)), so there the error
+says that the shortcut reweights a `[[data.datasets]]` mixture, which the run
+does not build, and asks for the field's removal. `data.phases` with
+`anneal_start_step > 0` is refused when `DataConfig` is built (see
+[`DataConfig`](#dataconfig-and-nested-types)).
 
 These checks run here, on the config after the CLI overrides, so a TOML
 can leave the sources to `--data.datasets`, the weights to
