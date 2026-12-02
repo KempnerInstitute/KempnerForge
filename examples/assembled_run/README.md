@@ -160,17 +160,24 @@ uv run pytest examples/assembled_run/tests -v
 ```
 
 The tests run `train.py` end to end on one CPU process, with
-`configs/tiny_cpu.toml` cut to 6 steps on a shard of random tokens. They stop a
-run the way a scheduler does, with `SIGUSR1` after step 3, and resume it in the
-same `checkpoint.dir`:
+`configs/tiny_cpu.toml` cut to 6 steps on random tokens. They stop a run with
+`SIGUSR1`, the manual stop (`scancel --signal=USR1`), after step 3, and resume
+it in the same `checkpoint.dir`:
 
 - The resumed run reads the batches an uninterrupted run reads after step 3,
   and the step losses of the two runs together equal the uninterrupted run's.
   Without `apply_dataloader_state` this test fails.
 - With `apply_dataloader_state` made a no-op, the resumed run still goes on from
   step 3 and finishes, but reads the first batches again: the failure above.
+- On a mixture of two sources that a phase reweights at step 2, the resumed run
+  reads the uninterrupted run's batches too, which it does not when
+  `build_phase_state` gets step 0 instead of the restored step.
+- A NaN streak that stops an uninterrupted run at step 3 stops a run resumed
+  inside it at step 3 too, and a step body that reports documents counts them
+  on across the resume.
 - The signal leaves the emergency checkpoint as `latest`, the claim on
-  `checkpoint.dir` released and the signal handlers as they were.
+  `checkpoint.dir` released and the `SIGTERM` and `SIGUSR1` handlers as they
+  were. A run whose hook raises keeps its claim and its shutdown handler.
 - A VLM config is refused before anything is built, and the entry point passes
   the config and its overrides through.
 
