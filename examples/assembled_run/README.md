@@ -41,14 +41,14 @@ examples/assembled_run/
 ## Run it
 
 On one CPU process, on a shard of random tokens below the tiny model's
-vocabulary size of 256:
+vocabulary size of 256, written under `data/`, which git ignores:
 
 ```bash
-mkdir -p tokens
-uv run python -c "import numpy as np; np.save('tokens/shard_0.npy', \
+mkdir -p data/tokens
+uv run python -c "import numpy as np; np.save('data/tokens/shard_0.npy', \
     np.random.default_rng(0).integers(0, 256, 1_000_000, dtype=np.uint16))"
 uv run python examples/assembled_run/train.py examples/assembled_run/configs/tiny_cpu.toml \
-    --data.dataset_path=tokens
+    --data.dataset_path=data/tokens
 ```
 
 It trains 2000 steps and saves a checkpoint every 500 to
@@ -75,7 +75,7 @@ code; the names after it are the core pieces it orders.
 1. **The shutdown timeouts before the process group** (`train`;
    `resolve_shutdown_timeouts`). A malformed `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`
    stops the run before any rank joins the process group.
-2. **The runtime before any other phase** (`start_runtime`;
+2. **The runtime before any build phase** (`start_runtime`;
    `setup_distributed`). The config is checked for the world size before the
    process group starts, and the model is built on the runtime's device and
    mesh, its initial weights drawn from the RNGs seeded with `train.seed`.
