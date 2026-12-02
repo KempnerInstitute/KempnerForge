@@ -201,7 +201,7 @@ CI runs on every push to `main` and every PR. All jobs must pass before merge.
 | Job | What it checks | Runs on |
 |-----|----------------|---------|
 | `lint` | `ruff check` + `ruff format --check` + `pyright` | Every push/PR |
-| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg) | Every push/PR |
+| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg, which first checks that each one is installed at exactly that bound) | Every push/PR |
 | `gpu-tests` | `pytest tests/integration/` | Manual dispatch |
 | `<example>-tests` | `examples/<example>/tests` in one pytest session, manual-only tiers excluded | Pushes/PRs touching `examples/<example>/`, `kempnerforge/`, `pyproject.toml`, `uv.lock` or the workflow |
 
@@ -490,7 +490,7 @@ uv add --group dev <package>
 
 Always use `uv`, never pip, conda, or venv. PyTorch is pinned to the CUDA 13.0 index in `pyproject.toml`.
 
-Every runtime dependency needs a lower bound (`uv add` writes one at the version it resolves). The `unit-tests (dependency floors)` CI leg installs each runtime dependency at its lower bound and runs the unit tests, so a bound must be a version the code works with, and a dependency without one would be installed at its oldest release. Lower a bound only after that leg passes with it.
+Every runtime dependency needs a lower bound (`uv add` writes one at the version it resolves), and every library `kempnerforge` imports must be declared, even one another dependency already installs; `tests/unit/test_check_dependency_floors.py` checks both. The `unit-tests (dependency floors)` CI leg installs each runtime dependency at its lower bound and runs the unit tests, so a bound must be a version the code works with. Its install takes the lowest version the other requirements allow, which is newer than a bound set below that, so the leg first runs `scripts/check_dependency_floors.py`: it fails, naming each one, when a dependency in `[project].dependencies` or the `video` group is installed at a version other than its lower bound, is missing, or declares no bound. Raise such a bound to the version the leg installed, and lower a bound only after that leg passes with it.
 
 ## Quick Reference
 
