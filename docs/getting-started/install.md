@@ -65,7 +65,7 @@ its lower bound on Python 3.12 and runs the unit tests. Before the tests,
 install at exactly its lower bound, which happens when the bound is lower than
 the other requirements allow. The commands are in `.github/workflows/ci.yml`.
 The floors are tested on Python 3.12 only: some of the oldest releases, such as
-Pillow 10.0.0, PyYAML 6.0.1 and NumPy 1.26.0, publish no wheels for Python 3.13
+Pillow 10.0.0, PyYAML 6.0.1 and NumPy 1.26.1, publish no wheels for Python 3.13
 or newer.
 
 ## Optional: docs dependencies
