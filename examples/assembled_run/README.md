@@ -32,8 +32,10 @@ sign is a log line that is missing, `Applied stashed dataloader state`.
 examples/assembled_run/
 ├── README.md
 ├── train.py              # the run, phase by phase; train.py <config.toml> [overrides]
-└── configs/
-    └── tiny_cpu.toml     # a model that trains on one CPU process
+├── configs/
+│   └── tiny_cpu.toml     # a model that trains on one CPU process
+└── tests/
+    └── test_assembled_run.py   # end to end on one CPU process: stop, resume, data, losses
 ```
 
 ## Run it
@@ -149,3 +151,28 @@ code; the names after it are the core pieces it orders.
 device 0. On a machine without one, `start_runtime` sets the single process up
 itself, as its docstring describes; with a GPU it calls `setup_distributed`, as
 `run_training` does.
+
+## Tests
+
+```bash
+uv run pytest examples/assembled_run/tests -v
+```
+
+The tests run `train.py` end to end on one CPU process, with
+`configs/tiny_cpu.toml` cut to 6 steps on a shard of random tokens. They stop a
+run the way a scheduler does, with `SIGUSR1` after step 3, and resume it in the
+same `checkpoint.dir`:
+
+- The resumed run reads the batches an uninterrupted run reads after step 3,
+  and the step losses of the two runs together equal the uninterrupted run's.
+  Without `apply_dataloader_state` this test fails.
+- With `apply_dataloader_state` made a no-op, the resumed run still goes on from
+  step 3 and finishes, but reads the first batches again: the failure above.
+- The signal leaves the emergency checkpoint as `latest`, the claim on
+  `checkpoint.dir` released and the signal handlers as they were.
+- A VLM config is refused before anything is built, and the entry point passes
+  the config and its overrides through.
+
+CI runs them in the `assembled-run-tests` job of
+`.github/workflows/ci-example.yml`, for changes to this directory,
+`kempnerforge/`, `pyproject.toml`, `uv.lock` or the workflow.
