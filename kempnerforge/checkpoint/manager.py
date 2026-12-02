@@ -1232,10 +1232,10 @@ def _stage_view(
 
     Returns:
         The param groups the stage loads, each the saved group one of its groups takes, with
-        the settings saved and the stage's own parameters of the names saved; ``saved_keys``
-        with those groups renumbered in the stage's order (see ``_keys_for_stage``); and
-        ``saved_modules`` in that order, or as given when it does not name one module per saved
-        group.
+        every setting saved, of which ``_keep_stage_settings`` keeps the stage group's own, and
+        the stage's own parameters of the names saved; ``saved_keys`` with those groups
+        renumbered in the stage's order (see ``_keys_for_stage``); and ``saved_modules`` in
+        that order, or as given when it does not name one module per saved group.
 
     Raises:
         RuntimeError: The stage's groups cannot take saved groups (see
@@ -1254,6 +1254,62 @@ def _stage_view(
     if saved_modules is not None and len(saved_modules) == len(saved_groups):
         saved_modules = [saved_modules[source] for source in sources]
     return loaded, _keys_for_stage(saved_keys, sources), saved_modules
+
+
+def _keep_stage_settings(
+    template_groups: Sequence[Mapping[str, Any]], loaded: list[dict[str, Any]], where: Path
+) -> None:
+    """Keep in each param group a pipeline stage loads the settings of its own group alone.
+
+    ``loaded`` holds the saved group each of the stage's groups takes (see ``_stage_view``),
+    in the order of ``template_groups``, the stage's own groups once ``_fit_saved_optimizer``
+    has dropped the keys their checkpoint predates (see ``_drop_legacy_group_keys``). A load
+    without pipeline parallelism reads each group through its own group's keys, so a setting
+    the save lacks fails it and one only the save has stays unread; a stage's load does the
+    same here.
+
+    Raises:
+        RuntimeError: A saved group lacks a setting of the stage's group that takes it.
+    """
+    for index, (group, taken) in enumerate(zip(template_groups, loaded, strict=True)):
+        missing = sorted(set(group) - set(taken))
+        if missing:
+            raise RuntimeError(
+                f"{where} was saved without pipeline parallelism, and the saved param group "
+                f"this stage's param group {index} takes has no {missing}, which this "
+                "stage's group has, as when the optimizer gained a setting since the save. "
+                "Build the stage's optimizer as the checkpoint's was built, or "
+                f"{_fresh_optimizer_route(where)}"
+            )
+        loaded[index] = {key: taken[key] for key in group}
+
+
+def _check_stage_state_saved(
+    names: Iterable[str], saved_keys: Iterable[str], left_out: Container[str], where: Path
+) -> None:
+    """Refuse a stage's load of a checkpoint without state or a record for one of ``names``.
+
+    A checkpoint written before the save recorded the parameters held without state has
+    neither for a parameter that never stepped. DCP's read of the stage's shards would fail
+    on that stage alone, with the other stages left waiting for it, so the stage refuses it
+    here instead, while every rank still agrees, before any read. Names in ``left_out`` are
+    the ones a freeze stage unfreezes, which resume without state.
+
+    Raises:
+        RuntimeError: The checkpoint holds neither optimizer state nor a never-stepped record
+            for a name in ``names`` outside ``left_out``.
+    """
+    unsaved = sorted(
+        name for name in _params_the_save_left_out(names, saved_keys) if name not in left_out
+    )
+    if unsaved:
+        raise RuntimeError(
+            f"{where} was saved without pipeline parallelism, and holds neither optimizer "
+            f"state nor a never-stepped record for {len(unsaved)} parameters of this stage, "
+            f"such as {unsaved[:5]}, as a checkpoint saved before that record was kept holds "
+            "a parameter that never stepped, so the read would fail on this stage alone. "
+            f"Instead, {_fresh_optimizer_route(where)}"
+        )
 
 
 def _load_train_state(path: Path) -> dict[str, Any]:
@@ -2612,7 +2668,7 @@ class CheckpointManager:
                         dcp_dir, saved_keys, names, left_out, saved_modules
                     )
                     stage_groups.extend(groups)
-                return _fit_saved_optimizer(
+                taken = _fit_saved_optimizer(
                     template,
                     owners,
                     self.optimizer if positional else None,
@@ -2623,6 +2679,10 @@ class CheckpointManager:
                     modules,
                     expert_layout(self.model),
                 )
+                if restaged:
+                    _keep_stage_settings(template["param_groups"], stage_groups, dcp_dir)
+                    _check_stage_state_saved(template["state"], saved_keys, left_out, dcp_dir)
+                return taken
 
             check_error = _attempt(lambda: fitted.append(fit()))
             unsaved_groups = fitted[0] if fitted else []

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -264,11 +265,20 @@ def _chain_losses(stages: list[tuple], batches: list[torch.Tensor]) -> list[floa
     return losses
 
 
-def _save_trained(root: Path, settings: OptimizerConfig, untrained: str = "") -> None:
+def _save_trained(
+    root: Path,
+    settings: OptimizerConfig,
+    untrained: str = "",
+    unstepped: str = "",
+    edit_groups: Callable[[list[Any]], None] | None = None,
+) -> None:
     """Save the whole model without PP after a step of the optimizer ``settings`` builds.
 
     The parameters whose names start with ``untrained`` are frozen before it is built, so it
-    holds none of them.
+    holds none of them, and those whose names start with ``unstepped`` lose their gradient
+    before the step, so it holds them without state. ``edit_groups``, when given, changes the
+    param groups of the optimizers the manager checkpoints before the save, as another
+    version of them would have saved them.
     """
     model = Transformer(MODEL)
     model.load_state_dict(_source())
@@ -277,10 +287,27 @@ def _save_trained(root: Path, settings: OptimizerConfig, untrained: str = "") ->
     optimizer = build_optimizer(model, settings)
     tokens = _batches()[0]
     _loss(model(tokens), tokens).backward()
+    for name, param in model.named_parameters():
+        if unstepped and name.startswith(unstepped):
+            param.grad = None
     optimizer.step()
-    CheckpointManager(CheckpointConfig(dir=str(root)), model, optimizer).save(
-        STEP, tokens_seen=TOKENS
-    )
+    manager = CheckpointManager(CheckpointConfig(dir=str(root)), model, optimizer)
+    if edit_groups is not None:
+        edit_groups(manager.checkpointed_optimizers)
+    manager.save(STEP, tokens_seen=TOKENS)
+
+
+def _without_inner_betas(optimizers: list[Any]) -> None:
+    """Take ``betas`` out of the param groups of Muon's inner AdamW."""
+    for group in optimizers[1].param_groups:
+        del group["betas"]
+
+
+def _with_an_unknown_setting(optimizers: list[Any]) -> None:
+    """Give every param group a setting no optimizer here has."""
+    for optimizer in optimizers:
+        for group in optimizer.param_groups:
+            group["unknown_setting"] = 1
 
 
 class TestManagerArguments:
@@ -400,17 +427,37 @@ class TestStageResumesAFlatOptimizer:
         hidden.square().mean().backward()
         optimizer.step()
 
+    def test_a_setting_only_the_save_has_stays_out_of_every_stage(self, tmp_path):
+        """A load without PP reads each group through its own group's keys, so a setting that
+        only the saved groups have stays unread; each stage leaves it out too."""
+        settings = _settings("muon")
+        _save_trained(tmp_path / "flat", settings, edit_groups=_with_an_unknown_setting)
+        for stage in range(3):
+            module = _stage(stage, 3)
+            manager = CheckpointManager(
+                CheckpointConfig(dir=str(tmp_path / "run")),
+                module,
+                build_optimizer(module, settings),
+                pp_rank=stage,
+                pp_size=3,
+            )
+            manager.load(path=str(tmp_path / "flat" / f"step_{STEP}"))
+            assert manager.restored_optimizer
+            groups = [g for opt in manager.checkpointed_optimizers for g in opt.param_groups]
+            assert groups and not any("unknown_setting" in group for group in groups)
+
 
 class TestStageRefusesAFlatOptimizer:
     @staticmethod
-    def _refusal(tmp_path: Path, stage: int, optimizer_for: Any) -> str:
-        """Load the saved checkpoint into stage ``stage`` of two, with the optimizer
+    def _refusal(tmp_path: Path, stage: int, optimizer_for: Any, stages: int = 2) -> str:
+        """Load the saved checkpoint into stage ``stage`` of ``stages``, with the optimizer
         ``optimizer_for`` builds for it; return the refusal, which leaves its weights as they
         were."""
-        module = _stage(stage, 2)
+        module = _stage(stage, stages)
         before = {key: value.clone() for key, value in module.state_dict().items()}
         config = CheckpointConfig(dir=str(tmp_path / "run"))
-        manager = CheckpointManager(config, module, optimizer_for(module), pp_rank=stage, pp_size=2)
+        optimizer = optimizer_for(module)
+        manager = CheckpointManager(config, module, optimizer, pp_rank=stage, pp_size=stages)
         expected = rf"saved without pipeline parallelism.*{FRESH_OPTIMIZER}"
         with pytest.raises(RuntimeError, match=expected) as refusal:
             manager.load(path=str(tmp_path / "flat" / f"step_{STEP}"))
@@ -459,6 +506,31 @@ class TestStageRefusesAFlatOptimizer:
         assert (
             "this stage's param group 0 holds no parameter the saved optimizer held, and the "
             "checkpoint has no empty param group 0"
+        ) in message
+
+    def test_a_saved_group_without_a_setting_of_the_stage_group_is_refused(self, tmp_path):
+        """The saved groups of Muon's inner AdamW lack ``betas``, as a save made before the
+        optimizer gained a setting would. A load without PP fails on it, and the middle one of
+        three stages refuses it too, where its first step would have failed."""
+        settings = _settings("muon")
+        _save_trained(tmp_path / "flat", settings, edit_groups=_without_inner_betas)
+        message = self._refusal(
+            tmp_path, 1, lambda module: build_optimizer(module, settings), stages=3
+        )
+        assert "the saved param group this stage's param group 1 takes has no ['betas']" in message
+
+    def test_a_parameter_without_state_or_record_is_refused(self, tmp_path, monkeypatch):
+        """Saved before the never-stepped record was kept, the checkpoint lists the output head,
+        which never stepped, with neither state nor a record, so the last stage's read would
+        fail on that stage alone; it refuses before the read."""
+        settings = _settings("adamw")
+        with monkeypatch.context() as patch:
+            patch.setattr(manager_module, "_never_stepped_record", lambda optim_state: {})
+            _save_trained(tmp_path / "flat", settings, unstepped="output_head.")
+        message = self._refusal(tmp_path, 1, lambda module: build_optimizer(module, settings))
+        assert (
+            "holds neither optimizer state nor a never-stepped record for 1 parameters of this "
+            "stage, such as ['output_head.proj.weight']"
         ) in message
 
 
@@ -736,26 +808,45 @@ def _check_stages_continue_a_flat_run(
             assert not resumed
 
 
-def _check_a_stage_refuses_on_every_rank(rank: int, world: int, port: int, root: str):
-    """The output head did not train in a run saved without PP, so its optimizer holds no state
-    of it. The last of two stages, which trains the head, refuses the optimizer state; every
-    rank raises before any tensor is read, and none is left waiting for another."""
+HEAD_REFUSALS = {
+    "untrained": (
+        "none of the checkpoint's param groups lists 1 parameters of this stage's param group "
+        "0, such as ['output_head.proj.weight']"
+    ),
+    "unrecorded": (
+        "holds neither optimizer state nor a never-stepped record for 1 parameters of this "
+        "stage, such as ['output_head.proj.weight']"
+    ),
+}
+
+
+def _check_a_stage_refuses_on_every_rank(rank: int, world: int, port: int, root: str, case: str):
+    """The run saved without PP left its optimizer without state of the output head: under
+    ``untrained`` the head did not train, so the optimizer held none of it, and under
+    ``unrecorded`` it never stepped in a checkpoint saved before the never-stepped record was
+    kept, which a stage's read would fail on alone. The last of two stages, which trains the
+    head, refuses the optimizer state; every rank raises before any tensor is read, and none
+    is left waiting for another."""
     with gloo_group(rank, world, port):
         flat = _mesh((world,), ("dp_shard",))
         config, runtime, _ = _job(rank, world, flat, f"{root}/flat")
         model = Transformer(MODEL)
         model.load_state_dict(_source())
         assert model.output_head is not None
-        model.output_head.proj.weight.requires_grad_(False)
+        model.output_head.proj.weight.requires_grad_(case != "untrained")
         apply_fsdp2(model, flat, mp_policy=FP32)
         optimizer = build_optimizer(model, OptimizerConfig(fused=False))
         for param in model.parameters():
-            if param.requires_grad:
+            if param.requires_grad and param is not model.output_head.proj.weight:
                 param.grad = torch.ones_like(param)
         optimizer.step()
         manager = build_checkpoint_manager(config, runtime, model, optimizer, None)
+        recorded = manager_module._never_stepped_record
+        if case == "unrecorded":
+            manager_module._never_stepped_record = lambda optim_state: {}
         manager.save(STEP, tokens_seen=TOKENS)
         manager.wait()
+        manager_module._never_stepped_record = recorded
         staged = _mesh((world,), ("pp",))
         config, runtime, pipeline = _job(
             rank, world, staged, f"{root}/staged", load_path=f"{root}/flat/step_{STEP}"
@@ -768,10 +859,7 @@ def _check_a_stage_refuses_on_every_rank(rank: int, world: int, port: int, root:
         outcomes = _outcomes(world, lambda: restore_checkpoint(config, stage_module, None, manager))
         assert outcomes[0] == ("RuntimeError", "Checkpoint load failed on ranks [1]"), outcomes
         assert outcomes[1] is not None and outcomes[1][0] == "RuntimeError", outcomes
-        assert (
-            "none of the checkpoint's param groups lists 1 parameters of this stage's param "
-            "group 0, such as ['output_head.proj.weight']"
-        ) in outcomes[1][1]
+        assert HEAD_REFUSALS[case] in outcomes[1][1]
         _assert_holds(_full(stage_module), before)
 
 
@@ -957,8 +1045,9 @@ class TestAcrossRanks:
         the whole matrices, so the sharded run and the stages, which shard nothing, step alike."""
         spawn(_check_stages_continue_a_flat_run, stages, str(tmp_path), setup, overrides)
 
-    def test_a_stage_that_refuses_the_optimizer_state_stops_every_rank(self, tmp_path):
-        spawn(_check_a_stage_refuses_on_every_rank, 2, str(tmp_path))
+    @pytest.mark.parametrize("case", list(HEAD_REFUSALS))
+    def test_a_stage_that_refuses_the_optimizer_state_stops_every_rank(self, tmp_path, case):
+        spawn(_check_a_stage_refuses_on_every_rank, 2, str(tmp_path), case)
 
     def test_a_stage_checkpoint_exports_as_the_one_saved_without_pp(self, tmp_path):
         """The same weights saved at pp=2 x dp_shard=2 and at dp_shard=4 export the same files."""

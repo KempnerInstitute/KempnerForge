@@ -1479,6 +1479,8 @@
         "_stage_group_sources(stage_groups, saved_groups, left_out, where) -> list[int] (the saved group each param group of a pipeline stage takes, by the names it lists; a group without parameters the save held takes the empty saved group in its place; refuses a group no saved group or several hold, and two groups of one saved group, naming the fresh-optimizer route)",
         "_keys_for_stage(saved_keys, sources) -> dict (the index keys with the taken saved groups renumbered in the stage's order and no other group listed, so the _fit_saved_optimizer checks read the stage's groups)",
         "_stage_view(dcp_dir, saved_keys, stage_groups, left_out, saved_modules) -> (groups, keys, modules) (how a pipeline stage loads a flat checkpoint's optimizer: the saved group each of its groups takes, listing the stage's parameters alone, which load() sets after DCP reads the per-parameter state; the renumbered keys; the recorded group modules in the stage's order)",
+        "_keep_stage_settings(template_groups, loaded, where) (each loaded stage group keeps its own group's settings alone, as a load without PP reads them through its keys; refuses a saved group that lacks one, the legacy keys _fit_saved_optimizer dropped excepted)",
+        "_check_stage_state_saved(names, saved_keys, left_out, where) (refuses a stage parameter outside left_out with neither saved optimizer state nor a never-stepped record, as a checkpoint written before that record holds for one that never stepped, before the read that would fail on that stage alone)",
         "_params_the_save_left_out(fqns, saved_keys, layout) -> set[str] (named parameters with neither saved optimizer state nor a never-stepped record, compared by global expert names under expert parallelism)",
         "_restore_left_out(optim_state, template_groups, left_out, where) (empty state for them, in the saved group of their group's other parameters, every EP rank's experts included, or an empty saved group in its place; refuses a name the saved groups list; load() agrees on its outcome across ranks)"
       ],
@@ -2154,14 +2156,14 @@
           "TestManagerArguments(3)",
           "TestSavedDegree(2)",
           "TestStageLoadsAFlatCheckpoint(6)",
-          "TestStageResumesAFlatOptimizer(11)",
-          "TestStageRefusesAFlatOptimizer(4)",
+          "TestStageResumesAFlatOptimizer(12)",
+          "TestStageRefusesAFlatOptimizer(6)",
           "TestStageCheckpointRefusals(4)",
           "TestStageCheckpointLoads(4)",
           "TestResumeFallback(2)",
-          "TestAcrossRanks(10)"
+          "TestAcrossRanks(11)"
         ],
-        "count": 46
+        "count": 50
       },
       "tests/unit/test_ep_checkpoint.py": {
         "classes": [
