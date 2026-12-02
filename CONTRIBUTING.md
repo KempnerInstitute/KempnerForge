@@ -61,6 +61,14 @@ uv run torchrun --nproc_per_node=4 -m pytest tests/distributed/ -v
 uv run pytest tests/e2e/ --e2e -v
 ```
 
+## Contribution Terms
+
+By submitting a contribution, you confirm that you have not knowingly introduced a bug or vulnerability into it without disclosing it, for any purpose, including research or the evaluation of human or automated reviewers. Known limitations are welcome when the pull request states them. If you want to study our review process, contact the maintainers before you submit anything. A contribution that breaks this is reverted, and its author may be blocked from the project and reported to their institution.
+
+Maintainers may take over a pull request: push changes to its branch or carry it into a new pull request, modify it further, and then merge or close it. We do this when a pull request has stalled, or when the remaining changes are larger than we want to wait for. You keep credit for what you contributed: your commits keep your authorship, and when we carry your work into a new pull request we credit you there, for example with a `Co-authored-by:` line. On a pull request from a fork, leave "Allow edits by maintainers" checked so that we can push to it.
+
+To report a security vulnerability, do not open an issue or a pull request: follow the [security policy](https://github.com/KempnerInstitute/KempnerForge/blob/main/SECURITY.md).
+
 ## Contribution Workflow
 
 ### Step 1: Open an Issue
@@ -163,6 +171,9 @@ Open a PR on GitHub targeting `main`. Use this structure:
 - [ ] `uv run pytest tests/unit/ -v` passes (N tests, 0 failures)
 - [ ] `uv run pytest tests/e2e/ --e2e -v` passes (if applicable)
 - [ ] Tested on N GPUs with config: `configs/train/debug.toml --scheduler.wsd_decay_type=sqrt`
+
+## Contribution terms
+- [ ] I have read the contribution terms and this PR follows them
 
 Closes #42
 ```
