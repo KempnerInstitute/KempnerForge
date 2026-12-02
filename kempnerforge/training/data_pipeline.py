@@ -237,14 +237,19 @@ def _configured_phases(config: JobConfig) -> list[TrainingPhase]:
     return []
 
 
+def _phase_weights(phase: TrainingPhase, base: dict[str, float], names: list[str]) -> list[float]:
+    """The weights ``phase`` gives the sources ``names``: its own, else their ``base`` weight."""
+    return [phase.dataset_weights.get(name, base[name]) for name in names]
+
+
 def _build_mixture_pipeline(
     config: JobConfig, dp_rank: int, dp_size: int, eos_token_id: int | None
 ) -> DataPipeline:
     """Weighted mixture over ``[[data.datasets]]`` sources.
 
     The sampler is built with the weights a data phase at step 0 sets, if one
-    does, and the weights of every later phase are checked against it here, so
-    weights the sampler would refuse stop the run before training starts.
+    does, so such a phase can turn off a source the sampler would refuse to
+    weight; ``build_phase_state`` checks every phase's weights before training.
     """
     tc = config.train
 
@@ -281,13 +286,10 @@ def _build_mixture_pipeline(
 
     mixture_dataset = MixtureDataset(sub_datasets, names)
     base: dict[str, float] = dict(zip(names, weights, strict=True))
-    schedule = [
-        (phase.start_step, [phase.dataset_weights.get(name, base[name]) for name in names])
-        for phase in _configured_phases(config)
-    ]
+    first = next((phase for phase in _configured_phases(config) if phase.start_step == 0), None)
     sampler = MixtureSampler(
         cumulative_sizes=mixture_dataset.cumulative_sizes,
-        weights=next((w for start, w in schedule if start == 0), weights),
+        weights=weights if first is None else _phase_weights(first, base, names),
         num_replicas=dp_size,
         rank=dp_rank,
         shuffle=True,
@@ -295,12 +297,6 @@ def _build_mixture_pipeline(
         temperature=config.data.mix_temperature,
         names=names,
     )
-    for start, phase_weights in schedule:
-        if start > 0:
-            try:
-                sampler.check_weights(phase_weights)
-            except ValueError as error:
-                raise ValueError(f"Data phase at step {start}: {error}") from error
     dataloader = StatefulDataLoader(
         mixture_dataset,
         batch_size=tc.batch_size,
@@ -425,8 +421,12 @@ class DataFn(Protocol):
         ``get_dp_info(runtime.device_mesh)``: the loop scales token counts by
         ``dp_size``, and ``run_training`` refuses any other pair. Annealing
         phases need ``mixture_dataset``, ``mixture_sampler`` and
-        ``mixture_weights``, and a resume restores the loader's position only
-        if it has ``state_dict`` and ``load_state_dict``.
+        ``mixture_weights``. Build the sampler with the weights a data phase at
+        step 0 sets, if one does: ``MixtureSampler`` refuses a positive weight on
+        a sub-dataset that gives no rank a sample, and ``build_phase_state``
+        checks every phase's weights against it before training. A resume
+        restores the loader's position only if it has ``state_dict`` and
+        ``load_state_dict``.
         """
         ...
 
@@ -561,10 +561,16 @@ class _EvalTensorDataset(torch.utils.data.Dataset):
 def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> PhaseState:
     """Resolve data-annealing phases and apply each one active at ``step``, the run's first.
 
-    Every phase with ``start_step <= step`` is applied in order, so a phase at step 0 sets
-    the ``lr_scale``, and on a mixture the sampler weights, the first step of a fresh run
-    uses, and a resume re-derives the phase it stopped in. The ``lr_scale`` applies with or
-    without a mixture.
+    On a mixture, every phase's weights are first checked against the sampler, whichever
+    builder made it, so weights it would refuse stop the run before training, also for a
+    phase that starts after ``max_steps``. Every phase with ``start_step <= step`` is then
+    applied in order, so a phase at step 0 sets the ``lr_scale``, and on a mixture the
+    sampler weights, the first step of a fresh run uses, and a resume re-derives the phase
+    it stopped in. The ``lr_scale`` applies with or without a mixture.
+
+    Raises:
+        ValueError: The sampler refuses a phase's weights; the message names its
+            ``start_step``.
     """
     phases = _configured_phases(config)
 
@@ -573,6 +579,7 @@ def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> Phase
         original_weights=dict(data.mixture_weights),
         temperature=config.data.mix_temperature,
     )
+    _check_phase_weights(state, data)
 
     for i, phase in enumerate(phases):
         if step >= phase.start_step:
@@ -586,6 +593,19 @@ def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> Phase
     return state
 
 
+def _check_phase_weights(state: PhaseState, data: DataPipeline) -> None:
+    """Refuse a phase whose weights ``data``'s mixture sampler refuses, naming its start."""
+    mixture, sampler = data.mixture_dataset, data.mixture_sampler
+    if mixture is None or sampler is None:
+        return
+    for phase in state.phases:
+        weights = _phase_weights(phase, state.original_weights, mixture.dataset_names)
+        try:
+            sampler.check_weights(weights)
+        except ValueError as error:
+            raise ValueError(f"Data phase at step {phase.start_step}: {error}") from error
+
+
 def _apply_phase(phase: TrainingPhase, state: PhaseState, data: DataPipeline) -> bool:
     """Make ``phase`` the active one: its ``lr_scale``, and its weights on ``data``'s mixture.
 
@@ -595,10 +615,7 @@ def _apply_phase(phase: TrainingPhase, state: PhaseState, data: DataPipeline) ->
     mixture, sampler = data.mixture_dataset, data.mixture_sampler
     if mixture is None or sampler is None:
         return False
-    new_weights = [
-        phase.dataset_weights.get(name, state.original_weights[name])
-        for name in mixture.dataset_names
-    ]
+    new_weights = _phase_weights(phase, state.original_weights, mixture.dataset_names)
     sampler.update_weights(new_weights, temperature=state.temperature)
     return True
 

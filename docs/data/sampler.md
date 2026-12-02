@@ -139,10 +139,11 @@ its share of the epoch goes to the others, so every rank yields `len()`
 samples, also when a temperature gives a zero weight a small probability.
 
 The training pipeline builds the sampler with the weights a data phase at
-step 0 sets, so such a phase can give a small source weight 0, and checks
-the weights of every later phase with `check_weights` before training
-starts, so a phase that would weight a small source stops the run then,
-not when it begins.
+step 0 sets, so such a phase can give a small source weight 0.
+`build_phase_state` checks every phase's weights with `check_weights`
+before training starts, also against a mixture a `data_fn` built, so a
+phase that would weight a small source stops the run then, not when it
+begins.
 
 Each `__iter__()` then does:
 
