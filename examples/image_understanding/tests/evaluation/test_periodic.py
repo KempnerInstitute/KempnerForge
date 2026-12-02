@@ -25,6 +25,13 @@ from evaluation.periodic import (
     child_environment,
 )
 
+from kempnerforge.checkpoint.layout import (
+    DCP_INDEX_FILE,
+    METADATA_FILE,
+    TRAIN_STATE_FILE,
+    is_complete_checkpoint,
+    stage_dir,
+)
 from kempnerforge.config.job import JobConfig
 from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.training.hooks import HookRunner
@@ -103,18 +110,26 @@ def make_settings(tmp_path: Path, command: str = COMMAND, **options: Any) -> Per
     )
 
 
-def save_step(run: Path, step: int, *, complete: bool = True) -> Path:
+def save_step(run: Path, step: int, *, complete: bool = True, stages: int = 0) -> Path:
+    """A ``step_N`` with ``train_state.pt`` and, when ``complete``, the rest of a save.
+
+    The rest is a DCP index at its top, or in each of ``pp0/`` to ``pp{stages - 1}/``, and a
+    ``metadata.json`` that records no pipeline degree (see ``finish_flush``).
+    """
     step_dir = run / f"step_{step}"
     step_dir.mkdir(parents=True)
-    names = (".metadata", "train_state.pt", "metadata.json") if complete else ("train_state.pt",)
-    for name in names:
-        (step_dir / name).write_text("")
+    (step_dir / TRAIN_STATE_FILE).write_text("")
+    if complete:
+        finish_flush(step_dir, stages=stages)
     return step_dir
 
 
-def finish_flush(step_dir: Path) -> None:
-    (step_dir / ".metadata").write_text("")
-    (step_dir / "metadata.json").write_text("")
+def finish_flush(step_dir: Path, *, stages: int = 0) -> None:
+    for index_dir in [stage_dir(step_dir, k) for k in range(stages)] or [step_dir]:
+        index_dir.mkdir(exist_ok=True)
+        (index_dir / DCP_INDEX_FILE).write_text("")
+    record = {"step": int(step_dir.name.removeprefix("step_")), "tokens_seen": 0}
+    (step_dir / METADATA_FILE).write_text(json.dumps(record))
 
 
 def write_record(output: Path, name: str, checkpoint: str | Path) -> Path:
@@ -1181,11 +1196,10 @@ def test_the_hook_resolves_the_resumed_checkpoint_with_the_runs_pipeline_degree(
     tmp_path: Path, run: Path, rank_zero: None
 ) -> None:
     save_step(run, 100)
-    first_stage = run / "step_200" / "pp0"
-    first_stage.mkdir(parents=True)
-    (first_stage / ".metadata").write_text("")
-    (run / "step_200" / "train_state.pt").write_text("")
+    step_200 = save_step(run, 200, stages=1)
     (run / "latest").symlink_to("step_200")
+    assert is_complete_checkpoint(step_200, 1)
+    assert not is_complete_checkpoint(step_200, 2)
     config = config_for(run)
     assert first_look(tmp_path, config) == ("begin", (str(run), 200, False))
     config.distributed.pp = 2
@@ -1223,22 +1237,16 @@ def test_the_first_look_logs_no_resume_lines_while_other_ranks_begin_to_save_ste
     assert [message for message in core_log.messages if "Auto-resume" in message] == []
 
 
-RESUME_LOGGERS = {
-    "kempnerforge.resilience.elastic",
-    "kempnerforge.checkpoint.layout",
-    "kempnerforge.checkpoint.manager",
-}
-
-
 def fall_back_past_a_warning_of_each_resume_logger(run: Path) -> None:
     """A run whose resume skips ``latest`` and lands on a step without ``train_state.pt``.
 
-    Every step's empty ``metadata.json`` and ``.metadata`` cannot be read, so the look
-    logs through every logger of ``RESUME_LOGGERS``.
+    The resume warns that it skips ``latest`` and ``step_300``, which hold no DCP index, and
+    that the empty index of ``step_200``, read to tell whether it holds optimizer state,
+    cannot be read: a warning through each logger the first look silences.
     """
     save_step(run, 100)
-    (save_step(run, 200) / "train_state.pt").unlink()
-    (save_step(run, 300) / ".metadata").unlink()
+    (save_step(run, 200) / TRAIN_STATE_FILE).unlink()
+    (save_step(run, 300) / DCP_INDEX_FILE).unlink()
     (run / "latest").symlink_to("step_300")
 
 
@@ -1249,7 +1257,7 @@ def test_the_first_look_logs_nothing_when_the_resume_falls_back_and_the_run_then
     assert first_look(tmp_path, config_for(run)) == ("begin", (str(run), 200, False))
     assert core_log.messages == []
     assert resolve_resume_path(str(run)) == run / "step_200"
-    assert core_log.loggers == RESUME_LOGGERS
+    assert core_log.loggers == set(periodic._RESUME_LOGGERS)
 
 
 def test_a_first_look_that_raises_leaves_the_resume_loggers_logging(
@@ -1269,7 +1277,7 @@ def test_a_first_look_that_raises_leaves_the_resume_loggers_logging(
     monkeypatch.undo()
     assert core_log.messages == []
     assert resolve_resume_path(str(run)) == run / "step_200"
-    assert core_log.loggers == RESUME_LOGGERS
+    assert core_log.loggers == set(periodic._RESUME_LOGGERS)
 
 
 def test_the_hook_says_the_run_saves_step_zero_again_when_it_resumes_from_a_dynamic_milestone(
