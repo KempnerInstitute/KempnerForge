@@ -8,6 +8,53 @@ on:
   workflow_dispatch:
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.code.outputs.code }}
+      doc_pages: ${{ steps.pages.outputs.doc_pages }}
+    steps:
+      - uses: actions/checkout@v5
+        if: github.event_name != 'workflow_dispatch'
+      - uses: dorny/paths-filter@v3
+        id: code
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - "**"
+              - "!README.md"
+              - "!CONTRIBUTING.md"
+              - "!CHANGELOG.md"
+              - "!CITATION.cff"
+              - "!LICENSE"
+              - "!codebase-map.json"
+              - "!.gitignore"
+              - "!.pre-commit-config.yaml"
+              - "!pyrightconfig.json"
+              - "!.github/ISSUE_TEMPLATE/**"
+              - "!.github/PULL_REQUEST_TEMPLATE.md"
+              - "!.github/workflows/ci-example.yml"
+              - "!.github/workflows/docs.yml"
+              - "!docs/**"
+              - "!examples/**"
+              - "!plugins/**"
+              - "!benchmarks/**"
+      - uses: dorny/paths-filter@v3
+        id: pages
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          filters: |
+            doc_pages:
+              - "README.md"
+              - "docs/**/*.md"
+              - "examples/**/*.md"
+              - "plugins/**/*.md"
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -23,7 +70,8 @@ jobs:
   unit-tests-python:
     name: unit-tests (${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    needs: lint
+    needs: [lint, changes]
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +94,8 @@ jobs:
   unit-tests-floors:
     name: unit-tests (dependency floors)
     runs-on: ubuntu-latest
-    needs: lint
+    needs: [lint, changes]
+    if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v6
@@ -64,13 +113,33 @@ jobs:
       - run: uv pip list
       - run: uv run --no-sync pytest tests/unit/ -v --timeout=60
 
+  unit-tests-doc-pages:
+    name: unit-tests (doc pages)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code != 'true' && needs.changes.outputs.doc_pages == 'true'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+      - run: uv sync --group video
+      - run: >-
+          uv run pytest -v --timeout=60
+          "tests/unit/test_config.py::TestCliParsing::test_documented_commands_write_each_override_with_an_equals_sign"
+
   unit-tests:
     runs-on: ubuntu-latest
-    needs: [unit-tests-python, unit-tests-floors]
+    needs: [changes, unit-tests-python, unit-tests-floors, unit-tests-doc-pages]
     if: always()
     steps:
-      - run: test "${{ needs.unit-tests-python.result }}" = "success"
-      - run: test "${{ needs.unit-tests-floors.result }}" = "success"
+      - run: test "${{ needs.changes.result }}" = "success"
+      - if: needs.changes.outputs.code == 'true'
+        run: |
+          test "${{ needs.unit-tests-python.result }}" = "success"
+          test "${{ needs.unit-tests-floors.result }}" = "success"
+      - if: needs.changes.outputs.code != 'true' && needs.changes.outputs.doc_pages == 'true'
+        run: test "${{ needs.unit-tests-doc-pages.result }}" = "success"
 
   gpu-tests:
     runs-on: ubuntu-latest
