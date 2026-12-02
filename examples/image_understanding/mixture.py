@@ -6,10 +6,12 @@ the reader's arguments; a ``finevision`` source reads every subset under ``root`
 that holds an ``index.npz``, or those in ``subsets``, less those in ``exclude``,
 each repeated. A ``datacomp`` source streams ``DataCompStream``'s shards from
 ``shard_dir`` and is the mixture's only source, without repeats. ``[render]``
-holds ``ChatRenderer`` options and ``[packing]`` ``PackedLoader`` options
-(``view_groups``). ``check_mixture`` refuses any other table, an unknown
-reader and an argument its reader, the renderer or the packer does not take, and
-``check_run`` a run the mixture cannot train, both before the run starts.
+holds ``ChatRenderer`` options: ``answer_only``, which it must set, and any other
+the run config does not set (``RUN_RENDER_OPTIONS``). ``[packing]`` holds
+``PackedLoader`` options (``view_groups``). Before the run starts,
+``check_mixture`` refuses any other table, an unknown reader, an argument its
+reader, the renderer or the packer does not take, or one they need that the file
+leaves out, and ``check_run`` refuses a run the mixture cannot train.
 """
 
 from __future__ import annotations
@@ -78,12 +80,7 @@ def _accepted(factory: Callable[..., Any]) -> tuple[set[str] | None, set[str]]:
 
 
 def _check_arguments(
-    where: str,
-    given: set[str],
-    factory: Callable[..., Any],
-    fixed: set[str],
-    *,
-    complete: bool = True,
+    where: str, given: set[str], factory: Callable[..., Any], fixed: set[str]
 ) -> None:
     accepted, required = _accepted(factory)
     allowed = None if accepted is None else accepted - fixed
@@ -93,12 +90,15 @@ def _check_arguments(
             f"expected some of {sorted(allowed)}"
         )
     missing = sorted(required - given - fixed)
-    if complete and missing:
+    if missing:
         raise ValueError(f"{where}: missing option(s) {missing}")
 
 
 def check_mixture(mixture: dict[str, Any]) -> None:
     """Refuse a mixture with an unknown table, reader or option, reading no data.
+
+    A source or ``[render]`` that leaves out an option its reader or the renderer
+    needs is refused too, so ``[render]`` must set ``answer_only``.
 
     Raises:
         ValueError: naming the first table, source or option at fault.
@@ -150,7 +150,7 @@ def check_mixture(mixture: dict[str, Any]) -> None:
     fixed = sorted(set(render) & set(RUN_RENDER_OPTIONS))
     if fixed:
         raise ValueError(f"[render]: {fixed} are set from the run config, not the mixture")
-    _check_arguments("[render]", set(render), ChatRenderer, set(RUN_RENDER_OPTIONS), complete=False)
+    _check_arguments("[render]", set(render), ChatRenderer, set(RUN_RENDER_OPTIONS))
 
 
 def check_run(config: JobConfig) -> None:
