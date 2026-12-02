@@ -2,7 +2,8 @@
 # the scorer of its answers and the cap on a decoded answer. Paths are
 # placeholders: point each annotation_file at the split to evaluate, in the
 # layout its reader takes. The tasks after VQAv2 are the board's, with its
-# answer caps, then MathVista testmini with the recipe's.
+# answer caps, then RealWorldQA with lmms-eval's and MathVista testmini with
+# the recipe's.
 
 [[tasks]]
 name = "vqav2"

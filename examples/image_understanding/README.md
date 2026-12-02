@@ -16,7 +16,7 @@ examples/image_understanding/
 ├── evaluate_checkpoint.py   # evaluation entry point (below)
 ├── mixture.py            # packed loader over a mixture of image-text sources
 ├── configs/
-│   ├── eval_tasks.toml   # the board's evaluation tasks and MathVista, with placeholder paths
+│   ├── eval_tasks.toml   # the board's evaluation tasks, RealWorldQA and MathVista, with placeholder paths
 │   ├── evaluate_checkpoint.sbatch   # sample job script for evaluating one checkpoint
 │   ├── qwen3_0.6b_siglip2_p16_512_stage1.toml          # stage 1 on DataComp captions
 │   └── qwen3_0.6b_siglip2_p16_512_tile3x3_stage2.toml  # stage 2 on the packed mixture

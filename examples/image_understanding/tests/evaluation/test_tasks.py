@@ -145,7 +145,7 @@ class TestLoadTasks:
 
 
 class TestSampleFile:
-    def test_it_holds_vqav2_the_boards_tasks_and_mathvista_with_their_caps(self) -> None:
+    def test_it_holds_vqav2_the_boards_tasks_realworldqa_and_mathvista_with_caps(self) -> None:
         assert [
             (task.name, task.reader, task.scorer, task.max_new_tokens)
             for task in load_tasks(SAMPLE)
