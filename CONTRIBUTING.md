@@ -201,7 +201,7 @@ CI runs on every push to `main` and every PR. All jobs must pass before merge.
 | Job | What it checks | Runs on |
 |-----|----------------|---------|
 | `lint` | `ruff check` + `ruff format --check` + `pyright` | Every push/PR |
-| `unit-tests` | `pytest tests/unit/ -v --timeout=60` | Every push/PR |
+| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg) | Every push/PR |
 | `gpu-tests` | `pytest tests/integration/` | Manual dispatch |
 | `<example>-tests` | `examples/<example>/tests` in one pytest session, manual-only tiers excluded | Pushes/PRs touching `examples/<example>/`, `kempnerforge/`, `pyproject.toml`, `uv.lock` or the workflow |
 
@@ -260,7 +260,7 @@ class TestMyFeature:
 - Every config field with constraints needs both a default-value test and a rejection test.
 - Use `pytest.raises(ValueError, match="...")` with a match pattern for validation tests.
 
-**Multi-process tests** run real collectives on CPU ranks over gloo. Use `tests/gloo_ranks.py`: `spawn(fn, world, *args)` starts `fn(rank, world, port, *args)` on every rank, and the rank does its work inside `with gloo_group(rank, world, port):`. The test process holds the rendezvous port open until the ranks finish, and a rank leaves the group only once every rank has finished its block (a block that raises leaves at once). The wait to leave gives up after 45 s, or the `timeout` given to `gloo_group`, and names the ranks still in their block. Leaving tears the group down, so finish background collectives, such as an async save's, before the block returns. Never pick a free port and release it for the ranks to bind later: another process can take it in between. To time one part of the ranks' work, such as a save, without counting their start-up and exit, use `run_to_outcomes`.
+**Multi-process tests** run real collectives on CPU ranks over gloo. Use `tests/gloo_ranks.py`: `spawn(fn, world, *args)` starts `fn(rank, world, port, *args)` on every rank, and the rank does its work inside `with gloo_group(rank, world, port):`. The test process holds the rendezvous port open until the ranks finish, and a rank leaves the group only once every rank has finished its block (a block that raises leaves at once). The wait to leave gives up after 45 s, or the `timeout` given to `gloo_group`, and names the ranks still in their block. Leaving tears the group down, so finish background collectives, such as an async save's, before the block returns. Never pick a free port and release it for the ranks to bind later: another process can take it in between. To time one part of the ranks' work, such as a save, without counting their start-up and exit, use `run_to_outcomes`. Starting the ranks takes seconds, far longer than a small model's work, and under `--timeout=60` a fixture's spawns count against the first test that uses it, so start each test's ranks once. A rank may join, leave and join again; when the ranks do not all join the same groups, as when two save before four resume, give each `gloo_group` a `name`. A named group is keyed by its name and the count of the process's joins under that name, so ranks that skip a named group still meet the others in the next one, and the ranks that joined a name may join it again.
 
 ### Running Specific Tests
 
@@ -489,6 +489,8 @@ uv add --group dev <package>
 ```
 
 Always use `uv`, never pip, conda, or venv. PyTorch is pinned to the CUDA 13.0 index in `pyproject.toml`.
+
+Every runtime dependency needs a lower bound (`uv add` writes one at the version it resolves). The `unit-tests (dependency floors)` CI leg installs each runtime dependency at its lower bound and runs the unit tests, so a bound must be a version the code works with, and a dependency without one would be installed at its oldest release. Lower a bound only after that leg passes with it.
 
 ## Quick Reference
 

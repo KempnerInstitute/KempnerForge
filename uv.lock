@@ -1,5 +1,5 @@
 version = 1
-revision = 2
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -1411,6 +1411,7 @@ dependencies = [
     { name = "datasets" },
     { name = "mlflow-skinny" },
     { name = "nvidia-ml-py" },
+    { name = "pillow" },
     { name = "psutil" },
     { name = "pyyaml" },
     { name = "tensorboard" },
@@ -1452,18 +1453,19 @@ video = [
 
 [package.metadata]
 requires-dist = [
-    { name = "databricks-sdk", specifier = ">=0.20" },
-    { name = "datasets" },
+    { name = "databricks-sdk", specifier = ">=0.103.0" },
+    { name = "datasets", specifier = ">=3.5.1" },
     { name = "mlflow-skinny", specifier = ">=3.1" },
-    { name = "nvidia-ml-py" },
-    { name = "psutil" },
-    { name = "pyyaml" },
-    { name = "tensorboard" },
-    { name = "tokenizers" },
+    { name = "nvidia-ml-py", specifier = ">=11.470.66" },
+    { name = "pillow", specifier = ">=10.0.0" },
+    { name = "psutil", specifier = ">=5.9.4" },
+    { name = "pyyaml", specifier = ">=6.0.1" },
+    { name = "tensorboard", specifier = ">=2.17.1" },
+    { name = "tokenizers", specifier = ">=0.22.1" },
     { name = "torch", specifier = ">=2.12", index = "https://download.pytorch.org/whl/cu130" },
     { name = "torchao", specifier = ">=0.18.0" },
-    { name = "transformers" },
-    { name = "wandb" },
+    { name = "transformers", specifier = ">=5.4.0" },
+    { name = "wandb", specifier = ">=0.17.2" },
 ]
 
 [package.metadata.requires-dev]

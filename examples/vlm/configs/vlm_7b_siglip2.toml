@@ -18,11 +18,15 @@
 # Target: 4-8 GPU single node via FSDP2. Pipeline parallelism with VLM is
 # not supported on this branch (JobConfig.validate raises).
 #
-# Memory per GPU (4x GPU, bf16 params, bf16 activations with full AC):
-#   Backbone sharded: 7B / 4 * 16 bytes = 28 GB
-#   SigLIP2 vision tower (frozen): ~1.5 GB full replica per rank
-#   Adapter: negligible
-#   Leaves ~90 GB / H100 for activations and grad accumulation headroom.
+# Memory per GPU, measured on 4x H200 over 10 optimizer steps (full AC,
+# grad_accum_steps = 4):
+#   peak allocated ~52.3 GiB, peak reserved ~65.1 GiB, of 140 GiB
+#   ~11.7 GiB stays allocated between steps: the 8.05B trainable params and
+#   their AdamW moments in bf16, sharded 4 ways, plus the frozen SigLIP2
+#   vision tower (93M params), a full replica per rank
+#   with grad_accum_steps > 1, every GPU also keeps the unsharded fp32
+#   gradient of each trainable param until the last micro-step:
+#   8.05B x 4 bytes = ~30 GiB of the peak
 #
 # Usage:
 #   uv run torchrun --nproc_per_node=4 examples/vlm/train.py examples/vlm/configs/vlm_7b_siglip2.toml

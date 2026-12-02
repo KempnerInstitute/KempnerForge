@@ -43,7 +43,7 @@ from kempnerforge.model.vlm import inner_transformer, packed_tokens_per_image
 from kempnerforge.profiling.profiler import build_profiler
 from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.resilience.health import NaNDetector
-from kempnerforge.resilience.signal_handler import ShutdownHandler
+from kempnerforge.resilience.signal_handler import ShutdownHandler, resolve_shutdown_timeouts
 from kempnerforge.training.data_pipeline import (
     DataFn,
     build_data_pipeline,
@@ -88,9 +88,15 @@ def build_model(
     tc = config.train
     device = runtime.device
     device_mesh = runtime.device_mesh
-    mp_policy = default_mp_policy(tc.param_dtype)
+    mp_policy = default_mp_policy(tc.param_dtype, tc.reduce_dtype)
 
     if config.distributed.pp <= 1:
+        vision = config.vision_encoder
+        encoder_mp_policy = (
+            default_mp_policy(vision.compute_dtype or tc.param_dtype, vision.reduce_dtype)
+            if config.is_vlm and vision is not None
+            else None
+        )
         model = build_parallel_model(
             config.model,
             device,
@@ -101,6 +107,7 @@ def build_model(
             frames_per_clip=config.views_per_sample,
             ac_mode=tc.activation_checkpointing,
             mp_policy=mp_policy,
+            encoder_mp_policy=encoder_mp_policy,
             param_dtype=tc.master_dtype,
             compile_model=tc.compile_model,
             fp8=tc.is_fp8,
@@ -166,6 +173,7 @@ def build_model(
             batch_size=tc.batch_size,
             seq_len=tc.seq_len,
             param_dtype=tc.param_dtype if amp_dtype is None else tc.master_dtype,
+            reduce_every_microbatch=tc.reduces_every_micro_step,
         )
     pp_schedule = build_pipeline_schedule(
         stage=pp_stage,
@@ -491,12 +499,19 @@ def run_training(
     The shutdown handler stays registered, and its forced-exit timer armed,
     until the process group is destroyed, so a second signal cannot cut the
     emergency checkpoint's flush or the teardown short. On the exception path
-    nothing retires it, so the timer still bounds the exit.
+    nothing retires it, so the timer still bounds the exit. The timer's timeouts
+    come from ``resolve_shutdown_timeouts``, which fits a ``SIGTERM``'s to the
+    launch script's signal lead unless ``train.shutdown_timeout_sec`` is set;
+    they are resolved before the process group starts, so a malformed lead
+    fails first.
     """
+    timeout_sec, sigterm_timeout_sec = resolve_shutdown_timeouts(config.train.shutdown_timeout_sec)
     runtime = setup_distributed(config)
     tracker: MetricsTracker | None = None
     ckpt_mgr: CheckpointManager | None = None
-    shutdown_handler = ShutdownHandler(timeout_sec=config.train.shutdown_timeout_sec)
+    shutdown_handler = ShutdownHandler(
+        timeout_sec=timeout_sec, sigterm_timeout_sec=sigterm_timeout_sec
+    )
     finished = False
     try:
         shutdown_handler.register()

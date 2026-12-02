@@ -29,6 +29,7 @@ from kempnerforge.distributed.expert_parallel import average_non_expert_grads_
 from kempnerforge.distributed.parallel import refresh_fsdp_dtypes
 from kempnerforge.distributed.utils import (
     any_rank,
+    any_rank_each,
     clip_grad_norm_,
     data_parallel_groups,
     dp_all_reduce_,
@@ -926,6 +927,12 @@ def _shutdown_if_requested(
     that ``run_training_loop`` ends with and the caller's teardown, and the
     caller calls ``finish()`` after both.
 
+    The same all-reduce tells whether any rank's write of a pending async
+    checkpoint is still running (``CheckpointManager.flushing``). When none is
+    and no rank was signaled, every rank drains the save with ``wait()``,
+    which checks every rank's write and moves ``latest`` to it, so auto-resume
+    finds it from this step on rather than only after the next save.
+
     Returns True when the loop must stop. With ``saved_this_step``, the
     scheduled save of ``step`` is the emergency checkpoint, so it is drained
     with ``wait()`` rather than written twice. A ``nan_skipped`` step is
@@ -937,12 +944,16 @@ def _shutdown_if_requested(
     """
     session.shutdown_handler.reinstall()
     requested_here = session.shutdown_handler.should_shutdown()
-    if not any_rank(requested_here, session.control_group):
+    ckpt_mgr = session.checkpointer
+    requested, flushing = any_rank_each([requested_here, ckpt_mgr.flushing], session.control_group)
+    if not requested:
+        if ckpt_mgr.has_pending_save and not flushing:
+            with _logged_time(session.tracker, "checkpoint/wait_sec", step):
+                ckpt_mgr.wait()
         return False
     if not requested_here:
         session.shutdown_handler.request()
         logger.warning(f"Shutdown requested on another rank at step {step}")
-    ckpt_mgr = session.checkpointer
     if saved_this_step:
         logger.warning(
             f"Shutdown requested at step {step}; "
@@ -983,8 +994,9 @@ def run_training_loop(
 ) -> tuple[int, int]:
     """Run the step loop from ``step`` to ``train.max_steps``.
 
-    Returns the final ``(step, tokens_seen)``. Drains any pending async
-    checkpoint before returning so the caller can tear down the process
+    Returns the final ``(step, tokens_seen)``. Drains an async checkpoint at
+    the first step boundary at which no rank is still writing it, and any
+    still pending before returning, so the caller can tear down the process
     group safely. ``session.data`` is read once and must stay fixed for the
     duration; only its ``dataloader`` may be swapped mid-run. An optimizer
     whose state ``session.checkpointer`` did not restore starts at the rate
