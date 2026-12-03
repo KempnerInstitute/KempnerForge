@@ -2133,6 +2133,106 @@ class TestBuildDataPipeline:
         assert data.mixture_sampler is not None
         assert data.mixture_weights == {"a": 1.0, "b": 3.0}
 
+    @staticmethod
+    def _small_source_mixture(tmp_path, **data) -> JobConfig:
+        """A [[data.datasets]] source 'tiny' of 2 samples beside 'web' of 58, at seq_len 16."""
+        import numpy as np
+
+        from kempnerforge.config.data import DatasetSource
+
+        for name, tokens in (("tiny", 2 * 17), ("web", 1000)):
+            (tmp_path / name).mkdir()
+            np.save(tmp_path / name / "shard_0.npy", np.arange(tokens, dtype=np.uint16))
+        config = make_config(seq_len=16)
+        config.data = DataConfig(
+            datasets=[
+                DatasetSource(name="tiny", path=str(tmp_path / "tiny"), weight=1.0),
+                DatasetSource(name="web", path=str(tmp_path / "web"), weight=3.0),
+            ],
+            num_workers=0,
+            **data,
+        )
+        return config
+
+    def test_a_mixture_source_smaller_than_the_data_parallel_size_is_refused_by_name(
+        self, monkeypatch, tmp_path
+    ):
+        """The 2-sample source with its positive weight on 4 data-parallel ranks."""
+        import kempnerforge.training.data_pipeline as dp
+
+        config = self._small_source_mixture(tmp_path)
+        monkeypatch.setattr(dp, "get_dp_info", lambda _mesh: (1, 4))
+
+        with pytest.raises(ValueError, match=r"^Sub-dataset 'tiny' has fewer samples \(2\) than"):
+            dp.build_data_pipeline(config, _runtime())
+
+    @pytest.mark.parametrize("temperature", [1.0, 10.0])
+    def test_a_small_source_that_a_step_zero_phase_turns_off_builds(
+        self, monkeypatch, tmp_path, temperature
+    ):
+        """A data phase gives the 2-sample source weight 0 from step 0, on 3 data-parallel ranks.
+
+        The mixture builds, and every rank yields ``len()`` samples, none from
+        that source, also when ``mix_temperature`` gives a zero weight a positive
+        probability.
+        """
+        import kempnerforge.training.data_pipeline as dp
+
+        config = self._small_source_mixture(
+            tmp_path,
+            mix_temperature=temperature,
+            phases=[TrainingPhase(start_step=0, dataset_weights={"tiny": 0.0})],
+        )
+        for rank in range(3):
+            monkeypatch.setattr(dp, "get_dp_info", lambda _mesh, rank=rank: (rank, 3))
+            data = dp.build_data_pipeline(config, _runtime())
+            dp.build_phase_state(config, data, 0)
+            sampler = data.mixture_sampler
+            assert sampler is not None
+            drawn = list(sampler)
+            assert len(drawn) == len(sampler)
+            assert not any(index < 2 for index in drawn)
+
+    @pytest.mark.parametrize(
+        "later", [{"tiny": 0.5}, {"web": 2.0}], ids=["weights_it", "leaves_it_at_its_base_weight"]
+    )
+    def test_a_later_phase_that_weights_a_small_source_fails_before_training(
+        self, monkeypatch, tmp_path, later
+    ):
+        """The 2-sample source has weight 0 from step 0; a phase at step 50 weights it again.
+
+        A phase that does not list a source gives it its base weight, so either
+        phase is refused when the mixture is built, not when it starts.
+        """
+        import kempnerforge.training.data_pipeline as dp
+
+        config = self._small_source_mixture(
+            tmp_path,
+            phases=[
+                TrainingPhase(start_step=0, dataset_weights={"tiny": 0.0}),
+                TrainingPhase(start_step=50, dataset_weights=later),
+            ],
+        )
+        monkeypatch.setattr(dp, "get_dp_info", lambda _mesh: (1, 3))
+
+        with pytest.raises(
+            ValueError,
+            match=r"^Data phase at step 50: Sub-dataset 'tiny' has fewer samples \(2\) than "
+            r"data-parallel ranks \(3\)",
+        ):
+            dp.build_data_pipeline(config, _runtime())
+
+    def test_the_anneal_weights_are_checked_before_training(self, tmp_path):
+        """``anneal_weights`` that zero every source fail when the mixture is built."""
+        import kempnerforge.training.data_pipeline as dp
+
+        config = self._small_source_mixture(
+            tmp_path, anneal_start_step=50, anneal_weights={"tiny": 0.0, "web": 0.0}
+        )
+
+        with pytest.raises(ValueError, match=r"^Data phase at step 50: .*must sum to > 0"):
+            dp.build_data_pipeline(config, _runtime())
+
 
 class TestTokenDtypeReachesTheDatasets:
     """``data.token_dtype``, a source's own ``token_dtype`` and ``eval.token_dtype``

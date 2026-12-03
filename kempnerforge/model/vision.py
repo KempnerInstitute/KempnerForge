@@ -118,8 +118,8 @@ class _HFVisionEncoder(VisionEncoder):
         path: str,
         strip_cls: bool = False,
         has_cls_token: bool = True,
-        feature_dim: int | None = None,
         drop_pooling_head: bool = False,
+        feature_dim: int | None = None,
     ) -> None:
         super().__init__()
         if strip_cls and not has_cls_token:

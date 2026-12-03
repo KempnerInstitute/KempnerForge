@@ -42,6 +42,19 @@ class TrainConfig:
     ``nan_action`` and ``nan_max_consecutive`` set the training loop's ``NaNDetector``:
     its response to a NaN/Inf step, and how many in a row stop the loop.
 
+    ``grad_reduce_dtype`` is the dtype FSDP2 reduces gradients in (reduce-scatter and, with
+    replicas, all-reduce) for every unit the training build wraps with the language model's
+    policy: the transformer, and on a VLM the adapter. ``"fp32"`` is the default; ``"bf16"``
+    halves the reduce traffic and rounds each rank's gradient to bf16 before the sum. With
+    ``"bf16"`` and ``grad_accum_steps > 1`` every micro-step is reduced, one reduce-scatter
+    per micro-step instead of one per step, and FSDP2 adds each reduced gradient into the
+    sharded gradient, so the running sum is kept in ``master_dtype`` and never in bf16.
+    ``"fp32"`` keeps one reduce per step, at the last micro-step, with the running sum held
+    unsharded in fp32. Neither changes the stored parameter dtype or the dtype gradients
+    are stepped in (``master_dtype``); a VLM's vision encoder takes
+    ``vision_encoder.grad_reduce_dtype`` instead. ``JobConfig.validate`` refuses ``"bf16"``
+    on a run FSDP2 does not wrap (one GPU, a pp-only mesh), since nothing would be reduced.
+
     ``shutdown_timeout_sec`` bounds a rank's shutdown with a forced exit; ``0`` disables it,
     and left unset a ``SIGTERM``'s fits the launch script's signal lead (see
     ``kempnerforge.resilience.signal_handler.resolve_shutdown_timeouts``).
@@ -58,6 +71,7 @@ class TrainConfig:
     mixed_precision: Literal["bf16", "fp16", "fp32", "fp8"] = "bf16"
     fp32_master_weights: bool = False
     tf32: bool = False
+    grad_reduce_dtype: Literal["fp32", "bf16"] = "fp32"
     activation_checkpointing: ActivationCheckpointing = ActivationCheckpointing.none
     loss_fn: str = "cross_entropy"
     z_loss_weight: float = 0.0
@@ -85,6 +99,11 @@ class TrainConfig:
             raise ValueError(
                 "train.fp32_master_weights has no effect with mixed_precision='fp32': the "
                 "weights are already fp32. Use it with 'bf16' or 'fp8', or turn it off."
+            )
+        if self.grad_reduce_dtype not in ("fp32", "bf16"):
+            raise ValueError(
+                "train.grad_reduce_dtype must be one of ['fp32', 'bf16'] "
+                f"(got {self.grad_reduce_dtype!r})"
             )
         if self.fp32_cross_entropy and self.loss_fn not in FP32_CROSS_ENTROPY_LOSSES:
             raise ValueError(
@@ -130,6 +149,18 @@ class TrainConfig:
         import torch
 
         return torch.float32 if self.fp32_master_weights else self.param_dtype
+
+    @property
+    def reduce_dtype(self) -> torch.dtype:
+        """Dtype FSDP2 reduces the transformer's and adapter's gradients in."""
+        import torch
+
+        return {"fp32": torch.float32, "bf16": torch.bfloat16}[self.grad_reduce_dtype]
+
+    @property
+    def reduces_every_micro_step(self) -> bool:
+        """Whether the transformer's FSDP2 units reduce every micro-step, as a pipeline stage."""
+        return self.grad_reduce_dtype == "bf16"
 
     @property
     def is_fp8(self) -> bool:

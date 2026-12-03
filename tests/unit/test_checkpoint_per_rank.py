@@ -25,7 +25,8 @@ import pytest
 import torch
 
 import kempnerforge.checkpoint.manager as mgr_mod
-from kempnerforge.checkpoint.manager import _DCP_METADATA_FILE, CheckpointManager
+from kempnerforge.checkpoint.layout import DCP_INDEX_FILE
+from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.checkpoint.state import (
     PER_RANK_KEY,
     PER_RANK_VERSION,
@@ -1595,12 +1596,12 @@ class TestMidSaveInterruption:
 
         def _save(state_dict, checkpoint_id, process_group=None):
             if st["prev"] is not None:
-                (Path(st["prev"]) / _DCP_METADATA_FILE).write_text("ok")
+                (Path(st["prev"]) / DCP_INDEX_FILE).write_text("ok")
             st["prev"] = checkpoint_id
 
         def _wait():
             if st["prev"] is not None:
-                (Path(st["prev"]) / _DCP_METADATA_FILE).write_text("ok")
+                (Path(st["prev"]) / DCP_INDEX_FILE).write_text("ok")
 
         monkeypatch.setattr(mgr._async_ckpt, "save", _save)
         monkeypatch.setattr(mgr._async_ckpt, "wait", _wait)
@@ -1644,7 +1645,7 @@ class TestMidSaveInterruption:
         mgr.save(step=20, tokens_seen=1280, dataloader=loader)
 
         assert (tmp_path / "step_20" / "train_state.pt").exists()
-        assert not (tmp_path / "step_20" / _DCP_METADATA_FILE).exists()
+        assert not (tmp_path / "step_20" / DCP_INDEX_FILE).exists()
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_10").resolve()
 
         mgr2 = _mock_mgr(tmp_path, monkeypatch)
