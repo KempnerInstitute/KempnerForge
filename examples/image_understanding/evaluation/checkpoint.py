@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import torch.distributed.checkpoint as dcp
 
 from kempnerforge.checkpoint.manager import derive_buffers, drop_derived_model_keys
 from kempnerforge.config.job import JobConfig
+from kempnerforge.config.model import ModelConfig
 from kempnerforge.model.vlm import VLMWrapper, build_vlm_wrapper
 from kempnerforge.resilience.elastic import resolve_resume_path
 
@@ -23,13 +25,12 @@ _TRAIN_STATE_FILE = "train_state.pt"
 def check_supported(config: JobConfig) -> None:
     """Refuses a config whose checkpoints the evaluator cannot decode, before anything is built.
 
-    The decode handles an arch of ``SUPPORTED_ARCHES`` that sees one view of one
-    image per document, and it relies on a row's output not depending on the
-    rows it is batched with.
+    The decode handles an arch of ``SUPPORTED_ARCHES``, and it relies on a row's
+    output not depending on the rows it is batched with.
 
     Raises:
         ValueError: the config has no ``[vlm]`` section, names another arch, has
-            a ``[video]`` section, tiles images, caps MoE expert capacity or
+            a ``[video]`` section, caps MoE expert capacity or
             trains with pipeline parallelism.
     """
     vlm = config.vlm
@@ -43,11 +44,6 @@ def check_supported(config: JobConfig) -> None:
     if config.video is not None:
         raise ValueError(
             "a [video] config is not supported: the evaluator renders one image per document"
-        )
-    if config.views_per_sample != 1:
-        raise ValueError(
-            f"vlm.tile_grid={vlm.tile_grid} is not supported: the renderer makes one view of an "
-            f"image, and this model takes {config.views_per_sample}"
         )
     if config.model.is_moe and config.model.moe_capacity_factor > 0:
         raise ValueError(
@@ -109,6 +105,18 @@ def step_dir_complete(step_dir: Path) -> bool:
     )
 
 
+def decode_model_config(model: ModelConfig, device: torch.device) -> ModelConfig:
+    """``model`` with the attention a decode runs: SDPA, on one kernel.
+
+    SDPA's masks need no compile for each row length the decode meets. On a GPU
+    the memory-efficient kernel is pinned, which takes the view-group mask, so a
+    near-tie breaks the same way on any run instead of with whichever kernel SDPA
+    picks; ``sdpa_backend = "flash"``, which takes no mask, is replaced too.
+    """
+    backend = "efficient" if device.type == "cuda" else "auto"
+    return dataclasses.replace(model, attention_backend="sdpa", sdpa_backend=backend)
+
+
 def load_model(config: JobConfig, step_dir: Path, device: torch.device) -> VLMWrapper:
     """The model ``config`` describes with the weights saved in ``step_dir``, in eval mode.
 
@@ -119,11 +127,16 @@ def load_model(config: JobConfig, step_dir: Path, device: torch.device) -> VLMWr
     The calling process loads the whole model, whatever saved it. A checkpoint that
     predates a derived buffer, such as the sigmoid router's FP32 masters, loads with
     the buffer derived from the loaded state (see ``drop_derived_model_keys``).
+    Attention runs as ``decode_model_config`` sets it.
     """
     vision, adapter, vlm = config.vision_encoder, config.adapter, config.vlm
     assert vision is not None and adapter is not None and vlm is not None
     model = build_vlm_wrapper(
-        config.model, vision, adapter, vlm, frames_per_clip=config.views_per_sample
+        decode_model_config(config.model, device),
+        vision,
+        adapter,
+        vlm,
+        frames_per_clip=config.views_per_sample,
     )
     model.transformer.to(device=device, dtype=config.train.param_dtype)
     model.adapter.to(device=device, dtype=config.train.param_dtype)
