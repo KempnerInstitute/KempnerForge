@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -26,6 +26,7 @@ from evaluation.periodic import (
 )
 
 from kempnerforge.config.job import JobConfig
+from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.training.hooks import HookRunner
 
 EXAMPLE_ROOT = Path(__file__).resolve().parents[2]
@@ -1160,46 +1161,115 @@ def test_the_hook_hands_the_worker_the_step_the_run_resumed_from(
     assert first_look(tmp_path, dynamic_config(run)) == ("begin", (str(run), 100, False))
 
 
-def test_without_a_latest_link_the_resumed_step_is_not_known(
+def test_without_a_latest_link_the_hook_takes_the_newest_complete_step_as_the_run_does(
     tmp_path: Path, run: Path, rank_zero: None
 ) -> None:
     save_step(run, 100)
     save_step(run, 200, complete=False)
-    assert first_look(tmp_path, config_for(run)) == ("begin", (str(run), None, False))
+    assert first_look(tmp_path, config_for(run)) == ("begin", (str(run), 100, False))
 
 
-def test_a_latest_link_to_a_missing_directory_leaves_the_resumed_step_unknown(
+def test_a_latest_link_to_a_missing_directory_gives_way_to_the_newest_complete_step(
     tmp_path: Path, run: Path, rank_zero: None
 ) -> None:
     save_step(run, 100)
     (run / "latest").symlink_to("step_300")
-    assert first_look(tmp_path, config_for(run)) == ("begin", (str(run), None, False))
+    assert first_look(tmp_path, config_for(run)) == ("begin", (str(run), 100, False))
+
+
+def test_the_hook_resolves_the_resumed_checkpoint_with_the_runs_pipeline_degree(
+    tmp_path: Path, run: Path, rank_zero: None
+) -> None:
+    save_step(run, 100)
+    first_stage = run / "step_200" / "pp0"
+    first_stage.mkdir(parents=True)
+    (first_stage / ".metadata").write_text("")
+    (run / "step_200" / "train_state.pt").write_text("")
+    (run / "latest").symlink_to("step_200")
+    config = config_for(run)
+    assert first_look(tmp_path, config) == ("begin", (str(run), 200, False))
+    config.distributed.pp = 2
+    assert first_look(tmp_path, config) == ("begin", (str(run), 100, False))
 
 
 class Collected(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.DEBUG)
         self.messages: list[str] = []
+        self.loggers: set[str] = set()
 
     def emit(self, record: logging.LogRecord) -> None:
         self.messages.append(record.getMessage())
+        self.loggers.add(record.name)
 
 
-def test_the_first_look_logs_no_resume_lines_while_other_ranks_begin_to_save_step_zero(
-    tmp_path: Path, run: Path, rank_zero: None
-) -> None:
-    save_step(run, 0, complete=False)
+@pytest.fixture
+def core_log() -> Iterator[Collected]:
     collected = Collected()
     core = logging.getLogger("kempnerforge")
     level = core.level
     core.addHandler(collected)
     core.setLevel(logging.DEBUG)
-    try:
-        assert first_look(tmp_path, dynamic_config(run)) == ("begin", (str(run), None, False))
-    finally:
-        core.removeHandler(collected)
-        core.setLevel(level)
-    assert [message for message in collected.messages if "Auto-resume" in message] == []
+    yield collected
+    core.removeHandler(collected)
+    core.setLevel(level)
+
+
+def test_the_first_look_logs_no_resume_lines_while_other_ranks_begin_to_save_step_zero(
+    tmp_path: Path, run: Path, rank_zero: None, core_log: Collected
+) -> None:
+    save_step(run, 0, complete=False)
+    assert first_look(tmp_path, dynamic_config(run)) == ("begin", (str(run), None, False))
+    assert [message for message in core_log.messages if "Auto-resume" in message] == []
+
+
+RESUME_LOGGERS = {
+    "kempnerforge.resilience.elastic",
+    "kempnerforge.checkpoint.layout",
+    "kempnerforge.checkpoint.manager",
+}
+
+
+def fall_back_past_a_warning_of_each_resume_logger(run: Path) -> None:
+    """A run whose resume skips ``latest`` and lands on a step without ``train_state.pt``.
+
+    Every step's empty ``metadata.json`` and ``.metadata`` cannot be read, so the look
+    logs through every logger of ``RESUME_LOGGERS``.
+    """
+    save_step(run, 100)
+    (save_step(run, 200) / "train_state.pt").unlink()
+    (save_step(run, 300) / ".metadata").unlink()
+    (run / "latest").symlink_to("step_300")
+
+
+def test_the_first_look_logs_nothing_when_the_resume_falls_back_and_the_run_then_logs_again(
+    tmp_path: Path, run: Path, rank_zero: None, core_log: Collected
+) -> None:
+    fall_back_past_a_warning_of_each_resume_logger(run)
+    assert first_look(tmp_path, config_for(run)) == ("begin", (str(run), 200, False))
+    assert core_log.messages == []
+    assert resolve_resume_path(str(run)) == run / "step_200"
+    assert core_log.loggers == RESUME_LOGGERS
+
+
+def test_a_first_look_that_raises_leaves_the_resume_loggers_logging(
+    tmp_path: Path,
+    run: Path,
+    rank_zero: None,
+    core_log: Collected,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(checkpoint_dir: str, num_stages: int | None = None) -> Path | None:
+        logging.getLogger("kempnerforge.resilience.elastic").warning("dropped")
+        raise OSError(errno.EIO, "input/output error")
+
+    fall_back_past_a_warning_of_each_resume_logger(run)
+    monkeypatch.setattr(periodic, "resolve_resume_path", refuse)
+    assert first_look(tmp_path, config_for(run)) == ("begin", (str(run), None, False))
+    monkeypatch.undo()
+    assert core_log.messages == []
+    assert resolve_resume_path(str(run)) == run / "step_200"
+    assert core_log.loggers == RESUME_LOGGERS
 
 
 def test_the_hook_says_the_run_saves_step_zero_again_when_it_resumes_from_a_dynamic_milestone(
@@ -1232,6 +1302,7 @@ def test_a_resumed_checkpoint_not_named_by_its_step_has_no_resumed_step(
 ) -> None:
     save_step(run, 100)
     (tmp_path / "imported").mkdir()
+    (tmp_path / "imported" / ".metadata").write_text("")
     (run / "latest").symlink_to(tmp_path / "imported")
     assert first_look(tmp_path, config_for(run)) == ("begin", (str(run), None, False))
 
@@ -1250,6 +1321,57 @@ def test_an_error_while_looking_for_the_resumed_step_counts_as_a_fresh_start_and
     monkeypatch.undo()
     hook.on_train_end(1, 0)
     assert recorder.calls[0] == ("begin", (str(run), None, False))
+
+
+def earlier_run(launcher: EvaluationLauncher, run: Path, steps: tuple[int, ...]) -> None:
+    """Saves ``steps`` under ``run``, records a launch of each and points ``latest`` at the last."""
+    for step in steps:
+        step_dir = save_step(run, step)
+        write_record(launcher.settings.step_output(step), LAUNCHED_FILE, step_dir.resolve())
+    (run / "latest").symlink_to(f"step_{steps[-1]}")
+
+
+def test_the_hook_hands_the_worker_the_step_a_resume_falls_back_to(
+    tmp_path: Path, run: Path, rank_zero: None
+) -> None:
+    for step in (100, 200, 300):
+        save_step(run, step)
+    (run / "latest").symlink_to("step_300")
+    (run / "step_300" / ".metadata").unlink()
+    assert first_look(tmp_path, config_for(run)) == ("begin", (str(run), 200, False))
+
+
+def test_a_resume_that_falls_back_below_latest_evaluates_anew_a_step_it_saves_again(
+    tmp_path: Path, run: Path, rank_zero: None, messages: list[str]
+) -> None:
+    popen = Launcher()
+    launcher = make_launcher(tmp_path, popen)
+    earlier_run(launcher, run, (100, 200, 300))
+    (run / "step_300" / ".metadata").unlink()
+    hook = PeriodicEvaluationHook(launcher.settings, launcher=launcher)
+    hook.on_train_begin(config_for(run))
+    finish_flush(run / "step_300")
+    hook.on_checkpoint_save(300, str(run))
+    hook.on_train_end(300, 0)
+    assert launched_steps(popen) == ["step_300"]
+    assert "evaluates step 300 again since the run saved it again" in text(messages)
+
+
+def test_a_resume_from_latest_keeps_the_records_of_the_steps_it_does_not_save_again(
+    tmp_path: Path, run: Path, rank_zero: None
+) -> None:
+    popen = Launcher()
+    launcher = make_launcher(tmp_path, popen)
+    earlier_run(launcher, run, (100, 200, 300))
+    hook = PeriodicEvaluationHook(launcher.settings, launcher=launcher)
+    hook.on_train_begin(config_for(run))
+    save_step(run, 400)
+    hook.on_checkpoint_save(400, str(run))
+    hook.on_train_end(400, 0)
+    assert launched_steps(popen) == ["step_400"]
+    for step in (100, 200, 300):
+        record = json.loads((launcher.settings.step_output(step) / LAUNCHED_FILE).read_text())
+        assert record == {"checkpoint": str((run / f"step_{step}").resolve())}
 
 
 def test_a_resume_defers_the_steps_above_it_and_evaluates_again_a_step_it_saves_again(

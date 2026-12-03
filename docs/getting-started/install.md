@@ -43,7 +43,7 @@ The `.venv` is project-local. Every command in the docs runs through
 
 ## Verify
 
-Run the same checks CI runs on every PR:
+Run the same checks CI runs on a PR that changes code:
 
 ```bash
 uv run ruff check .
