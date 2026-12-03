@@ -221,7 +221,7 @@ Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, and FSDP2 compatibility
 | Feature | Status | Impact |
 |---------|:------:|--------|
 | Router improvements (sequence aux loss, gradient scaling, adaptive bias, z-loss) | **Done** | Training quality |
-| FP8 mixed precision (FSDP, no TP) | **Done** | 2x compute throughput |
+| FP8 mixed precision (FSDP, no TP) | **Done** | FP8 GEMM peak is 2x bf16 on H100/H200; end-to-end speedup not yet measured |
 | Pipeline parallelism for MoE (PP+EP+TP composition) | Blocked | Required for 100B+ |
 | Communication-computation overlap (async EP dispatch) | Planned | 15-30% throughput |
 | Node-limited expert routing (bounded cross-node traffic) | Planned | Scale to 64+ GPUs |
