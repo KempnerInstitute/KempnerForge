@@ -623,8 +623,8 @@ and writes each file whole, so two evaluations of a checkpoint that overlap leav
 whole files from one or the other.
 
 When training begins, the hook finds the step the run resumed from as the run found
-it, with `resolve_resume_path`: the checkpoint the `latest` link names while its DCP
-shards are durable, otherwise the newest complete step directory; when there is none,
+it, with `resolve_resume_path`: the checkpoint the `latest` link names while it is a
+complete save, otherwise the newest complete step directory; when there is none,
 every step directory on disk counts as above it. The run may save a step above it
 again, over that step's directory: with asynchronous checkpointing, a crash after a
 save completed but before `latest` moved to it leaves such a step; so does a resume
