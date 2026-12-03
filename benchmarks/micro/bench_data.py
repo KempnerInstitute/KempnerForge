@@ -81,7 +81,7 @@ def run_data_benchmarks() -> list[BenchmarkResult]:
 
         base_size = n_tokens // seq_len
         for n_datasets in [2, 4, 8]:
-            cumulative = [base_size * (i + 1) for i in range(n_datasets)]
+            cumulative = [base_size * i for i in range(n_datasets + 1)]
             weights = [1.0] * n_datasets
             sampler = MixtureSampler(
                 cumulative_sizes=cumulative,

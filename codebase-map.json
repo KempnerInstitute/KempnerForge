@@ -82,13 +82,16 @@
       ],
       "classes": {
         "TrainConfig": {
-          "purpose": "Training hyperparameters (steps, batch, seq_len, precision, loss, grad accum, NaN detector action and threshold)",
+          "purpose": "Training hyperparameters (steps, batch, seq_len, precision, loss, grad accum, NaN detector action and threshold, forced-exit timeout, unset to fit the launch script's signal lead)",
           "properties": [
             "param_dtype",
             "is_fp8"
           ]
         }
-      }
+      },
+      "tested_by": [
+        "tests/unit/test_shutdown_timeout.py::TestShutdownTimeoutConfig"
+      ]
     },
     "kempnerforge/config/optimizer.py": {
       "classes": {
@@ -892,10 +895,13 @@
     },
     "kempnerforge/training/grad.py": {
       "functions": [
-        "maybe_no_sync(model, micro_step, grad_accum_steps)"
+        "maybe_no_sync(model, micro_step, grad_accum_steps) (on intermediate micro-steps every FSDP2 unit skips its reduce-scatter and HSDP all-reduce, also in a VLMWrapper, whose root is not an FSDP2 module)",
+        "_gradient_sync_switch(model) -> Callable[[bool], None] | None (the model's own set_requires_gradient_sync, else one that switches each FSDPModule it holds with recurse=False, also behind torch.compile; None when it holds none)"
       ],
       "tested_by": [
-        "tests/unit/test_training.py::TestGradUtils"
+        "tests/unit/test_training.py::TestGradUtils",
+        "tests/unit/test_grad_sync.py::TestGradientSyncUnderAccumulation",
+        "tests/distributed/test_vlm_fsdp.py::TestGradientAccumulation"
       ]
     },
     "kempnerforge/training/hooks.py": {
@@ -992,7 +998,8 @@
         "_apply_stage_specs(model, specs, pattern_map) -> dict (one FreezeStage: refreshes the FSDP2 dtypes of what it unfreezes and resets a compiled model when it unfreezes parameters)",
         "_start_lr_schedule(session) (an optimizer the checkpointer did not restore starts at the scheduler's last rate times the active lr_scale)",
         "_batch_counts(batch, image_positions) -> (documents, image_tokens, text_tokens, encoder_images)",
-        "_step_counts(session, result) -> (tokens, documents, encoder_images) over the DP ranks"
+        "_step_counts(session, result) -> (tokens, documents, encoder_images) over the DP ranks",
+        "_shutdown_if_requested(session, step, tokens_seen, saved_this_step, nan_skipped) -> bool (the per-step vote, one all-reduce of the shutdown flag and CheckpointManager.flushing: a shutdown on any rank writes or drains the emergency checkpoint; otherwise a pending async save that no rank is still writing is drained, which moves latest)"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py::TestLoopPeriodicWork",
@@ -1011,7 +1018,9 @@
         "tests/unit/test_dp_info.py::TestLoggedMetricsOverDataParallel",
         "tests/e2e/test_training_e2e.py",
         "tests/unit/test_shutdown_agreement.py::TestLoopStopsOnEveryRank",
-        "tests/unit/test_schedule_state.py"
+        "tests/unit/test_schedule_state.py",
+        "tests/unit/test_train_entry.py::TestDrainAFinishedSave",
+        "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished"
       ]
     },
     "kempnerforge/training/entry.py": {
@@ -1033,7 +1042,9 @@
         "tests/unit/test_train_entry.py::TestNanCountAcrossResume",
         "tests/unit/test_schedule_state.py",
         "tests/e2e/test_training_e2e.py",
-        "tests/smoke/test_smoke.py"
+        "tests/smoke/test_smoke.py",
+        "tests/unit/test_slurm_scripts.py",
+        "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts"
       ]
     },
     "kempnerforge/data/dataset.py": {
@@ -1184,6 +1195,7 @@
             "set_epoch(epoch)",
             "set_skip(skip)",
             "update_weights(weights, temperature)",
+            "check_weights(weights)",
             "__iter__()",
             "__len__()",
             "state_dict()",
@@ -1197,7 +1209,8 @@
         "tests/unit/test_mixing.py::TestMixtureSampler",
         "tests/unit/test_mixing.py::TestTemperatureScaling",
         "tests/unit/test_mixing.py::TestMixtureSamplerWithDataset",
-        "tests/unit/test_annealing.py::TestUpdateWeights"
+        "tests/unit/test_annealing.py::TestUpdateWeights",
+        "tests/unit/test_mixture_phase_change.py"
       ]
     },
     "kempnerforge/data/vlm_dataset.py": {
@@ -1369,7 +1382,8 @@
         "dp_mean(value, groups, device) -> float",
         "clip_grad_norm_(model, max_norm, foreach, pp_group) -> Tensor",
         "new_control_group(timeout_sec) -> ProcessGroup | None",
-        "any_rank(flag, group) -> bool"
+        "any_rank(flag, group) -> bool",
+        "any_rank_each(flags, group) -> list[bool] (each flag reduced over the group, all in one MAX all-reduce)"
       ],
       "tested_by": [
         "tests/unit/test_distributed.py::TestClipGradNorm",
@@ -1414,6 +1428,7 @@
           "methods": [
             "save(step, tokens_seen, scheduler, dataloader, extra)",
             "has_pending_save (property: an async save to drain or a latest commit to make)",
+            "flushing (property: whether this rank's background write of the pending async save is still running, read without blocking; the loop reduces it with its shutdown vote and drains a save no rank is still writing, which moves latest)",
             "wait()",
             "flush_pending_save()",
             "peek_saved_step(path) -> int | None (this rank's read of a candidate's metadata.json step; None when absent, unreadable, not a JSON object or not a non-negative integer; load does not use it)",
@@ -1438,8 +1453,8 @@
             "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts any other optimizer on its schedule)",
             "restored_extra (property: the extra keys the last load restored)",
             "_resolve_load_path(path)",
-            "_agreed_load_dir(path, fall_back) -> (Path | None, SavedLayout | None, rank 0's metadata read | None) (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest step_N beside it that every stage saved when that one is not, reads its metadata.json once for the whole load and its saved layout, and broadcasts the directory and the layout or its error)",
-            "_newest_saved_beside(resolved, num_stages) -> Path (the newest step_N beside resolved whose shards are durable, judged at its recorded pipeline degree, else at num_stages)",
+            "_agreed_load_dir(path, fall_back) -> (Path | None, SavedLayout | None, rank 0's metadata read | None) (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest complete step_N beside it when that one is not complete, reads its metadata.json once for the whole load and its saved layout, and broadcasts the directory and the layout or its error)",
+            "_newest_saved_beside(resolved, num_stages) -> Path (resolved, or the newest step_N beside it that is_complete_checkpoint accepts with num_stages and the train state when resolved is not, the rule resolve_resume_path applies)",
             "_shard_dir(ckpt_dir, layout) -> Path (where this rank reads the shards: the top of a flat checkpoint, also for a pipeline stage, or this rank's pp{k}/; refuses a stage checkpoint without PP or at another pp_size, naming both layouts and the dcp-to-hf, hf-to-dcp, load_path route)",
             "_optimizer_across_layouts(ckpt_dir) -> str (why a stage refuses a flat checkpoint's optimizer state, with the weights-only route)",
             "_cleanup()"
@@ -1494,7 +1509,9 @@
         "tests/unit/test_checkpoint_per_rank.py",
         "tests/unit/test_data_position.py",
         "tests/unit/test_streaming_resume.py",
-        "tests/unit/test_pipeline_checkpoint_layouts.py"
+        "tests/unit/test_pipeline_checkpoint_layouts.py",
+        "tests/unit/test_checkpoint_resharding.py",
+        "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished"
       ]
     },
     "kempnerforge/checkpoint/layout.py": {
@@ -1512,11 +1529,22 @@
       "functions": [
         "stage_dir(ckpt_dir, stage) -> Path",
         "saved_layout(ckpt_dir, meta) -> SavedLayout | None (the pp the metadata.json record holds first, from meta when the caller read it, then an index at the top, then the pp{k}/ directories; None without any index; an unreadable or invalid record is logged and counts as none)",
-        "stage_dirs(ckpt_dir, layout) -> list[Path] (pp0/ to pp{n-1}/ when recorded, else the stage directories found)"
+        "stage_dirs(ckpt_dir, layout) -> list[Path] (pp0/ to pp{n-1}/ when recorded, else the stage directories found)",
+        "is_complete_checkpoint(ckpt_dir, num_stages, require_train_state) -> bool (whether a step directory holds a complete save, by the rule resolve_resume_path and the exact-resume fallback apply: every DCP index of its layout, a recorded stage checkpoint at its own degree and one saved before the record at num_stages, and with require_train_state train_state.pt and metadata.json for a save whose shards hold optimizer state or that has train_state.pt; an hf-to-dcp import needs neither; exported from kempnerforge.checkpoint)",
+        "_incomplete_reason(ckpt_dir, num_stages, require_train_state) -> str | None (why a step directory is not a complete save, for the resume logs; None when it is)",
+        "_holds_optimizer(saved_keys) -> bool (whether a DCP index's keys include the optimizer entry, in either layout)"
+      ],
+      "globals": [
+        "DCP_INDEX_FILE",
+        "METADATA_FILE",
+        "TRAIN_STATE_FILE",
+        "PP_DEGREE_KEY"
       ],
       "tested_by": [
         "tests/unit/test_checkpoint_layout.py",
-        "tests/unit/test_pipeline_checkpoint_layouts.py"
+        "tests/unit/test_pipeline_checkpoint_layouts.py",
+        "tests/unit/test_resilience.py::TestResumePathResolution",
+        "tests/unit/test_checkpoint.py::TestAsyncLatestSymlinkSafety"
       ]
     },
     "kempnerforge/checkpoint/async_save.py": {
@@ -1524,7 +1552,8 @@
         "AsyncCheckpointer": {
           "purpose": "Non-blocking checkpoint saver using dcp.async_save()",
           "properties": [
-            "is_pending"
+            "is_pending",
+            "is_flushing"
           ],
           "methods": [
             "save(state_dict, checkpoint_id, process_group, planner)",
@@ -1552,12 +1581,14 @@
         "state_dict_name(name) -> str (a module name without the AC and torch.compile wrappers, as get_model_state_dict names entries)",
         "moe_layers(model) -> Iterator[(state-dict name, MoEMLP)]",
         "expert_layout(model) -> ExpertLayout | None (None without expert parallelism)",
-        "check_saved_experts(model, saved, where) (refuses a checkpoint holding fewer experts than the model, as one saved with ep > 1 before #202 does)"
+        "check_saved_experts(model, saved, where) (refuses a checkpoint holding fewer experts than the model, as one saved with ep > 1 before #202 does, or holding them in the other layout, packed or one tensor per expert, naming the moe_packed_experts it was saved with and the dcp-to-hf, hf-to-dcp route)"
       ],
       "tested_by": [
         "tests/unit/test_expert_layout.py",
         "tests/unit/test_ep_checkpoint.py",
-        "tests/distributed/test_ep.py::TestEPCheckpoint"
+        "tests/distributed/test_ep.py::TestEPCheckpoint",
+        "tests/unit/test_convert_checkpoint.py::TestMixtralExport",
+        "tests/unit/test_checkpoint_resharding.py::TestExpertLayouts"
       ]
     },
     "kempnerforge/checkpoint/ownership.py": {
@@ -1703,7 +1734,7 @@
     "kempnerforge/resilience/signal_handler.py": {
       "classes": {
         "ShutdownHandler": {
-          "purpose": "Cooperative shutdown for SIGTERM/SIGUSR1 (SLURM preemption)",
+          "purpose": "Cooperative shutdown for SIGTERM/SIGUSR1 (SLURM preemption): a SIGTERM arms sigterm_timeout_sec, a SIGUSR1 or request() timeout_sec, and a later SIGTERM brings a longer deadline forward; timeout_sec=None resolves both as training does; the signal and forced-exit lines are logged on every rank; every change to the timer is queued and applied in order by one caller under a lock that is only tried, so a signal whose handler interrupts an arming only queues its own",
           "properties": [
             "shutdown_requested",
             "signal_received"
@@ -1720,7 +1751,16 @@
         }
       },
       "tested_by": [
-        "tests/unit/test_resilience.py::TestShutdownHandler"
+        "tests/unit/test_resilience.py::TestShutdownHandler",
+        "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts",
+        "tests/unit/test_shutdown_timeout.py::TestEachSignalsTimeout",
+        "tests/unit/test_shutdown_timeout.py::TestASignalWhileArming",
+        "tests/unit/test_shutdown_timeout.py::TestShutdownLinesOnEveryRank",
+        "tests/unit/test_slurm_scripts.py"
+      ],
+      "functions": [
+        "resolve_shutdown_timeouts(configured) -> (timeout_sec, sigterm_timeout_sec) (set, train.shutdown_timeout_sec is both, with a warning when it is not below KEMPNERFORGE_SHUTDOWN_LEAD_SEC; unset, a SIGUSR1 gets 600 s and a SIGTERM 3/4 of that lead, or 600 s without it; refuses a lead that is not a positive number of seconds)",
+        "ignore_shutdown_signals_in_worker(worker_id) (DataLoader worker_init_fn: workers ignore SIGTERM and SIGUSR1, so the step in flight can finish)"
       ]
     },
     "kempnerforge/resilience/elastic.py": {
@@ -1736,13 +1776,13 @@
         "get_slurm_info() -> SLURMInfo | None",
         "is_slurm_job() -> bool",
         "is_slurm_requeue() -> bool",
-        "resolve_resume_path(checkpoint_dir, num_stages, require_train_state) -> Path | None",
-        "_dcp_durable(ckpt_dir, num_stages) -> bool (every shard index of the checkpoint's layout is there; a recorded stage checkpoint is complete at its own degree, one saved before the record at num_stages)",
+        "resolve_resume_path(checkpoint_dir, num_stages, require_train_state) -> Path | None (latest, else the newest step_N, that is_complete_checkpoint accepts with the same arguments; with none, a latest whose shards are all there but that lost a train-state file, else a step complete but for stages missing against num_stages, else None)",
         "log_job_info()"
       ],
       "tested_by": [
         "tests/unit/test_resilience.py::TestSLURM",
-        "tests/unit/test_resilience.py::TestResumePathResolution"
+        "tests/unit/test_resilience.py::TestResumePathResolution",
+        "tests/unit/test_checkpoint_layout.py::TestCoreAgrees"
       ]
     }
   },
@@ -1861,16 +1901,22 @@
         ],
         "count": 19
       },
+      "tests/unit/test_grad_sync.py": {
+        "classes": [
+          "TestGradientSyncUnderAccumulation(2)"
+        ],
+        "count": 2
+      },
       "tests/unit/test_data.py": {
         "classes": [
           "TestMemoryMappedDataset(9)",
-          "TestDistributedSampler(8)",
+          "TestDistributedSampler(11)",
           "TestStatefulDataLoader(3)",
           "TestHuggingFaceDataset(6)",
           "TestTextReadersReadOnlyTheText(2)",
           "TestStreamingHuggingFaceDataset(8)"
         ],
-        "count": 36
+        "count": 39
       },
       "tests/unit/test_distributed.py": {
         "classes": [
@@ -1893,16 +1939,16 @@
           "TestNaNDetectorAcrossRanks(2)",
           "TestGPUHealth(2)",
           "TestSLURM(13)",
-          "TestResumePathResolution(12)"
+          "TestResumePathResolution(32)"
         ],
-        "count": 72
+        "count": 92
       },
       "tests/unit/test_shutdown_agreement.py": {
         "classes": [
-          "TestAnyRank(4)",
+          "TestAnyRank(6)",
           "TestLoopStopsOnEveryRank(7)"
         ],
-        "count": 11
+        "count": 13
       },
       "tests/unit/test_schedule_state.py": {
         "classes": [
@@ -1920,17 +1966,18 @@
           "TestBuildTrainState(4)",
           "TestRestoreTrainState(5)",
           "TestCheckpointRetention(9)",
-          "TestAsyncCheckpointer(7)",
+          "TestAsyncCheckpointer(18)",
           "TestDataloaderStatePersistence(9)",
           "TestIntersectFreezeMetaByModule(4)",
           "TestPeekSavedStep(5)",
           "TestFlushPendingSave(1)",
+          "TestHasPendingSave(3)",
           "TestSaveVLMFreezeMetadata(3)",
           "TestSaveTrackingSidecar(24)",
           "TestSaveCheckpointRegistration(39)",
           "TestWeightsOnlyWarmStart(8)",
           "TestLoadVLMFreezeCompare(9)",
-          "TestAsyncLatestSymlinkSafety(22)",
+          "TestAsyncLatestSymlinkSafety(32)",
           "TestAFailedSaveCommitsNothing(11)",
           "TestSyncBarrierGroup(6)",
           "TestCheckpointManagerLoad(3)",
@@ -1938,7 +1985,7 @@
           "TestFreshIfUnheld(9)",
           "TestMuonResume(26)",
           "TestSaveBeforeFirstStep(21)",
-          "TestResumeWithoutTrainState(12)",
+          "TestResumeWithoutTrainState(10)",
           "TestResumeWithoutTrainStateAcrossRanks(2)",
           "TestOptimizerChecksAcrossStages(5)",
           "TestCheckpointEveryOptimizer(8)",
@@ -1949,7 +1996,27 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 329
+        "count": 351
+      },
+      "tests/unit/test_checkpoint_publish.py": {
+        "classes": [
+          "TestAFinishedAsyncSaveIsPublished(3)"
+        ],
+        "count": 3
+      },
+      "tests/unit/test_shutdown_timeout.py": {
+        "classes": [
+          "TestResolveShutdownTimeouts(9)",
+          "TestEachSignalsTimeout(8)",
+          "TestASignalWhileArming(1)",
+          "TestShutdownLinesOnEveryRank(1)",
+          "TestShutdownTimeoutConfig(3)"
+        ],
+        "count": 22
+      },
+      "tests/unit/test_slurm_scripts.py": {
+        "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, an srun script unless it is already set, so a lead set at submit time reaches the srun ranks but not singlenode.sh's, which keep torchrun's 30, and under each the default forced-exit timer fires before the launcher can kill the ranks",
+        "count": 9
       },
       "tests/unit/test_checkpoint_per_rank.py": {
         "classes": [
@@ -2082,17 +2149,27 @@
           "TestMoEKFtoHFKeyMapping(5)",
           "TestMoEHFtoKFKeyMapping(5)",
           "TestMoERoundTrip(1)",
+          "TestMixtralExport(20)",
           "TestSigmoidRouterMasters(3)",
           "TestPipelineParallelExport(14)"
         ],
-        "count": 46
+        "count": 66
       },
       "tests/unit/test_checkpoint_layout.py": {
         "classes": [
-          "TestSavedLayout(17)",
-          "TestDescribe(2)"
+          "TestSavedLayout(19)",
+          "TestDescribe(2)",
+          "TestIsCompleteCheckpoint(24)",
+          "TestCoreAgrees(17)"
         ],
-        "count": 19
+        "count": 62
+      },
+      "tests/unit/test_checkpoint_resharding.py": {
+        "classes": [
+          "TestLoadOnAnotherLayout(5)",
+          "TestExpertLayouts(2)"
+        ],
+        "count": 7
       },
       "tests/unit/test_pipeline_checkpoint_layouts.py": {
         "classes": [
@@ -2129,10 +2206,10 @@
           "TestUnpackedNames(9)",
           "TestPackedWithoutMesh(3)",
           "TestOlderTorch(1)",
-          "TestCheckSavedExperts(6)",
+          "TestCheckSavedExperts(8)",
           "TestRootLayer(5)"
         ],
-        "count": 26
+        "count": 28
       },
       "tests/unit/test_fp8.py": {
         "classes": [
@@ -2156,16 +2233,16 @@
       },
       "tests/unit/test_mixing.py": {
         "classes": [
-          "TestDatasetSource(5)",
+          "TestDatasetSource(7)",
           "TestDataConfigMixing(4)",
           "TestMixingTomlLoading(3)",
           "TestMixtureDataset(10)",
-          "TestMixtureSampler(9)",
+          "TestMixtureSampler(22)",
           "TestTemperatureScaling(3)",
           "TestMixtureSamplerWithDataset(2)",
           "TestMixtureSamplerZeroWeights(8)"
         ],
-        "count": 44
+        "count": 59
       },
       "tests/unit/test_annealing.py": {
         "classes": [
@@ -2377,6 +2454,10 @@
         "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture restarting with a warning, and the saved layout restoring each rank's own state; check_state's verdicts",
         "count": 23
       },
+      "tests/unit/test_mixture_phase_change.py": {
+        "note": "Module-level pytest functions (no Test* classes): a data phase that changes the mixture weights inside an epoch draws the rest of the epoch from the undrawn samples, with no repeat for a dataset no weighting oversamples (pipeline, loop-style reset); resumes before, at and after two changes in one epoch and in the next epoch match the uninterrupted run; resume at another batch size; weights that differ at a resume (an added anneal or phase, an edited base weight or temperature) apply from the saved position; a run without a change records only the epoch's starting weights; fixed-weight lists against a reference of the sampler's draw; undrawn-first order, caps and overflow, several changes, a dataset entering mid-epoch split the same way on every rank, also beside a one-sample dataset padded across three ranks; the epoch_weights record (pending, applied, restarted in the next epoch), its replay with and without a temperature, a state without it, and one for another dataset count; the change and a resume with dataloader workers; a change at the largest seed",
+        "count": 19
+      },
       "tests/unit/test_streaming_resume.py": {
         "note": "Module-level pytest functions (no Test* classes): streaming replay resume (0 and 2 workers), later epoch with workers, CheckpointManager round trip, changed-stream and source-file checks, map/stream refusals, replay past the end, warm start and missing-position warnings, later-pass warning on another rank's position, replay past a shorter part warning in every rank's log, mid-pass restart with workers, replay progress, check_state's verdicts; gloo CheckpointManager auto-resume with ignore_rank_state_mismatch of a stream saved as dp 2 x tp 2: each data-parallel rank's own position on the saved data-parallel size, a restart on every rank on another, a restart on every rank when one rank sees a data file at another size, every rank raising together without the flag, and every rank stopping when one rank's check fails another way; a warm start on 2 ranks restarting every rank when one rank sees a data file at another size; a process with a live stream with workers exits; close() stops the workers and keeps the stream position; a resume continuing the CPU RNG and the iterator's base seed (0 and 2 workers), a pass restarted midway drawing a new base seed that a resume keeps, a stream saved after a BatchStream.reset resuming as the run restarts the pass (0 and 2 workers), a reset whose pass runs to its end keeping the workers' base seed, a load into a running stream starting new workers from the loaded state, and a position saved without the base seed state resuming as before, warning once the stream started",
         "count": 29
@@ -2522,7 +2603,8 @@
           "TestVariableLengthRankConsistency(1)",
           "TestDtypeCombinatorics(1)",
           "TestInnerTransformerUnderCompileAndFsdp(1)",
-          "TestCheckpointRoundtrip(1)"
+          "TestCheckpointRoundtrip(1)",
+          "TestGradientAccumulation(1)"
         ],
         "note": "VLM Joint-Decoder FSDP2"
       },

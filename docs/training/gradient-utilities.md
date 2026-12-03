@@ -18,28 +18,69 @@ for micro_step in range(grad_accum_steps):
 
 Context manager from
 [`kempnerforge/training/grad.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/grad.py).
-On all microbatches except the last:
+On all microbatches except the last, it turns gradient sync off for
+every FSDP2 unit of the model, and back on when the block exits:
 
 ```python
-model.set_requires_gradient_sync(False)
+units = [m for m in model.modules() if isinstance(m, FSDPModule)]
+skipping = [u for u in units if not reduces_every_micro_step(u)]
+if hasattr(model, "set_requires_gradient_sync") and skipping == units:
+    switch = model.set_requires_gradient_sync
+else:
+
+    def switch(flag):
+        for unit in skipping:
+            unit.set_requires_gradient_sync(flag, recurse=False)
+
+switch(False)
 try: yield
-finally: model.set_requires_gradient_sync(True)
+finally: switch(True)
 ```
 
 Why:
 
-- FSDP2 fires a reduce-scatter collective at the end of every backward
-  pass. Without `maybe_no_sync`, a step with `grad_accum_steps = 8`
-  fires **8 collectives per optimizer step**. With it, the first 7
-  accumulate locally and the 8th fires one collective that covers all
-  accumulated gradients.
-- The method is FSDP2-specific (`set_requires_gradient_sync`). On
-  non-FSDP models (DDP, single GPU), `hasattr(model,
-  "set_requires_gradient_sync")` is `False` and the context is a
-  no-op — safe to use unconditionally.
+- Each FSDP2 unit fires a reduce-scatter (under HSDP, also an
+  all-reduce) at the end of every backward pass. Without
+  `maybe_no_sync`, a step with `grad_accum_steps = 8` fires them
+  **8 times per optimizer step**. With it, the first 7 accumulate
+  locally and the 8th reduces the accumulated gradients once.
+- A model whose root is an FSDP2 module, as a text model's is, is
+  switched through its own `set_requires_gradient_sync`, which
+  recurses into every FSDP2 submodule. A `torch.compile` wrapper
+  forwards the attribute.
+- A model whose root is not an FSDP2 module and whose components are
+  sharded on their own, such as a `VLMWrapper` (its blocks, its
+  transformer, its adapter and a trainable vision encoder are each a
+  unit), has no such method. It is switched one unit at a time:
+  `set_requires_gradient_sync(False, recurse=False)` on each
+  `FSDPModule` the model holds. `model.modules()` reaches them behind
+  a `torch.compile` wrapper too.
+- A unit whose policy reduces in bf16 (`train.grad_reduce_dtype` or
+  `vision_encoder.grad_reduce_dtype` set to `"bf16"`; FSDP2 reduces in
+  the policy's `reduce_dtype`, else its `param_dtype`) is left out and
+  syncs on every microbatch: skipping it would hold its running sum
+  unsharded in bf16, while syncing adds each microbatch's reduced
+  gradient into the sharded gradient, in the parameters' dtype. The
+  units that reduce in fp32 keep skipping, so a VLM with a bf16
+  transformer and an fp32 encoder reduces the transformer and adapter
+  every microbatch and the encoder once. See
+  [FSDP2 § Gradient reduce dtype](../distributed/fsdp2.md#gradient-reduce-dtype).
+- Only a model with no FSDP2 unit that skips, as on one GPU, makes the
+  context a no-op, so it is safe to use unconditionally.
 - On the last microbatch (`micro_step + 1 == grad_accum_steps`), the
   context skips straight to `yield` so the final backward triggers a
   normal reduce-scatter.
+
+Memory cost: while sync is off, each unit keeps its unsharded gradient
+in the reduce dtype (fp32 under the default
+[mixed precision policy](../distributed/fsdp2.md#mixed-precision-policy))
+from the first microbatch's backward until the last microbatch
+reduces it. That is about 4 bytes per trainable parameter on every
+GPU, divided by the tensor-parallel degree, on top of the sharded
+parameters and optimizer state; frozen parameters keep none. It is why
+`grad_accum > 1` runs out of memory in the
+[175B benchmark](../reference/benchmarks.md#175b-dense-on-360-gpus)
+(about 175 GB per GPU at TP 4).
 
 Not used under pipeline parallel — the PP schedule manages its own
 sync internally. See

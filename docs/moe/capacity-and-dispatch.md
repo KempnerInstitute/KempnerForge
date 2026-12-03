@@ -196,6 +196,15 @@ as E grows. Peak memory is approximately the same.
 along the expert axis) is newer than the unpacked path. Flip it on for
 MoE runs with ≥ 16 experts.
 
+A checkpoint keeps the layout it was saved with: packed experts are
+saved as `up_w` and `down_w`, with `gate_w` for SwiGLU experts, and
+unpacked ones as `experts.{i}.*`, so a checkpoint loads only with the
+`moe_packed_experts` that saved it. A load of the other layout is
+refused before any tensor is read, naming the setting the checkpoint
+was saved with. To switch a run's layout, carry the weights over with
+`dcp-to-hf` and `hf-to-dcp` (see
+[Resharding § What it lets you change](../checkpointing/resharding.md#what-it-lets-you-change)).
+
 ## Output combine
 
 Both paths end in a weighted scatter-add back to the token axis:
