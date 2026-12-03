@@ -87,7 +87,6 @@ _RECORD_FILES = (RESULTS_FILE, LAUNCHED_FILE)
 _RESUME_LOGGERS = (
     "kempnerforge.resilience.elastic",
     "kempnerforge.checkpoint.layout",
-    "kempnerforge.checkpoint.manager",
 )
 
 

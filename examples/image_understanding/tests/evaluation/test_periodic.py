@@ -1185,6 +1185,7 @@ def test_the_hook_resolves_the_resumed_checkpoint_with_the_runs_pipeline_degree(
     first_stage.mkdir(parents=True)
     (first_stage / ".metadata").write_text("")
     (run / "step_200" / "train_state.pt").write_text("")
+    (run / "step_200" / "metadata.json").write_text("{}")
     (run / "latest").symlink_to("step_200")
     config = config_for(run)
     assert first_look(tmp_path, config) == ("begin", (str(run), 200, False))
@@ -1226,7 +1227,6 @@ def test_the_first_look_logs_no_resume_lines_while_other_ranks_begin_to_save_ste
 RESUME_LOGGERS = {
     "kempnerforge.resilience.elastic",
     "kempnerforge.checkpoint.layout",
-    "kempnerforge.checkpoint.manager",
 }
 
 
