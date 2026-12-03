@@ -8,7 +8,7 @@
   <a href="https://codecov.io/gh/KempnerInstitute/KempnerForge"><img src="https://codecov.io/gh/KempnerInstitute/KempnerForge/graph/badge.svg?token=JvU079LEsl" alt="codecov"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"/></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.12+-blue.svg" alt="Python 3.12+"/></a>
-  <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/pytorch-2.4+-ee4c2c.svg" alt="PyTorch 2.4+"/></a>
+  <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/pytorch-2.12+-ee4c2c.svg" alt="PyTorch 2.12+"/></a>
   <a href="docs/claude-ready.md"><img src="https://img.shields.io/badge/agent--ready-v0.1-4c8eda.svg" alt="Agent-ready v0.1"/></a>
 </p>
 
@@ -107,7 +107,7 @@ Benchmarking and performance studies live in [`benchmarks/`](benchmarks): MFU an
 
 ## Quick start
 
-Prerequisites: Python ≥ 3.12 (auto-fetched by uv via `.python-version` if not present), PyTorch ≥ 2.4 (CUDA), [uv](https://docs.astral.sh/uv/).
+Prerequisites: Python ≥ 3.12 (auto-fetched by uv via `.python-version` if not present), PyTorch ≥ 2.12 (CUDA), [uv](https://docs.astral.sh/uv/).
 
 ```bash
 # Install
@@ -172,6 +172,10 @@ Configs set `[vlm]` with `arch` and a freeze list (`FreezeSpec`), and `[vision_e
 A vision encoder whose parameters are all frozen, by `vlm.freeze` (the default), a `FreezeStage` or a resume past one, runs in eval mode while the rest of the model trains, which turns off its mode-dependent randomness, such as dropout and drop path, and stops its BatchNorm running statistics from updating; a stage that unfreezes it puts it back in training mode. An encoder without parameters follows the model's mode.
 
 To compute the vision encoder in its own dtype, independent of `train.mixed_precision`, set `[vision_encoder] mixed_precision = "bf16"` or `"fp32"`; it holds for image and video runs alike, on any number of GPUs. The encoder's parameters, gradients and optimizer state keep the dtype it was loaded in; its floating-point buffers are cast to the set one, and checkpoints store them in it. Under FSDP2 a trainable encoder gets its own `MixedPrecisionPolicy`; an encoder FSDP2 does not wrap (frozen for the whole run, one without parameters that `vlm.freeze` freezes, or any encoder in a run without a `dp_shard` or `dp_replicate` dimension, such as one GPU) runs each forward on copies of its parameters cast to that dtype, with its inputs cast too, outside the `torch.autocast` that `train.fp32_master_weights` uses there. Unset, a trainable encoder under FSDP2 computes in `param_dtype` and an unwrapped one in its loaded dtype, with that autocast reaching its matmuls when it is on.
+
+To reduce the vision encoder's gradients in bf16 under FSDP2, set `[vision_encoder] grad_reduce_dtype = "bf16"`; `[train] grad_reduce_dtype` does the same for the transformer and adapter. Both default to `"fp32"` and set the reduce-scatter and all-reduce dtype, not the dtype gradients are accumulated and stepped in: with `"bf16"` and `grad_accum_steps > 1` every micro-step is reduced, so the running sum stays in that dtype. Both are refused where FSDP2 does not wrap that part of the model.
+
+To remove a SigLIP tower's attention-pooling head, which the encoder runs but never returns, set `[vision_encoder] drop_pooling_head = true`. Only an encoder whose builder declares the option takes it (`siglip2`); any other type is refused when the config loads. A checkpoint saved with the head loads into a model built without it, since the head's tensors are not requested; one saved without the head does not load into a model that has it.
 
 **Adding a new VLM arch.** The discriminated-union dispatch is registry-driven, so a new arch is three small additions, with no edits to existing call sites unless it cannot run tensor or expert parallelism (see the `JobConfig.validate` note below):
 

@@ -14,15 +14,23 @@ examples/image_understanding/
 ├── README.md
 ├── train.py              # training entry point
 ├── evaluate_checkpoint.py   # evaluation entry point (below)
+├── mixture.py            # packed loader over a mixture of image-text sources
 ├── configs/
-│   ├── eval_tasks.toml   # sample evaluation tasks, with placeholder paths
-│   └── evaluate_checkpoint.sbatch   # sample job script for evaluating one checkpoint
+│   ├── eval_tasks.toml   # the board's evaluation tasks, with placeholder paths
+│   ├── evaluate_checkpoint.sbatch   # sample job script for evaluating one checkpoint
+│   ├── qwen3_0.6b_siglip2_p16_512_stage1.toml          # stage 1 on DataComp captions
+│   └── qwen3_0.6b_siglip2_p16_512_tile3x3_stage2.toml  # stage 2 on the packed mixture
+├── mixtures/
+│   ├── stage1_datacomp.toml                       # stage 1's source, with a placeholder path
+│   └── stage2_testbed_finevision_pixmo_text.toml  # stage 2's sources, with placeholder paths
 ├── evaluation/           # checkpoint evaluator, periodic evaluation, tasks and scorers (below)
 ├── image_text/           # image-text dataset readers and chat renderer (below)
 ├── scripts/
-│   └── convert_finevision_to_arrow.py  # FineVision parquet -> memory-mappable Arrow
+│   ├── convert_finevision_to_arrow.py  # FineVision parquet -> memory-mappable Arrow
+│   └── convert_pt_checkpoint.py        # a .pt joint-decoder checkpoint -> DCP
 └── tests/
     ├── test_image_understanding_entry.py   # the entry point loads a config and hands it off
+    ├── test_convert_pt_checkpoint.py       # the .pt checkpoint converter
     ├── evaluation/       # evaluator, periodic evaluation, task-file and scorer tests (CPU)
     └── image_text/       # reader and renderer tests (CPU)
 ```
@@ -38,11 +46,11 @@ uv run torchrun --nproc_per_node=4 examples/image_understanding/train.py \
     --checkpoint.load_path=/your/init/checkpoint --checkpoint.dir=/your/run/dir
 ```
 
-The recipe's stage presets are not here yet. They need the roadmap below first
-(the typed stage contract fixes their fields, and the readers, packing, tiling
-and per-module learning rates fix their values), so they arrive with those
-changes rather than as placeholders that would be rewritten by each one.
-Until then, write a config the way the [VLM example](../vlm/README.md) does,
+`--mixture=<mixture.toml>` trains on a packed mixture of the image-text readers
+below instead of the `[data]` source; see [Stage 1 on DataComp
+captions](#stage-1-on-datacomp-captions) and [Stage 2 on the packed
+mixture](#stage-2-on-the-packed-mixture) for the presets here. For other
+runs, write a config the way the [VLM example](../vlm/README.md) does,
 with `vlm.arch = "joint_decoder"`, `vision_encoder.type = "siglip2"` and
 `adapter.type = "avgpool"`. The geometry is the recipe's: a 512 px view is
 32 × 32 = 1024 patch tokens, pooled 2 × 2 to 256 visual tokens, plus
@@ -57,10 +65,14 @@ samples `VLMCollator` batches.
   ChartQA (human and augmented); a row whose image does not decode is passed over.
 - `render.py`: `ChatRenderer` applies the tokenizer's chat template (prompt then
   answer for single-turn rows, the full template for conversations) and trains only
-  the assistant replies when `answer_only`. `RenderedDataset` draws one reference
+  the assistant replies when `answer_only` (with `train_reply_prefix`, also what
+  the template writes between the assistant header and a reply, such as an empty
+  think block, for each reply the text budget keeps part of); `max_images` caps
+  how many images a document may bring (no cap by default).
+  `RenderedDataset` draws one reference
   answer per turn from a seed and the row index, so a resume draws the same answers,
-  and passes over a document the renderer refuses (an empty reply, or one the text
-  budget cuts away), up to `max_attempts` in a row; `skipped` counts them with
+  and passes over a document the renderer refuses (replies that are all empty, or
+  that the text budget cuts away), up to `max_attempts` in a row; `skipped` counts them with
   the reader's skips, per rank, and loader workers forked from the training
   process add to its count.
 - `pixmo.py`: PixMo captions, CapQA, pointing, counting and point-explanations;
@@ -70,9 +82,18 @@ samples `VLMCollator` batches.
   no index or conversion step (`DataCompStream`); `RenderedStream` renders a
   stream the way `RenderedDataset` renders a reader, and `stream.py`'s
   `StreamLoader` loads it so that a resume continues where training stopped.
+- `packing.py`: `PackedLoader` packs a dataset's rendered documents into one row of
+  `seq_len` per batch, for packed training.
 
-Every sample the renderer builds carries one image, resized square to `image_size`,
-with no tiling or packing. PixMo-Count stores its points in pixels; they are
+The renderer resizes each image square to `image_size`, or with `tile_grid` cuts
+it into views as `vlm.tile_grid` does. A sample has the core dataset's shapes, so
+`VLMCollator` and `PackedVLMCollator` batch it: every image of a document
+concatenated by default (`max_images=None`), at most `max_images` of them, a
+single image with `max_images=1`, or none for a text-only document, and
+`text_len` counts its real tokens. A document with more images than
+`max_images` is passed over, and `RenderedDataset` refuses a reader that keeps
+rows with more images than its renderer takes. `max_text_len=None` keeps the whole text
+unpadded, for packing. PixMo-Count stores its points in pixels; they are
 converted to percent of the image, the unit the other PixMo sources use. A
 counting answer lists its points before the count, so a row with many points
 outruns `max_text_len` and trains only the leading points. `max_points` retains
@@ -80,15 +101,20 @@ the count only when the cap is small enough for the label and the text budget:
 with a 40-point `dot` row at 256 tokens, a cap of 30 still cuts the count, while
 a cap of 3 keeps it.
 
-`FineVisionArrow` keeps only the rows with one image (`max_images`, which `None`
-lifts), using the per-row image counts `index.npz` stores; an index written
-without them takes the counts from `num_images`, and `text_only` keeps the rows
-without images. Only an entry with image bytes counts as an image, so a blank
-entry, `{"bytes": None, "path": None}`, or a null one is neither counted nor read;
-for a subset converted before that, `index --recount-images` counts each file's
-images again from its Arrow file. A conversation keeps its turns up to the first
-one missing its user message or reply, so a row whose first turn is incomplete is
-not kept.
+`FineVisionArrow` keeps the rows with from `min_images` (0) to `max_images` (no
+cap) images, using the per-row image counts `index.npz` stores; an index written
+without them takes the counts from `num_images`. The defaults read every image of
+a row, and the rows without images as text-only documents, so a `text_*` subset
+reads as is; `min_images=1` leaves out the text-only rows, and `text_only` keeps
+only them without reading the image column. Only an entry with image bytes counts
+as an image, so a blank entry, `{"bytes": None, "path": None}`, or a null one is
+neither counted nor read, and a row whose only entries are blank reads as a
+text-only document; for a subset converted before that, `index --recount-images`
+counts each file's images again from its Arrow file. A row is kept when its
+conversation holds a turn and the last turn has a reply; every turn is read, a
+missing user message or reply as empty text. `index` recomputes the keep flags of
+a file converted under an earlier keep rule, so a copy converted before needs only
+`index` run again.
 
 Convert FineVision once; any number of `convert` processes can share the work,
 a file that fails to convert is listed at the end without stopping the others,
@@ -101,6 +127,27 @@ uv run python examples/image_understanding/scripts/convert_finevision_to_arrow.p
 uv run python examples/image_understanding/scripts/convert_finevision_to_arrow.py index \
     --src path-to-FineVision --dst path-to-FineVision-arrow
 ```
+
+### Packing documents
+
+`PackedLoader` reads a dataset, such as a `ConcatDataset` of `RenderedDataset`s
+over several sources (a source listed twice counts twice), in an order shuffled
+each pass and split evenly across data-parallel ranks. It packs the documents in
+that order into one row of `seq_len` per batch: a row takes documents until the
+next one would overflow it, and that document opens the next row. A document
+whose images' tokens and text together exceed `seq_len` is passed over and
+counted in `oversize`. Text-only documents pack beside image documents. With
+`view_groups=True` each batch carries `attention_group_ids` that let the tokens of
+each image view attend to each other in both directions, while attention stays
+causal across views and text and never crosses documents. Passes
+follow one another without end, and `state_dict` records where the next row
+starts, so a resume packs the same rows. Each pass seeds its loader workers from
+its own generator, so iterating leaves the global random state alone, and
+`in_order=False` is refused. The workers ignore SIGTERM, so outside the training
+loop, whose `BatchStream.close` shuts them down, call `close()` in a `finally`
+block: an open loader with workers blocks the interpreter at exit. Render for it with `max_text_len=None`
+and `max_images=None`, so documents are neither cut nor capped and `seq_len`
+alone bounds them.
 
 DataComp has no index, so its reader streams: the shards are listed once,
 reordered every epoch from the seed, and dealt out to data-parallel ranks and
@@ -276,6 +323,105 @@ and the optimizer starts fresh. Stage 2 starts from a stage-1 checkpoint as
 weights alone with `checkpoint.exclude_from_loading = ["optimizer", "train_state"]`,
 so its step and schedule start again from 0.
 
+## Stage 1 on DataComp captions
+
+`configs/qwen3_0.6b_siglip2_p16_512_stage1.toml` trains the SigLIP2 so400m/16
+encoder at 512 px and the connector on DataComp-1B captions, with Qwen3-0.6B
+frozen. Each image is one 512 px view pooled 2 × 2 to 256 tokens, and the
+encoder drops its unused attention-pooling head (`drop_pooling_head`). Rows are 12288
+positions, one micro-batch per step, on 16 GPUs (`dp_replicate = 4` ×
+`dp_shard = 4`), for 50,000 steps. The optimizer is AdamW (betas 0.9 and 0.999,
+weight decay 0.01 on every parameter) at 2e-4 for the connector and 6e-6 for the
+encoder, which runs in float32, with 5000 warmup steps from 5e-4 of it, then
+cosine to a tenth; gradients are not clipped. `mixtures/stage1_datacomp.toml`
+streams the shards (replace `path-to-datacomp-1b` with the root holding
+`raw/webdataset`), asks "Provide a short caption for the image." after a space,
+and trains every text token of the conversation (`answer_only = false`). A
+`datacomp` source streams, so it is a mixture's only source; the stream's
+`state_dict` resumes at the first caption of the next row.
+
+The run starts from the pretrained backbone, written for this config with a
+fresh connector (see [Start from the pretrained backbone](#start-from-the-pretrained-backbone)):
+
+```bash
+uv run python examples/vlm/scripts/convert_hf_backbone.py \
+    --hf-dir Qwen/Qwen3-0.6B \
+    --config examples/image_understanding/configs/qwen3_0.6b_siglip2_p16_512_stage1.toml \
+    --out /your/backbone/checkpoint
+```
+
+The run takes 4 nodes of 4 GPUs. Launch it the way `scripts/slurm/multinode.sh`
+does, with one task per GPU and that script's `MASTER_ADDR`, `MASTER_PORT` and
+NCCL settings, running the example's entry point:
+
+```bash
+srun --kill-on-bad-exit=1 uv run python examples/image_understanding/train.py \
+    examples/image_understanding/configs/qwen3_0.6b_siglip2_p16_512_stage1.toml \
+    --mixture=examples/image_understanding/mixtures/stage1_datacomp.toml \
+    --checkpoint.load_path=/your/backbone/checkpoint --checkpoint.dir=/your/stage1/dir
+```
+
+## Stage 2 on the packed mixture
+
+`configs/qwen3_0.6b_siglip2_p16_512_tile3x3_stage2.toml` trains every module of
+Qwen3-0.6B with SigLIP2 so400m/16 at 512 px. Each image is cut into a 3 × 3 grid
+of 512 px views after the whole image, and each view is pooled 2 × 2 to 256
+tokens, so an image takes 2560 positions; the encoder drops its unused
+attention-pooling head (`drop_pooling_head`). Rows are 16384 positions, two
+micro-batches per step, on 16 GPUs (`dp_replicate = 4` × `dp_shard = 4`), which
+is 524,288 positions a step for 90,000 steps. The optimizer is Muon with Nesterov
+momentum, updates scaled to AdamW's RMS (`match_rms_adamw`) and orthogonalized
+over whole matrices (`exact`), AdamW for the embeddings, the output head and the
+other non-matrix parameters, weight decay 0.01 on every parameter, a learning
+rate of 5e-5 for the backbone and 1e-5 for the encoder and the connector,
+6000 warmup steps from 5e-4 of it, then cosine to a tenth. Gradients are not
+clipped (`grad_clip_norm = inf`).
+
+`mixtures/stage2_testbed_finevision_pixmo_text.toml` lists its sources: COCO
+captions, VQAv2, ChartQA (human and augmented), DocVQA and TextVQA ten times
+each, the PixMo sources with their own repeats, and every FineVision subset of
+the Arrow copy once, the `text_*` ones included, less `a_okvqa` and `aokvqa`
+(they overlap the A-OKVQA evaluation) and three long chain-of-thought text
+subsets. Replace `path-to-testbed` with the root holding `annotations/` and
+`vision/`, and `path-to-FineVision-arrow` with the converted copy. Replies are
+trained with the empty think block before them (`train_reply_prefix`), each
+prompt starts with a space (`lead_space`), and each view's tokens attend to each
+other in both directions (`view_groups`).
+
+The run starts from the last stage-1 checkpoint, `/your/stage1/dir/step_50000`,
+as weights alone (the preset excludes `optimizer` and `train_state` from loading),
+writing to a fresh `checkpoint.dir`; see the launch below. A stage-1 checkpoint
+saved as one `.pt` state dict is written as a DCP for this config first: replace
+`path-to-stage1-checkpoint.pt` with one of this preset's encoder (SigLIP2
+so400m/16 at 512 px) and connector (2 × 2 pooling into the RMS-normed GELU MLP). The converter
+reads either name of the connector's tensors (`adapter.norm` and
+`adapter.proj.{0,2}`, or `adapter.model.ln_q` and `adapter.model.mlp.{0,2}`); a
+checkpoint of another encoder, such as SigLIP so400m/14 at 224 px, is refused on
+its shapes.
+
+```bash
+uv run python examples/image_understanding/scripts/convert_pt_checkpoint.py \
+    --checkpoint path-to-stage1-checkpoint.pt \
+    --config examples/image_understanding/configs/qwen3_0.6b_siglip2_p16_512_tile3x3_stage2.toml \
+    --out /your/init/checkpoint
+```
+
+The run takes 4 nodes of 4 GPUs, launched as stage 1 is. From the last stage-1
+checkpoint:
+
+```bash
+srun --kill-on-bad-exit=1 uv run python examples/image_understanding/train.py \
+    examples/image_understanding/configs/qwen3_0.6b_siglip2_p16_512_tile3x3_stage2.toml \
+    --mixture=examples/image_understanding/mixtures/stage2_testbed_finevision_pixmo_text.toml \
+    --checkpoint.load_path=/your/stage1/dir/step_50000 --checkpoint.dir=/your/stage2/dir
+```
+
+From a converted `.pt`, pass `--checkpoint.load_path=/your/init/checkpoint` instead.
+
+The mixture file and the run's settings for it (`[vlm]`, `data.pack_sequences`,
+`train.batch_size = 1`) are checked before training starts. The run saves every
+1000 steps and keeps the last three checkpoints.
+
 ## Evaluate a checkpoint
 
 `evaluate_checkpoint.py` decodes an answer for every row of each task's split
@@ -294,35 +440,49 @@ The model is built from the config and loads the checkpoint's weights; every
 rank holds all of it, whatever parallelism the run trained with. The language
 model and the adapter compute in the dtype of `train.mixed_precision`, the image
 encoder in `vision_encoder.mixed_precision` when that is set and otherwise in
-the dtype it loads in. The decode takes a `joint_decoder` that sees one view of
-one image, so another arch, a `[video]` config or `vlm.tile_grid` is refused
-before anything is built. So is `model.moe_capacity_factor > 0`, which drops
-tokens by what else is in the batch. A save from pipeline parallelism
+the dtype it loads in. The decode takes a `joint_decoder`, so another arch or a
+`[video]` config is refused before anything is built. So is
+`model.moe_capacity_factor > 0`, which drops tokens by what else is in the batch.
+A save from pipeline parallelism
 (`distributed.pp > 1`) is refused too: it holds one set of shards per stage, and
 every rank here loads the whole model from one set.
 
 The inputs are training's. Each document goes through the training
-`ChatRenderer`: the prompt is the text it puts before the assistant's reply, and
-the image is preprocessed as in a training sample. A document needs one image
-and one turn; any other stops the run with the limit named
-(`evaluation/inputs.py` is where a document becomes model inputs).
+`ChatRenderer`: the prompt is the generation prompt it puts before the
+assistant's reply (with Qwen3's template, ending in the empty think block, even
+when training trained that block with `train_reply_prefix`), and every image is
+preprocessed as in a training sample, cut into views per `vlm.tile_grid`. A
+document may hold any number of images, none included; one with several turns
+stops the run (`evaluation/inputs.py` is where a document becomes model inputs).
+A run trained on a mixture is evaluated with `--mixture=<file>`: its `[render]`
+options (`lead_space`, say) shape the prompt, and its `[packing]` `view_groups`
+lets each view's tokens see each other as training did.
 
-Decoding is greedy. A batch is laid out like a training row (image tokens, then
-text, padding last), each image is encoded once, and a row ends at the turn end
-or EOS, or after the task's `max_new_tokens`. A split is cut into consecutive
+Decoding is greedy. Each row of a batch is one document laid out as a packed
+training row lays it out (every view's tokens, then the text, padding last),
+each view is encoded once, and a row ends at the turn end or EOS, or after the
+task's `max_new_tokens`. The batch runs once into a KV cache, and each later step
+runs only the new token of every row still decoding. Attention runs on SDPA
+whatever the config's `model.attention_backend`, as the cached keys grow with
+every step. A split is cut into consecutive
 batches, the ranks take them in turn, and rank 0 merges the rows, each scored
 once. Every batch holds the same rows whatever the number of ranks, so with one
 `--batch-size` the scores are the same on any number of GPUs of one kind. Causal
 attention keeps a row independent of its batch in exact arithmetic; across batch
 sizes the scores match up to floating-point (bf16) numerics, which can flip a
-close argmax.
+close argmax. On a GPU the decode runs SDPA's memory-efficient kernel whatever
+`model.sdpa_backend` says, so view-group masks do not land on different kernels
+from one run to the next, which would break near-ties differently.
 
 A row is scored as it is or counted under a reason, never changed to fit:
 
 - `unreadable_row`: the reader passed over the row because its image does not
   decode. The row it moved on to is not scored in its place.
-- `prompt_too_long`: the prompt and `max_new_tokens` do not fit
-  `vlm.max_text_len`, the text length training lays out.
+- `prompt_too_long`: the document and `max_new_tokens` do not fit what training
+  lays out: `train.seq_len` positions for the views and text of a packed run
+  (`model.max_seq_len` for an unpacked one), and `vlm.max_text_len` for the text,
+  which the core pipeline cuts to that length packed or not. A run trained on a
+  mixture (`--mixture`) rendered its documents uncut, so its text has no cap.
 - `unrenderable_row`: the chat template does not lay the row out as training
   does (a `conversation` document whose turn the template mangles), so training
   passes over it too. Its record holds the error text.
@@ -382,7 +542,9 @@ Its placeholders are `{config}` and `{tasks}` (the two files above), `{checkpoin
 (the step directory), `{step}`, `{output}` (that step's directory under
 `--eval-output`, `step_<N>`) and `{overrides}`, which stands for the run's
 `--section.key=value` overrides as separate arguments, so the evaluation builds the
-model the run trained. `{checkpoint}` and `{output}` are required. Every path is
+model the run trained, led by `--mixture=<file>` (made absolute) when the run trains
+on one, so the evaluation renders as training did. `{checkpoint}` and `{output}` are
+required. Every path is
 filled in absolute, and the task file's own relative paths are taken from its
 directory, so the command may change directory, as the job script below does;
 relative paths in the config are read from the working directory, as in training.
@@ -460,12 +622,14 @@ time. That is safe: an evaluation removes the files of the last one when it star
 and writes each file whole, so two evaluations of a checkpoint that overlap leave
 whole files from one or the other.
 
-When training begins, the hook reads the step the run resumed from in the checkpoint
-directory's `latest` link, which is where a run resumes whenever the link names a
-directory; without one, every step directory on disk counts as above it. The run may
-save a step above it again, over that step's directory: with
-asynchronous checkpointing, a crash after a save completed but before `latest` moved
-to it leaves such a step, and on a fresh start every step directory on disk is one.
+When training begins, the hook finds the step the run resumed from as the run found
+it, with `resolve_resume_path`: the checkpoint the `latest` link names while it is a
+complete save, otherwise the newest complete step directory; when there is none,
+every step directory on disk counts as above it. The run may save a step above it
+again, over that step's directory: with asynchronous checkpointing, a crash after a
+save completed but before `latest` moved to it leaves such a step; so does a resume
+that falls back below a checkpoint that lost files after its save; and on a fresh
+start every step directory on disk is one.
 Each such step is deferred: it is evaluated once a later step has been saved, or at
 the end of training, never while it may be half rewritten. If the run does save it
 again, it holds new weights, so its earlier `results.json` and `launched.json` are
@@ -484,10 +648,19 @@ or the evaluator stops on a directory that is gone.
 `evaluation/` also holds what an evaluation run is made of: the tasks to run and
 the scorers of their answers.
 
+The board, below, is the set of nine evaluations this recipe's runs are reported
+on: A-OKVQA, DocVQA, TextVQA, ChartQA human and machine, PixMo pointing and
+counting, GSM8K and MMLU, each with a fixed prompt, answer cap and scorer.
+`configs/eval_tasks.toml` holds them. Where the board's scoring departs from a
+task's published metric, the scorers here follow the board, so their numbers
+compare with the recipe's reported ones; each such departure is noted with its
+scorer.
+
 - `tasks.py`: `load_tasks` reads a TOML task file into frozen `EvalTask`s. A task
-  has a unique `name`, a `reader` (one of the `testbed.py` loaders) with that
-  loader's arguments in `reader_args`, a `scorer`, and `max_new_tokens`, the cap
-  on a decoded answer. `reader_args` is a read-only copy. The file is checked as
+  has a unique `name`, a `reader` (a `testbed.py` loader, `realworldqa`, or
+  one of `readers.py`) with that loader's arguments in `reader_args`, a
+  `scorer`, and `max_new_tokens`, the cap on a decoded answer. `reader_args`
+  is a read-only copy. The file is checked as
   it loads, before a reader opens anything: an unknown key, reader or scorer, an
   unknown or missing reader argument, a required reader parameter that cannot be
   given by keyword, and a value of the wrong TOML type for a parameter annotated
@@ -496,11 +669,21 @@ the scorers of their answers.
   nested values and every limit on a value (a count of at least 1, say) are
   checked by the reader itself when `build_reader` constructs it. A relative
   path given to a reader parameter annotated `Path`, as the testbed loaders'
-  `annotation_file` and `image_root` are, is taken from the task file's
-  directory, so a task file reads the same data from any working directory.
+  `annotation_file` and `image_root` and `realworldqa`'s `dataset_dir` are, is
+  taken from the task file's directory, so a task file reads the same data from
+  any working directory.
+- `readers.py`: the splits no training source reads. `pixmo_points_eval` asks
+  "Point to the {label}." of each PixMo pointing image and gives `reference(row)`,
+  the row's object masks, read from its line only when scored. `pixmo_count_eval`
+  asks "How many {label} are in the image?". `gsm8k` and `mmlu` are text-only,
+  from their test parquet files: GSM8K's answer is the number after the
+  solution's `####`, and MMLU's question lists the options as `A.` to `D.`,
+  then "Answer with the letter of the correct option.", answered by the letter.
+  `testbed.py`'s `aokvqa` reads A-OKVQA with every direct answer kept.
 - `scorers.py`: a scorer rates one prediction against a sample's reference
   answers with a value in [0, 1], and a task's score is the mean over its
-  samples. The text scorers take the prediction as a `str` and the references as
+  samples. A reader with a `reference(row)` method gives the reference instead.
+  The text scorers take the prediction as a `str` and the references as
   a non-empty sequence of `str`; anything else raises before any scoring, naming
   the argument. `get_scorer` returns one by name; its `score` rates a sample and its
   `aggregate` turns a task's sample scores into the task's metrics.
@@ -524,9 +707,50 @@ the scorers of their answers.
     `"yes !"` becomes `"yes "`. A number is what `float` parses, and a trailing
     `%` makes hundredths, as in Pix2Struct's relaxed correctness: `45%` matches
     `0.45` and `45.1%` but not `45`. `1,000` is text, while `1_000` is 1000.
+  - `realworldqa_accuracy` (RealWorldQA): lmms-eval 0.7.4's rule. A reference
+    that is a letter from A to D names an option, and the prediction matches it
+    when `extract_mcq_answer` picks that letter out of it: `B. Left`, `(B)`,
+    `**B**` and `The answer is B` all match `B`, while `A or B` matches
+    neither. Any other reference must equal the prediction lowercased, stripped
+    of surrounding whitespace and then of trailing periods, so `Downhill.`
+    matches `Downhill` and `Downhill!` does not. `extract_mcq_answer` is
+    adopted from lmms-eval under the Apache License 2.0, as the docstring of
+    `scorers.py` records.
 
-`configs/eval_tasks.toml` is a sample with five tasks and their caps (VQAv2 10,
-TextVQA 75, DocVQA 50, ChartQA human and machine 50); its paths are
+  - `exact_vqa_accuracy` (A-OKVQA): `min(1, m / 3)` for the `m` direct answers
+    the prediction equals exactly, nothing normalized; the reader keeps the
+    direct answers as written, blank ones included. As on the board, every val
+    question is scored, the 70 of 1145 marked `difficult_direct_answer` included,
+    which the official direct-answer evaluation leaves out (about 2 points lower
+    on the correct choices), and each row needs an `image` path, which the
+    released annotation files give as `image_id`.
+  - `count_accuracy` (PixMo counting): the stated count is the `N` of "I count
+    N", else the last integer outside point tags; `accuracy` is whether it is the
+    reference count and `mae` how far off it is (the whole count without one). A
+    tag cut off before its `>` is read as text, so its last coordinate digit can
+    be taken for the count, as on the board.
+  - `points_in_masks` (PixMo pointing): the points of every `<point>`/`<points>`
+    tag, in percent, land on the nearest mask pixel; `precision` is the share
+    inside any object, `recall` the share of objects hit, `count_mae` the gap
+    between the counts of points and objects. This is the board's rule, not the
+    published one (Molmo, Deitke et al. 2024, appendix D): points are not matched
+    one-to-one to objects, so several points on one object all count as inside,
+    and a row with no target, stored as one empty mask, counts as one object and
+    scores 0 even for a correct "not present" answer.
+  - `final_number` (GSM8K): 1 when the last number, commas dropped, equals the
+    reference.
+  - `choice_letter` (MMLU): 1 when the first standalone capital `A` to `D` is the
+    reference letter.
+
+`configs/eval_tasks.toml` is a sample with VQAv2 (10), the nine tasks of the
+board, with its caps: A-OKVQA 10, DocVQA 50, TextVQA 75, ChartQA human and
+machine 50, PixMo pointing 75 and counting 20, GSM8K 256 and MMLU 10, and
+RealWorldQA (16). The
+PixMo caps are short for answers in the trained point-then-count format, which
+lists a point tag before the count (two to ten objects take about 50 to 180
+tokens with Qwen3's tokenizer), so such answers are cut before their count or
+past four points; they are kept to score as the board does, and a task file
+that raises them (to 256, say) scores those answers whole. The sample's paths are
 placeholders:
 
 ```toml
@@ -541,6 +765,27 @@ annotation_file = "path-to-docvqa-annotations"
 image_root = "path-to-docvqa-images"
 ```
 
+RealWorldQA is read as the Hugging Face Hub publishes it (`xai-org/RealworldQA`,
+CC BY-ND 4.0): one `test` split of 765 questions, each about one image and with
+one reference answer, in parquet shards that hold the images. Its card says the
+set will grow, so download it once at the revision of these 765 rows and point
+the task's `dataset_dir` at the download:
+
+```bash
+hf download xai-org/RealworldQA --repo-type dataset \
+    --revision 17e7f75e092e47169732462ea3cdfebe911105dd --local-dir path-to-realworldqa
+```
+
+`evaluation/realworldqa.py` reads the shards, `data/test-<i>-of-<n>.parquet`, in
+order and refuses a directory where one is missing, so a partial download is
+never scored. The question, stripped of surrounding whitespace, is the prompt:
+it ends with its own answer instruction, a single word or number, or the letter
+of an option. As in lmms-eval 0.7.4, the answer is decoded greedily, capped at
+16 tokens and scored with `realworldqa_accuracy`. The score matches lmms-eval
+0.7.4's, and the one difference left is the data: lmms-eval reads
+`lmms-lab-encoder/RealWorldQA`, while this task reads `xai-org/RealworldQA` at
+the pinned revision.
+
 A reader is an entry of `READERS` and a scorer an entry of `SCORERS`, so a new
 one is added there. A scorer may report several named components per sample and
 aggregate them its own way; the default is the mean of each component.
@@ -551,12 +796,9 @@ What the recipe still needs. Each lands as its own change in this directory,
 or in core where it belongs:
 
 - Training sources (COCO, VQAv2, TextVQA, DocVQA, ChartQA, PixMo, FineVision,
-  DataComp), chat-template rendering with the loss on the assistant turns only,
-  and the mixture loader
+  DataComp), chat-template rendering with the loss on the assistant turns only
 - Typed stage contract and pinned source manifest, which fix the stage presets
 - Per-module learning rates and schedules
-- Evaluation: PixMo point and count scorers, documents with several images or
-  none, image attention when decoding, and a KV cache for decoding
 - Run-comparison metrics: documents seen, token counts, MFU with the encoder
 
 ## Tests

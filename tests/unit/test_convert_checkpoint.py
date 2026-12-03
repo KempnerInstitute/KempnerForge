@@ -963,6 +963,20 @@ def _moe_config(**overrides) -> ModelConfig:
     return ModelConfig(**fields)
 
 
+def _as_unpacked(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """``state`` under the names an unpacked model gives its experts, each one's slice of a
+    packed weight transposed to the (out, in) layout of a linear layer."""
+    unpacked = {}
+    for name, tensor in state.items():
+        packed = re.fullmatch(r"(layers\.\d+\.mlp\.)(gate|up|down)_w", name)
+        if packed is None:
+            unpacked[name] = tensor
+            continue
+        for j, expert in enumerate(tensor.unbind(0)):
+            unpacked[f"{packed[1]}experts.{j}.{packed[2]}_proj.weight"] = expert.t()
+    return unpacked
+
+
 def _read_back(hf_dir: Path, dcp_dir: Path, config: ModelConfig) -> dict[str, torch.Tensor]:
     """Import an export with ``hf_to_dcp`` and return the model state it saved."""
     hf_to_dcp(str(hf_dir), str(dcp_dir), config)
@@ -1016,6 +1030,20 @@ class TestMixtralExport:
         back = _read_back(tmp_path / "hf", tmp_path / "back", config)
         for name, tensor in source.state_dict().items():
             assert torch.equal(back[name], tensor), name
+
+    @pytest.mark.parametrize("packed", [False, True], ids=["to_packed", "to_unpacked"])
+    def test_an_export_imports_into_the_other_expert_layout(self, tmp_path, packed):
+        """The route a refused load of the other ``moe_packed_experts`` names: export under the
+        layout that saved the checkpoint, import under the other, and every weight carries."""
+        config = _moe_config(moe_packed_experts=packed)
+        source = _random_dcp(tmp_path / "dcp", config)
+        dcp_to_hf(str(tmp_path / "dcp"), str(tmp_path / "hf"), config, dtype=torch.float32)
+        other = replace(config, moe_packed_experts=not packed)
+        back = _read_back(tmp_path / "hf", tmp_path / "back", other)
+        unpacked = _as_unpacked(dict(source.state_dict()))
+        assert _as_unpacked(back).keys() == unpacked.keys()
+        for name, tensor in _as_unpacked(back).items():
+            assert torch.equal(tensor, unpacked[name]), name
 
     def test_hf_to_dcp_reads_the_expert_names_written_before(self, tmp_path):
         """An export written with mlp.gate and mlp.experts.{j}.*_proj still imports."""

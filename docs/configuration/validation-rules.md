@@ -104,6 +104,7 @@ File:
 - `muon_ns_steps > 0`.
 - `muon_adjust_lr ∈ {"original", "match_rms_adamw", "spectral_unclamped"}`.
 - `muon_orthogonalize ∈ {"local", "exact"}`.
+- `muon_ns_dtype ∈ {"fp32", "bf16"}`.
 - `schedule_free_warmup_steps ≥ 0`.
 - `lr_multipliers` maps non-empty module names without `/` to finite numbers `> 0`. A non-empty one
   needs a `[vlm]` section whose `module_patterns` names every listed module; this is checked
@@ -563,6 +564,23 @@ When `distributed.ep > 1`:
 - `model.is_moe` must be `True` (the error reads
   `"ep > 1 requires an MoE model (num_experts > 0)"`).
 - `model.num_experts % distributed.ep == 0`.
+
+### bf16 gradient reduce without a data-parallel mesh
+
+```
+(train.grad_reduce_dtype == "bf16" || vision_encoder.grad_reduce_dtype == "bf16")
+  && max(dp_replicate, dp_shard, tp, ep) == 1  →  ValueError
+```
+
+FSDP2 wraps nothing without a data-parallel mesh, so a bf16 gradient
+reduce would do nothing. That leaves one GPU and a pp-only mesh: with
+`tp > 1` or `ep > 1` the mesh keeps a size-1 `dp_shard` dimension, so
+FSDP2 wraps the model and the setting acts. The VLM field counts only
+on a VLM run. `validate(world_size, training=False)`, which
+`scripts/eval.py` calls, skips the check: evaluation reduces no
+gradient. The build also refuses `vision_encoder.grad_reduce_dtype =
+"bf16"` when no step of the run trains the encoder. See
+[FSDP2 § Gradient reduce dtype](../distributed/fsdp2.md#gradient-reduce-dtype).
 
 ### Vision encoder weights
 
