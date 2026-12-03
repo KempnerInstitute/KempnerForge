@@ -198,12 +198,12 @@ attention. Useful when document lengths are much smaller than
 or padded) is fine.
 
 **Pair it with `model.attention_backend = "flex"` at long sequence
-lengths.** The default `"sdpa"` backend builds a dense `(B, 1, S, S)` mask
-in every layer, which is not a FlashAttention-2 shape, so packing costs
+lengths.** The default `"sdpa"` backend passes a dense `(B, 1, S, S)` mask
+to every layer, which is not a FlashAttention-2 shape, so packing costs
 throughput instead of saving it — at `seq_len = 8192` the dense path runs
-at 124k tok/s against 236k unpacked, while flex reaches 300k. On one GPU
+at 128k tok/s against 237k unpacked, while flex reaches 301k. On one GPU
 the two are near parity below about 1k; on 4 GPUs under FSDP, flex is
-5-10% slower from 512 to 2048. Flex is rejected outright under 128.
+5-12% slower from 512 to 2048. Flex is rejected outright under 128.
 See [Model § Attention backend](../architecture/model.md) for the full
 table.
 

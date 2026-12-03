@@ -137,11 +137,12 @@ def run_packed_attention_benchmarks() -> list[BenchmarkResult]:
     Three arms per shape:
 
     * ``unpacked``   -- no doc_ids, so SDPA takes its ``is_causal`` fast path.
-      No cross-document masking, and no block skipping either, so flex+packed
-      can beat it at long sequences.
-    * ``sdpa+packed`` -- today's packing. A dense (B, 1, S, S) bool mask is built
-      per layer, which is not a FlashAttention-2 shape, so SDPA drops to the
-      mem-efficient kernel.
+      Causal SDPA skips the key blocks above the diagonal; flex+packed also
+      skips the blocks between documents, so it can beat this arm at long
+      sequences.
+    * ``sdpa+packed`` -- a dense (B, 1, S, S) bool mask, built once per forward
+      and shared by every layer. It is not a FlashAttention-2 shape, so SDPA
+      drops to the mem-efficient kernel.
     * ``flex+packed`` -- the same mask as a FlexAttention BlockMask, built once
       per forward, with fully-masked blocks skipped rather than computed.
 

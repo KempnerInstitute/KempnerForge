@@ -9,7 +9,7 @@ Three arms per cell, all at the same per-rank batch:
 
 * ``unpacked``   -- no ``doc_ids``, so SDPA takes its ``is_causal`` fast path.
                     The do-nothing baseline: what packing has to beat to be worth it.
-* ``sdpa+pack``  -- ``doc_ids`` with the dense ``(B, 1, S, S)`` mask, rebuilt per layer.
+* ``sdpa+pack``  -- ``doc_ids`` with one dense ``(B, 1, S, S)`` mask per forward.
 * ``flex+pack``  -- ``doc_ids`` with one FlexAttention ``BlockMask`` per forward.
 
 Read the ratio *within* a strategy. Global batch differs between strategies
