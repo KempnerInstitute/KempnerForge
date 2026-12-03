@@ -313,12 +313,12 @@ class TestSigLIPPoolingHead:
 
         assert _head_params(build(False)) and not _head_params(build(True))
 
-    @pytest.mark.parametrize("encoder", ["random", "clip"])
-    def test_encoders_without_the_option_are_refused_at_config_time(self, encoder):
+    @pytest.mark.parametrize(("encoder", "path"), [("random", ""), ("clip", "x")])
+    def test_encoders_without_the_option_are_refused_at_config_time(self, encoder, path):
         from kempnerforge.config.vision import VisionEncoderConfig
 
         with pytest.raises(ValueError, match="cannot drop a pooling head"):
-            VisionEncoderConfig(type=encoder, path="x", drop_pooling_head=True)
+            VisionEncoderConfig(type=encoder, path=path, drop_pooling_head=True)
 
     def test_a_registered_builder_takes_the_option_only_by_declaring_it(self):
         from typing import Any
