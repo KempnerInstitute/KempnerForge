@@ -30,6 +30,7 @@ from kempnerforge.training.data_pipeline import DataPipeline, build_data_pipelin
 from kempnerforge.training.loop import BatchStream
 from kempnerforge.training.runtime import RuntimeContext
 from tests.gloo_ranks import gloo_group, spawn
+from tests.loader_workers import run_to_exit, worker_sockets_fit
 
 SHARDS, DOCS_PER_SHARD = 4, 50
 ALL_SHARDS = tuple(range(SHARDS))
@@ -99,17 +100,6 @@ def _close(loader) -> None:
     BatchStream(DataPipeline(dataloader=loader)).close()
 
 
-def _worker_sockets_fit() -> bool:
-    """Whether DataLoader workers can hand batches to this process here.
-
-    Workers send tensors over AF_UNIX sockets created in the multiprocessing temp
-    directory, and a socket path may not exceed 107 bytes.
-    """
-    import multiprocessing.util
-
-    return len(multiprocessing.util.get_temp_dir()) + len("/listener-12345678") <= 107
-
-
 def _stream_loader(corpus, *, num_workers=0, batch_size=2, **dataset_kwargs):
     """A loader over the corpus; ``dataset_kwargs`` override the dataset's arguments."""
     data, tokenizer = corpus
@@ -122,7 +112,7 @@ def _stream_loader(corpus, *, num_workers=0, batch_size=2, **dataset_kwargs):
 @pytest.mark.parametrize("num_workers", [0, 2])
 def test_resume_continues_the_stream(corpus, num_workers):
     """After 5 batches, a resumed loader yields the uninterrupted run's batches 5 to 7."""
-    if num_workers and not _worker_sockets_fit():
+    if num_workers and not worker_sockets_fit():
         pytest.skip("the temp directory path is too long for DataLoader worker sockets")
     config = _config(corpus, num_workers)
     loader, resumed = _loader(config), _loader(config)
@@ -149,7 +139,7 @@ def test_resume_in_a_later_epoch_follows_that_epochs_shuffle(corpus, num_workers
     Persistent workers keep their own copy of the dataset, so they reach epoch 1 by
     counting their own passes rather than through ``set_epoch``.
     """
-    if num_workers and not _worker_sockets_fit():
+    if num_workers and not worker_sockets_fit():
         pytest.skip("the temp directory path is too long for DataLoader worker sockets")
     config = _config(corpus, num_workers)
     loader, resumed = _loader(config), _loader(config)
@@ -452,7 +442,7 @@ def test_restarting_a_pass_midway_with_workers_reads_the_same_epoch(corpus, tmp_
     With 3 shards and 2 workers, worker 1 reads one shard and finishes early; its
     persistent copy of the dataset then moves to the next epoch.
     """
-    if not _worker_sockets_fit():
+    if not worker_sockets_fit():
         pytest.skip("the temp directory path is too long for DataLoader worker sockets")
     uneven = _copy(corpus, tmp_path / "three", shards=(0, 1, 2))
     reference = _stream_loader(uneven, num_workers=2)
@@ -467,6 +457,276 @@ def test_restarting_a_pass_midway_with_workers_reads_the_same_epoch(corpus, tmp_
         _close(reference)
         _close(restarted)
     assert torch.equal(got, expected[-2])
+
+
+LIVE_STREAM_AT_EXIT = """
+import sys
+
+from kempnerforge.config.schema import DataConfig
+from kempnerforge.data.dataloader import StreamingDataLoader
+from kempnerforge.data.dataset import StreamingHuggingFaceDataset
+
+if __name__ == "__main__":
+    data, tokenizer = sys.argv[1], sys.argv[2]
+    dataset = StreamingHuggingFaceDataset(
+        data, "train", "text", seq_len=8, tokenizer_path=tokenizer
+    )
+    loader = StreamingDataLoader(
+        dataset, batch_size=2, config=DataConfig(num_workers=2, pin_memory=False)
+    )
+    batches = iter(loader)
+    next(batches)
+    print("served a batch", flush=True)
+"""
+
+
+def test_a_process_with_a_live_stream_exits(corpus, tmp_path):
+    """A script whose streaming iterator, with workers, is alive at exit still exits.
+
+    The stream's workers ignore SIGTERM as the map-style loader's do, so
+    ``multiprocessing``'s exit hook would wait on them forever.
+    """
+    if not worker_sockets_fit():
+        pytest.skip("the temp directory path is too long for DataLoader worker sockets")
+    script = tmp_path / "live_stream.py"
+    script.write_text(LIVE_STREAM_AT_EXIT)
+    data, tokenizer = corpus
+
+    result = run_to_exit(script, str(data), str(tokenizer))
+
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.splitlines()[-1:] == ["served a batch"]
+
+
+def test_close_stops_the_workers_and_keeps_the_stream_position(corpus):
+    """After ``close``, the next pass replays to the position and goes on as before."""
+    if not worker_sockets_fit():
+        pytest.skip("the temp directory path is too long for DataLoader worker sockets")
+    closed = _stream_loader(corpus, num_workers=2)
+    uninterrupted = _stream_loader(corpus, num_workers=2)
+    try:
+        batches = iter(closed)
+        for _ in range(3):
+            next(batches)
+        state = closed.state_dict()
+        workers = list(closed._dataloader._iterator._workers)
+
+        closed.close()
+
+        assert not any(worker.is_alive() for worker in workers)
+        assert closed.state_dict() == state
+        got = [next(iter(closed))["input_ids"], next(closed)["input_ids"]]
+        reference = iter(uninterrupted)
+        for _ in range(3):
+            next(reference)
+        expected = [next(reference)["input_ids"] for _ in range(2)]
+    finally:
+        closed.close()
+        uninterrupted.close()
+    for want, have in zip(expected, got, strict=True):
+        assert torch.equal(want, have)
+
+
+def _base_seed(loader: StreamingDataLoader) -> int:
+    """The base seed of the loader's iterator; worker ``k`` takes ``base_seed + k``."""
+    iterator = loader._dataloader._iterator if loader._num_workers else loader._iterator
+    assert iterator is not None
+    return iterator._base_seed
+
+
+def _resume_parity(loader, resumed, saved_after: int, then: int):
+    """Batches of ``loader`` from ``saved_after`` on, and of ``resumed`` from its saved state.
+
+    ``loader`` has taken ``saved_after`` batches of its current pass. ``resumed``
+    loads the state and the CPU RNG saved there. Returns each one's ``input_ids``,
+    CPU RNG and base seed after ``then`` more batches.
+    """
+    rng, state = torch.random.get_rng_state(), loader.state_dict()
+    assert state["batches_yielded"] == saved_after
+    expected = [next(loader)["input_ids"] for _ in range(then)]
+    uninterrupted = (expected, torch.random.get_rng_state(), _base_seed(loader))
+    torch.random.set_rng_state(rng)
+    resumed.load_state_dict(state)
+    batches = iter(resumed)
+    got = [next(batches)["input_ids"] for _ in range(then)]
+    return uninterrupted, (got, torch.random.get_rng_state(), _base_seed(resumed))
+
+
+def _assert_same_run(uninterrupted, resumed) -> None:
+    (expected, expected_rng, expected_seed), (got, got_rng, got_seed) = uninterrupted, resumed
+    assert torch.equal(got_rng, expected_rng), "the resume left the CPU RNG elsewhere"
+    assert got_seed == expected_seed
+    for want, have in zip(expected, got, strict=True):
+        assert torch.equal(want, have)
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_a_resumed_stream_continues_the_cpu_rng_and_the_base_seed(corpus, num_workers):
+    """Resumed after 5 batches, the stream draws nothing new from the CPU RNG.
+
+    Its iterator takes the uninterrupted run's base seed, from which its workers
+    take theirs.
+    """
+    if num_workers and not worker_sockets_fit():
+        pytest.skip("the temp directory path is too long for DataLoader worker sockets")
+    torch.manual_seed(0)
+    loader = _stream_loader(corpus, num_workers=num_workers)
+    resumed = _stream_loader(corpus, num_workers=num_workers)
+    try:
+        iterator = iter(loader)
+        for _ in range(5):
+            next(iterator)
+        uninterrupted, resume = _resume_parity(loader, resumed, 5, 3)
+    finally:
+        _close(loader)
+        _close(resumed)
+    _assert_same_run(uninterrupted, resume)
+
+
+def test_a_pass_restarted_midway_draws_a_new_base_seed_that_a_resume_keeps(corpus):
+    """New workers for a pass restarted midway draw their base seed from the CPU RNG.
+
+    A resume saved after the restart gives its workers that seed.
+    """
+    if not worker_sockets_fit():
+        pytest.skip("the temp directory path is too long for DataLoader worker sockets")
+    torch.manual_seed(0)
+    loader = _stream_loader(corpus, num_workers=2)
+    resumed = _stream_loader(corpus, num_workers=2)
+    try:
+        iterator = iter(loader)
+        for _ in range(3):
+            next(iterator)
+        first = _base_seed(loader)
+        generator = torch.Generator()
+        generator.set_state(torch.random.get_rng_state())
+        iterator = iter(loader)
+        next(iterator)
+        drawn = torch.empty((), dtype=torch.int64).random_(generator=generator).item()
+        assert _base_seed(loader) == drawn != first
+        uninterrupted, resume = _resume_parity(loader, resumed, 4, 2)
+    finally:
+        _close(loader)
+        _close(resumed)
+    _assert_same_run(uninterrupted, resume)
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_a_stream_saved_after_a_reset_resumes_as_the_run_restarts_the_pass(corpus, num_workers):
+    """Saved after ``BatchStream.reset``, the resume replays as the run's restarted pass does.
+
+    The restarted pass starts a new iterator, which draws a new base seed from the
+    CPU RNG, in the run and in the resume. The reset leaves the live iterator, and
+    its workers, to the next ``iter()``.
+    """
+    if num_workers and not worker_sockets_fit():
+        pytest.skip("the temp directory path is too long for DataLoader worker sockets")
+    torch.manual_seed(0)
+    run = BatchStream(DataPipeline(dataloader=_stream_loader(corpus, num_workers=num_workers)))
+    resumed = BatchStream(DataPipeline(dataloader=_stream_loader(corpus, num_workers=num_workers)))
+    try:
+        resumed.reset()
+        for _ in range(4):
+            run.next_batch()
+        live = run.dataloader._iterator
+        run.reset()
+        assert run.dataloader._iterator is live is not None
+        rng, state = torch.random.get_rng_state(), run.dataloader.state_dict()
+        expected = [run.next_batch()["input_ids"] for _ in range(3)]
+        uninterrupted = (expected, torch.random.get_rng_state(), _base_seed(run.dataloader))
+        torch.random.set_rng_state(rng)
+        resumed.dataloader.load_state_dict(state)
+        got = [resumed.next_batch()["input_ids"] for _ in range(3)]
+        resume = (got, torch.random.get_rng_state(), _base_seed(resumed.dataloader))
+    finally:
+        run.close()
+        resumed.close()
+    assert state["batches_yielded"] == 4
+    assert state["base_seed_rng_state"] is None
+    _assert_same_run(uninterrupted, resume)
+
+
+def test_a_reset_whose_pass_runs_to_its_end_keeps_the_workers_base_seed(corpus):
+    """A reset stream whose live pass runs on to its end has no pass left to restart.
+
+    With persistent workers the next pass resets their iterator, which keeps its
+    base seed, so the state stays saved and a resume keeps the seed too.
+    """
+    if not worker_sockets_fit():
+        pytest.skip("the temp directory path is too long for DataLoader worker sockets")
+    torch.manual_seed(0)
+    loader = _stream_loader(corpus, num_workers=2)
+    resumed = _stream_loader(corpus, num_workers=2)
+    try:
+        next(iter(loader))
+        loader.restart()
+        with pytest.raises(StopIteration):
+            while True:
+                next(loader)
+        rng, state = torch.random.get_rng_state(), loader.state_dict()
+        batches = iter(loader)
+        expected = [next(batches)["input_ids"] for _ in range(2)]
+        uninterrupted = (expected, torch.random.get_rng_state(), _base_seed(loader))
+        torch.random.set_rng_state(rng)
+        resumed.load_state_dict(state)
+        batches = iter(resumed)
+        got = [next(batches)["input_ids"] for _ in range(2)]
+        resume = (got, torch.random.get_rng_state(), _base_seed(resumed))
+    finally:
+        _close(loader)
+        _close(resumed)
+    assert state["epoch"] == 1 and state["base_seed_rng_state"] is not None
+    _assert_same_run(uninterrupted, resume)
+
+
+def test_a_load_into_a_running_stream_starts_new_workers_from_the_loaded_state(corpus):
+    """Workers that ran before ``load_state_dict`` stop; the next pass replays with new ones."""
+    if not worker_sockets_fit():
+        pytest.skip("the temp directory path is too long for DataLoader worker sockets")
+    loader = _stream_loader(corpus, num_workers=2)
+    running = _stream_loader(corpus, num_workers=2)
+    try:
+        torch.manual_seed(1)
+        iterator = iter(running)
+        for _ in range(6):
+            next(iterator)
+        workers = list(running._dataloader._iterator._workers)
+        torch.manual_seed(0)
+        iterator = iter(loader)
+        for _ in range(4):
+            next(iterator)
+        uninterrupted, resume = _resume_parity(loader, running, 4, 3)
+    finally:
+        _close(loader)
+        _close(running)
+    assert not any(worker.is_alive() for worker in workers)
+    _assert_same_run(uninterrupted, resume)
+
+
+@pytest.mark.parametrize(("batches", "warns"), [(5, True), (0, False)])
+def test_a_stream_position_without_the_saved_state_resumes_as_before(
+    corpus, batches, warns, caplog, monkeypatch
+):
+    """A position saved without the state draws a new base seed from the CPU RNG.
+
+    It warns when the stream had started. The ``kempnerforge`` logger stops
+    propagation once configured, so the test lets records reach ``caplog``.
+    """
+    monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+    loader = _stream_loader(corpus)
+    iterator = iter(loader)
+    for _ in range(batches):
+        next(iterator)
+    state = {k: v for k, v in loader.state_dict().items() if k != "base_seed_rng_state"}
+    expected = next(iterator)["input_ids"]
+    resumed = _stream_loader(corpus)
+    with caplog.at_level(logging.WARNING, logger="kempnerforge.data.dataloader"):
+        resumed.load_state_dict(state)
+    before = torch.random.get_rng_state()
+    got = next(iter(resumed))["input_ids"]
+    assert not torch.equal(torch.random.get_rng_state(), before)
+    assert torch.equal(got, expected)
+    assert ("predates the saved base seed" in caplog.text) == warns
 
 
 def test_the_replay_logs_its_progress(corpus, caplog, monkeypatch):

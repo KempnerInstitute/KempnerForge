@@ -228,8 +228,16 @@ the slowest rank stalled for 0.67 s on the first pinned save and 0.13 to
 0.18 s on later ones, against about 0.6 s for `"async"`.
 
 `dcp.async_save()` returns a future, and `wait()` calls its `.result()`,
-which blocks until the background writer has flushed to disk. Training calls `ckpt_mgr.wait()` once before shutdown
-(`training/loop.py::run_training_loop`) to flush any pending save.
+which blocks until the background writer has flushed to disk, then moves
+`latest` to the save. The training loop does not leave that to the next
+save: at the end of every step its shutdown vote also all-reduces each
+rank's `CheckpointManager.flushing`, which reads the future's `done()`
+without blocking, and at the first step at which no rank is still
+writing, every rank calls `ckpt_mgr.wait()`, which no longer blocks on
+the write (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)). The
+loop calls `ckpt_mgr.wait()` once more before shutdown
+(`training/loop.py::run_training_loop`) to flush a save still pending.
 
 ## Process groups
 
@@ -254,7 +262,10 @@ dcp_state = {
     "model":     get_model_state_dict(self.model),
     "optimizer": get_optimizer_state_dict(self.model, self.checkpointed_optimizers),
 }
+local_names = list(dcp_state["model"])
 dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
+every_rank = layout.group_names(local_names) if layout is not None else ()
+self._check_model_fits(dcp_state["model"], every_rank, dcp_dir, restaged, saved_keys)
 dcp.load(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
 if layout is not None:
     dcp_state = layout.to_local(dcp_state)
@@ -270,6 +281,17 @@ gives the setters this rank's names and tensors back. For any model with
 MoE layers it first refuses a checkpoint that holds fewer experts than
 the model. See
 [Expert parallelism § Checkpoints](../distributed/expert-parallelism.md#checkpoints).
+
+Before `dcp.load` reads anything, `_check_model_fits` compares the model
+entry with the checkpoint's DCP index, which lists each tensor's global
+size. Every rank sends rank 0 the index it reads and the shape of each
+model tensor it loads, keyed as DCP flattens the state, with the names
+of every expert-parallel rank's experts; rank 0 reads each index once and
+broadcasts one verdict, so every rank refuses alike a checkpoint that
+holds a model tensor none of them loads, or one of another size, or that
+lacks one a rank loads, before any rank's `dcp.load` could fail on it
+alone. See
+[Resharding § What to check if resharding fails](resharding.md#what-to-check-if-resharding-fails).
 
 A Muon checkpoint saved before the inner AdamW was checkpointed is the
 one exception: the load passes Muon alone — see

@@ -259,11 +259,27 @@ def any_rank(flag: bool, group: dist.ProcessGroup | None) -> bool:
     Returns:
         ``flag`` reduced over ``group``, or ``flag`` itself when ``group`` is ``None``.
     """
+    return any_rank_each([flag], group)[0]
+
+
+def any_rank_each(flags: Sequence[bool], group: dist.ProcessGroup | None) -> list[bool]:
+    """Whether each of ``flags`` is True on any rank of ``group``, all in one all-reduce.
+
+    One MAX all-reduce of a CPU tensor holding every flag, so ``group`` needs a CPU
+    backend, and every rank of it must call with as many flags, in the same order.
+
+    Args:
+        flags: This rank's flags.
+        group: The group to reduce over, or ``None`` for this rank alone.
+
+    Returns:
+        Each flag reduced over ``group``, or the flags themselves when ``group`` is ``None``.
+    """
     if group is None:
-        return flag
-    t = torch.tensor([int(flag)], dtype=torch.int32)
+        return [bool(flag) for flag in flags]
+    t = torch.tensor([int(flag) for flag in flags], dtype=torch.int32)
     dist.all_reduce(t, op=dist.ReduceOp.MAX, group=group)
-    return bool(t.item())
+    return [bool(value) for value in t.tolist()]
 
 
 def agree_across_ranks(
