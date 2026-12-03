@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from PIL import Image, ImageOps
+from PIL import Image
 from PIL.TiffImagePlugin import TiffImageFile
 
 from .points import pixels_to_percent
@@ -15,6 +15,15 @@ from .skip import UnusableRowError
 
 DECODE_ERRORS = (OSError, ValueError, SyntaxError, Image.DecompressionBombError)
 EXIF_ORIENTATION = 0x0112
+UPRIGHT = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
 
 
 class UnreadableImageError(UnusableRowError):
@@ -54,9 +63,11 @@ class Decoded(NamedTuple):
 def decode_upright(source: str | Path | bytes) -> Decoded:
     """Decode an image file or byte string as RGB, turned upright by its EXIF orientation.
 
-    Data that does not decode raises ``UnreadableImageError``; a file the system
-    cannot open (missing, unreadable) raises its own ``OSError``, which carries an
-    errno where a decoding failure does not. Any other error propagates.
+    The pixels are turned as ``ImageOps.exif_transpose`` turns them, without writing
+    the EXIF back, so an image whose EXIF Pillow cannot rewrite still decodes. Data
+    that does not decode raises ``UnreadableImageError``; a file the system cannot
+    open (missing, unreadable) raises its own ``OSError``, which carries an errno
+    where a decoding failure does not. Any other error propagates.
     """
     try:
         with Image.open(io.BytesIO(source) if isinstance(source, bytes) else source) as image:
@@ -66,8 +77,10 @@ def decode_upright(source: str | Path | bytes) -> Decoded:
                 if isinstance(image, TiffImageFile)
                 else image.size
             )
-            ImageOps.exif_transpose(image, in_place=True)
-            return Decoded(image.convert("RGB"), orientation, stored_size)
+            image.load()
+            method = UPRIGHT.get(image.getexif().get(EXIF_ORIENTATION, 1))
+            upright = image if method is None else image.transpose(method)
+            return Decoded(upright.convert("RGB"), orientation, stored_size)
     except DECODE_ERRORS as exc:
         if isinstance(exc, OSError) and exc.errno is not None:
             raise

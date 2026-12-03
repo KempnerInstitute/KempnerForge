@@ -47,6 +47,19 @@ checkpoint on every rank, naming the tensors it lacks (see
 | Precision (bf16 → fp32) | yes | DCP upcasts on load |
 | Add a new parameter | no | Not in `.metadata` → `... lacks N model tensors this run loads`; see Missing tensors below |
 | Rename a parameter | no | Old name not in `.metadata` → error (or you patch the state dict keys before `load_state_dict`) |
+| MoE expert packing (`moe_packed_experts`) | no | Packed experts are saved as `up_w` and `down_w`, with `gate_w` for SwiGLU experts, and unpacked ones as `experts.{i}.*`, so neither checkpoint holds the other's names. The load refuses the other layout before it reads a tensor, naming the setting it was saved with. `dcp-to-hf` under that setting, then `hf-to-dcp` under the new one, carries the weights over with a fresh optimizer |
+
+`tests/unit/test_checkpoint_resharding.py` checks the `dp_shard`,
+`dp_replicate`, `tp` and world size rows on CPU gloo ranks. A run trains
+two steps and saves, and a run on another mesh resumes the checkpoint as
+auto-resume does: `dp_shard` 4 to 2 and 2 to 4, `dp_shard=2` with `tp=2`
+to `dp_shard=2`, `dp_shard=2` to HSDP (`dp_replicate=2`, `dp_shard=2`),
+and HSDP to `dp_shard=2` with `tp=2`. Every weight, every optimizer state
+tensor and every param group setting (the saving run gives each group a
+learning rate of its own) loads exactly as saved, and the next training
+step gives the loss and weights the saving run's did, up to the order of
+its sums. The `ep` row is checked by `tests/unit/test_ep_checkpoint.py`,
+and the packing row by the same resharding tests.
 
 The table is about model and optimizer state, which is all DCP reshards. The
 dataloader position and the RNG streams live outside DCP and are saved per
