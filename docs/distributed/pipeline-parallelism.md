@@ -229,7 +229,8 @@ and [JobConfig](../configuration/validation-rules.md)):
 - `pp > 1` with MoE (`num_experts > 0`) is rejected by
   `JobConfig.validate`: MoE routing is data-dependent and incompatible
   with pipeline stage splitting, so use FSDP, TP, or EP for MoE models
-  (FSDP alone for MoT, which runs neither TP nor EP).
+  (FSDP alone for a VLM arch that runs neither TP nor EP, such as MoT or a
+  plugin's arch that has turned neither on).
   See [Validation rules](../configuration/validation-rules.md) (the
   **MoE + PP** section).
 

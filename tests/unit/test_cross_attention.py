@@ -9,15 +9,32 @@ Coverage groups:
 - Block-level: shape, zero-init residual identity (warm-start
   guarantee), residual non-zero after a step, frozen no-grad.
 - Variable shapes: parametrize over (B, seq_len, num_image_tokens).
+- Tensor parallelism: on 2 or 4 gloo CPU ranks (4 adds FSDP2) the
+  blocks' projections are sharded and match an unsharded copy, built
+  directly or through the VLM build.
 """
 
 from __future__ import annotations
 
+import copy
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
 
+from kempnerforge.config.adapter import AdapterConfig
+from kempnerforge.config.schema import ModelConfig
+from kempnerforge.config.vision import VisionEncoderConfig
+from kempnerforge.config.vlm import CrossAttentionConfig
+from kempnerforge.distributed.parallel import apply_fsdp2, build_parallel_model, default_mp_policy
+from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
 from kempnerforge.model.cross_attention import CrossAttention, CrossAttentionBlock
+from kempnerforge.model.modality import ModalityContext
+from kempnerforge.model.transformer import Transformer
+from tests.gloo_ranks import gloo_group, spawn
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -393,3 +410,133 @@ class TestTransformerCrossAttentionHeadDim:
         assert cfg.head_dim == 16
         assert attn.head_dim == 16
         assert attn.q_proj.weight.shape == (cfg.n_heads * 16, cfg.dim) == (128, 64)
+
+
+TP_LAYOUTS = {
+    "tp2": ((2,), ("tp",)),
+    "dp_shard2_tp2": ((2, 2), ("dp_shard", "tp")),
+}
+"""Gloo CPU meshes: tensor parallelism alone, and under FSDP2 on a ``dp_shard`` dimension."""
+
+
+def _tp_placement(param: torch.Tensor):
+    """The placement of ``param`` on the ``tp`` mesh dimension, or None when ``tp`` does not
+    shard it."""
+    names = param.device_mesh.mesh_dim_names if isinstance(param, DTensor) else None
+    if not names or "tp" not in names:
+        return None
+    return param.placements[names.index("tp")]
+
+
+def _check_sharded_blocks_match_unsharded(
+    rank: int, world: int, port: int, layout: str, n_kv_heads: int, activation: str
+) -> None:
+    sizes, names = TP_LAYOUTS[layout]
+    with gloo_group(rank, world, port):
+        torch.manual_seed(0)
+        config = ModelConfig(
+            dim=64,
+            n_layers=2,
+            n_heads=4,
+            vocab_size=128,
+            max_seq_len=32,
+            activation=activation,
+            tie_embeddings=True,
+        )
+        vlm = CrossAttentionConfig(
+            cross_attention_every_n_layers=1, cross_attention_n_kv_heads=n_kv_heads
+        )
+        model = Transformer(config, vlm_config=vlm)
+        with torch.no_grad():
+            for name, param in model.cross_attention_layers.named_parameters():
+                if name.endswith(("o_proj.weight", "down_proj.weight")):
+                    param.normal_(std=0.05)
+        reference = copy.deepcopy(model)
+        mesh = init_device_mesh("cpu", sizes, mesh_dim_names=names)
+        apply_tensor_parallel(model, mesh)
+        if "dp_shard" in names:
+            apply_fsdp2(model, mesh, mp_policy=default_mp_policy(torch.float32))
+
+        for name, param in model.cross_attention_layers.named_parameters():
+            if name.endswith("_proj.weight"):
+                row = name.endswith(("o_proj.weight", "down_proj.weight"))
+                assert _tp_placement(param) == Shard(1 if row else 0), name
+            else:
+                assert _tp_placement(param) is None, name
+
+        generator = torch.Generator().manual_seed(1)
+        tokens = torch.randint(0, 128, (2, 16), generator=generator)
+        features = torch.randn(2, 5, 64, generator=generator)
+        mask = torch.tensor([[True, True, True, False, False], [False] * 5])
+        results = []
+        for each in (model, reference):
+            image = features.clone().requires_grad_()
+            logits = each(tokens, modality=ModalityContext(image_features=image, image_mask=mask))
+            F.cross_entropy(logits.flatten(0, 1), tokens.flatten()).backward()
+            results.append((logits.detach(), image.grad))
+        (logits, image_grad), (expected_logits, expected_image_grad) = results
+        torch.testing.assert_close(logits, expected_logits)
+        torch.testing.assert_close(image_grad, expected_image_grad)
+        expected = dict(reference.named_parameters())
+        for name, param in model.named_parameters():
+            grad = param.grad.full_tensor() if isinstance(param.grad, DTensor) else param.grad
+            torch.testing.assert_close(grad, expected[name].grad, msg=name)
+
+
+def _check_vlm_build_shards_cross_attention(rank: int, world: int, port: int, layout: str) -> None:
+    sizes, names = TP_LAYOUTS[layout]
+    with gloo_group(rank, world, port):
+        torch.manual_seed(0)
+        model = build_parallel_model(
+            ModelConfig(
+                dim=64, n_layers=2, n_heads=4, vocab_size=128, max_seq_len=64, tie_embeddings=True
+            ),
+            torch.device("cpu"),
+            init_device_mesh("cpu", sizes, mesh_dim_names=names),
+            vision_config=VisionEncoderConfig(type="random", feature_dim=96, num_tokens=8),
+            adapter_config=AdapterConfig(),
+            vlm_config=CrossAttentionConfig(max_text_len=32, cross_attention_every_n_layers=1),
+            param_dtype=torch.float32,
+        )
+        blocks = model.transformer.cross_attention_layers
+        assert len(blocks) == 2
+        for name, param in blocks.named_parameters():
+            if name.endswith("_proj.weight"):
+                assert _tp_placement(param) is not None, name
+                if name.endswith(("o_proj.weight", "down_proj.weight")):
+                    assert not param.full_tensor().any(), name
+
+        pixels = torch.randn(2, 3, 32, 32, generator=torch.Generator().manual_seed(1))
+        tokens = torch.randint(0, 128, (2, 16), generator=torch.Generator().manual_seed(2))
+        logits, _ = model(pixels, tokens)
+        assert torch.isfinite(logits).all()
+        F.cross_entropy(logits.flatten(0, 1).float(), tokens.flatten()).backward()
+        for name, block in blocks.items():
+            assert block.attn.o_proj.weight.grad.full_tensor().any(), name
+
+
+class TestCrossAttentionTensorParallel:
+    """Under tensor parallelism on gloo CPU ranks, alone or under FSDP2, every projection of
+    the cross-attention blocks is sharded over ``tp`` (Q/K/V and the MLP's input projections
+    column-wise, O and ``down_proj`` row-wise; the norms are not), and the model computes
+    what an unsharded copy computes from the same image features: the logits, every
+    parameter's full gradient and the gradient that reaches the image features. Tied
+    embeddings turn sequence parallelism off, which the blocks need."""
+
+    @pytest.mark.parametrize(
+        ("layout", "n_kv_heads", "activation"),
+        [
+            pytest.param("tp2", 0, "silu", id="tp2-mha-swiglu"),
+            pytest.param("tp2", 2, "gelu", id="tp2-gqa-gelu"),
+            pytest.param("dp_shard2_tp2", 2, "silu", id="dp_shard2_tp2-gqa-swiglu"),
+        ],
+    )
+    def test_sharded_blocks_match_an_unsharded_copy(self, layout, n_kv_heads, activation):
+        world = math.prod(TP_LAYOUTS[layout][0])
+        spawn(_check_sharded_blocks_match_unsharded, world, layout, n_kv_heads, activation)
+
+    @pytest.mark.parametrize("layout", sorted(TP_LAYOUTS))
+    def test_the_vlm_build_shards_the_blocks_and_keeps_them_identity_at_init(self, layout):
+        """The VLM build applies the plan on the meta device; materializing it still
+        zero-initializes each block's output projections, which then train."""
+        spawn(_check_vlm_build_shards_cross_attention, math.prod(TP_LAYOUTS[layout][0]), layout)

@@ -28,6 +28,10 @@ MoE models; ``ModelConfig.tp_sequence_parallel`` holds the condition.
 
 Pipeline parallel stages use basic TP (no SequenceParallel) to avoid
 DTensors at PP stage boundaries.
+
+Cross-attention blocks (the VLM ``cross_attention`` arch) split their Q/K/V/O
+and MLP projections the same way, without SequenceParallel: their keys and
+values come from the image features, which are not sharded along the sequence.
 """
 
 from __future__ import annotations
@@ -48,6 +52,26 @@ from kempnerforge.model.mlp import SwiGLUMLP
 from kempnerforge.model.moe import MoEMLP
 
 logger = logging.getLogger(__name__)
+
+
+def _build_mlp_tp_plan(mlp: nn.Module, *, sequence_parallel: bool) -> dict:
+    """Build the TP plan entries for a block's ``mlp``.
+
+    The input projections (``gate_proj`` for SwiGLU, ``up_proj``) are column-parallel
+    and ``down_proj`` is row-parallel, with ``Shard(1)`` layouts under sequence
+    parallelism. An ``MoEMLP`` gets no entries: its experts stay whole on every TP rank,
+    and expert parallelism partitions them instead.
+    """
+    if isinstance(mlp, MoEMLP):
+        return {}
+    col_kw = {"input_layouts": Shard(1)} if sequence_parallel else {}
+    row_kw = {"output_layouts": Shard(1)} if sequence_parallel else {}
+    plan = {}
+    if isinstance(mlp, SwiGLUMLP):
+        plan["mlp.gate_proj"] = ColwiseParallel(**col_kw)
+    plan["mlp.up_proj"] = ColwiseParallel(**col_kw)
+    plan["mlp.down_proj"] = RowwiseParallel(**row_kw)
+    return plan
 
 
 def _build_block_tp_plan(block, *, sequence_parallel: bool = True) -> dict:
@@ -72,16 +96,25 @@ def _build_block_tp_plan(block, *, sequence_parallel: bool = True) -> dict:
     plan["attention.v_proj"] = ColwiseParallel(**col_kw)
     plan["attention.o_proj"] = RowwiseParallel(**row_kw)
 
-    if isinstance(block.mlp, MoEMLP):
-        pass
-    elif isinstance(block.mlp, SwiGLUMLP):
-        plan["mlp.gate_proj"] = ColwiseParallel(**col_kw)
-        plan["mlp.up_proj"] = ColwiseParallel(**col_kw)
-        plan["mlp.down_proj"] = RowwiseParallel(**row_kw)
-    else:
-        plan["mlp.up_proj"] = ColwiseParallel(**col_kw)
-        plan["mlp.down_proj"] = RowwiseParallel(**row_kw)
+    plan.update(_build_mlp_tp_plan(block.mlp, sequence_parallel=sequence_parallel))
+    return plan
 
+
+def _build_cross_attention_tp_plan(block) -> dict:
+    """Build a TP sharding plan for a single CrossAttentionBlock, without sequence parallelism.
+
+    The heads split across TP ranks as in a TransformerBlock: ``q_proj`` reads the text
+    hidden state and ``k_proj`` and ``v_proj`` the image features, both replicated across
+    the TP group, and ``o_proj`` sums the heads back into a replicated output. The MLP
+    splits its hidden dim the same way, and the norms stay whole on every rank.
+    """
+    plan = {
+        "attn.q_proj": ColwiseParallel(),
+        "attn.k_proj": ColwiseParallel(),
+        "attn.v_proj": ColwiseParallel(),
+        "attn.o_proj": RowwiseParallel(),
+    }
+    plan.update(_build_mlp_tp_plan(block.mlp, sequence_parallel=False))
     return plan
 
 
@@ -110,6 +143,10 @@ def apply_tensor_parallel(
     tied or the model is MoE, as ``ModelConfig.tp_sequence_parallel`` says;
     a config without that property gets the same tie and MoE rule.
 
+    The blocks in ``model.cross_attention_layers``, when there are any, get
+    their own plan (``_build_cross_attention_tp_plan``), which runs without
+    SequenceParallel.
+
     Args:
         model: Transformer or PipelineStageModule to parallelize.
         device_mesh: Full DeviceMesh with a 'tp' dimension.
@@ -118,6 +155,8 @@ def apply_tensor_parallel(
         ValueError: A Transformer built without its token embedding or output
             head, raised before the mesh or the model is touched. Pipeline
             stages, which hold only some modules, are accepted.
+        ValueError: A model with cross-attention blocks whose config turns
+            SequenceParallel on, raised before the model is touched.
     """
     is_pp_stage = hasattr(model, "stage_id")
     if not is_pp_stage:
@@ -145,6 +184,14 @@ def apply_tensor_parallel(
     seq_parallel = not is_pp_stage and getattr(
         config, "tp_sequence_parallel", not tie and not is_moe
     )
+    cross_attention_blocks = list(getattr(model, "cross_attention_layers", {}).values())
+    if seq_parallel and cross_attention_blocks:
+        raise ValueError(
+            "tensor parallelism with sequence parallelism is not supported for a model with "
+            "cross-attention blocks, which have no sequence-parallel plan; tied embeddings or "
+            "an MoE model turn sequence parallelism off (ModelConfig.tp_sequence_parallel), "
+            "otherwise set distributed.tp = 1"
+        )
 
     if seq_parallel and getattr(model, "token_embedding", None) is not None:
         from torch.distributed.tensor import DTensor
@@ -169,6 +216,9 @@ def apply_tensor_parallel(
             block.attention.register_forward_hook(_rewrap_shard1)  # type: ignore[reportAttributeAccessIssue]
             block.mlp.register_forward_hook(_rewrap_shard1)  # type: ignore[reportAttributeAccessIssue]
 
+    for block in cross_attention_blocks:
+        parallelize_module(block, tp_mesh, _build_cross_attention_tp_plan(block))
+
     if seq_parallel and getattr(model, "norm", None) is not None:
         parallelize_module(model, tp_mesh, {"norm": SequenceParallel()})
 
@@ -179,7 +229,10 @@ def apply_tensor_parallel(
             {"proj": ColwiseParallel(input_layouts=Shard(1), output_layouts=Replicate())},
         )
 
+    cross = (
+        f", cross_attention_layers={len(cross_attention_blocks)}" if cross_attention_blocks else ""
+    )
     logger.info(
         f"Applied tensor parallelism: tp_degree={tp_mesh.size()}, "
-        f"layers={len(model.layers)}, sequence_parallel={seq_parallel}"  # type: ignore[reportArgumentType]
+        f"layers={len(model.layers)}{cross}, sequence_parallel={seq_parallel}"  # type: ignore[reportArgumentType]
     )

@@ -17,7 +17,7 @@ from kempnerforge.config.scheduler import SchedulerConfig
 from kempnerforge.config.training import FP8_DIM_MULTIPLE, TrainConfig
 from kempnerforge.config.video import VideoConfig
 from kempnerforge.config.vision import VisionEncoderConfig
-from kempnerforge.config.vlm import MoMaConfig, MoTConfig, VLMConfig
+from kempnerforge.config.vlm import CrossAttentionConfig, MoMaConfig, VLMConfig
 
 _HF_VISION_ENCODER_TYPES = frozenset({"siglip2", "clip"})
 
@@ -396,14 +396,11 @@ class JobConfig:
             )
 
         if self.distributed.tp > 1:
-            if isinstance(self.vlm, MoTConfig):
+            if self.vlm is not None and not self.vlm.supports_tensor_parallel:
                 raise ValueError(
                     f"vlm.arch={_arch_of(self.vlm)!r} does not support tensor parallelism "
-                    f"(distributed.tp={self.distributed.tp}): the tensor-parallel plan is keyed "
-                    "on TransformerBlock's module names, and MoTBlock renames the attention "
-                    "modules (attn_norm, attn) and holds mlp_norm and mlp as per-modality "
-                    "ModuleDicts, so the build fails or no parameter is sharded. Set "
-                    "distributed.tp = 1."
+                    f"(distributed.tp={self.distributed.tp}): "
+                    f"{self.vlm.tensor_parallel_refusal} Set distributed.tp = 1."
                 )
             if (
                 self.vlm is not None
@@ -415,12 +412,17 @@ class JobConfig:
                     if isinstance(self.vlm, MoMaConfig)
                     else "an MoE model or tied embeddings give"
                 )
+                fails = (
+                    "the cross-attention blocks, which read the image features, have no "
+                    "sequence-parallel plan, so apply_tensor_parallel refuses them"
+                    if isinstance(self.vlm, CrossAttentionConfig)
+                    else "the first forward then fails on mixed torch.Tensor and DTensor operands"
+                )
                 raise ValueError(
                     f"vlm.arch={_arch_of(self.vlm)!r} does not support tensor parallelism with "
                     f"sequence parallelism on (distributed.tp={self.distributed.tp}): tensor "
                     "parallelism shards the activations along the sequence for a dense model "
-                    "with untied embeddings, and the first forward then fails on mixed "
-                    "torch.Tensor and DTensor operands. Set distributed.tp = 1. This arch "
+                    f"with untied embeddings, and {fails}. Set distributed.tp = 1. This arch "
                     "runs under tensor parallelism only with sequence parallelism off, which "
                     f"{ways}."
                 )
@@ -434,6 +436,24 @@ class JobConfig:
                     f"n_kv_heads ({self.model.n_kv_heads}) must be divisible by "
                     f"tp ({self.distributed.tp})"
                 )
+            if isinstance(self.vlm, CrossAttentionConfig):
+                ca_heads = self.vlm.resolved_heads(self.model.n_heads)
+                for name, heads in zip(("n_heads", "n_kv_heads"), ca_heads, strict=True):
+                    if heads % self.distributed.tp != 0:
+                        raise ValueError(
+                            f"vlm.cross_attention_{name} ({heads}) must be divisible by "
+                            f"tp ({self.distributed.tp})"
+                        )
+                ffn = self.model.computed_ffn_hidden_dim
+                if ffn % self.distributed.tp != 0:
+                    width = str(ffn)
+                    if self.model.ffn_hidden_dim is None:
+                        width += ", derived from model.dim"
+                    raise ValueError(
+                        f"model.ffn_hidden_dim ({width}) must be divisible by "
+                        f"tp ({self.distributed.tp}): tensor parallelism splits the hidden dim "
+                        "of each cross-attention block's MLP across the tp ranks"
+                    )
 
         if self.train.is_fp8 and self.distributed.tp > 1:
             raise ValueError(
@@ -460,11 +480,14 @@ class JobConfig:
             )
 
         if self.model.is_moe and self.distributed.pp > 1:
-            alternatives = (
-                "Use FSDP instead; MoT runs neither TP nor EP."
-                if isinstance(self.vlm, MoTConfig)
-                else "Use FSDP, TP, or EP instead."
-            )
+            alternatives = "Use FSDP, TP, or EP instead."
+            vlm = self.vlm
+            if vlm is not None and not (
+                vlm.supports_tensor_parallel or vlm.supports_expert_parallel
+            ):
+                arch = _arch_of(vlm)
+                name = "MoT" if arch == "mot" else f"vlm.arch={arch!r}"
+                alternatives = f"Use FSDP instead; {name} runs neither TP nor EP."
             raise ValueError(
                 "MoE + Pipeline Parallelism is not supported. MoE layers use "
                 "data-dependent routing that is incompatible with pipeline stage "
@@ -472,21 +495,11 @@ class JobConfig:
             )
 
         if self.distributed.ep > 1:
-            if isinstance(self.vlm, MoTConfig):
+            if self.vlm is not None and not self.vlm.supports_expert_parallel:
                 raise ValueError(
                     f"vlm.arch={_arch_of(self.vlm)!r} does not support expert parallelism "
-                    f"(distributed.ep={self.distributed.ep}): the FSDP2 wrap for expert-parallel "
-                    "blocks expects layer.attention and layer.mlp, and MoTBlock names its "
-                    "attention attn and keeps its FFNs per modality, so a MoT model with experts "
-                    "fails to build. Set distributed.ep = 1."
-                )
-            if isinstance(self.vlm, MoMaConfig):
-                raise ValueError(
-                    f"vlm.arch={_arch_of(self.vlm)!r} does not support expert parallelism "
-                    f"(distributed.ep={self.distributed.ep}): apply_expert_parallel partitions "
-                    "MoEMLP experts only, and MoMa's per-modality expert groups need an EP-aware "
-                    "dispatch that is not wired yet, so every rank would keep every expert. Set "
-                    "distributed.ep = 1."
+                    f"(distributed.ep={self.distributed.ep}): "
+                    f"{self.vlm.expert_parallel_refusal} Set distributed.ep = 1."
                 )
             if not self.model.is_moe:
                 raise ValueError("ep > 1 requires an MoE model (num_experts > 0)")
