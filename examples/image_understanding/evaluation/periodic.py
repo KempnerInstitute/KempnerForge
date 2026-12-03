@@ -87,7 +87,6 @@ _RECORD_FILES = (RESULTS_FILE, LAUNCHED_FILE)
 _RESUME_LOGGERS = (
     "kempnerforge.resilience.elastic",
     "kempnerforge.checkpoint.layout",
-    "kempnerforge.checkpoint.manager",
 )
 
 
@@ -243,8 +242,8 @@ def _resume_of(config: JobConfig) -> tuple[int | None, bool]:
     """The step the run resumed from, and whether the run saves that step again.
 
     The step is that of the checkpoint ``resolve_resume_path`` finds in ``checkpoint.dir``
-    for the run's pipeline degree, the one the run resumed from: ``latest`` while its DCP
-    shards are durable, else the newest complete ``step_N``. A checkpoint becomes complete
+    for the run's pipeline degree, the one the run resumed from: ``latest`` while it is a
+    complete save, else the newest complete ``step_N``. A checkpoint becomes complete
     only through rank 0's writes, inside a save the other ranks wait for, so the answer
     holds still while rank 0 looks, even once the other ranks begin to save step 0. It is
     None when no checkpoint is found, when the one found is not named ``step_N``, or when

@@ -147,6 +147,18 @@ def test_unusable_samples_and_a_broken_shard_are_passed_over(tmp_path: Path) -> 
     assert stream.skipped >= 5
 
 
+def test_an_image_whose_exif_pillow_cannot_write_back_is_kept(
+    tmp_path: Path, bad_write_back_jpeg: bytes
+) -> None:
+    _write_shard(tmp_path / "00000.tar", _sample("0") + _sample("1", jpg=bad_write_back_jpeg))
+    stream = DataCompStream(tmp_path, PROMPT)
+    stream.worker_shards = lambda epoch, worker: ["00000.tar"]
+    documents = [doc for _, doc in itertools.islice(iter(stream), 2)]
+    assert [doc.turns[0].answers[0] for doc in documents] == ["cap 0", "cap 1"]
+    assert documents[1].images[0].size == (4, 8)
+    assert stream.skipped == 0
+
+
 def test_a_damaged_header_after_the_first_raises(tmp_path: Path) -> None:
     shard = _write_shard(tmp_path / "a.tar", _sample("0") + _sample("1"))
     with tarfile.open(shard) as tar:

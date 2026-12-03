@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from exif_images import BAD_WRITE_BACK, jpeg_with_exif
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -21,6 +22,12 @@ def tokenizer() -> Any:
     from transformers import AutoTokenizer
 
     return AutoTokenizer.from_pretrained(QWEN)
+
+
+@pytest.fixture(params=sorted(BAD_WRITE_BACK))
+def bad_write_back_jpeg(request: pytest.FixtureRequest) -> bytes:
+    """A JPEG turned by EXIF (orientation 6) whose EXIF Pillow cannot write back."""
+    return jpeg_with_exif(*BAD_WRITE_BACK[request.param])
 
 
 @pytest.fixture
