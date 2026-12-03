@@ -10,7 +10,7 @@ again" just works, as long as a checkpoint directory exists.
 [`resolve_resume_path`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py):
 
 ```python
-# kempnerforge/resilience/elastic.py (abridged — logging calls elided)
+# kempnerforge/resilience/elastic.py (abridged: logging calls elided)
 def resolve_resume_path(
     checkpoint_dir: str, num_stages: int | None = None, *, require_train_state: bool = True
 ) -> Path | None:
@@ -18,12 +18,16 @@ def resolve_resume_path(
     if not base.exists():
         return None
 
-    # 1. latest symlink, if every stage's DCP shards there are durable
+    # 1. latest symlink, if it is a complete save (the rule of is_complete_checkpoint)
     latest = base / "latest"
+    committed = None
     if latest.exists():
         resolved = latest.resolve()
-        if _dcp_durable(resolved, num_stages):
+        reason = _incomplete_reason(resolved, num_stages, require_train_state)
+        if reason is None:
             return resolved
+        if _incomplete_reason(resolved, num_stages, require_train_state=False) is None:
+            committed = resolved, reason  # every shard there, a train-state file lost
 
     # 2. newest step_N directory whose save completed
     step_dirs = sorted(
@@ -34,36 +38,50 @@ def resolve_resume_path(
     )
     short_of_stages = None
     for path in step_dirs:
-        if require_train_state and _dcp_durable(path) and missing_train_state(path):
-            continue
-        if _dcp_durable(path, num_stages):
+        if _incomplete_reason(path, num_stages, require_train_state) is None:
             return path
-        if _dcp_durable(path):  # every stage directory present is complete
-            short_of_stages = short_of_stages or path
+        if num_stages is not None and num_stages > 1:
+            if _incomplete_reason(path, None, require_train_state) is None:
+                short_of_stages = short_of_stages or path  # every stage present is complete
 
-    # 3. no step has every stage: keep the old choice (logged as an error)
+    # 3. nothing complete: keep the old choices (logged as errors)
+    if committed is not None:
+        return committed[0]
     return short_of_stages
 ```
 
-Two fallbacks:
+A checkpoint counts when
+[`is_complete_checkpoint`](index.md#a-complete-save) accepts it, with the
+same `num_stages` and `require_train_state`; `_incomplete_reason` is the
+private function behind it that also says why not. Two fallbacks:
 
 1. **`latest` symlink**: the canonical pointer, updated atomically
    after every successful save (see [Symlink updates](#symlink-updates)
    below). Used in all healthy cases. Its target is checked like a
-   `step_N` below, every stage's `.metadata` included, so one that lost
-   files after it was committed is skipped with a warning and the scan
-   picks the checkpoint.
+   `step_N` below, every stage's `.metadata`, `train_state.pt` and
+   `metadata.json` included, so one that lost files after it was
+   committed is skipped with a warning and the scan picks the
+   checkpoint. When nothing is complete and the target holds all its
+   shards but lost `train_state.pt` or `metadata.json`, it is chosen
+   anyway, after an error log, instead of the run starting over from
+   step 0: the load then refuses a target without `train_state.pt`,
+   and the optimizer state of one without `metadata.json`, the only
+   record of the weight-decay scope that state was saved under.
 2. **Newest complete `step_N` directory**: a safety net. If the symlink
    is missing (disk corruption, manual `rm`, never created because
    no save has completed), the resolver scans the `step_N` directories
    from the highest number down and uses the first whose save completed.
    It skips, with a warning, a directory without DCP's `.metadata` (a
    save cut short while writing its shards) and one whose shards hold
-   optimizer state but that has no `train_state.pt` (a save cut short
-   between the two, or a copy that lost the file). Resuming the second
-   kind would continue its weights and optimizer moments from step 0.
-   A directory whose shards hold no optimizer state, such as an
-   `hf-to-dcp` import, needs no `train_state.pt`. A caller that loads
+   optimizer state, or that has a `train_state.pt`, but that lacks
+   `train_state.pt` or `metadata.json` (a save cut short before rank 0
+   wrote both, `metadata.json` last, or a copy that lost one). Resuming
+   the second kind would continue its weights and optimizer moments from
+   step 0, or, without `metadata.json`, stop the run on every requeue:
+   the load restores no optimizer state without the weight-decay scope
+   that file records. A directory whose shards hold no optimizer state
+   and that has no `train_state.pt`, such as an `hf-to-dcp` import,
+   needs neither file. A caller that loads
    the weights alone, such as `scripts/eval.py`, passes
    `require_train_state=False` and keeps the second kind.
 
@@ -400,16 +418,20 @@ committed and the save still succeeds on every rank.
   `None`, training starts from step 0. No error.
 - **`latest` points at a removed or damaged checkpoint**: if the link's
   target is gone, the resolver goes straight to the `step_N` scan; if
-  the target is there but not every stage's DCP shards in it are
-  durable, it warns and falls through to the scan. This catches the
+  the target is there but is not a complete save, it warns, naming
+  what is missing, and falls through to the scan. This catches the
   case where someone rm-rf'd a checkpoint, or part of one, but left the
   symlink.
-- **The checkpoint being resumed loses shards after it was resolved**:
-  on an auto-resume, rank 0 checks again in `ckpt_mgr.load` that every
-  stage directory in it holds DCP's `.metadata`. If not, it picks the
-  newest `step_N` beside it in which every stage directory does, and
-  logs a warning; with none, it keeps the checkpoint as resolved, and
-  the load fails on the stage that lacks its shards. A stage that never
+- **The checkpoint being resumed loses files after it was resolved**:
+  on an auto-resume, rank 0 checks again in `ckpt_mgr.load` that it is
+  a complete save, by the same rule (`is_complete_checkpoint`, with the
+  train state an exact resume restores). If not, it picks the newest
+  complete `step_N` beside it and logs a warning; with none, it keeps
+  the checkpoint as resolved, and the load fails on the stage that lacks
+  its shards, or refuses its optimizer state, which needs
+  `train_state.pt` for the step it was saved at and `metadata.json` for
+  the weight-decay scope it was saved under.
+  A stage that never
   created its directory is noticed here too, by the degree the
   checkpoint records or, for one saved before that record, by the
   run's `distributed.pp`. Every rank loads
@@ -427,12 +449,13 @@ committed and the save still succeeds on every rank.
   cannot read the files still fails when it reads them.
 - **Corrupted `step_N` directory**: `resolve_resume_path` checks
   only that a save completed (DCP's `.metadata`, and `train_state.pt`
-  when the shards hold optimizer state), not the contents. If DCP
-  can't load from the resolved path, `ckpt_mgr.load` raises and
-  training aborts.
-- **Checkpoint without `train_state.pt`**: when `latest` or
-  `load_path` names a checkpoint whose shards hold optimizer state but
-  that has no `train_state.pt`, `ckpt_mgr.load` raises
+  and `metadata.json` when the shards hold optimizer state), not the
+  contents. If DCP can't load from the resolved path, `ckpt_mgr.load`
+  raises and training aborts.
+- **Checkpoint without `train_state.pt`**: when `load_path` names a
+  checkpoint whose shards hold optimizer state but that has no
+  `train_state.pt`, or `latest` does and no checkpoint in `dir` is
+  complete, `ckpt_mgr.load` raises
   `FileNotFoundError` before it loads anything, instead of resuming its
   weights and optimizer moments at step 0. To start from its weights
   alone, use a new `dir` with `load_path` pointing at it and

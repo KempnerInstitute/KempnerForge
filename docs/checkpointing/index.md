@@ -27,6 +27,46 @@ contains two kinds of state:
 | `latest` symlink | Points at the most recent `step_N` (updated atomically) | [Auto-resume](auto-resume.md) |
 | `.owner` | The run that owns the directory: its claim id, host, pid, pid namespace and SLURM job | JSON, see [Auto-resume § One run per checkpoint directory](auto-resume.md#one-run-per-checkpoint-directory) |
 
+## A complete save
+
+A `step_N` directory holds a complete save once every DCP index of its layout is there: the
+`.metadata` at its top, or under pipeline parallelism one in each of `pp0/` to `pp{n-1}/`.
+A save whose shards hold optimizer state, or that wrote `train_state.pt`, also needs
+`train_state.pt` and `metadata.json`. Rank 0 writes them, `metadata.json` after
+`train_state.pt`, after the shards in a synchronous save and while they flush in an
+asynchronous one. A checkpoint without optimizer state or `train_state.pt`, such as an
+`hf-to-dcp` import, needs neither file.
+
+`kempnerforge.checkpoint.is_complete_checkpoint` applies that rule, the one auto-resume and
+the fallback of an exact resume apply, so code that reads a run's checkpoints while the run
+saves them counts the same steps as saved:
+
+```python
+from kempnerforge.checkpoint import is_complete_checkpoint
+
+num_stages = config.distributed.pp if config.distributed.pp > 1 else None
+for step_dir in sorted(run_dir.glob("step_*"), key=lambda d: int(d.name.split("_")[1])):
+    if is_complete_checkpoint(step_dir, num_stages):
+        evaluate(step_dir)
+```
+
+To poll a live run, keep the default `require_train_state=True` and pass the run's
+`distributed.pp` as `num_stages`, as above. A step then counts only once its save has written
+every file, except a save made before the optimizer's first step: its shards hold no optimizer
+state, so, like an import, it counts once its indexes are there, before `train_state.pt` and
+`metadata.json`. It then drops out while `train_state.pt` is there without `metadata.json`, and
+counts again once `metadata.json` lands, so count a step the first time the check accepts it.
+`require_train_state=False` leaves the train-state files out, for a reader of
+the weights alone, as `scripts/eval.py` reads a finished run.
+
+`num_stages` matters for a stage checkpoint that records no degree: one saved before the
+degree was recorded, and a live save until its `metadata.json` lands, which can come after its
+first stage's index. A stage of it that has not created its directory is noticed only
+against that degree. With `require_train_state` (the default), the DCP index of a checkpoint
+without `train_state.pt` is read to tell whether it holds optimizer state, and reading it
+unpickles it (see [Loading runs pickle](#loading-runs-pickle)). With
+`require_train_state=False` the check reads only `metadata.json`, which is plain JSON.
+
 ## `metadata.json`
 
 Written by rank 0 beside `train_state.pt`, and readable with a plain `json.load` (no torch).
