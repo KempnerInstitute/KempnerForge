@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+from torch.distributed.constants import default_pg_timeout
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 
 from kempnerforge.resilience.elastic import (
     SLURMInfo,
-    _dcp_durable,
     get_slurm_info,
     is_slurm_job,
     is_slurm_requeue,
@@ -32,7 +37,26 @@ from kempnerforge.resilience.signal_handler import (
     ShutdownHandler,
     ignore_shutdown_signals_in_worker,
 )
-from tests.gloo_ranks import gloo_group, spawn
+from tests.gloo_ranks import HOST, gloo_group, mark, run_to_outcomes, spawn, write_outcome
+
+VOTE_TIMEOUT_S = 10
+SAVE_ROUNDS = 10
+CHECKS_PER_SAVE = 100
+DEADLINE_S = 45
+
+
+class _FakeGroup:
+    """A stand-in for a process group, which like one takes a weak reference."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        return self.name
+
+
+OWN_GROUP = _FakeGroup("own group")
+DEFAULT_GROUP = _FakeGroup("default group")
 
 
 def _check_ranks_agree(rank: int, world: int, port: int, nan_rank: int | None) -> None:
@@ -80,6 +104,88 @@ def _check_gradients_across_ranks(rank: int, world: int, port: int) -> None:
         grad[2] = float("nan")
         sharded.weight.grad = distribute_tensor(grad, mesh, [Shard(0)])
         assert det.check_gradients(sharded, step=4) is False
+
+
+def _check_loss_beside_async_saves(
+    rank: int, world: int, port: int, root: str, out_dir: str
+) -> None:
+    """Make NaN checks while each of a run of async saves is in flight; write how many were wrong.
+
+    ``dcp.async_save`` runs gloo collectives on the default group from a background thread,
+    so a check that voted on that group too could pair with one of them on another rank and
+    deadlock. The default group times out a collective after ``VOTE_TIMEOUT_S``, so such a
+    check fails fast. Rank 1's loss is NaN in the last check of each round, which must fail on
+    every rank; every other check must pass.
+    """
+    import torch.distributed.checkpoint as dcp
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=VOTE_TIMEOUT_S)):
+        try:
+            det = NaNDetector(action="warn")
+            state = {f"w{k}": torch.full((256, 256), float(k)) for k in range(64)}
+            mark(out_dir, rank)
+            wrong = 0
+            for i in range(SAVE_ROUNDS):
+                future = dcp.async_save(state, checkpoint_id=f"{root}/save_{i}")
+                for j in range(CHECKS_PER_SAVE):
+                    bad = j == CHECKS_PER_SAVE - 1
+                    loss = float("nan") if bad and rank == 1 else 1.0
+                    wrong += det.check_loss(loss, step=i * CHECKS_PER_SAVE + j) is bad
+                future.result()
+            outcome = f"rounds={SAVE_ROUNDS} wrong={wrong} nans={det.state.total_nans}"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
+def _check_again_in_a_new_world(rank: int, world: int, port: int, first: str) -> None:
+    """Check, destroy the process group, start a new one and check again with one detector.
+
+    The first world holds both ranks, or each rank alone. In the new one rank 1's loss is NaN,
+    which must fail the check on both ranks, voted over a group of the new world that the next
+    check reuses.
+    """
+    voted: list = []
+    reduce = dist.all_reduce
+
+    def recording_reduce(flag, group=None):
+        voted.append(group)
+        return reduce(flag, group=group)
+
+    dist.all_reduce = recording_reduce
+    if first == "both ranks":
+        with gloo_group(rank, world, port):
+            det = NaNDetector(action="warn")
+            assert det.check_loss(1.0, step=1) is True
+    else:
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        det = NaNDetector(action="warn")
+        assert det.check_loss(1.0, step=1) is True
+        dist.destroy_process_group()
+    with gloo_group(rank, world, port):
+        assert det.check_loss(float("nan") if rank == 1 else 1.0, step=2) is False
+        assert det.check_loss(1.0, step=3) is True
+        assert voted[-1] is voted[-2]
+        assert voted[-1] in dist.distributed_c10d._world.pg_map
+
+
+def _outlive_a_world_whose_store_this_rank_hosts(rank: int, world: int, port: int) -> None:
+    """Check in a one-rank world whose store this rank hosts, then destroy the world.
+
+    The detector outlives the world and must not keep the store's server listening: a new
+    world started through ``env://`` on the same port would reuse that server, with the old
+    world's keys still in it.
+    """
+    store = dist.TCPStore(HOST, 0, is_master=True, wait_for_workers=False)
+    store_port = store.port
+    dist.init_process_group("gloo", store=store, rank=0, world_size=1)
+    del store
+    det = NaNDetector(action="warn")
+    assert det.check_loss(1.0, step=1) is True
+    dist.destroy_process_group()
+    gc.collect()
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection((HOST, store_port), timeout=10).close()
 
 
 _TRITON_COMPILE_CHILD = """
@@ -456,7 +562,8 @@ class TestNaNDetector:
         """Run check_loss as one rank of a world whose other rank is bad or not.
 
         all_reduce adds the other rank's flag; returns the local flag seen by each
-        all_reduce call.
+        all_reduce call. The default group, and the gloo group a detector makes without
+        CUDA, are stand-ins.
         """
         import kempnerforge.resilience.health as health
 
@@ -468,6 +575,8 @@ class TestNaNDetector:
 
         monkeypatch.setattr(health.dist, "is_initialized", lambda: True)
         monkeypatch.setattr(health.dist, "all_reduce", all_reduce)
+        monkeypatch.setattr(health.dist, "group", SimpleNamespace(WORLD=DEFAULT_GROUP))
+        monkeypatch.setattr(health.dist, "new_group", lambda **kwargs: OWN_GROUP)
         return seen
 
     def test_a_bad_grad_norm_on_another_rank_fails_the_check_here(self, monkeypatch):
@@ -493,12 +602,20 @@ class TestNaNDetector:
             det.check_loss(1.0, step=1, grad_norm=float("inf"))
         assert seen == [1.0]
 
-    @pytest.mark.parametrize(("cuda", "device"), [(True, "cuda"), (False, "cpu")])
-    def test_the_flag_goes_on_cuda_only_when_cuda_is_available(self, monkeypatch, cuda, device):
-        """The flag is asked for on the device NCCL or gloo reduces, then made on the CPU."""
+    @pytest.mark.parametrize(
+        ("cuda", "device", "group"), [(True, "cuda", None), (False, "cpu", OWN_GROUP)]
+    )
+    def test_the_flag_goes_on_cuda_only_when_cuda_is_available(
+        self, monkeypatch, cuda, device, group
+    ):
+        """The flag is asked for on the device NCCL or gloo reduces, then made on the CPU.
+
+        On CUDA it is reduced over the default group, and on the CPU over the detector's own.
+        """
         import kempnerforge.resilience.health as health
 
         devices: list[str] = []
+        groups: list = []
 
         class _RecordingTorch:
             def __getattr__(self, name):
@@ -510,10 +627,72 @@ class TestNaNDetector:
                 return torch.tensor(data, **kwargs)
 
         self._fake_world(monkeypatch, remote_bad=False)
+        monkeypatch.setattr(
+            health.dist, "all_reduce", lambda flag, group=None: groups.append(group)
+        )
         monkeypatch.setattr(health, "torch", _RecordingTorch())
         monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
         assert NaNDetector(action="warn").check_loss(1.0, step=1) is True
         assert devices == [device]
+        assert groups == [group]
+
+    @pytest.mark.parametrize("started", ["before", "after"])
+    def test_without_cuda_every_check_votes_over_one_group_of_its_own(self, monkeypatch, started):
+        """The detector makes one gloo group, when it is constructed or, if the process group
+        starts after that, at its first check, and both checks vote over it."""
+        import kempnerforge.resilience.health as health
+
+        made: list[dict] = []
+        groups: list = []
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(health.dist, "is_initialized", lambda: started == "before")
+        monkeypatch.setattr(health.dist, "group", SimpleNamespace(WORLD=DEFAULT_GROUP))
+        monkeypatch.setattr(health.dist, "new_group", lambda **kw: made.append(kw) or OWN_GROUP)
+        monkeypatch.setattr(
+            health.dist, "all_reduce", lambda flag, group=None: groups.append(group)
+        )
+        det = NaNDetector(action="warn")
+        assert len(made) == (1 if started == "before" else 0)
+        monkeypatch.setattr(health.dist, "is_initialized", lambda: True)
+        assert det.check_loss(1.0, step=1) is True
+        assert det.check_gradients(torch.nn.Linear(2, 2), step=1) is True
+        assert det.check_loss(1.0, step=2) is True
+        assert made == [{"backend": "gloo", "timeout": default_pg_timeout}]
+        assert groups == [OWN_GROUP] * 3
+
+    def test_without_cuda_a_new_default_group_gets_a_new_group_of_its_own(self, monkeypatch):
+        """A detector that outlives its process group makes a group under the next one.
+
+        Its first check under the new default group makes the group, and every later check
+        votes over it. With no process group in between, a check reduces nothing.
+        """
+        import kempnerforge.resilience.health as health
+
+        worlds = [_FakeGroup("first world"), _FakeGroup("second world")]
+        made: list[tuple[_FakeGroup, _FakeGroup]] = []
+        groups: list = []
+        default = SimpleNamespace(WORLD=worlds[0])
+
+        def new_group(**kwargs):
+            made.append((default.WORLD, _FakeGroup(f"group {len(made) + 1}")))
+            return made[-1][1]
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(health.dist, "group", default)
+        monkeypatch.setattr(health.dist, "is_initialized", lambda: default.WORLD is not None)
+        monkeypatch.setattr(health.dist, "new_group", new_group)
+        monkeypatch.setattr(
+            health.dist, "all_reduce", lambda flag, group=None: groups.append(group)
+        )
+        det = NaNDetector(action="warn")
+        assert det.check_loss(1.0, step=1) is True
+        default.WORLD = None
+        assert det.check_loss(float("nan"), step=2) is False
+        default.WORLD = worlds[1]
+        assert det.check_loss(1.0, step=3) is True
+        assert det.check_gradients(torch.nn.Linear(2, 2), step=3) is True
+        assert [world for world, _ in made] == worlds
+        assert groups == [made[0][1], made[1][1], made[1][1]]
 
     def test_last_good_loss_tracked(self):
         det = NaNDetector(action="warn")
@@ -579,6 +758,41 @@ class TestNaNDetectorAcrossRanks:
     def test_check_gradients_gives_every_rank_the_same_verdict(self):
         """Rank 0's own gradients are finite, so only the all-reduce can fail its check."""
         spawn(_check_gradients_across_ranks, 2)
+
+    @pytest.mark.timeout(360)
+    def test_checks_stay_right_while_async_saves_run(self, tmp_path):
+        """The checks do not vote on the default group that ``dcp.async_save`` also uses.
+
+        The ranks get 240 s to start, ``DEADLINE_S`` for the checks and 60 s to exit, so a
+        deadlock fails the test rather than hanging it; the 360 s timeout covers all three.
+        """
+        outcomes = run_to_outcomes(
+            _check_loss_beside_async_saves,
+            2,
+            (str(tmp_path / "ckpt"),),
+            tmp_path / "outcomes",
+            part="the NaN checks beside async saves",
+            part_s=DEADLINE_S,
+        )
+        expected = f"rounds={SAVE_ROUNDS} wrong=0 nans={SAVE_ROUNDS}"
+        assert outcomes == {rank: expected for rank in range(2)}
+
+    @pytest.mark.parametrize("first", ["both ranks", "each rank alone"])
+    def test_a_detector_that_outlives_its_process_group_votes_over_the_next(self, first):
+        """A NaN in the next world reaches every rank, over a group of that world.
+
+        A destroyed world's gloo group still reduces between the same two processes, so with
+        both ranks in the first world only the group shows which world the vote spanned.
+        """
+        spawn(_check_again_in_a_new_world, 2, first)
+
+    def test_a_detector_does_not_keep_its_destroyed_world_listening(self):
+        """A destroyed world's store closes even while a detector that voted in it lives on.
+
+        Otherwise a new world started through ``env://`` on the same port reuses the old
+        server, and its ranks can pick up the old world's addresses and fail to connect.
+        """
+        spawn(_outlive_a_world_whose_store_this_rank_hosts, 1)
 
 
 class TestParamsAreFinite:
@@ -880,8 +1094,20 @@ def _durable_step_dir(base, step: int, pp_stages: int = 0):
     return d
 
 
-def _saved_step_dir(base, step: int, *, optimizer: bool, train_state: bool, pp_stages: int = 0):
-    """Write a ``step_N`` with DCP, with or without optimizer state and ``train_state.pt``."""
+def _saved_step_dir(
+    base,
+    step: int,
+    *,
+    optimizer: bool,
+    train_state: bool,
+    pp_stages: int = 0,
+    record: bool | None = None,
+):
+    """Write a ``step_N`` with DCP, with or without optimizer state and ``train_state.pt``.
+
+    ``metadata.json``, which a save writes after ``train_state.pt``, is written with it unless
+    ``record`` says otherwise.
+    """
     import torch.distributed.checkpoint as dcp
 
     d = base / f"step_{step}"
@@ -892,6 +1118,8 @@ def _saved_step_dir(base, step: int, *, optimizer: bool, train_state: bool, pp_s
         dcp.save(state, checkpoint_id=str(stage))
     if train_state:
         torch.save({"step": step, "tokens_seen": 0}, d / "train_state.pt")
+    if train_state if record is None else record:
+        (d / "metadata.json").write_text(json.dumps({"step": step, "tokens_seen": 0}))
     return d
 
 
@@ -1068,33 +1296,6 @@ class TestResumePathResolution:
         assert result is not None
         assert result.name == "step_10"
 
-    def test_a_missing_stage_makes_the_step_not_durable(self, tmp_path):
-        complete = _durable_step_dir(tmp_path, 10, pp_stages=2)
-        partial = _durable_step_dir(tmp_path, 20, pp_stages=1)
-
-        assert _dcp_durable(complete, num_stages=2)
-        assert not _dcp_durable(partial, num_stages=2)
-
-    def test_a_flat_checkpoint_stays_durable_with_a_stage_count(self, tmp_path):
-        flat = _durable_step_dir(tmp_path, 10)
-
-        assert _dcp_durable(flat, num_stages=2)
-        assert _dcp_durable(flat, num_stages=None)
-
-    def test_an_extra_incomplete_stage_is_still_rejected(self, tmp_path):
-        partial = _durable_step_dir(tmp_path, 20, pp_stages=2)
-        (partial / "pp2").mkdir()
-
-        assert not _dcp_durable(partial, num_stages=2)
-
-    def test_a_missing_interior_stage_is_caught(self, tmp_path):
-        partial = _durable_step_dir(tmp_path, 20, pp_stages=4)
-        for f in (partial / "pp1").iterdir():
-            f.unlink()
-        (partial / "pp1").rmdir()
-
-        assert not _dcp_durable(partial, num_stages=4)
-
     def test_with_no_step_holding_every_stage_the_old_choice_is_kept(
         self, tmp_path, caplog, monkeypatch
     ):
@@ -1120,21 +1321,6 @@ class TestResumePathResolution:
     def _record_degree(step_dir, degree: int) -> None:
         (step_dir / "metadata.json").write_text(json.dumps({"step": 1, "pp": degree}))
 
-    def test_a_recorded_stage_that_never_saved_is_noticed_without_the_degree(self, tmp_path):
-        """The recorded degree shows the missing ``pp1/`` that the directories cannot."""
-        partial = _durable_step_dir(tmp_path, 20, pp_stages=1)
-        assert _dcp_durable(partial)
-        self._record_degree(partial, 2)
-        assert not _dcp_durable(partial)
-        assert not _dcp_durable(partial, num_stages=1)
-
-    def test_a_recorded_checkpoint_is_complete_at_its_own_degree(self, tmp_path):
-        complete = _durable_step_dir(tmp_path, 10, pp_stages=2)
-        (complete / "pp2").mkdir()
-        self._record_degree(complete, 2)
-        assert _dcp_durable(complete)
-        assert _dcp_durable(complete, num_stages=4)
-
     def test_a_checkpoint_of_another_recorded_degree_is_resumed_as_found(
         self, tmp_path, caplog, monkeypatch
     ):
@@ -1143,7 +1329,9 @@ class TestResumePathResolution:
 
         self._let_caplog_see_kempnerforge(monkeypatch)
         _durable_step_dir(tmp_path, 5, pp_stages=4)
-        self._record_degree(_durable_step_dir(tmp_path, 10, pp_stages=2), 2)
+        saved = _durable_step_dir(tmp_path, 10, pp_stages=2)
+        self._record_degree(saved, 2)
+        torch.save({"step": 10, "tokens_seen": 0}, saved / "train_state.pt")
         (tmp_path / "latest").symlink_to("step_10")
 
         with caplog.at_level(logging.INFO, logger="kempnerforge"):
@@ -1271,15 +1459,64 @@ class TestResumePathResolution:
         assert errors, "no ERROR record for a resume that found no complete save"
         assert "none holds a complete save; starting from step 0" in errors[0]
 
-    def test_latest_is_followed_even_without_its_train_state(self, tmp_path):
-        """``latest`` names a committed checkpoint; if it lost the file, the load refuses it."""
+    @pytest.mark.parametrize("lost", ["train_state.pt", "metadata.json"])
+    def test_latest_that_lost_a_file_gives_way_to_a_complete_step(
+        self, tmp_path, caplog, monkeypatch, lost
+    ):
+        """``latest`` is checked like a ``step_N``, so the newest complete step is resumed."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
         _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
-        _saved_step_dir(tmp_path, 20, optimizer=True, train_state=False)
+        torn = _saved_step_dir(tmp_path, 20, optimizer=True, train_state=True)
+        (torn / lost).unlink()
         (tmp_path / "latest").symlink_to("step_20")
 
-        result = resolve_resume_path(str(tmp_path))
+        with caplog.at_level(logging.WARNING):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_10"
+        skipped = f"Auto-resume: skipping latest -> {torn.resolve()}"
+        assert any(skipped in r.getMessage() for r in caplog.records), caplog.text
+
+    @pytest.mark.parametrize("lost", ["train_state.pt", "metadata.json"])
+    def test_latest_that_lost_a_file_is_still_followed_when_nothing_is_complete(
+        self, tmp_path, caplog, monkeypatch, lost
+    ):
+        """``latest`` names a committed checkpoint whose weights are all there, so the load
+        reports what it lost, instead of the run starting over."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        torn = _saved_step_dir(tmp_path, 20, optimizer=True, train_state=True)
+        (torn / lost).unlink()
+        (tmp_path / "latest").symlink_to("step_20")
+
+        with caplog.at_level(logging.ERROR):
+            result = resolve_resume_path(str(tmp_path))
+
         assert result is not None
         assert result.name == "step_20"
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any("is a complete save; resuming latest" in e and lost in e for e in errors)
+
+    def test_skips_a_save_without_its_metadata_record(self, tmp_path, caplog, monkeypatch):
+        """A save writes ``metadata.json`` after ``train_state.pt``, so without it the save did
+        not finish, or the file was lost."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
+        stopped = _saved_step_dir(tmp_path, 20, optimizer=True, train_state=True, record=False)
+
+        with caplog.at_level(logging.WARNING):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_10"
+        skipped = f"skipping {stopped}: it has train_state.pt but no metadata.json"
+        assert any(skipped in r.getMessage() for r in caplog.records), caplog.text
 
     def test_unreadable_dcp_metadata_is_left_for_the_load(self, tmp_path, caplog, monkeypatch):
         """An empty ``.metadata`` does not count as optimizer state; the load reports it."""
@@ -1297,10 +1534,13 @@ class TestResumePathResolution:
         unread = f"Could not read {damaged / '.metadata'} to tell whether it holds optimizer state"
         assert any(unread in r.getMessage() for r in caplog.records), caplog.text
 
-    def test_a_weights_only_caller_keeps_a_save_without_its_train_state(self, tmp_path):
+    @pytest.mark.parametrize("train_state", [False, True], ids=["no_train_state", "no_record"])
+    def test_a_weights_only_caller_keeps_a_save_without_its_train_state(
+        self, tmp_path, train_state
+    ):
         """Evaluation loads the weights alone, so the newest save with durable shards serves it."""
         _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
-        _saved_step_dir(tmp_path, 20, optimizer=True, train_state=False)
+        _saved_step_dir(tmp_path, 20, optimizer=True, train_state=train_state, record=False)
         (tmp_path / "step_30").mkdir()
 
         result = resolve_resume_path(str(tmp_path), require_train_state=False)

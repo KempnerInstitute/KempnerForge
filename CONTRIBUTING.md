@@ -26,7 +26,7 @@ uv sync
 
 ### Verify Your Setup
 
-Run all three checks that CI will run on your PR:
+Run the checks CI runs on a PR that changes code:
 
 ```bash
 # Lint + format + type check
@@ -60,6 +60,12 @@ uv run torchrun --nproc_per_node=4 -m pytest tests/distributed/ -v
 # E2E tests (4 GPUs, opt-in)
 uv run pytest tests/e2e/ --e2e -v
 ```
+
+## Contribution Terms
+
+By submitting a contribution, you confirm that you have not knowingly introduced a bug or vulnerability into it without disclosing it, for any purpose, including research or the evaluation of human or automated reviewers. Known limitations are welcome when the pull request states them. If you want to study our review process, contact the maintainers before you submit anything. A contribution that breaks this is reverted, and its author may be blocked from the project and reported to their institution.
+
+Maintainers may take over a pull request: push changes to its branch or carry it into a new pull request, modify it further, and then merge or close it.
 
 ## Contribution Workflow
 
@@ -164,6 +170,9 @@ Open a PR on GitHub targeting `main`. Use this structure:
 - [ ] `uv run pytest tests/e2e/ --e2e -v` passes (if applicable)
 - [ ] Tested on N GPUs with config: `configs/train/debug.toml --scheduler.wsd_decay_type=sqrt`
 
+## Contribution terms
+- [ ] I have read the contribution terms and this PR follows them
+
 Closes #42
 ```
 
@@ -196,12 +205,12 @@ uv run pyright kempnerforge/
 
 ## CI Pipeline
 
-CI runs on every push to `main` and every PR. All jobs must pass before merge.
+CI runs on every push to `main` and every PR. Every job that runs must pass before merge.
 
 | Job | What it checks | Runs on |
 |-----|----------------|---------|
 | `lint` | `ruff check` + `ruff format --check` + `pyright` | Every push/PR |
-| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg) | Every push/PR |
+| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg) | Manual dispatch, and pushes/PRs that change a file outside `docs/`, `examples/`, `plugins/`, `benchmarks/` and the repository files the workflow's `changes` job lists (such as `README.md`, `CONTRIBUTING.md` and `codebase-map.json`). When every changed file is in that set and one of them is `README.md` or a `.md` page under `docs/`, `examples/` or `plugins/`, the `unit-tests (doc pages)` job runs just the test that reads those pages |
 | `gpu-tests` | `pytest tests/integration/` | Manual dispatch |
 | `<example>-tests` | `examples/<example>/tests` in one pytest session, manual-only tiers excluded | Pushes/PRs touching `examples/<example>/`, `kempnerforge/`, `pyproject.toml`, `uv.lock` or the workflow |
 
@@ -260,7 +269,7 @@ class TestMyFeature:
 - Every config field with constraints needs both a default-value test and a rejection test.
 - Use `pytest.raises(ValueError, match="...")` with a match pattern for validation tests.
 
-**Multi-process tests** run real collectives on CPU ranks over gloo. Use `tests/gloo_ranks.py`: `spawn(fn, world, *args)` starts `fn(rank, world, port, *args)` on every rank, and the rank does its work inside `with gloo_group(rank, world, port):`. The test process holds the rendezvous port open until the ranks finish, and a rank leaves the group only once every rank has finished its block (a block that raises leaves at once). The wait to leave gives up after 45 s, or the `timeout` given to `gloo_group`, and names the ranks still in their block. Leaving tears the group down, so finish background collectives, such as an async save's, before the block returns. Never pick a free port and release it for the ranks to bind later: another process can take it in between. To time one part of the ranks' work, such as a save, without counting their start-up and exit, use `run_to_outcomes`.
+**Multi-process tests** run real collectives on CPU ranks over gloo. Use `tests/gloo_ranks.py`: `spawn(fn, world, *args)` starts `fn(rank, world, port, *args)` on every rank, and the rank does its work inside `with gloo_group(rank, world, port):`. The test process holds the rendezvous port open until the ranks finish, and a rank leaves the group only once every rank has finished its block (a block that raises leaves at once). The wait to leave gives up after 45 s, or the `timeout` given to `gloo_group`, and names the ranks still in their block. Leaving tears the group down, so finish background collectives, such as an async save's, before the block returns. Never pick a free port and release it for the ranks to bind later: another process can take it in between. To time one part of the ranks' work, such as a save, without counting their start-up and exit, use `run_to_outcomes`. Starting the ranks takes seconds, far longer than a small model's work, and under `--timeout=60` a fixture's spawns count against the first test that uses it, so start each test's ranks once. A rank may join, leave and join again; when the ranks do not all join the same groups, as when two save before four resume, give each `gloo_group` a `name`. A named group is keyed by its name and the count of the process's joins under that name, so ranks that skip a named group still meet the others in the next one, and the ranks that joined a name may join it again.
 
 ### Running Specific Tests
 

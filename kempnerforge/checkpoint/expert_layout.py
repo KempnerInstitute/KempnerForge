@@ -14,7 +14,9 @@ The translated tensors share storage with the rank's own, so nothing is copied o
 gathered, and a load into them loads the model and optimizer.
 
 ``check_saved_experts`` refuses a checkpoint that holds fewer experts than the model, as
-one saved with ``ep > 1`` before this layout existed does.
+one saved with ``ep > 1`` before this layout existed does, and one that holds them in the
+other layout, packed or one tensor per expert (``model.moe_packed_experts``), whose names the
+model does not have.
 """
 
 from __future__ import annotations
@@ -437,20 +439,59 @@ def _held_experts(saved: Mapping[str, Any], layer: str, moe: MoEMLP) -> int | No
     return len(held) if held else None
 
 
+def _held_in_the_other_layout(saved: Mapping[str, Any], layer: str, moe: MoEMLP) -> bool:
+    """Whether the DCP index ``saved`` holds ``layer``'s experts in the layout ``moe`` lacks."""
+    if moe.packed_experts:
+        head = _join("model", layer, "experts.")
+        return any(key.startswith(head) for key in saved)
+    return _join("model", layer, "up_w") in saved
+
+
+def _other_layout_message(where: object, layer: str, moe: MoEMLP) -> str:
+    """Why a checkpoint of the other expert layout cannot load into ``moe``'s layer."""
+    saved_packed = not moe.packed_experts
+    held = (
+        f"packed in {_join(layer, 'up_w')} and the other packed weights"
+        if saved_packed
+        else f"one tensor per expert, such as {_join(layer, 'experts.0.up_proj.weight')}"
+    )
+    saved_flag, model_flag = str(saved_packed).lower(), str(moe.packed_experts).lower()
+    return (
+        f"{where} holds the experts of {layer or 'the model'} {held}: it was saved with "
+        f"model.moe_packed_experts = {saved_flag}, and this model is built with "
+        f"model.moe_packed_experts = {model_flag}. The two layouts name the expert weights, "
+        f"and their optimizer state, differently, so a checkpoint loads only into the layout "
+        f"that saved it. Load it with model.moe_packed_experts = {saved_flag}, or carry its "
+        f"weights over: scripts/convert_checkpoint.py dcp-to-hf with that setting, then "
+        f"hf-to-dcp with this model's, which starts from them at step 0 with a fresh optimizer."
+    )
+
+
 def check_saved_experts(model: torch.nn.Module, saved: Mapping[str, Any], where: object) -> None:
-    """Refuse a checkpoint whose MoE layers hold fewer experts than ``model``'s.
+    """Refuse a checkpoint whose MoE layers hold fewer experts than ``model``'s, or hold them
+    in the other expert layout.
 
     ``saved`` is the checkpoint's DCP index, its ``state_dict_metadata``. A checkpoint
     saved with ``ep > 1`` before the experts had a global identity holds
     ``num_experts / ep`` experts of each layer: every EP rank wrote its own under the same
     names, and the checkpoint kept one rank's. Loading it at the same ``ep`` would give
     every rank that rank's experts, and at another ``ep`` it fails on the experts it
-    lacks, so it is refused here with what it holds. A layer the checkpoint holds no
-    expert of is left to the load.
+    lacks, so it is refused here with what it holds. A layer saved with packed experts
+    keeps them in ``up_w`` and ``down_w``, and ``gate_w`` under SwiGLU, and one saved without
+    in ``experts.{i}``, so a checkpoint saved with the other ``model.moe_packed_experts``
+    holds none of the names the model loads, which DCP would report as missing keys; it is
+    refused here, naming the setting it was saved with. A layer the checkpoint holds no
+    expert of in either layout, as a dense checkpoint's, is left to the load.
 
     Raises:
-        ValueError: A layer of ``model`` has more experts than the checkpoint holds for it.
+        ValueError: A layer of ``model`` has more experts than the checkpoint holds for it,
+            or the checkpoint holds them in the other layout.
     """
+    for layer, moe in moe_layers(model):
+        if _held_experts(saved, layer, moe) is None and _held_in_the_other_layout(
+            saved, layer, moe
+        ):
+            raise ValueError(_other_layout_message(where, layer, moe))
     short = [
         (layer, moe, held)
         for layer, moe in moe_layers(model)
