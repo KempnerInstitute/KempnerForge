@@ -380,7 +380,13 @@ class TestPackedModelFlexBackend:
         """Guards the VLM image-prefix case, where doc_ids would misalign."""
         model = self._model("flex")
         tokens = torch.randint(0, 256, (1, 16))
-        with pytest.raises(ValueError, match="doc_ids length"), torch.no_grad():
+        with (
+            pytest.raises(
+                ValueError,
+                match=r"doc_ids shape \(1, 8\) does not match the residual shape \(1, 16\)",
+            ),
+            torch.no_grad(),
+        ):
             model(tokens, doc_ids=torch.zeros(1, 8, dtype=torch.long))
 
 
@@ -437,8 +443,10 @@ class TestHuggingFaceDatasetPacking:
         mock_tokenizer.eos_token_id = 0
         mock_tokenizer.encode = lambda text, **kwargs: [ord(c) for c in text]
 
+        from datasets import Dataset as HFDataset
+
         with (
-            patch("datasets.load_dataset", return_value=documents),
+            patch("datasets.load_dataset", return_value=HFDataset.from_list(documents)),
             patch("transformers.AutoTokenizer.from_pretrained", return_value=mock_tokenizer),
         ):
             ds = HuggingFaceDataset(

@@ -83,6 +83,7 @@ dataset = MemoryMappedDataset(
     data_dir=config.data.dataset_path,
     file_pattern=config.data.file_pattern,
     seq_len=config.train.seq_len,
+    token_dtype=config.data.token_dtype,
 )
 subset = Subset(dataset, list(range(2048)))   # bound the sample count
 
@@ -164,6 +165,44 @@ assert all(store.get(n) is not None for n in store.layer_names), \
     "Some layer's forward returns a non-tensor — wrap it or target a child module."
 ```
 
+## Attention weights
+
+`ActivationStore` sees module outputs, and SDPA never returns its
+attention weights. Each
+[`Attention`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/attention.py)
+module computes them itself when its `capture_attention_weights` flag
+is set: it runs an eager `softmax(Q·Kᵀ / √d)` path instead of SDPA and
+keeps the weights of its last forward, on CPU, in
+`last_attention_weights`, shaped `(batch, n_heads, seq_q, seq_k)`.
+There is no config field for it; set the flag on each layer you want:
+
+```python
+for layer in model.layers.values():
+    layer.attention.capture_attention_weights = True
+
+with torch.no_grad():
+    model(input_ids)
+
+weights = {
+    name: layer.attention.last_attention_weights
+    for name, layer in model.layers.items()
+}
+```
+
+The eager path is slower than SDPA and holds every head's `seq × seq`
+matrix, so turn it on for analysis, not for training. It applies the
+same masks as SDPA, packed documents included. With
+`model.attention_backend = "flex"`, a forward that builds a
+FlexAttention block mask (packed documents or attention groups) raises
+`NotImplementedError`, because the fused kernel never forms the weight
+matrix.
+
+On a tensor-parallel model each rank computes only its own block of
+heads. `last_attention_weights` still holds every head, in the model's
+order, on every rank: the blocks are gathered over the tensor-parallel
+group, one collective per captured layer and forward. Set the flag on
+the same layers on every rank of that group, and run the same forward.
+
 ## Performance and memory
 
 Activation extraction is expensive. A 7B model at `seq_len=4096`,
@@ -228,10 +267,9 @@ common next steps:
 **Output only.** The hook uses `register_forward_hook`, which captures
 a module's *output*. You cannot:
 
-- Capture attention weights (they're internal to SDPA; not exposed as
-  a module output). You'd need to rewrite
-  [`Attention.forward`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/attention.py)
-  to return them, or swap SDPA for an eager implementation.
+- Capture attention weights through `ActivationStore`: they are
+  internal to SDPA, not a module output. Set the attention module's own
+  flag instead; see [Attention weights](#attention-weights).
 - Capture gradients or activations during the backward pass — no
   `register_full_backward_hook` wrapper is provided. If you need
   gradient-based analysis (integrated gradients, attribution methods),
@@ -244,9 +282,27 @@ captures add eager-mode overhead.
 
 **FSDP2 / TP.** Extraction is meant for a single-process inference-time
 load (as shown in the quick path: build the model, `dcp.load` the
-weights, run on one GPU). Running it on a fully-sharded model works
-but captures per-rank shards of each tensor, which is almost never
-what you want for analysis.
+weights, run on one GPU). FSDP2 alone shards parameters, not module
+outputs: each rank captures full activations for its own batch. Under
+tensor parallelism every capture is stored as the full tensor on every
+rank. A `DTensor` output (a block, its `attention` or `mlp`, a norm) is
+gathered first. A projection such as `q_proj`, `o_proj`, `down_proj` or
+`output_head.proj` holds weights sharded over the `tp` mesh dimension,
+and a forward hook that tensor parallelism installs on it hands on only
+this rank's local tensor, a shard unless the output layout is
+replicated. The store hooks the projection ahead of that hook and
+gathers its output too, at one collective over the tensor-parallel group
+per captured projection and forward. Because the
+gathers are collectives, every rank of that group must enable the store
+and run the same forward.
+`q_norm` and `k_norm` run on this rank's heads only, with nothing
+marking their output as a slice, so `enable()` refuses them with a
+`ValueError` naming the module. The rule goes by where a module sits:
+a module next to a projection with sharded weights is refused unless it
+holds such weights itself, so in a custom model with such a projection
+directly under the root, every other module is refused, even one whose
+output is full. Capture the enclosing block instead, or load the model
+in a single process.
 
 ## Troubleshooting
 

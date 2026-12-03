@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
+import subprocess
+import sys
 import threading
 
+import pytest
 import torch
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import Shard, distribute_tensor
 
 from kempnerforge.resilience.elastic import (
     SLURMInfo,
@@ -19,11 +25,106 @@ from kempnerforge.resilience.elastic import (
 from kempnerforge.resilience.health import (
     NaNDetector,
     check_gpu_health,
+    params_are_finite,
 )
 from kempnerforge.resilience.signal_handler import (
     ShutdownHandler,
     ignore_shutdown_signals_in_worker,
 )
+from tests.gloo_ranks import gloo_group, spawn
+
+
+def _check_ranks_agree(rank: int, world: int, port: int, nan_rank: int | None) -> None:
+    """Only ``nan_rank`` holds a NaN, in its shard of a row-sharded weight."""
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        weight = torch.zeros(2 * world, 3)
+        if nan_rank is not None:
+            weight[2 * nan_rank] = float("nan")
+        model = torch.nn.Linear(3, 2 * world)
+        model.weight = torch.nn.Parameter(distribute_tensor(weight, mesh, [Shard(0)]))
+        assert params_are_finite(model, "cpu") is (nan_rank is None)
+
+
+def _check_loss_across_ranks(rank: int, world: int, port: int) -> None:
+    """Only rank 1 has a NaN loss, then a non-finite gradient norm; every rank fails both."""
+    with gloo_group(rank, world, port):
+        det = NaNDetector(action="warn")
+        assert det.check_loss(1.0, step=1) is True
+        assert det.check_loss(float("nan") if rank == 1 else 1.0, step=2) is False
+        assert det.check_loss(1.0, step=3, grad_norm=float("inf") if rank == 1 else 0.5) is False
+        assert det.state.consecutive_nans == 2
+        assert det.state.nan_steps == [2, 3]
+
+
+def _check_gradients_across_ranks(rank: int, world: int, port: int) -> None:
+    """Only rank 1 holds a NaN gradient, then in its shard of a sharded one; every rank fails."""
+    with gloo_group(rank, world, port):
+        det = NaNDetector(action="warn")
+        model = torch.nn.Linear(3, 2)
+        model.weight.grad = torch.zeros(2, 3)
+        assert det.check_gradients(model, step=1) is True
+        if rank == 1:
+            model.weight.grad[0, 0] = float("nan")
+        assert det.check_gradients(model, step=2) is False
+        with pytest.raises(RuntimeError, match="NaN/Inf gradient"):
+            NaNDetector(action="raise").check_gradients(model, step=3)
+
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        sharded = torch.nn.Linear(3, 2 * world)
+        sharded.weight = torch.nn.Parameter(
+            distribute_tensor(torch.zeros(2 * world, 3), mesh, [Shard(0)])
+        )
+        grad = torch.zeros(2 * world, 3)
+        grad[2] = float("nan")
+        sharded.weight.grad = distribute_tensor(grad, mesh, [Shard(0)])
+        assert det.check_gradients(sharded, step=4) is False
+
+
+_TRITON_COMPILE_CHILD = """
+import importlib.util
+import os
+import signal
+import sys
+
+try:
+    import triton
+    import triton.language as tl
+    from triton.backends.compiler import GPUTarget
+    from triton.backends.nvidia.compiler import get_ptxas
+
+    if not os.access(get_ptxas(90).path, os.X_OK):
+        raise RuntimeError("no executable ptxas")
+except Exception as e:
+    print(f"skip: {type(e).__name__}: {e}")
+    sys.exit(0)
+
+spec = importlib.util.spec_from_file_location("signal_handler", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+@triton.jit
+def add_one(x_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.store(x_ptr + offs, tl.load(x_ptr + offs, mask=mask) + 1, mask=mask)
+
+
+handler = module.ShutdownHandler(timeout_sec=0)
+handler.register()
+source = triton.compiler.ASTSource(
+    fn=add_one,
+    signature={"x_ptr": "*fp32", "n": "i32", "BLOCK": "constexpr"},
+    constexprs={"BLOCK": 128},
+)
+triton.compile(source, target=GPUTarget("cuda", 90, 32))
+os.kill(os.getpid(), signal.SIGUSR1)
+swallowed = not handler.should_shutdown()
+handler.reinstall()
+os.kill(os.getpid(), signal.SIGUSR1)
+print(f"swallowed={swallowed} delivered={handler.should_shutdown()}")
+"""
 
 
 class TestShutdownHandler:
@@ -109,6 +210,134 @@ class TestShutdownHandler:
                 timer.cancel()
             handler.finish()
 
+    def test_unregister_leaves_the_forced_exit_timer_armed(self, monkeypatch):
+        """Restoring the handlers does not retire the watchdog (#313)."""
+        original = signal.getsignal(signal.SIGTERM)
+        handler = ShutdownHandler(timeout_sec=300)
+        monkeypatch.setattr(handler, "_force_exit", lambda: None)
+        handler.register()
+        os.kill(os.getpid(), signal.SIGTERM)
+        try:
+            handler.unregister()
+            assert signal.getsignal(signal.SIGTERM) is original
+            assert handler._timer is not None
+        finally:
+            handler.cancel_watchdog()
+        assert handler._timer is None
+
+    def test_cancel_watchdog_leaves_the_handlers_installed(self, monkeypatch):
+        handler = ShutdownHandler(timeout_sec=300)
+        monkeypatch.setattr(handler, "_force_exit", lambda: None)
+        handler.register()
+        os.kill(os.getpid(), signal.SIGTERM)
+        try:
+            handler.cancel_watchdog()
+            assert handler._timer is None
+            assert signal.getsignal(signal.SIGTERM) == handler._handle_signal
+        finally:
+            handler.finish()
+
+    def test_reinstall_restores_a_handler_replaced_below_python(self):
+        """Native code can swap the C handler while ``signal.getsignal`` names ours (#448)."""
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        libc.signal.restype = ctypes.c_void_p
+        libc.signal.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        handler = ShutdownHandler(timeout_sec=0)
+        handler.register()
+        try:
+            libc.signal(signal.SIGUSR1, 1)
+            assert signal.getsignal(signal.SIGUSR1) == handler._handle_signal
+            os.kill(os.getpid(), signal.SIGUSR1)
+            assert not handler.should_shutdown()
+            handler.reinstall()
+            os.kill(os.getpid(), signal.SIGUSR1)
+            assert handler.should_shutdown()
+        finally:
+            handler.unregister()
+
+    def test_reinstall_restores_the_handlers_after_a_real_triton_compile(self, tmp_path):
+        """A Triton compile that misses the cache installs LLVM's handlers below Python (#448).
+
+        The compile runs in a child process, so LLVM's handlers never reach this
+        one, with a cache of its own, since a kernel served from the cache skips
+        LLVM. The child loads the module by path, without torch, to stay quick.
+        """
+        child = tmp_path / "compile_child.py"
+        child.write_text(_TRITON_COMPILE_CHILD)
+        module_path = sys.modules[ShutdownHandler.__module__].__file__
+        env = {**os.environ, "TRITON_CACHE_DIR": str(tmp_path / "triton-cache")}
+        result = subprocess.run(
+            [sys.executable, str(child), str(module_path)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=50,
+        )
+        assert result.returncode == 0, result.stderr[-2000:]
+        if result.stdout.startswith("skip:"):
+            pytest.skip(result.stdout.strip())
+        assert result.stdout.split() == ["swallowed=True", "delivered=True"]
+
+    def test_reinstall_is_a_noop_unless_registered(self):
+        before = signal.getsignal(signal.SIGUSR1)
+        handler = ShutdownHandler(timeout_sec=0)
+        handler.reinstall()
+        assert signal.getsignal(signal.SIGUSR1) is before
+        handler.register()
+        handler.finish()
+        handler.reinstall()
+        assert signal.getsignal(signal.SIGUSR1) is before
+
+    def test_reinstall_does_nothing_off_the_main_thread(self):
+        """A training loop run on another thread must not raise at its first step."""
+        handler = ShutdownHandler(timeout_sec=0)
+        handler.register()
+        errors: list[BaseException] = []
+
+        def reinstall() -> None:
+            try:
+                handler.reinstall()
+            except BaseException as e:
+                errors.append(e)
+
+        try:
+            thread = threading.Thread(target=reinstall)
+            thread.start()
+            thread.join()
+            assert errors == []
+            assert signal.getsignal(signal.SIGUSR1) == handler._handle_signal
+        finally:
+            handler.unregister()
+
+    def test_request_arms_the_forced_exit_timer_without_a_signal(self, monkeypatch):
+        """A rank stopped by another rank's signal is bounded by a timer of its own."""
+        handler = ShutdownHandler(timeout_sec=300)
+        monkeypatch.setattr(handler, "_force_exit", lambda: None)
+        try:
+            handler.request()
+            timer = handler._timer
+            handler.request()
+            assert handler.should_shutdown()
+            assert handler.signal_received is None
+            assert timer is not None
+            assert handler._timer is timer
+        finally:
+            handler.cancel_watchdog()
+
+    def test_finish_logs_completion_only_after_a_shutdown(self, caplog, monkeypatch):
+        import logging
+
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with caplog.at_level(logging.INFO, logger="kempnerforge"):
+            ShutdownHandler(timeout_sec=0).finish()
+            stopped = ShutdownHandler(timeout_sec=0)
+            stopped.request()
+            stopped.finish()
+        done = [r for r in caplog.records if r.getMessage() == "Graceful shutdown complete"]
+        assert len(done) == 1
+
 
 class TestNaNDetector:
     def test_finite_loss_returns_true(self):
@@ -148,13 +377,21 @@ class TestNaNDetector:
         assert det.state.consecutive_nans == 0
         assert det.state.total_nans == 2
 
-    def test_should_rollback(self):
+    def test_rollback_recommended(self):
         det = NaNDetector(action="warn", max_consecutive=3)
         det.check_loss(float("nan"), step=1)
         det.check_loss(float("nan"), step=2)
-        assert not det.should_rollback
+        assert not det.rollback_recommended
         det.check_loss(float("nan"), step=3)
-        assert det.should_rollback
+        assert det.rollback_recommended
+
+    def test_should_rollback_is_a_deprecated_alias(self):
+        det = NaNDetector(action="warn", max_consecutive=1)
+        with pytest.warns(DeprecationWarning, match="use rollback_recommended"):
+            assert det.should_rollback is False
+        det.check_loss(float("nan"), step=1)
+        with pytest.warns(DeprecationWarning, match="use rollback_recommended"):
+            assert det.should_rollback is True
 
     def test_raise_action(self):
         det = NaNDetector(action="raise")
@@ -184,6 +421,98 @@ class TestNaNDetector:
         for i in range(5):
             det.check_loss(float("nan"), step=i)
         assert len(det.state.nan_steps) == 2
+
+    def test_nan_grad_norm_with_a_finite_loss_returns_false(self):
+        det = NaNDetector(action="warn")
+        assert det.check_loss(0.0, step=1, grad_norm=float("nan")) is False
+        assert det.state.consecutive_nans == 1
+        assert det.state.nan_steps == [1]
+
+    def test_inf_grad_norm_returns_false(self):
+        det = NaNDetector(action="warn")
+        assert det.check_loss(1.5, step=1, grad_norm=float("inf")) is False
+
+    def test_finite_grad_norm_returns_true(self):
+        det = NaNDetector(action="warn")
+        assert det.check_loss(1.5, step=1, grad_norm=0.7) is True
+        assert det.state.last_good_loss == 1.5
+
+    def test_bad_grad_norms_count_toward_rollback(self):
+        det = NaNDetector(action="warn", max_consecutive=2)
+        det.check_loss(1.0, step=1, grad_norm=float("nan"))
+        det.check_loss(1.0, step=2, grad_norm=float("nan"))
+        assert det.rollback_recommended
+
+    def test_bad_grad_norm_raises_with_action_raise(self):
+        det = NaNDetector(action="raise")
+        import pytest
+
+        with pytest.raises(RuntimeError, match="NaN/Inf gradient norm at step 1"):
+            det.check_loss(1.0, step=1, grad_norm=float("nan"))
+
+    @staticmethod
+    def _fake_world(monkeypatch, remote_bad: bool) -> list[float]:
+        """Run check_loss as one rank of a world whose other rank is bad or not.
+
+        all_reduce adds the other rank's flag; returns the local flag seen by each
+        all_reduce call.
+        """
+        import kempnerforge.resilience.health as health
+
+        seen: list[float] = []
+
+        def all_reduce(flag, *args, **kwargs):
+            seen.append(flag.item())
+            flag.add_(1.0 if remote_bad else 0.0)
+
+        monkeypatch.setattr(health.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(health.dist, "all_reduce", all_reduce)
+        return seen
+
+    def test_a_bad_grad_norm_on_another_rank_fails_the_check_here(self, monkeypatch):
+        seen = self._fake_world(monkeypatch, remote_bad=True)
+        det = NaNDetector(action="warn")
+        assert det.check_loss(0.0, step=1, grad_norm=1.0) is False
+        assert det.state.consecutive_nans == 1
+        assert seen == [0.0]
+
+    def test_a_bad_local_grad_norm_still_reduces_once(self, monkeypatch):
+        seen = self._fake_world(monkeypatch, remote_bad=False)
+        det = NaNDetector(action="warn")
+        assert det.check_loss(0.0, step=1, grad_norm=float("nan")) is False
+        assert det.check_loss(0.0, step=2, grad_norm=1.0) is True
+        assert seen == [1.0, 0.0]
+
+    def test_raise_comes_after_the_reduction(self, monkeypatch):
+        import pytest
+
+        seen = self._fake_world(monkeypatch, remote_bad=False)
+        det = NaNDetector(action="raise")
+        with pytest.raises(RuntimeError, match="NaN/Inf gradient norm at step 1"):
+            det.check_loss(1.0, step=1, grad_norm=float("inf"))
+        assert seen == [1.0]
+
+    @pytest.mark.parametrize(("cuda", "device"), [(True, "cuda"), (False, "cpu")])
+    def test_the_flag_goes_on_cuda_only_when_cuda_is_available(self, monkeypatch, cuda, device):
+        """The flag is asked for on the device NCCL or gloo reduces, then made on the CPU."""
+        import kempnerforge.resilience.health as health
+
+        devices: list[str] = []
+
+        class _RecordingTorch:
+            def __getattr__(self, name):
+                return getattr(torch, name)
+
+            @staticmethod
+            def tensor(data, device=None, **kwargs):
+                devices.append(device)
+                return torch.tensor(data, **kwargs)
+
+        self._fake_world(monkeypatch, remote_bad=False)
+        monkeypatch.setattr(health, "torch", _RecordingTorch())
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+        assert NaNDetector(action="warn").check_loss(1.0, step=1) is True
+        assert devices == [device]
 
     def test_last_good_loss_tracked(self):
         det = NaNDetector(action="warn")
@@ -233,6 +562,40 @@ class TestNaNDetector:
         det = NaNDetector(action="raise")
         with pytest.raises(RuntimeError, match="NaN/Inf gradient"):
             det.check_gradients(model, step=1)
+
+
+class TestNaNDetectorAcrossRanks:
+    """Two gloo ranks started with CUDA hidden, as on a CPU-only host."""
+
+    @pytest.fixture(autouse=True)
+    def _hide_cuda(self, monkeypatch):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+
+    def test_check_loss_reduces_its_flag_over_gloo(self):
+        """Rank 0's own values are finite, so only the all-reduce can fail its check."""
+        spawn(_check_loss_across_ranks, 2)
+
+    def test_check_gradients_gives_every_rank_the_same_verdict(self):
+        """Rank 0's own gradients are finite, so only the all-reduce can fail its check."""
+        spawn(_check_gradients_across_ranks, 2)
+
+
+class TestParamsAreFinite:
+    def test_finite_parameters_pass(self):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 2))
+        assert params_are_finite(model, "cpu") is True
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_one_non_finite_value_in_any_parameter_fails(self, bad):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 2))
+        with torch.no_grad():
+            model[1].bias[1] = bad
+        assert params_are_finite(model, "cpu") is False
+
+    @pytest.mark.parametrize("nan_rank", [None, 1], ids=["finite", "nan-on-rank-1"])
+    def test_every_rank_gets_the_same_answer(self, nan_rank):
+        """Rank 0's own shard is finite, so only the all-reduce can fail its check."""
+        spawn(_check_ranks_agree, 2, nan_rank)
 
 
 class TestGPUHealth:
@@ -415,10 +778,13 @@ class TestSLURM:
         handler.setLevel(logging.DEBUG)
         logger = logging.getLogger("kempnerforge.resilience.elastic")
         logger.addHandler(handler)
+        old_level = logger.level
+        logger.setLevel(logging.INFO)
         try:
             log_job_info()
             assert "Not running under SLURM" in buf.getvalue()
         finally:
+            logger.setLevel(old_level)
             logger.removeHandler(handler)
             if old is not None:
                 os.environ["SLURM_JOB_ID"] = old
@@ -445,6 +811,8 @@ class TestSLURM:
         handler.setLevel(logging.DEBUG)
         logger = logging.getLogger("kempnerforge.resilience.elastic")
         logger.addHandler(handler)
+        old_level = logger.level
+        logger.setLevel(logging.INFO)
         try:
             log_job_info()
             output = buf.getvalue()
@@ -452,6 +820,7 @@ class TestSLURM:
             assert "test_run" in output
             assert "gpu_test" in output
         finally:
+            logger.setLevel(old_level)
             logger.removeHandler(handler)
             for k in env:
                 if saved[k] is not None:
@@ -477,10 +846,13 @@ class TestSLURM:
         handler.setLevel(logging.DEBUG)
         logger = logging.getLogger("kempnerforge.resilience.elastic")
         logger.addHandler(handler)
+        old_level = logger.level
+        logger.setLevel(logging.INFO)
         try:
             log_job_info()
             assert "requeued" in buf.getvalue().lower()
         finally:
+            logger.setLevel(old_level)
             logger.removeHandler(handler)
             for k in env:
                 if saved[k] is not None:
@@ -507,6 +879,35 @@ def _durable_step_dir(base, step: int, pp_stages: int = 0):
     return d
 
 
+def _saved_step_dir(
+    base,
+    step: int,
+    *,
+    optimizer: bool,
+    train_state: bool,
+    pp_stages: int = 0,
+    record: bool | None = None,
+):
+    """Write a ``step_N`` with DCP, with or without optimizer state and ``train_state.pt``.
+
+    ``metadata.json``, which a save writes after ``train_state.pt``, is written with it unless
+    ``record`` says otherwise.
+    """
+    import torch.distributed.checkpoint as dcp
+
+    d = base / f"step_{step}"
+    state = {"model": {"w": torch.zeros(2)}}
+    if optimizer:
+        state["optimizer"] = {"state": {"w": {"exp_avg": torch.zeros(2)}}}
+    for stage in [d / f"pp{k}" for k in range(pp_stages)] or [d]:
+        dcp.save(state, checkpoint_id=str(stage))
+    if train_state:
+        torch.save({"step": step, "tokens_seen": 0}, d / "train_state.pt")
+    if train_state if record is None else record:
+        (d / "metadata.json").write_text(json.dumps({"step": step, "tokens_seen": 0}))
+    return d
+
+
 class TestResumePathResolution:
     def test_no_checkpoint_dir(self, tmp_path):
         assert resolve_resume_path(str(tmp_path / "nonexistent")) is None
@@ -515,8 +916,7 @@ class TestResumePathResolution:
         assert resolve_resume_path(str(tmp_path)) is None
 
     def test_latest_symlink(self, tmp_path):
-        step_dir = tmp_path / "step_100"
-        step_dir.mkdir()
+        step_dir = _durable_step_dir(tmp_path, 100)
         (step_dir / "metadata.json").write_text("{}")
 
         latest = tmp_path / "latest"
@@ -563,6 +963,38 @@ class TestResumePathResolution:
         result = resolve_resume_path(str(tmp_path))
         assert result is not None
         assert result.name == "step_50"
+
+    def test_latest_that_lost_its_shards_is_skipped(self, tmp_path, caplog, monkeypatch):
+        """``latest`` without DCP's ``.metadata`` falls back to the newest complete step."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _durable_step_dir(tmp_path, 10)
+        torn = _durable_step_dir(tmp_path, 20)
+        (torn / ".metadata").unlink()
+        (tmp_path / "latest").symlink_to("step_20")
+
+        with caplog.at_level(logging.WARNING):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_10"
+        skipped = f"Auto-resume: skipping latest -> {torn.resolve()}"
+        assert any(skipped in r.getMessage() for r in caplog.records), caplog.text
+
+    @pytest.mark.parametrize("stage_dir", [True, False], ids=["no_metadata", "no_stage_dir"])
+    def test_latest_missing_a_stage_is_skipped(self, tmp_path, stage_dir):
+        """Under PP every stage of ``latest`` must be durable, as for a ``step_N``."""
+        _durable_step_dir(tmp_path, 10, pp_stages=2)
+        torn = _durable_step_dir(tmp_path, 20, pp_stages=2)
+        (torn / "pp1" / ".metadata").unlink()
+        if not stage_dir:
+            (torn / "pp1").rmdir()
+        (tmp_path / "latest").symlink_to("step_20")
+
+        result = resolve_resume_path(str(tmp_path), num_stages=2)
+        assert result is not None
+        assert result.name == "step_10"
 
     def test_single_step_dir(self, tmp_path):
         """Works with exactly one step directory."""
@@ -636,6 +1068,64 @@ class TestResumePathResolution:
         assert result is not None
         assert result.name == "step_10"
 
+    def test_skips_a_pipeline_parallel_dir_missing_a_stage(self, tmp_path):
+        """A stage that died before its save started leaves no pp{k}/ at all.
+
+        Given the run's stage count, the scan sees that pp1 is missing and
+        resumes every stage from the newest step they all saved.
+        """
+        _durable_step_dir(tmp_path, 10, pp_stages=2)
+        _durable_step_dir(tmp_path, 20, pp_stages=1)
+
+        result = resolve_resume_path(str(tmp_path), num_stages=2)
+        assert result is not None
+        assert result.name == "step_10"
+
+    def test_with_no_step_holding_every_stage_the_old_choice_is_kept(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        """A checkpoint saved with fewer stages fails to load instead of starting over.
+
+        Saved before the degree was recorded, it looks like a save whose later
+        stages never ran. With nothing better to resume, the scan returns it as
+        it did before, and the load refuses it, naming both layouts.
+        """
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _durable_step_dir(tmp_path, 5, pp_stages=2)
+        _durable_step_dir(tmp_path, 10, pp_stages=2)
+
+        with caplog.at_level(logging.WARNING, logger="kempnerforge"):
+            result = resolve_resume_path(str(tmp_path), num_stages=4)
+        assert result is not None
+        assert result.name == "step_10"
+        assert "another pipeline degree" in caplog.text
+
+    @staticmethod
+    def _record_degree(step_dir, degree: int) -> None:
+        (step_dir / "metadata.json").write_text(json.dumps({"step": 1, "pp": degree}))
+
+    def test_a_checkpoint_of_another_recorded_degree_is_resumed_as_found(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        """It is complete, so no fallback picks an older step; the load refuses it."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _durable_step_dir(tmp_path, 5, pp_stages=4)
+        saved = _durable_step_dir(tmp_path, 10, pp_stages=2)
+        self._record_degree(saved, 2)
+        torch.save({"step": 10, "tokens_seen": 0}, saved / "train_state.pt")
+        (tmp_path / "latest").symlink_to("step_10")
+
+        with caplog.at_level(logging.INFO, logger="kempnerforge"):
+            result = resolve_resume_path(str(tmp_path), num_stages=4)
+        assert result is not None
+        assert result.name == "step_10"
+        assert "found latest checkpoint" in caplog.text
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
     @staticmethod
     def _let_caplog_see_kempnerforge(monkeypatch):
         """``_configure_root`` sets ``propagate = False`` on the ``kempnerforge``
@@ -685,6 +1175,162 @@ class TestResumePathResolution:
         result = resolve_resume_path(str(tmp_path))
         assert result is not None
         assert result.name == "step_10"
+
+    def test_skips_a_save_that_stopped_before_its_train_state(self, tmp_path, caplog, monkeypatch):
+        """DCP shards with optimizer state and no ``train_state.pt`` are a save cut short.
+
+        A synchronous save writes the shards, then ``train_state.pt``. Cut short in between,
+        the first save of a run leaves no ``latest``, and resuming the directory would continue
+        its weights and optimizer moments from step 0.
+        """
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
+        stopped = _saved_step_dir(tmp_path, 20, optimizer=True, train_state=False)
+
+        with caplog.at_level(logging.WARNING):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_10"
+        skipped = f"skipping {stopped}: it holds optimizer state but no train_state.pt"
+        assert any(skipped in r.getMessage() for r in caplog.records), caplog.text
+
+    def test_keeps_a_weights_only_checkpoint_without_train_state(self, tmp_path):
+        """A checkpoint without optimizer state, like an ``hf-to-dcp`` import, needs none."""
+        _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
+        _saved_step_dir(tmp_path, 20, optimizer=False, train_state=False)
+
+        result = resolve_resume_path(str(tmp_path))
+        assert result is not None
+        assert result.name == "step_20"
+
+    def test_skips_a_pipeline_parallel_save_without_its_train_state(self, tmp_path):
+        """Every ``pp{k}`` stage holds optimizer state, and the shared train state is missing."""
+        _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True, pp_stages=2)
+        _saved_step_dir(tmp_path, 20, optimizer=True, train_state=False, pp_stages=2)
+
+        result = resolve_resume_path(str(tmp_path))
+        assert result is not None
+        assert result.name == "step_10"
+
+    def test_the_stage_fallback_skips_a_save_without_its_train_state(self, tmp_path):
+        """A step short of a stage that also lost ``train_state.pt`` is not resumed either.
+
+        With no step holding every stage, the fallback still applies the train state check, so
+        it starts over rather than pick a save the load refuses, and takes an older step that
+        lacks only a stage when there is one.
+        """
+        _saved_step_dir(tmp_path, 20, optimizer=True, train_state=False, pp_stages=1)
+        assert resolve_resume_path(str(tmp_path), num_stages=2) is None
+
+        _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True, pp_stages=1)
+        result = resolve_resume_path(str(tmp_path), num_stages=2)
+        assert result is not None
+        assert result.name == "step_10"
+
+    def test_none_when_every_save_lacks_its_train_state(self, tmp_path, caplog, monkeypatch):
+        """The first save of a run cut short: start from step 0, and say so at ERROR."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _saved_step_dir(tmp_path, 20, optimizer=True, train_state=False)
+
+        with caplog.at_level(logging.ERROR):
+            assert resolve_resume_path(str(tmp_path)) is None
+
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert errors, "no ERROR record for a resume that found no complete save"
+        assert "none holds a complete save; starting from step 0" in errors[0]
+
+    @pytest.mark.parametrize("lost", ["train_state.pt", "metadata.json"])
+    def test_latest_that_lost_a_file_gives_way_to_a_complete_step(
+        self, tmp_path, caplog, monkeypatch, lost
+    ):
+        """``latest`` is checked like a ``step_N``, so the newest complete step is resumed."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
+        torn = _saved_step_dir(tmp_path, 20, optimizer=True, train_state=True)
+        (torn / lost).unlink()
+        (tmp_path / "latest").symlink_to("step_20")
+
+        with caplog.at_level(logging.WARNING):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_10"
+        skipped = f"Auto-resume: skipping latest -> {torn.resolve()}"
+        assert any(skipped in r.getMessage() for r in caplog.records), caplog.text
+
+    @pytest.mark.parametrize("lost", ["train_state.pt", "metadata.json"])
+    def test_latest_that_lost_a_file_is_still_followed_when_nothing_is_complete(
+        self, tmp_path, caplog, monkeypatch, lost
+    ):
+        """``latest`` names a committed checkpoint whose weights are all there, so the load
+        reports what it lost, instead of the run starting over."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        torn = _saved_step_dir(tmp_path, 20, optimizer=True, train_state=True)
+        (torn / lost).unlink()
+        (tmp_path / "latest").symlink_to("step_20")
+
+        with caplog.at_level(logging.ERROR):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_20"
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any("is a complete save; resuming latest" in e and lost in e for e in errors)
+
+    def test_skips_a_save_without_its_metadata_record(self, tmp_path, caplog, monkeypatch):
+        """A save writes ``metadata.json`` after ``train_state.pt``, so without it the save did
+        not finish, or the file was lost."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
+        stopped = _saved_step_dir(tmp_path, 20, optimizer=True, train_state=True, record=False)
+
+        with caplog.at_level(logging.WARNING):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_10"
+        skipped = f"skipping {stopped}: it has train_state.pt but no metadata.json"
+        assert any(skipped in r.getMessage() for r in caplog.records), caplog.text
+
+    def test_unreadable_dcp_metadata_is_left_for_the_load(self, tmp_path, caplog, monkeypatch):
+        """An empty ``.metadata`` does not count as optimizer state; the load reports it."""
+        import logging
+
+        self._let_caplog_see_kempnerforge(monkeypatch)
+        _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
+        damaged = _durable_step_dir(tmp_path, 20)
+
+        with caplog.at_level(logging.WARNING):
+            result = resolve_resume_path(str(tmp_path))
+
+        assert result is not None
+        assert result.name == "step_20"
+        unread = f"Could not read {damaged / '.metadata'} to tell whether it holds optimizer state"
+        assert any(unread in r.getMessage() for r in caplog.records), caplog.text
+
+    @pytest.mark.parametrize("train_state", [False, True], ids=["no_train_state", "no_record"])
+    def test_a_weights_only_caller_keeps_a_save_without_its_train_state(
+        self, tmp_path, train_state
+    ):
+        """Evaluation loads the weights alone, so the newest save with durable shards serves it."""
+        _saved_step_dir(tmp_path, 10, optimizer=True, train_state=True)
+        _saved_step_dir(tmp_path, 20, optimizer=True, train_state=train_state, record=False)
+        (tmp_path / "step_30").mkdir()
+
+        result = resolve_resume_path(str(tmp_path), require_train_state=False)
+        assert result is not None
+        assert result.name == "step_20"
 
 
 class TestWorkerSignalShielding:

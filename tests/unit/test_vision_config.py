@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import pytest
+import torch
 
 import kempnerforge.model.vision  # noqa: F401
+from kempnerforge.config.loader import load_config
 from kempnerforge.config.registry import registry
 from kempnerforge.config.vision import VisionEncoderConfig
 
@@ -61,3 +63,83 @@ class TestVisionEncoderConfig:
         assert "random" in names
         assert "siglip2" in names
         assert "clip" in names
+
+
+class TestVisionEncoderMixedPrecision:
+    def test_unset_by_default(self):
+        cfg = VisionEncoderConfig()
+        assert cfg.mixed_precision is None
+        assert cfg.compute_dtype is None
+
+    @pytest.mark.parametrize(
+        ("precision", "dtype"), [("bf16", torch.bfloat16), ("fp32", torch.float32)]
+    )
+    def test_resolves_to_the_compute_dtype(self, precision, dtype):
+        assert VisionEncoderConfig(mixed_precision=precision).compute_dtype == dtype
+
+    def test_loads_from_toml_and_cli(self, tmp_path):
+        toml = tmp_path / "vlm.toml"
+        toml.write_text(
+            '[vision_encoder]\ntype = "random"\nmixed_precision = "fp32"\n\n'
+            "[vlm]\nmax_text_len = 32\n"
+        )
+        config = load_config(str(toml), cli_args=[])
+        assert config.vision_encoder is not None
+        assert config.vision_encoder.mixed_precision == "fp32"
+        assert config.train.mixed_precision == "bf16"
+
+        override = load_config(str(toml), cli_args=["--vision_encoder.mixed_precision=bf16"])
+        assert override.vision_encoder is not None
+        assert override.vision_encoder.compute_dtype == torch.bfloat16
+
+        unset = load_config(str(toml), cli_args=["--vision_encoder.mixed_precision=None"])
+        assert unset.vision_encoder is not None
+        assert unset.vision_encoder.mixed_precision is None
+
+    @pytest.mark.parametrize("precision", ["fp16", "fp8", "float32", ""])
+    def test_direct_construction_rejects_other_values(self, precision):
+        with pytest.raises(ValueError, match="vision_encoder.mixed_precision must be one of"):
+            VisionEncoderConfig(mixed_precision=precision)
+
+    def test_toml_rejects_other_values(self, tmp_path):
+        toml = tmp_path / "vlm.toml"
+        toml.write_text('[vision_encoder]\ntype = "random"\nmixed_precision = "fp16"\n')
+        with pytest.raises(ValueError):
+            load_config(str(toml), cli_args=[])
+
+
+def _vlm_toml(tmp_path, encoder: str):
+    """A small VLM config whose ``[vision_encoder]`` sets only ``type = encoder``."""
+    toml = tmp_path / "vlm.toml"
+    toml.write_text(
+        "[model]\nmax_seq_len = 512\n\n[train]\nseq_len = 512\n\n"
+        f'[vision_encoder]\ntype = "{encoder}"\n\n[vlm]\nmax_text_len = 64\n'
+    )
+    return toml
+
+
+class TestHFEncoderPath:
+    """An HF-backed encoder loads its weights from ``vision_encoder.path``, so
+    ``JobConfig.validate`` refuses an empty one before the process group starts."""
+
+    @pytest.mark.parametrize("encoder", ["siglip2", "clip"])
+    def test_an_empty_path_fails_validation(self, tmp_path, encoder):
+        config = load_config(_vlm_toml(tmp_path, encoder), cli_args=[])
+        with pytest.raises(
+            ValueError,
+            match=rf"vision_encoder\.type = '{encoder}' loads a pretrained Hugging Face model, "
+            r"but vision_encoder\.path is empty; set vision_encoder\.path",
+        ):
+            config.validate(world_size=1)
+
+    def test_a_path_given_on_the_command_line_completes_the_toml(self, tmp_path):
+        """The check reads the config after the CLI overrides land."""
+        config = load_config(
+            _vlm_toml(tmp_path, "siglip2"), cli_args=["--vision_encoder.path=org/tower"]
+        )
+        config.validate(world_size=1)
+        assert config.vision_encoder is not None
+        assert config.vision_encoder.path == "org/tower"
+
+    def test_the_random_encoder_needs_no_path(self, tmp_path):
+        load_config(_vlm_toml(tmp_path, "random"), cli_args=[]).validate(world_size=1)

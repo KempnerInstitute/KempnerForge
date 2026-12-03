@@ -63,7 +63,8 @@ Linear forward path).
 ### 3 · Float8 before AC and FSDP
 
 `apply_float8` replaces `nn.Linear` with `Float8Linear` (torchao,
-TENSORWISE recipe — E4M3 forward, E5M2 backward, bf16 master weights).
+TENSORWISE recipe — E4M3 forward, E5M2 backward, master weights left
+in their dtype: bf16, or fp32 with `fp32_master_weights`).
 Order matters on both sides:
 
 - **After TP / EP** — Float8 needs to see the post-TP modules so the
@@ -75,19 +76,38 @@ Order matters on both sides:
   communication volume. That only works if Float8 ran first.
 
 The filter function excludes any FQN containing `"experts"`,
-`"shared_expert"`, or `"router"`. Experts use grouped GEMM (no
-`Linear.forward`); routers have small output dims (often not a multiple
-of 16, which `torch._scaled_mm` requires) and aren't compute-bound.
+`"shared_expert"`, or `"router"`. Routed experts use grouped GEMM (no
+`Linear.forward`); the shared expert is a plain `Linear` call, excluded
+with them by convention; routers have small output dims (often not a
+multiple of 16, which `torch._scaled_mm` requires) and aren't
+compute-bound. It also keeps any `Linear` with a dimension not
+divisible by 16 in bf16, since `torch._scaled_mm` rejects it.
 
-**Note:** `enable_fsdp_float8_all_gather=True` is incompatible with TP
-because the float8 weight wrapper calls `aten.is_pinned` on `DTensor`s
-and that op has no sharding strategy yet.
+**Note:** config validation rejects FP8 with `distributed.tp > 1`, so
+FP8 runs only with TP off today. Outside the config check,
+`enable_fsdp_float8_all_gather=True` also fails with TP, because the
+float8 weight wrapper calls `aten.is_pinned` on `DTensor`s and that op
+has no sharding strategy yet.
 
 ### 4 · Activation Checkpointing before FSDP
 
-`apply_ac` wraps `TransformerBlock` (mode `full`) or just `Attention`
-(mode `selective`, the balanced trade-off) in `CheckpointWrapper`. Mode
+`apply_ac` wraps every block in `layers` and `cross_attention_layers`
+(mode `full`), whatever its class, or just the `Attention`,
+`MoTAttention` and `CrossAttention` modules inside them (mode
+`selective`, the balanced trade-off) in `CheckpointWrapper`. Mode
 `none` is a no-op.
+
+Under `full`, a block that holds an `MoEMLP` gets a wrapper whose
+recompute takes the routers' `torch.topk` outputs from the forward
+instead of computing them again, so it routes every token as the forward
+did even where the GPU computes the scores a little differently, and
+leaves the routers' `aux_loss`, `z_loss`, `expert_counts` and
+`pending_counts` as the forward set them. Under `torch.compile` that
+block runs eagerly, since the saved top-k outputs come from the eager
+ops only and the recompute runs eagerly in any case. The recompute uses
+the saved outputs up, so a forward's graph through such a block takes one
+backward: a second one, after `backward(retain_graph=True)`, raises. The
+training loop runs one.
 
 AC must run **before** FSDP2. FSDP2 bucketizes parameters at the
 `fully_shard` boundary; wrapping a layer in `CheckpointWrapper` *after*
@@ -103,9 +123,11 @@ remaining parameters (embedding, final norm, output head).
 - Default mixed-precision policy: `param_dtype=bf16, reduce_dtype=fp32`
   (bf16 compute, fp32 gradient reduction).
 - `reshard_after_forward=True` frees the all-gathered parameters after
-  each forward pass (default — smallest memory footprint). Set to
-  `False` or a bucket size when pipeline parallelism reuses parameters
-  across microbatches.
+  each forward pass (the default, with the smallest memory footprint).
+  `False` keeps them gathered; pipeline stages use it to reuse them
+  across microbatches. An integer `N` reshards them to groups of `N`
+  ranks, a divisor of the `dp_shard` size, so the backward all-gather
+  runs within a group.
 
 **EP-MoE special case.** When a block contains MoE with `ep_world_size >
 1`, FSDP2 wraps `layer.attention` and `layer.mlp` as separate units
@@ -159,7 +181,7 @@ that exercises the new mode in combination with the adjacent ones.
 | FSDP before TP | TP finds no `nn.Linear` to shard; run "works" with wrong gradients |
 | AC after FSDP | FSDP bucket boundaries break; reduce-scatter misfires |
 | Float8 after FSDP | FSDP cannot all-gather in float8; comms revert to bf16 |
-| FP8 + TP + `enable_fsdp_float8_all_gather=True` | Crash from `aten.is_pinned` on `DTensor` with no sharding strategy |
+| FP8 + TP | Rejected at config validation; outside it, `apply_float8` with the float8 all-gather fails on `aten.is_pinned` for `DTensor` |
 | MoE+EP with per-block FSDP wrap | Backward deadlock between EP all-to-all and FSDP reduce-scatter |
 | MoE + Pipeline Parallelism | Rejected at config validation — data-dependent routing is incompatible with static stage splitting |
 

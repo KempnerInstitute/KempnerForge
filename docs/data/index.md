@@ -16,7 +16,7 @@ or multi-source mixture.
 | `data.dataset_path = "..."` | `MemoryMappedDataset` | `DistributedSampler` | Pre-tokenized `.npy` / `.bin` shards. Fastest path. |
 | `data.hf_dataset_name = "..."` (+ `hf_streaming=false`) | `HuggingFaceDataset` | `DistributedSampler` | Eager download, tokenize once, pack into RAM. |
 | `data.hf_dataset_name = "..."` + `hf_streaming=true` | `StreamingHuggingFaceDataset` | (none — `IterableDataset`) | On-the-fly tokenization from a streaming Hub dataset. |
-| `data.datasets = [...]` (non-empty) | `MixtureDataset` over sub-datasets | `MixtureSampler` | Weighted mixing across multiple sources; phase transitions rebalance weights. |
+| `data.datasets = [...]` (non-empty) | `MixtureDataset` over sub-datasets | `MixtureSampler` | Weighted mixing across multiple sources on a text run (a VLM run refuses it); phase transitions rebalance weights. |
 
 All of the map-style datasets and samplers implement `state_dict()` /
 `load_state_dict()`. `StatefulDataLoader` wraps them and tracks the
@@ -31,6 +31,7 @@ Everything here is driven by `DataConfig` (`kempnerforge/config/data.py`):
 [data]
 dataset_path    = ""              # pre-tokenized shard directory
 file_pattern    = "*.npy"         # glob for shard files (also "*.bin")
+token_dtype     = ""              # .bin dtype, "uint16" / "uint32"; "" reads metadata.yaml
 tokenizer_path  = ""              # HF tokenizer name or local path
 num_workers     = 4
 pin_memory      = true
@@ -71,9 +72,11 @@ sampler
 
 ## See also
 
-- [Checkpointing § Train state](../checkpointing/train-state.md) —
-  dataloader state *infrastructure* exists but the shipped training
-  loop doesn't wire it into the save; resume restarts the epoch.
+- [Checkpointing § Train state](../checkpointing/train-state.md#dataloader-state):
+  every checkpoint records the data position, the `StatefulDataLoader`'s
+  on the memory-mapped, HF eager, mixture and VLM paths and the
+  `StreamingDataLoader`'s on the streaming path, and resume continues
+  from it rather than restarting the epoch or the stream.
 - [Training § Training loop](../training/training-loop.md) — where
   the dataloader is consumed step by step.
 - [Configuration § `[data]` — DataConfig](../configuration/config-sections.md) —

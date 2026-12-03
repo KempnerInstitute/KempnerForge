@@ -31,7 +31,7 @@ Interactive script: scripts/slurm/interactive.sh (salloc wrapper for debugging)
 Requeue-aware template: scripts/slurm/7b_requeue.sh (SIGTERM@120, --requeue, auto-resume via latest symlink)
 Example: scripts/slurm/13b_validation.sh (large-model multi-node config reference)
 Config fields consumed: [slurm].{account, partition, qos, default_time, default_nodes, default_gpus_per_node}
-Env vars set by scripts: MASTER_ADDR, MASTER_PORT, NCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME, NCCL_IB_*, NCCL_TIMEOUT
+Env vars set by scripts: MASTER_ADDR, MASTER_PORT, NCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME, NCCL_IB_*
 <!-- context-end -->
 
 ## Procedure
@@ -87,8 +87,8 @@ Assume preflight has passed. Read `configs/cluster/local.toml` to pull `[slurm].
 ## Gotchas
 - The `#SBATCH --partition=<partition-name>` placeholders in the shipped scripts will cause submission failures unless overridden on the `sbatch` command line. Do NOT edit those lines in the committed file; override at submit time so the scripts stay user-agnostic.
 - `multinode.sh` is NOT a torchrun wrapper. Each `srun` task maps to one GPU, and rank info flows from SLURM env vars via `init_distributed()`. Do not add `torchrun` inside the multi-node script.
-- A run killed with `scancel` exits immediately (SIGKILL after 30 s). A run preempted by SLURM gets `SIGTERM` 120 s before the wall-time cutoff (see `--signal=B:SIGTERM@120`), which the training loop catches and saves a checkpoint. Use `--requeue` for automatic restart.
-- Interactive sessions: never `scancel` the job allocation. `Ctrl-C` kills only the `srun` process; the allocation stays up for reuse. `scancel $JOB` kills the entire allocation and forces requeue from disk.
+- A job that reaches its time limit gets `SIGTERM` 120 to 180 s earlier (`--signal=SIGTERM@120`, sent to the srun ranks through `uv run`; `singlenode.sh` keeps `--signal=B:SIGTERM@120` and forwards one `SIGTERM` to `uv run torchrun`, whose workers then have torchrun's shutdown timeout, 30 s by default), and the training loop saves an emergency checkpoint and exits; resubmit to resume. The scripts export that lead as `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` (120, or 30 in `singlenode.sh`), and with `train.shutdown_timeout_sec` unset a `SIGTERM`'s forced-exit timer fires at three quarters of it (90 s, or 22.5 s) and logs `Graceful shutdown timed out` on the rank it ends; a `SIGUSR1` stop keeps 600 s. Plan for the save to finish before that timer: at the limit the ranks get `SIGTERM` again and may be killed at once. Change a script's `--signal` lead and its export together, or, for a lead raised at submit time with an srun script, pass `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` with it (`sbatch --signal=SIGTERM@300 --export=ALL,KEMPNERFORGE_SHUTDOWN_LEAD_SEC=300`): the srun scripts keep a value already set. `singlenode.sh` always exports 30, to match torchrun's shutdown timeout, which a `--signal` lead does not change. A preempted job gets no lead: SLURM sends `SIGTERM` and kills the job within KillWait (30 s); `--requeue` puts it back in the queue and it resumes from the last checkpoint. To stop a run with a checkpoint, use `scancel --signal=USR1 $JOB` (`scancel --batch --signal=USR1 $JOB` for `singlenode.sh`); plain `scancel` sends `SIGTERM` and kills the job within KillWait.
+- Interactive sessions: never `scancel` the job allocation. `Ctrl-C` kills only the `srun` process; the allocation stays up for reuse. `scancel $JOB` ends the entire allocation; it does not requeue the job, and the next run resumes from the last checkpoint on disk.
 - `logs/` must exist before submission. The scripts create it, but if the repo root is read-only (rare), submission fails late.
 
 ## Related skills

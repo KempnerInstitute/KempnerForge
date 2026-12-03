@@ -54,7 +54,10 @@ version.
 
 During generation, `Transformer.forward` slices `cos`/`sin` starting at
 `kv_caches[0].seq_len` so incremental tokens get the correct absolute
-positions.
+positions. A caller may instead give the positions of the tokens being
+appended (`position_ids`, by argument or on the `ModalityContext`) or the
+rotation itself (`modality.rope_cos`/`rope_sin`, built from the same
+tables), at prefill and at every decode step alike.
 
 ## Attention
 
@@ -91,35 +94,38 @@ After Q/K/V are computed, KV heads are expanded to `n_heads` via
 When `qk_norm=True`, per-head `RMSNorm(head_dim, eps=norm_eps)` is applied to Q and K
 before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
 
-### Four attention paths
+### Attention paths
 
-1. **Packed sequences via FlexAttention** (`attention_backend="flex"` with
-   `doc_ids`): `Transformer.forward` builds one `BlockMask` per forward
-   (`kempnerforge/model/masking.py`) and shares it across every layer. The
-   mask predicate compiles into the attention kernel and fully-masked
-   blocks are skipped rather than computed. GQA goes through `enable_gqa`,
-   so repeated K/V heads are never materialized.
-2. **Packed sequences via dense mask** (`attention_backend="sdpa"`, the
-   default, with `doc_ids`): a block-diagonal causal mask built from
-   `doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)` intersected with the
-   causal triangle, then passed to
-   `F.scaled_dot_product_attention(..., attn_mask=...)`. An explicit
-   `attn_mask` is not a FlashAttention-2 shape, so SDPA falls back to the
-   mem-efficient kernel and the `(B, 1, S, S)` mask is rebuilt in every
-   layer. This path also carries `key_padding_mask` (VLM video), which the
-   flex path does not.
-3. **Standard causal** (training and prefill, no `doc_ids`): SDPA with
-   `is_causal=True`. Both backends take this path when packing is off.
-4. **Single-token decode** (`seq_len == 1` with a KV cache): no mask —
-   the query attends to all cached positions. `is_causal=True` here
-   would incorrectly restrict attention to only the first key.
+1. **Masked** (packed `doc_ids`, visibility groups or a key padding mask passed
+   to the model): `kempnerforge.model.masking.build_attention_mask` combines
+   document isolation, bidirectional visibility groups and key validity into one
+   mask, built once per forward at the Transformer or pipeline-stage boundary in
+   the form the configured backend consumes (a dense boolean mask for SDPA; for
+   flex a `BlockMask`, or the dense mask when a key padding mask applies). Every
+   block receives it as `attn_mask`.
+2. **Standard causal** (training and prefill into an empty cache, no mask
+   inputs): SDPA with `is_causal=True`.
+3. **Single-token decode** (`seq_len == 1` with a KV cache): no mask, so the
+   query attends to all cached positions. `is_causal=True` here would
+   incorrectly restrict attention to only the first key. A prefill into an
+   empty cache accepts attention groups (as an argument or on the
+   `ModalityContext`) and `valid_keys`, and builds its mask as path 1 does.
+   `doc_ids` and a key padding mask are still refused with a KV cache.
+4. **Several tokens appended to a filled cache** (`seq_len > 1` with cached
+   keys): SDPA with `torch.nn.attention.bias.causal_lower_right`, so each new
+   token attends to every cached key and to the new keys up to its own
+   position. `is_causal=True` would align the triangle to the first key
+   instead. With `valid_keys`, a forward on a filled cache, of one token or
+   several, uses the dense mask from
+   `kempnerforge.model.masking.build_cached_attention_mask` instead: the same
+   end-aligned causal triangle, narrowed to each row's valid keys.
 
-A fifth, slower path fires only when `capture_attention_weights=True`:
+A further, slower path fires only when `capture_attention_weights=True`:
 `_attention_with_weights` computes `softmax(Q·Kᵀ / √d)` manually so
 attention weights can be extracted for interpretability. Don't enable it
-for training runs, and note it is SDPA-only — the flex kernel fuses the
-mask and never forms an attention-weight matrix, so combining the two
-raises.
+for training runs. It needs the dense mask: a forward given a `BlockMask`
+raises, since the flex kernel fuses the mask and never forms an
+attention-weight matrix.
 
 ### KV cache placement
 
@@ -139,37 +145,51 @@ silent-incorrectness risk. Keep them module-level.
 ### SDPA backend
 
 `sdpa_backend` (default `"auto"`) selects flash / mem-efficient / cudnn /
-math via a context manager. `"auto"` lets PyTorch pick. Under
-`attention_backend="flex"` it no longer reaches packed batches, which never
-route through the SDPA kernel selector, but batches without `doc_ids` still
-do: eval, since `run_eval` never passes them, and any run with packing off.
-Setting both logs a warning.
+math via a context manager. `"auto"` lets PyTorch pick. Cached multi-token
+appends use `causal_lower_right` without a dense mask or kernel fallback,
+so a pinned flash backend stays enabled.
+The CUDA flash kernel takes no dense mask, so under `"flash"` a forward
+that passes one to SDPA on CUDA (packed documents, padded frames,
+attention groups) raises a `ValueError`, and the training setup refuses
+the configs that build one (see
+[Validation rules](../configuration/validation-rules.md#flash-attention-and-masked-runs)).
+Capturing attention weights computes attention without SDPA and is not
+affected.
+
+Under `attention_backend = "flex"`, only a forward given a `BlockMask` runs
+FlexAttention, which `sdpa_backend` does not select. Every other forward runs
+exactly as under `"sdpa"`, and `sdpa_backend` applies to it as it does there.
 
 ### Attention backend
 
-`attention_backend` (default `"sdpa"`) chooses between paths 1 and 2 above.
-It only matters when packing is on — an unpacked batch takes the
-`is_causal` fast path either way — and the default is bit-identical to the
-behaviour before flex existed.
+`attention_backend` (default `"sdpa"`) chooses the form of path 1's mask.
+Under `"sdpa"` it is a dense `(B, 1, S, S)` bool mask, which is not a
+FlashAttention-2 shape, so SDPA runs the mem-efficient kernel. Under
+`"flex"` it is a FlexAttention `BlockMask`, unless a key padding mask
+applies: the mask predicate compiles into
+the attention kernel, fully-masked blocks are skipped rather than computed,
+and GQA goes through `enable_gqa`, so repeated K/V heads are never
+materialized. The setting only matters for a masked forward; an unpacked
+batch takes the `is_causal` fast path either way.
 
-Measured on one H200, 134M params (`dim=768`, 12 layers, 12 heads),
-forward+backward, 8 documents per sequence
+Measured on one H200 with torch 2.14.1, 134M params (`dim=768`, 12 layers,
+12 heads), forward+backward, 8 documents per sequence, median of 3 runs
 ([`benchmarks/micro/bench_forward.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/benchmarks/micro/bench_forward.py)):
 
 | seq_len | `sdpa` packed | `flex` packed | speedup | peak memory |
 |---|---|---|---|---|
-| 512 | 278k tok/s | 297k tok/s | 1.07x | 4.97 → 4.87 GB |
-| 2048 | 237k tok/s | 315k tok/s | **1.33x** | 10.16 → 9.36 GB |
-| 8192 | 124k tok/s | 300k tok/s | **2.42x** | 12.60 → 9.38 GB |
+| 512 | 281k tok/s | 299k tok/s | 1.06x | 4.97 → 4.87 GB |
+| 2048 | 244k tok/s | 316k tok/s | **1.29x** | 10.16 → 9.36 GB |
+| 8192 | 128k tok/s | 301k tok/s | **2.35x** | 12.66 → 9.38 GB |
 
 Three things worth reading off that table:
 
 - **The win shrinks toward short sequences, and on one GPU it does not
-  reverse.** At 512 the two are near parity (1.07x): the mask block size is
+  reverse.** At 512 the two are near parity (1.06x): the mask block size is
   128, so a short sequence has little block sparsity to exploit and mask
   construction is a larger share of the step. On 4 GPUs it does reverse: flex
-  runs at 0.90-0.95x of the dense mask from 512 to 2048 under FSDP, and at
-  0.93x at 512 under PP
+  runs at 0.88-0.95x of the dense mask from 512 to 2048 under FSDP, and at
+  0.85x at 512 under PP
   ([`benchmarks/flex_packing_parallel/`](https://github.com/KempnerInstitute/KempnerForge/tree/main/benchmarks/flex_packing_parallel)).
   Separately, `seq_len < 128` is rejected outright, because an
   Inductor-compiled model leaks attention across document boundaries there.
@@ -179,24 +199,23 @@ Three things worth reading off that table:
 - **The gap widens with sequence length**, because the dense path's cost is
   quadratic in `seq_len` while the block-diagonal one is closer to
   quadratic in *document* length. At 8192 the dense-mask path is slower
-  than not packing at all (124k vs 236k tok/s unpacked) — packing was
-  costing throughput rather than saving it. Flex at 8192 (300k) is *faster*
-  than unpacked causal, because block-diagonal attention does strictly less
-  work than full causal.
-- **Memory falls by the size of the masks.** The dense path keeps a
-  `(B, 1, S, S)` mask for every layer, at 2 bytes per element, and flex
-  keeps none. That accounts for the whole difference at every length: at
-  `S=8192`, `B=2` it is 12 × 268 MB = 3.2 GB, where a single bool mask
-  would be 134 MB.
+  than not packing at all (128k vs 237k tok/s unpacked). Flex at 8192 (301k)
+  is *faster* than unpacked causal: causal SDPA skips the key blocks above
+  the diagonal, and flex also skips the blocks between documents.
+- **Memory falls by one mask-sized tensor per layer.** The dense mask is
+  built once per forward, but the difference is 12 × B·S² × 2 bytes at every
+  length, one bf16 `(B, 1, S, S)` tensor per layer: at `S=8192`, `B=2`,
+  12 × 268 MB = 3.2 GB of the 3.3 GB. That fits each layer's SDPA call
+  turning the shared bool mask into an additive bias in the compute dtype and
+  keeping it for backward. Flex keeps none.
 
-The `BlockMask` is built once per forward, not once per layer, and
-`create_block_mask` is itself compiled: 0.09 ms at `S=2048` and 0.30 ms at
-`S=8192, B=8`, against a 52-55 ms step. It does not show up in the table.
+`create_block_mask` is itself compiled: 0.22 ms at `S=2048` and 0.30 ms at
+`S=8192, B=8`, against a 52-54 ms step. It does not show up in the table.
 
 More documents per sequence makes the mask sparser, so flex improves while
-the dense path does not move at all (at `S=2048`: 300k / 318k / 318k tok/s
-for 2 / 16 / 64 documents, against a flat 237k for `sdpa`). GQA widens the
-gap further (1.40x at `S=2048`, `n_heads=12`, `n_kv_heads=4`), since flex
+the dense path does not move at all (at `S=2048`: 302k / 319k / 319k tok/s
+for 2 / 16 / 64 documents, against a flat 244k for `sdpa`). GQA widens the
+gap further (1.36x at `S=2048`, `n_heads=12`, `n_kv_heads=4`), since flex
 passes `enable_gqa` instead of materializing repeated K/V heads.
 
 ## MLP
@@ -246,7 +265,12 @@ statistic from overflowing in bf16 for long sequences.
 
 When `ModelConfig.tie_embeddings=True` (and both layers exist), the head
 shares its weight with the embedding via `OutputHead.tie_weights(emb)`
-(`self.proj.weight = emb.embedding.weight`).
+(`self.proj.weight = emb.embedding.weight`). A meta-device build, which
+tensor parallelism uses, loses the tie in `to_empty()`, which gives each
+module a parameter of its own, unless FSDP2 wraps the model first, as on
+a mesh with a data-parallel dimension: its DTensor parameters are swapped
+in place. `init_weights_and_freqs()` ties the two again when needed,
+before it initializes the shared weight once.
 
 ## TransformerBlock
 
@@ -254,7 +278,7 @@ One block's `forward` is five lines:
 
 ```python
 x = x + self.attention(self.attention_norm(x), rope_cos, rope_sin,
-                       kv_cache=kv_cache, doc_ids=doc_ids)
+                       kv_cache=kv_cache, attn_mask=attn_mask)
 x = x + self.mlp(self.mlp_norm(x))
 return x
 ```
@@ -274,16 +298,33 @@ Pre-norm + residual, both for attention and for MLP. No
 - `_rope_cos`, `_rope_sin` — precomputed frequency tables stored as plain
   attributes (not buffers) so `model.to(bf16)` doesn't cast them to bf16
 
+The embedding and the head are constructor knobs, not config fields:
+`Transformer(config, include_token_embedding=False)` or
+`include_output_head=False` builds the model without that module, so the
+attribute is `None` and its state-dict keys never exist. Without the
+embedding, pass pre-embedded inputs through
+`ModalityContext(inputs_embeds=...)` (`tokens` raises); without the head,
+`forward` returns the final hidden states. `tie_embeddings=True` with
+either module omitted raises `ValueError`. So does `generate()`, and tensor
+parallelism is not supported for such a model (`apply_tensor_parallel`
+raises).
+
 Extra helpers on `Transformer`:
 
-- `init_weights_and_freqs()` — called after `model.to_empty(device=...)`
-  to fill parameter values after meta-device materialization
-- `set_moe_step(step, max_steps)` — forwards the current step to every
-  `SigmoidTopKRouter` for the adaptive bias schedule
-- `get_moe_aux_loss()` — sums the per-layer MoE aux loss; returns 0 for
-  dense models
-- `get_expert_counts()` — returns `{layer_idx: counts}` for MoE layers;
-  empty for dense
+- `init_weights_and_freqs()`: called after `model.to_empty(device=...)`
+  to fill parameter values after meta-device materialization, first
+  tying a tied output head to the embedding again
+- `set_moe_step(step, max_steps)`: forwards the current step to every
+  `SigmoidTopKRouter`, each MoT modality's included, for the adaptive
+  bias schedule
+- `get_moe_aux_loss()` and `get_moe_router_z_loss()`: sum the MoE aux
+  loss and the router z-loss over every router, one per modality on a
+  MoT layer; return 0 for dense models
+- `get_expert_counts()`: returns `{layer_idx: counts}` for flat MoE
+  layers; empty for dense, MoT and MoMa models
+- `get_mot_expert_counts()`: returns `{layer_idx: {modality: counts}}`
+  for MoT MoE layers, one router per modality; `get_moma_expert_counts()`
+  is the MoMa counterpart
 
 The whole class is registered under the `"model"` registry key
 `"transformer"`, which is what the training loop asks for.

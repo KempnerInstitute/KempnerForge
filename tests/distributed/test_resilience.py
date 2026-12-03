@@ -65,7 +65,7 @@ class TestNaNDetectorDistributed:
         assert loss_ok is True
 
     def test_nan_detected_across_ranks(self):
-        """Inject NaN on one rank and verify detection."""
+        """A NaN gradient injected on rank 0 alone fails the check on every rank."""
         rank, local_rank, _ = get_world_info()
         device = torch.device(f"cuda:{local_rank}")
 
@@ -78,12 +78,17 @@ class TestNaNDetectorDistributed:
             model.weight.grad[0, 0] = float("nan")
 
         det = NaNDetector(action="warn")
-        result = det.check_gradients(model, step=1)
+        assert det.check_gradients(model, step=1) is False
 
-        if rank == 0:
-            assert result is False
-        else:
-            assert result is True
+    def test_bad_grad_norm_on_one_rank_skips_on_every_rank(self):
+        """A NaN gradient norm on rank 0 alone, with finite losses, fails the check everywhere."""
+        rank, _, _ = get_world_info()
+        det = NaNDetector(action="warn")
+        grad_norm = float("nan") if rank == 0 else 1.0
+        assert det.check_loss(0.0, step=1, grad_norm=grad_norm) is False
+        assert det.state.consecutive_nans == 1
+        assert det.check_loss(0.0, step=2, grad_norm=1.0) is True
+        assert det.state.consecutive_nans == 0
 
     def test_loss_nan_detection_all_ranks(self):
         """All ranks detect NaN loss independently."""

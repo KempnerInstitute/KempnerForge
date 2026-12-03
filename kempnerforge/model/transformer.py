@@ -11,9 +11,11 @@ Design choices:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, cast
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from kempnerforge.config.registry import registry
@@ -23,7 +25,7 @@ from kempnerforge.model.attention import Attention, KVCache
 from kempnerforge.model.cross_attention import CrossAttentionBlock
 from kempnerforge.model.embedding import OutputHead, TokenEmbedding
 from kempnerforge.model.init import init_weights
-from kempnerforge.model.masking import build_doc_causal_block_mask
+from kempnerforge.model.masking import build_attention_mask, build_cached_attention_mask
 from kempnerforge.model.mlp import build_mlp
 from kempnerforge.model.modality import ModalityContext
 from kempnerforge.model.moe import MoEMLP, build_moe
@@ -89,27 +91,66 @@ class TransformerBlock(nn.Module):
         rope_sin: torch.Tensor,
         *,
         kv_cache: KVCache | None = None,
-        doc_ids: torch.Tensor | None = None,
-        key_padding_mask: torch.Tensor | None = None,
-        block_mask: BlockMask | None = None,
+        attn_mask: torch.Tensor | BlockMask | None = None,
     ) -> torch.Tensor:
+        """Run attention and the MLP over the residual stream.
+
+        Args:
+            x: Residual stream, shape ``(batch, seq_len, dim)``.
+            rope_cos: RoPE cosine frequencies for this block's positions.
+            rope_sin: RoPE sine frequencies for this block's positions.
+            kv_cache: Optional KV cache for incremental generation.
+            attn_mask: The one mask from
+                ``kempnerforge.model.masking.build_attention_mask``, built once
+                per forward and shared by every block.
+
+        Returns:
+            The updated residual stream, shape ``(batch, seq_len, dim)``.
+        """
         x = x + self.attention(
             self.attention_norm(x),
             rope_cos,
             rope_sin,
             kv_cache=kv_cache,
-            doc_ids=doc_ids,
-            key_padding_mask=key_padding_mask,
-            block_mask=block_mask,
+            attn_mask=attn_mask,
         )
         x = x + self.mlp(self.mlp_norm(x))
         return x
+
+
+def _write_inline_embeds(h: torch.Tensor, modality: ModalityContext) -> torch.Tensor:
+    """Write ``modality.inline_embeds`` over ``h`` at ``(inline_rows, inline_positions)``.
+
+    Out of place, so gradients reach both the token embedding and the inline
+    embeddings. Raises ``ValueError`` when the embedding width differs from the
+    model dim; the caller checks the indices.
+    """
+    embeds, rows, positions = (
+        modality.inline_embeds,
+        modality.inline_rows,
+        modality.inline_positions,
+    )
+    assert embeds is not None and rows is not None and positions is not None
+    dim = h.shape[-1]
+    if embeds.shape[1] != dim:
+        raise ValueError(
+            f"modality.inline_embeds width ({embeds.shape[1]}) does not match the model dim ({dim})"
+        )
+    return h.index_put((rows, positions), embeds.to(h.dtype))
 
 
 class Transformer(nn.Module):
     """Full transformer model built from ModelConfig.
 
     Embedding → TransformerBlocks → Norm → Output Head
+
+    ``include_token_embedding=False`` / ``include_output_head=False`` build the
+    model without that module: the attribute is ``None`` and registers no
+    state-dict keys. Without the embedding, pass pre-embedded inputs via
+    ``modality.inputs_embeds``; without the head, ``forward`` returns the final
+    hidden states. ``tie_embeddings=True`` requires both modules.
+    ``generate()`` rejects a model built without either module.
+    Tensor parallelism is not supported for such a model.
     """
 
     def __init__(
@@ -118,11 +159,15 @@ class Transformer(nn.Module):
         *,
         vlm_config: VLMConfig | None = None,
         num_image_tokens: int = 0,
+        include_token_embedding: bool = True,
+        include_output_head: bool = True,
     ) -> None:
         super().__init__()
         self.config = config
 
-        self.token_embedding: TokenEmbedding | None = TokenEmbedding(config.vocab_size, config.dim)
+        self.token_embedding: TokenEmbedding | None = (
+            TokenEmbedding(config.vocab_size, config.dim) if include_token_embedding else None
+        )
 
         self._mot_modalities: tuple[str, ...] = ()
         self._mot_n_image: int = 0
@@ -201,10 +246,18 @@ class Transformer(nn.Module):
             for p in self.norm.parameters():
                 p.requires_grad_(False)
 
-        self.output_head: OutputHead | None = OutputHead(config.dim, config.vocab_size)
+        self.output_head: OutputHead | None = (
+            OutputHead(config.dim, config.vocab_size) if include_output_head else None
+        )
 
-        can_tie = self.token_embedding is not None and self.output_head is not None
-        if config.tie_embeddings and can_tie:
+        if config.tie_embeddings:
+            if self.token_embedding is None or self.output_head is None:
+                raise ValueError(
+                    "tie_embeddings=True requires both the token embedding and the output "
+                    f"head (got include_token_embedding={include_token_embedding}, "
+                    f"include_output_head={include_output_head}); keep both or set "
+                    "tie_embeddings=False"
+                )
             self.output_head.tie_weights(self.token_embedding)
 
         self._rope_cos = None
@@ -222,8 +275,19 @@ class Transformer(nn.Module):
 
         Called after ``model.to_empty(device=...)`` to fill in parameter values
         and compute RoPE frequency table. Safe to call on already-initialized models
-        (skips if freqs are already computed).
+        (skips if freqs are already computed). ``to_empty`` gives each module a
+        parameter of its own, so a tied output head is first tied to the token
+        embedding again; the shared weight is then initialized once, as in a build on
+        a real device.
         """
+        head, embedding = self.output_head, self.token_embedding
+        if (
+            self.config.tie_embeddings
+            and head is not None
+            and embedding is not None
+            and head.proj.weight is not embedding.embedding.weight
+        ):
+            head.tie_weights(embedding)
         if self._rope_cos is None:
             self._rope_cos, self._rope_sin = precompute_rope_frequencies(
                 head_dim=self.config.head_dim,
@@ -232,28 +296,97 @@ class Transformer(nn.Module):
             )
         init_weights(self, self.config)
 
+    def _moe_mlps(self) -> Iterator[tuple[int, str | None, MoEMLP]]:
+        """Yield ``(layer_idx, modality, mlp)`` for every ``MoEMLP`` in ``layers``.
+
+        ``modality`` is ``None`` for a block whose MLP is itself a ``MoEMLP``,
+        and the modality key for one held in a per-modality ``nn.ModuleDict``
+        (a MoT block keeps one router per modality there). MoMa's ``MoMaFFN``
+        holds ``ExpertChoiceMoE`` groups, not ``MoEMLP``s, so a MoMa model
+        yields nothing.
+        """
+        for name, layer in self.layers.items():
+            mlp = layer.mlp
+            if isinstance(mlp, MoEMLP):
+                yield int(name), None, mlp
+            elif isinstance(mlp, nn.ModuleDict):
+                for modality, sub in mlp.items():
+                    if isinstance(sub, MoEMLP):
+                        yield int(name), modality, sub
+
     def set_moe_step(self, step: int, max_steps: int) -> None:
-        """Set training step on all MoE routers for adaptive bias scheduling."""
+        """Set training step on all MoE routers for adaptive bias scheduling.
+
+        Reaches every sigmoid router, including each MoT modality's.
+        """
         from kempnerforge.model.router import SigmoidTopKRouter
 
-        for layer in self.layers.values():
-            if isinstance(layer.mlp, MoEMLP) and isinstance(layer.mlp.router, SigmoidTopKRouter):
-                layer.mlp.router.set_step(step, max_steps)
+        for _, _, mlp in self._moe_mlps():
+            if isinstance(mlp.router, SigmoidTopKRouter):
+                mlp.router.set_step(step, max_steps)
+
+    def balance_routers(self) -> None:
+        """Apply every sigmoid router's balancing update after an optimizer step.
+
+        One all-reduce over the default process group sums the routers' pending expert
+        counts, packed in ``_moe_mlps`` order, so every rank must call this, a rank that
+        routed no tokens included. Reaches every sigmoid router, each MoT modality's too.
+        See ``SigmoidTopKRouter.balance``.
+        """
+        from kempnerforge.model.router import SigmoidTopKRouter
+
+        routers = [
+            mlp.router
+            for _, _, mlp in self._moe_mlps()
+            if isinstance(mlp.router, SigmoidTopKRouter)
+        ]
+        if not routers:
+            return
+        counts = torch.cat([router.pending_counts for router in routers])
+        if dist.is_initialized():
+            dist.all_reduce(counts)
+        sizes = [router.num_experts for router in routers]
+        for router, routed in zip(routers, counts.split(sizes), strict=True):
+            router.balance(routed)
+
+    def discard_router_counts(self) -> None:
+        """Clear every sigmoid router's pending expert counts, for a step that did not run."""
+        from kempnerforge.model.router import SigmoidTopKRouter
+
+        for _, _, mlp in self._moe_mlps():
+            if isinstance(mlp.router, SigmoidTopKRouter):
+                mlp.router.pending_counts.zero_()
+
+    def detach_router_losses(self) -> None:
+        """Detach every router's ``aux_loss`` and ``z_loss`` once the loss holds what it uses.
+
+        A term the loss leaves out, such as the z-loss at weight 0, would otherwise keep
+        its graph until the next forward, and with it, under activation checkpointing, the
+        inputs of every checkpointed block. The detached values still serve the metrics.
+        """
+        for _, _, mlp in self._moe_mlps():
+            mlp.router.aux_loss = mlp.aux_loss.detach()
+            mlp.router.z_loss = mlp.z_loss.detach()
 
     def get_moe_aux_loss(self) -> torch.Tensor:
-        """Collect auxiliary losses from all MoE layers. Returns 0 if dense."""
+        """Sum the auxiliary losses of every MoE router. Returns 0 if dense.
+
+        A MoT layer contributes one term per modality, so an image + text MoT
+        model sums twice as many terms as a text model with the same MoE layers.
+        """
         total = torch.tensor(0.0, device=next(self.parameters()).device)
-        for layer in self.layers.values():
-            if isinstance(layer.mlp, MoEMLP):
-                total = total + layer.mlp.aux_loss
+        for _, _, mlp in self._moe_mlps():
+            total = total + mlp.aux_loss
         return total
 
     def get_moe_router_z_loss(self) -> torch.Tensor:
-        """Collect router z-losses (ST-MoE) from all MoE layers. Returns 0 if dense."""
+        """Sum the router z-losses (ST-MoE) of every MoE router. Returns 0 if dense.
+
+        Like ``get_moe_aux_loss``, a MoT layer contributes one term per modality.
+        """
         total = torch.tensor(0.0, device=next(self.parameters()).device)
-        for layer in self.layers.values():
-            if isinstance(layer.mlp, MoEMLP):
-                total = total + layer.mlp.z_loss
+        for _, _, mlp in self._moe_mlps():
+            total = total + mlp.z_loss
         return total
 
     def get_expert_counts(self) -> dict[int, torch.Tensor]:
@@ -261,14 +394,27 @@ class Transformer(nn.Module):
 
         Returns ``{layer_idx: (num_experts,) tensor}`` for layers whose MLP
         is a ``MoEMLP`` (the standard, single-pool MoE). Returns ``{}`` for
-        dense models and for MoMa: MoMa's per-modality groups have a
-        different shape (per modality, per expert) and surface through
+        dense models, for MoT and for MoMa, whose per-modality routers
+        surface through ``get_mot_expert_counts`` and
         ``get_moma_expert_counts`` instead.
         """
-        counts = {}
-        for name, layer in self.layers.items():
-            if isinstance(layer.mlp, MoEMLP):
-                counts[int(name)] = layer.mlp.expert_counts
+        return {
+            idx: mlp.expert_counts for idx, modality, mlp in self._moe_mlps() if modality is None
+        }
+
+    def get_mot_expert_counts(self) -> dict[int, dict[str, torch.Tensor]]:
+        """Collect per-layer, per-modality expert utilization for MoT MoE layers.
+
+        Returns ``{layer_idx: {modality: (num_experts,) tensor}}`` for every
+        MoT layer whose per-modality FFNs are ``MoEMLP``s; returns ``{}``
+        otherwise. Each tensor holds the token count per expert from that
+        modality's router in the most recent forward, so the image and text
+        counts of a layer sum to different totals.
+        """
+        counts: dict[int, dict[str, torch.Tensor]] = {}
+        for idx, modality, mlp in self._moe_mlps():
+            if modality is not None:
+                counts.setdefault(idx, {})[modality] = mlp.expert_counts
         return counts
 
     def get_moma_expert_counts(self) -> dict[int, dict[str, torch.Tensor]]:
@@ -290,6 +436,37 @@ class Transformer(nn.Module):
                 }
         return counts
 
+    def _validate_modality_ids(
+        self, modality_ids: torch.Tensor | None, residual_shape: tuple[int, int]
+    ) -> None:
+        """Check the per-token modality tag the MoMa and MoT paths route on.
+
+        A no-op for every other arch. Runs before the attention mask is built,
+        so an arch missing its tags says so instead of failing later on an
+        unrelated input.
+
+        Args:
+            modality_ids: The tag from the ``ModalityContext``, or ``None``.
+            residual_shape: ``(batch, seq_len)`` of the residual stream.
+
+        Raises:
+            ValueError: If the arch routes on ``modality_ids`` and it is absent
+                or does not cover the residual stream.
+        """
+        arch = "MoMa" if self._moma_modalities else "MoT" if self._mot_modalities else ""
+        if not arch:
+            return
+        if modality_ids is None:
+            raise ValueError(
+                f"{arch} model requires modality.modality_ids (got None). Build the "
+                f"ModalityContext via {arch}Strategy or set modality_ids explicitly."
+            )
+        if tuple(modality_ids.shape) != residual_shape:
+            raise ValueError(
+                f"modality.modality_ids shape {tuple(modality_ids.shape)} does not "
+                f"match residual shape {residual_shape}"
+            )
+
     def forward(
         self,
         tokens: torch.Tensor | None = None,
@@ -297,37 +474,96 @@ class Transformer(nn.Module):
         modality: ModalityContext | None = None,
         kv_caches: list[KVCache] | None = None,
         doc_ids: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        attention_group_ids: torch.Tensor | None = None,
+        valid_keys: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass.
 
         Exactly one of ``tokens`` or ``modality.inputs_embeds`` must be
         provided. Modality-injection routes (``prefix_embeds``,
         ``output_slice``, ``image_features``, ``image_mask``,
-        ``modality_ids``) are grouped on the optional
+        ``modality_ids``, ``inline_embeds``) are grouped on the optional
         ``ModalityContext`` arg; see ``kempnerforge/model/modality.py``
-        for the full intra-context invariant table.
+        for the full intra-context invariant table. ``inline_embeds`` are
+        written over the embedded ``tokens`` at ``(inline_rows,
+        inline_positions)`` before the first layer, which is how a packed
+        row carries each document's image tokens before its own text, and
+        ``output_rows`` / ``output_positions`` pick the positions the head
+        runs on, giving ``(1, M, vocab)`` logits.
 
         Args:
             tokens: Integer token ids, shape ``(batch, seq_len)``.
             modality: Optional ``ModalityContext`` bundling pre-embedded
                 inputs, prefix embeds, output slicing, image features,
                 and modality routing tags for VLM arches. ``None`` is the
-                pure text-only forward.
+                pure text-only forward. It may also carry ``position_ids``
+                and ``attention_group_ids`` (see those arguments) or the
+                rotation itself as ``rope_cos`` and ``rope_sin``,
+                ``(batch, seq_len, head_dim // 2)`` over the residual, or
+                ``(1, seq_len, head_dim // 2)`` shared by every row, for
+                position schemes that are not one integer per token; the
+                rotation excludes ``position_ids``, covers the appended
+                tokens under ``kv_caches`` as ``position_ids`` does, is
+                applied without the model's own tables, and is unsupported
+                for MoT.
             kv_caches: Optional list of KVCache (one per layer) for
-                generation. When provided, RoPE positions are offset by
-                the current cache fill level. Cross-arg invariant:
+                generation. The tokens of this forward are appended after
+                the cached ones; without caller positions or a rotation
+                their RoPE positions continue from the cache fill level.
+                Cross-arg invariant:
                 ``kv_caches`` forbids ``modality.prefix_embeds``,
                 ``modality.output_slice``, ``modality.image_features``,
-                and ``modality.modality_ids``
-                (all training-only).
+                ``modality.modality_ids``, ``modality.key_padding_mask`` and
+                ``doc_ids`` (all training-only). ``attention_group_ids``, by
+                argument or as ``modality.attention_group_ids``, is accepted
+                while the caches are empty, so a prefill builds the same mask
+                as an uncached forward; appended tokens are in no group.
+            valid_keys: Optional per-key validity, bool ``(batch, cached +
+                seq_len)`` over the keys the caches hold after this forward,
+                ``True`` = attend. Only with ``kv_caches``: it lets rows of
+                one batch skip keys of their own, e.g. the right padding of a
+                prefill whose prompts differ in length.
             doc_ids: Optional per-token document IDs for packed sequences,
-                shape ``(batch, seq_len)``. Enables block-diagonal causal
-                attention that isolates documents within packed sequences.
+                shape ``(batch, seq_len)`` over the residual stream. Enables
+                block-diagonal causal attention that isolates documents within
+                packed sequences.
+            position_ids: Optional explicit per-token RoPE positions, shape
+                ``(batch, seq_len)`` matching the residual reaching attention
+                (including any ``modality.prefix_embeds``), dtype int64,
+                values in ``[0, model.max_seq_len)``. Rows may differ, so
+                positions can e.g. restart at zero at each document of a
+                packed sequence. ``None`` (default) assigns contiguous
+                positions starting at the KV-cache fill level, exactly as
+                before. With ``kv_caches`` the tensor covers the tokens of
+                this forward alone, the ones being appended, so a caller
+                that positions its own tokens does so at prefill and at
+                every decode step alike. Unsupported for MoT, which derives
+                per-modality positions internally. A ``ModalityContext`` may carry the same tensor
+                as ``modality.position_ids`` instead, which is how a strategy
+                chooses the positions of the residual it lays out; passing
+                both raises.
+            attention_group_ids: Optional per-token visibility group ids over
+                the residual stream, shape ``(batch, seq_len)``, int64;
+                negative means no group. Tokens sharing a nonnegative id see
+                each other bidirectionally (e.g. prefix-LM spans):
+                ``visible(q, k) = same_document AND (k <= q OR
+                same_nonnegative_group)``. Without ``doc_ids`` the row is one
+                document. ``None`` leaves attention unchanged; all-negative ids
+                give the same visibility as ``None`` but still build a mask, so
+                ``None`` is the unmasked fast path. On MoT, ``doc_ids`` and
+                group ids need ``vlm.mot_modalities`` in residual order,
+                ``("image", "text")``. May likewise come from
+                ``modality.attention_group_ids``, not both.
 
         Returns:
             Logits tensor of shape ``(batch, out_seq_len, vocab_size)``
             where ``out_seq_len == seq_len`` normally or the sliced
-            length when ``modality.output_slice`` is set.
+            length when ``modality.output_slice`` is set, or ``(1, M,
+            vocab_size)`` over the ``M`` positions ``modality.output_rows``
+            and ``output_positions`` pick. Built with
+            ``include_output_head=False``, returns the final hidden
+            states ``(batch, out_seq_len, dim)`` instead.
         """
         inputs_embeds = modality.inputs_embeds if modality is not None else None
         prefix_embeds = modality.prefix_embeds if modality is not None else None
@@ -336,10 +572,24 @@ class Transformer(nn.Module):
         image_mask = modality.image_mask if modality is not None else None
         modality_ids = modality.modality_ids if modality is not None else None
         key_padding_mask = modality.key_padding_mask if modality is not None else None
+        inline_embeds = modality.inline_embeds if modality is not None else None
+        output_rows = modality.output_rows if modality is not None else None
+        output_positions = modality.output_positions if modality is not None else None
+        position_ids = _argument_or_context("position_ids", position_ids, modality)
+        rope_cos = modality.rope_cos if modality is not None else None
+        rope_sin = modality.rope_sin if modality is not None else None
+        attention_group_ids = _argument_or_context(
+            "attention_group_ids", attention_group_ids, modality
+        )
 
         if (tokens is None) == (inputs_embeds is None):
             raise ValueError(
                 "Transformer.forward requires exactly one of tokens or modality.inputs_embeds"
+            )
+        if tokens is not None and self.token_embedding is None:
+            raise ValueError(
+                "tokens were provided but the model was built with "
+                "include_token_embedding=False; pass embedded inputs via modality.inputs_embeds"
             )
         if kv_caches is not None:
             if output_slice is not None:
@@ -358,9 +608,111 @@ class Transformer(nn.Module):
                 raise ValueError(
                     "modality.modality_ids is training-only; cannot be combined with kv_caches"
                 )
+            if key_padding_mask is not None:
+                raise ValueError(
+                    "modality.key_padding_mask is training-only; cannot be combined with kv_caches"
+                )
+            if doc_ids is not None:
+                raise ValueError("doc_ids is training-only; cannot be combined with kv_caches")
+            if attention_group_ids is not None and kv_caches[0].seq_len > 0:
+                raise ValueError(
+                    "attention_group_ids (the argument or modality.attention_group_ids) "
+                    "cannot be combined with filled kv_caches; pass them at the prefill"
+                )
+        elif valid_keys is not None:
+            raise ValueError(
+                "valid_keys requires kv_caches; an uncached forward takes modality.key_padding_mask"
+            )
+        text = tokens if tokens is not None else inputs_embeds
+        assert text is not None
+        batch = text.shape[0]
+        seq_len = text.shape[1] + (prefix_embeds.shape[1] if prefix_embeds is not None else 0)
+        cached = kv_caches[0].seq_len if kv_caches is not None else 0
+        if valid_keys is not None and (
+            valid_keys.dtype != torch.bool or tuple(valid_keys.shape) != (batch, cached + seq_len)
+        ):
+            raise ValueError(
+                f"valid_keys must be bool of shape {(batch, cached + seq_len)}, the keys the "
+                f"caches hold after this forward; got {valid_keys.dtype} of shape "
+                f"{tuple(valid_keys.shape)}"
+            )
+        if rope_cos is not None and position_ids is not None:
+            raise ValueError("modality.rope_cos/rope_sin cannot be combined with position_ids")
+        if position_ids is not None:
+            if self._mot_modalities:
+                raise ValueError(
+                    "position_ids is not supported for MoT models, which derive "
+                    "per-modality positions internally"
+                )
+            if position_ids.dtype != torch.int64:
+                raise ValueError(
+                    f"position_ids.dtype must be torch.int64, got {position_ids.dtype}"
+                )
+            if position_ids.ndim != 2:
+                raise ValueError(
+                    f"position_ids must have shape (batch, seq_len), got {position_ids.ndim} dims"
+                )
+            if tuple(position_ids.shape) != (batch, seq_len):
+                raise ValueError(
+                    f"position_ids shape {tuple(position_ids.shape)} does not match the "
+                    f"residual shape {(batch, seq_len)} reaching attention"
+                )
+            if self._rope_cos is None:
+                raise ValueError(
+                    "RoPE tables not initialized; call init_weights_and_freqs() after to_empty()"
+                )
+            n_positions = self.config.max_seq_len
+            if bool(((position_ids < 0) | (position_ids >= n_positions)).any()):
+                raise ValueError(
+                    f"position_ids must be in [0, {n_positions}) (the precomputed RoPE "
+                    f"table range, model.max_seq_len); got min {int(position_ids.min())}, "
+                    f"max {int(position_ids.max())}"
+                )
+        if rope_cos is not None:
+            assert rope_sin is not None
+            if self._mot_modalities:
+                raise ValueError(
+                    "modality.rope_cos/rope_sin is not supported for MoT models, which derive "
+                    "per-modality positions internally"
+                )
+            expected = (batch, seq_len, self.config.head_dim // 2)
+            if tuple(rope_cos.shape[1:]) != expected[1:] or rope_cos.shape[0] not in (1, batch):
+                raise ValueError(
+                    f"modality.rope_cos shape {tuple(rope_cos.shape)} does not match the "
+                    f"residual rotation shape {expected} (batch or 1, seq_len, head_dim // 2)"
+                )
         if modality_ids is not None and modality_ids.dtype != torch.long:
             raise ValueError(
                 f"modality.modality_ids.dtype must be torch.long, got {modality_ids.dtype}"
+            )
+        if attention_group_ids is not None and attention_group_ids.dtype != torch.long:
+            raise ValueError(
+                f"attention_group_ids.dtype must be torch.long, got {attention_group_ids.dtype}"
+            )
+        mot_order = self._mot_modalities
+        has_ids = doc_ids is not None or attention_group_ids is not None
+        if has_ids and mot_order and mot_order != ("image", "text"):
+            raise ValueError(
+                "doc_ids and attention_group_ids need vlm.mot_modalities = ('image', 'text'), "
+                f"the residual order, got {mot_order!r}: MoT attends over its streams in that "
+                "order, so a mask over the residual would not line up with it."
+            )
+        self._validate_modality_ids(modality_ids, (batch, seq_len))
+        if cached:
+            attn_mask = (
+                None
+                if valid_keys is None
+                else build_cached_attention_mask(seq_len=seq_len, valid_keys=valid_keys)
+            )
+        else:
+            attn_mask = build_attention_mask(
+                backend=self.config.attention_backend,
+                batch=batch,
+                seq_len=seq_len,
+                device=text.device,
+                doc_ids=doc_ids,
+                group_ids=attention_group_ids,
+                key_padding_mask=key_padding_mask if valid_keys is None else valid_keys,
             )
 
         h = (
@@ -370,63 +722,47 @@ class Transformer(nn.Module):
         )
         assert h is not None
 
+        if inline_embeds is not None:
+            assert modality is not None
+            h = _write_inline_embeds(h, modality)
+
         if prefix_embeds is not None:
             if prefix_embeds.dtype != h.dtype:
                 prefix_embeds = prefix_embeds.to(h.dtype)
             h = torch.cat([prefix_embeds, h], dim=1)
 
-        seq_len = h.shape[1]
-
-        start_pos = kv_caches[0].seq_len if kv_caches is not None else 0
-
-        if self._rope_cos.device != h.device:  # type: ignore[reportOptionalMemberAccess]
-            self._rope_cos = self._rope_cos.to(h.device)  # type: ignore[reportOptionalMemberAccess]
-            self._rope_sin = self._rope_sin.to(h.device)  # type: ignore[reportOptionalMemberAccess]
-        cos = self._rope_cos[start_pos : start_pos + seq_len]  # type: ignore[reportOptionalSubscript]
-        sin = self._rope_sin[start_pos : start_pos + seq_len]  # type: ignore[reportOptionalSubscript]
-
-        block_mask = None
-        if (
-            doc_ids is not None
-            and key_padding_mask is None
-            and self.config.attention_backend == "flex"
-        ):
-            if doc_ids.shape[1] != seq_len:
+        if rope_cos is not None:
+            assert rope_sin is not None
+            cos, sin = rope_cos.to(h.device), rope_sin.to(h.device)
+        else:
+            if self._rope_cos is None or self._rope_sin is None:
                 raise ValueError(
-                    f"doc_ids length ({doc_ids.shape[1]}) does not match the sequence "
-                    f"length reaching attention ({seq_len}). Sequence packing is not "
-                    "supported for arches that prepend image tokens to the residual stream."
+                    "RoPE tables not initialized; call init_weights_and_freqs() after to_empty()"
                 )
-            block_mask = build_doc_causal_block_mask(doc_ids, h.device)
-            doc_ids = None
+            if self._rope_cos.device != h.device:
+                self._rope_cos = self._rope_cos.to(h.device)
+                self._rope_sin = self._rope_sin.to(h.device)
+            if position_ids is not None:
+                position_ids = position_ids.to(h.device)
+                cos = self._rope_cos[position_ids]
+                sin = self._rope_sin[position_ids]
+            else:
+                cos = self._rope_cos[cached : cached + seq_len]
+                sin = self._rope_sin[cached : cached + seq_len]
 
         if self._moma_modalities:
-            if modality_ids is None:
-                raise ValueError(
-                    "MoMa model requires modality.modality_ids (got None). Build the "
-                    "ModalityContext via MoMaStrategy or set modality_ids explicitly."
-                )
-            if modality_ids.shape != h.shape[:2]:
-                raise ValueError(
-                    f"modality.modality_ids shape {tuple(modality_ids.shape)} does not "
-                    f"match residual shape {tuple(h.shape[:2])}"
-                )
+            assert modality_ids is not None
             for layer in self.layers.values():
                 h = layer(
-                    h, cos, sin, modality_ids, doc_ids=doc_ids, key_padding_mask=key_padding_mask
+                    h,
+                    cos,
+                    sin,
+                    modality_ids,
+                    attn_mask=attn_mask,
+                    key_padding_mask=key_padding_mask,
                 )
             h = self.norm(h)
         elif self._mot_modalities:
-            if modality_ids is None:
-                raise ValueError(
-                    "MoT model requires modality.modality_ids (got None). Build the "
-                    "ModalityContext via MoTStrategy or set modality_ids explicitly."
-                )
-            if modality_ids.shape != h.shape[:2]:
-                raise ValueError(
-                    f"modality.modality_ids shape {tuple(modality_ids.shape)} does not "
-                    f"match residual shape {tuple(h.shape[:2])}"
-                )
             n_image = self._mot_n_image
             t_image = n_image
             t_text = h.shape[1] - n_image
@@ -439,22 +775,14 @@ class Transformer(nn.Module):
                 "text": (cos[:t_text], sin[:t_text]),
             }
             for layer in self.layers.values():
-                streams = layer(streams, rope, key_padding_mask=key_padding_mask)
+                streams = layer(streams, rope, attn_mask=attn_mask)
             streams = {m: self.mot_norms[m](streams[m]) for m in self._mot_modalities}
             h = torch.cat([streams["image"], streams["text"]], dim=1)
         else:
             ca_iter = iter(self.cross_attention_layers.values()) if self._ca_cadence else None
             for i, layer in enumerate(self.layers.values()):
                 cache = kv_caches[i] if kv_caches is not None else None
-                h = layer(
-                    h,
-                    cos,
-                    sin,
-                    kv_cache=cache,
-                    doc_ids=doc_ids,
-                    key_padding_mask=key_padding_mask,
-                    block_mask=block_mask,
-                )
+                h = layer(h, cos, sin, kv_cache=cache, attn_mask=attn_mask)
                 if ca_iter is not None and (i + 1) % self._ca_cadence == 0:
                     ca = next(ca_iter, None)
                     if ca is not None:
@@ -471,11 +799,26 @@ class Transformer(nn.Module):
 
         if output_slice is not None:
             h = h[:, output_slice, :]
+        if output_rows is not None:
+            assert output_positions is not None
+            h = h[output_rows, output_positions].unsqueeze(0)
 
         if self.output_head is not None:
             h = self.output_head(h)
 
         return h
+
+
+def _argument_or_context(
+    name: str, argument: torch.Tensor | None, modality: ModalityContext | None
+) -> torch.Tensor | None:
+    """The forward argument ``name`` or the ``ModalityContext`` field of that name, never both."""
+    from_context = getattr(modality, name) if modality is not None else None
+    if argument is not None and from_context is not None:
+        raise ValueError(
+            f"{name} was passed to Transformer.forward and set on modality.{name}; give one"
+        )
+    return argument if argument is not None else from_context
 
 
 @registry.register_model("transformer")

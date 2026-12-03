@@ -34,7 +34,7 @@ Each arch gets its own ``VLMConfig`` subclass, registered via
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field, fields
 from typing import Any
 
 from kempnerforge.config.registry import registry
@@ -46,13 +46,31 @@ DEFAULT_MODULE_PATTERNS: dict[str, list[str]] = {
 }
 
 
+def is_parameter_pattern(module: str) -> bool:
+    """Whether a ``FreezeSpec.module`` is spelled as a parameter pattern.
+
+    A pattern spells a parameter path or a glob, so it holds a dot or one of ``*?[``; a
+    bare word reads as a module alias. This looks at the spelling only: a name that is a
+    key of the module pattern map resolves as that alias first, dot or not.
+
+    Args:
+        module: The ``FreezeSpec.module`` to classify.
+
+    Returns:
+        True when ``module`` holds a dot or one of ``*?[``.
+    """
+    return any(char in module for char in ".*?[")
+
+
 @dataclass(frozen=True)
 class FreezeSpec:
     """A single freeze directive.
 
     ``module`` is an alias (key in a pattern map such as
     ``DEFAULT_MODULE_PATTERNS``) or a raw fnmatch pattern matching
-    fully-qualified parameter names.
+    fully-qualified parameter names, which holds a dot or one of ``*?[``
+    (see ``is_parameter_pattern``). ``VLMConfig`` refuses a bare word that
+    is not one of its aliases.
     """
 
     module: str
@@ -66,14 +84,13 @@ class FreezeStage:
     Used for staged training recipes where the trainable subset
     changes across training phases. The list of stages on
     ``VLMConfig`` is expected to be in strictly monotonic
-    ``start_step`` order.
+    ``start_step`` order. A stage can unfreeze a module that
+    ``VLMConfig.freeze`` froze at build; the module then trains from that
+    stage on, also after a resume.
     """
 
     start_step: int
     specs: tuple[FreezeSpec, ...]
-
-
-_RESERVED_ARCHS: tuple[str, ...] = ()
 
 
 @dataclass
@@ -89,12 +106,19 @@ class VLMConfig:
     Field summary (full per-field docs are picked up from autodoc):
 
     - ``arch`` VLM architecture discriminator. Subclasses set this via
-      field default; direct construction with an arch name not backed by
-      a registered subclass raises.
+      field default; construction raises when it names an arch that is
+      not registered, or one other than the class's own default.
     - ``max_text_len`` fixed text padding length used by ``VLMCollator``.
       Enforces rank-consistent batches under FSDP2.
+    - ``tile_grid`` how the image path cuts each image into views: ``0``
+      encodes the image as one view; ``n >= 2`` encodes an ``n × n`` grid
+      of crops in raster order, preceded by the whole image when
+      ``tile_global``. The views travel like a clip's frames.
+    - ``tile_global`` whether a tiled image's views start with the whole
+      image; ignored when ``tile_grid`` is ``0``.
     - ``freeze`` static freeze specs applied once at build time.
-    - ``freeze_schedule`` step-boundary freeze transitions.
+    - ``freeze_schedule`` step-boundary freeze transitions; a stage may
+      unfreeze a module the build froze (see ``FreezeStage``).
     - ``module_patterns`` map of module alias (``"transformer"``,
       ``"vision_encoder"``, ``"adapter"``, plus arch-specific additions)
       to fnmatch pattern list.
@@ -102,6 +126,8 @@ class VLMConfig:
 
     arch: str = "joint_decoder"
     max_text_len: int = 512
+    tile_grid: int = 0
+    tile_global: bool = True
     freeze: list[FreezeSpec] = field(default_factory=lambda: [FreezeSpec("vision_encoder", True)])
     freeze_schedule: list[FreezeStage] = field(default_factory=list)
     module_patterns: dict[str, list[str]] = field(
@@ -109,24 +135,42 @@ class VLMConfig:
     )
 
     def __post_init__(self) -> None:
-        if self.arch in _RESERVED_ARCHS:
-            raise NotImplementedError(
-                f"vlm.arch={self.arch!r} is reserved; not yet implemented. "
-                f"Reserved: {sorted(_RESERVED_ARCHS)}."
-            )
         registered = tuple(registry.list_vlm_configs())
         if self.arch not in registered:
+            raise ValueError(f"Unknown vlm.arch: {self.arch!r}. Registered: {sorted(registered)}.")
+        declared = type(self).declared_arch()
+        if self.arch != declared:
             raise ValueError(
-                f"Unknown vlm.arch: {self.arch!r}. "
-                f"Registered: {sorted(registered)}. "
-                f"Reserved (not yet implemented): {sorted(_RESERVED_ARCHS)}."
+                f"vlm.arch={self.arch!r} does not match {type(self).__name__}.arch "
+                f"({declared!r}). Each arch has its own config class, so build it "
+                "with VLMConfig.for_arch(arch, ...); a registered subclass must default "
+                "arch to the name it is registered under."
             )
         if self.max_text_len < 2:
             raise ValueError("vlm.max_text_len must be >= 2 (a caption token plus its target)")
+        if self.tile_grid < 0 or self.tile_grid == 1:
+            raise ValueError(
+                "vlm.tile_grid must be 0 (one view per image) or >= 2 (an n × n grid of "
+                f"crops), got {self.tile_grid}"
+            )
         if self.freeze_schedule:
             steps = [s.start_step for s in self.freeze_schedule]
             if steps != sorted(steps) or len(steps) != len(set(steps)):
                 raise ValueError("vlm.freeze_schedule start_steps must be strictly monotonic")
+        specs = [*self.freeze, *(spec for stage in self.freeze_schedule for spec in stage.specs)]
+        unknown = sorted(
+            {
+                spec.module
+                for spec in specs
+                if spec.module not in self.module_patterns and not is_parameter_pattern(spec.module)
+            }
+        )
+        if unknown:
+            raise ValueError(
+                f"vlm.freeze and vlm.freeze_schedule name {unknown}, which are neither module "
+                f"aliases ({sorted(self.module_patterns)}) nor parameter patterns, which hold a "
+                "dot or one of *?["
+            )
 
     def residual_stream_image_tokens(self, num_tokens: int) -> int:
         """Number of image tokens this arch places in the residual stream.
@@ -150,6 +194,13 @@ class VLMConfig:
         return num_tokens
 
     @property
+    def views_per_image(self) -> int:
+        """Views the encoder sees per image: one, or the grid's crops plus the whole image."""
+        if self.tile_grid == 0:
+            return 1
+        return self.tile_grid * self.tile_grid + int(self.tile_global)
+
+    @property
     def is_generative(self) -> bool:
         """Whether this arch can autoregressively generate token-by-token.
 
@@ -161,14 +212,32 @@ class VLMConfig:
         return True
 
     @classmethod
+    def declared_arch(cls) -> str:
+        """The ``arch`` default this class declares, which its configs must carry.
+
+        Read from the dataclass field, not the class attribute: that is a slot
+        descriptor on a ``slots=True`` subclass, and the base's default when a
+        subclass sets ``arch`` with a ``default_factory``.
+
+        Raises:
+            TypeError: the class declares ``arch`` without a default.
+        """
+        arch = next(f for f in fields(cls) if f.name == "arch")
+        if arch.default_factory is not MISSING:
+            return arch.default_factory()
+        if arch.default is MISSING:
+            raise TypeError(
+                f"{cls.__name__} declares arch without a default; default it to the name "
+                "the class is registered under"
+            )
+        return arch.default
+
+    @classmethod
     def for_arch(cls, arch: str, **kwargs: Any) -> VLMConfig:
         """Resolve ``arch`` to a registered subclass and instantiate.
 
         Raises:
             ValueError: ``arch`` is not registered.
-            NotImplementedError: ``arch`` is reserved (in
-                ``_RESERVED_ARCHS``) matches loader semantics so the
-                error type is independent of construction site.
 
         Example:
             >>> cfg = VLMConfig.for_arch(
@@ -177,18 +246,11 @@ class VLMConfig:
             ...     cross_attention_every_n_layers=4,
             ... )
         """
-        if arch in _RESERVED_ARCHS:
-            raise NotImplementedError(
-                f"vlm.arch={arch!r} is reserved; not yet implemented. "
-                f"Reserved: {sorted(_RESERVED_ARCHS)}."
-            )
         try:
             sub = registry.get_vlm_config(arch)
         except KeyError as e:
             raise ValueError(
-                f"Unknown vlm.arch: {arch!r}. "
-                f"Registered: {sorted(registry.list_vlm_configs())}. "
-                f"Reserved (not yet implemented): {sorted(_RESERVED_ARCHS)}."
+                f"Unknown vlm.arch: {arch!r}. Registered: {sorted(registry.list_vlm_configs())}."
             ) from e
         return sub(**kwargs)
 

@@ -9,7 +9,15 @@ There is no `pip install kempnerforge` — you work from a clone.
   `pyproject.toml`'s `requires-python`. uv reads `.python-version` and will
   use any Python ≥ 3.12 already on your machine, or fetch a managed CPython
   for you. No manual Python install needed.
-- **CUDA 12.8 toolkit** — PyTorch wheels are pulled from the CUDA 12.8 index.
+- **PyTorch 2.12 or newer**: `uv sync` installs the version locked in
+  `uv.lock`, and `pyproject.toml` allows 2.12 and later (see
+  [Dependency floors](#dependency-floors)).
+- **NVIDIA driver 580 or newer**: PyTorch wheels are pulled from the CUDA 13.0
+  index and bundle the CUDA runtime, so no separate CUDA toolkit is needed.
+- **A C++20 compiler (GCC 10 or newer)** for `torch.compile` on CPU, including
+  the unit tests that compile a model on CPU: Inductor builds CPU kernels with
+  `g++ -std=c++20`. Where the system compiler is older, put a newer `g++`
+  first on `PATH`.
 - **NVIDIA GPU** for any training or distributed test (H100, H200, or A100).
   Unit tests run on CPU.
 - **uv** — install once per machine:
@@ -25,7 +33,7 @@ git clone git@github.com:KempnerInstitute/KempnerForge.git
 cd KempnerForge
 
 # Creates .venv, installs runtime + dev dependencies, resolves torch from the
-# CUDA 12.8 index pinned in pyproject.toml.
+# CUDA 13.0 index pinned in pyproject.toml.
 uv sync
 ```
 
@@ -35,16 +43,27 @@ The `.venv` is project-local. Every command in the docs runs through
 
 ## Verify
 
-Run the same checks CI runs on every PR:
+Run the same checks CI runs on a PR that changes code:
 
 ```bash
-uv run ruff check kempnerforge/ tests/ scripts/
-uv run ruff format --check kempnerforge/ tests/ scripts/
+uv run ruff check .
+uv run ruff format --check .
 uv run pyright kempnerforge/
 uv run pytest tests/unit/ -v --timeout=60
 ```
 
 If all four pass, your environment is ready.
+
+## Dependency floors
+
+`uv sync` installs the exact versions in `uv.lock`. For an install that does
+not go through the lock, `pyproject.toml` gives every runtime dependency a
+lower bound, the oldest release KempnerForge supports. CI tests those bounds:
+its `unit-tests (dependency floors)` job installs every runtime dependency at
+its lower bound on Python 3.12 and runs the unit tests. The commands are in
+`.github/workflows/ci.yml`. The floors are tested on Python 3.12 only: some of
+the oldest releases, such as Pillow 10.0.0 and PyYAML 6.0.1, publish no wheels
+for Python 3.13 or newer.
 
 ## Optional: docs dependencies
 

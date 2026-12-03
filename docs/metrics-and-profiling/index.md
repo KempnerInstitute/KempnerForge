@@ -17,7 +17,7 @@ loss smoothing, GPU memory, kernel traces. Two modules:
 | `TensorBoardBackend` | local event files | `metrics.enable_tensorboard = true` |
 | `MLflowBackend` | Databricks / MLflow server | `metrics.enable_mlflow = true` |
 | `compute_mfu` | per-step MFU | always-on (part of `MetricsTracker`) |
-| `get_memory_stats` | per-step GPU memory | always-on |
+| `get_memory_stats` | GPU memory, read on each logging step | always-on (part of `MetricsTracker`) |
 | `DeviceMemoryMonitor` | interval-scoped peak tracking + snapshots | opt-in, instantiate manually |
 | `build_profiler` | `torch.profiler` trace | `profiling.enable = true` |
 | `CUDATimer` | region-scoped GPU timing | opt-in, instantiate manually |
@@ -41,7 +41,11 @@ smoothed/mfu           smoothed/step_time
 ```
 
 Plus eval metrics (via `tracker.log_eval`): eval loss, MoE aux loss and
-router stats, per-dataset losses for mixtures.
+router stats, per-dataset losses and token counts for mixtures, and the
+time each checkpoint save and async drain took (`checkpoint/save_sec`,
+`checkpoint/wait_sec`). The eval loss and the per-dataset losses and
+token counts cover every data-parallel rank, not rank 0 alone; the MoE
+series are still rank 0's own values.
 
 ## Config
 
@@ -52,7 +56,7 @@ enable_wandb       = false
 enable_tensorboard = false
 wandb_project      = "kempnerforge"
 wandb_run_name     = ""          # auto-generated if empty
-wandb_run_id       = ""          # restored from checkpoint on resume
+wandb_run_id       = ""          # restored from checkpoint on an auto-resume
 tensorboard_dir    = "tb_logs"
 enable_mlflow      = false
 mlflow_experiment  = "/Experiments/my-project"   # absolute workspace path on Databricks
@@ -87,7 +91,7 @@ profiler
 - [Training § Training loop](../training/training-loop.md) — where
   `tracker.start_step` / `end_step` bookend every step.
 - [Checkpointing § Train state](../checkpointing/train-state.md) —
-  `wandb_run_id` is saved in `ckpt_extra` so resume reattaches to the
-  same run.
+  `wandb_run_id` is saved in `ckpt_extra` so an auto-resume reattaches to
+  the same run.
 - [Configuration § `[metrics]` and `[profiling]`](../configuration/config-sections.md) —
   every knob on this page.

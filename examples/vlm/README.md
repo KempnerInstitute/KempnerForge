@@ -37,9 +37,13 @@ examples/vlm/
 
 ## Configs
 
-`vlm_debug*` are 1-GPU smoke presets — tiny backbone, `random` encoder, so they
-run on a fresh clone with no download. The `vlm_7b*` presets are 4-8 GPU
-starting points.
+`vlm_debug*` are 1-GPU smoke presets: a tiny backbone and a `random` encoder, so
+they need no pretrained weights, but on first use they download the default
+dataset, `sayakpaul/coco-30-val-2014` (30,000 image-caption pairs, about 4.9 GB),
+and the `gpt2` tokenizer. The `vlm_7b*` presets are 4-8 GPU starting points.
+The two `vlm_7b_siglip2*` presets use the `meta-llama/Meta-Llama-3-8B`
+tokenizer, which is gated: it needs access granted on its Hugging Face page and
+a token (`HF_TOKEN` or `hf auth login`) before the first run.
 
 | Config | Arch | Encoder | For |
 | --- | --- | --- | --- |
@@ -57,6 +61,13 @@ starting points.
 | `vlm_7b_siglip2_cross_attn.toml` | cross_attention | siglip2 | real-run starting point |
 | `vlm_video_webvid.toml` | joint_decoder | siglip2 | video (WebVid-10M) |
 | `vlm_qwen3_0.6b_joint_decoder_webvid.toml` | joint_decoder | siglip2 | video, from a pretrained backbone |
+
+A name in `vlm.freeze` or in a `FreezeStage` is a module alias of `vlm.module_patterns`
+(`transformer`, `vision_encoder` and `adapter` by default) or a parameter pattern, which
+holds a dot or one of `*?[`, such as `transformer.layers.1.*`. A bare word that is neither
+fails when the config loads. The check reads the TOML with the CLI overrides laid over it,
+so the alias a spec names may be a `module_patterns` key set on the command line.
+A pattern that matches no parameter fails when the model is built.
 
 Paths in these configs are placeholders (`data_root = "path-to-webvid-10m"`) —
 point them at your own data and output directories, or override on the CLI.
@@ -267,14 +278,14 @@ When the checkpoint's `metadata.json` records an MLflow run (its `tracking` bloc
 `eval.py` appends the scores to that run after scoring, next to the training curves.
 Each score becomes the metric `eval/<task>_<metric>` at the checkpoint's step
 (`_<filter>` follows when lmms-eval reports a filter other than `none`), through
-`kempnerforge.metrics.publish`. A summary table (one row per task and metric, with the
+`kempnerforge.metrics.mlflow.publish`. A summary table (one row per task and metric, with the
 standard error and sample count) and `scores.json` are uploaded to the same run under
 `eval/step_<N>/<UTC timestamp>/`, one directory per evaluation, so repeated or concurrent
 evaluations never overwrite each other. No run is started, ended or edited.
 
-Publishing is on by default and `--no-publish` turns it off. It needs the `mlflow` and
-`eval` dependency groups (`uv sync --group mlflow --group eval`, plus `video` for video
-tasks) and credentials for the run's tracking server, by any of the routes in
+Publishing is on by default and `--no-publish` turns it off. It needs the `eval` dependency
+group (`uv sync --group eval`, plus `video` for video tasks; the MLflow client installs with
+KempnerForge) and credentials for the run's tracking server, by any of the routes in
 [MLflow backend § Authentication](../../docs/metrics-and-profiling/mlflow.md#authentication).
 Publishing authenticates the way training does, so a route that trains also publishes, except
 `user:token@` credentials in the tracking URI, which checkpoints never record.
@@ -290,7 +301,7 @@ of the uploaded directory, and no later evaluation replaces it. If that location
 writable the file goes to the system temporary directory, and if no file can be written
 nothing is published and the scores are printed in the log. A refusal (a checkpoint
 without a `tracking` block, say), a broken or missing dependency, or a server failure is
-logged as a warning together with the `python -m kempnerforge.metrics.publish` command that
+logged as a warning together with the `python -m kempnerforge.metrics.mlflow.publish` command that
 publishes the metrics later; that command sends the metrics only, not the table or
 `scores.json`. A `--limit` run publishes like any other, so pass `--no-publish` for smoke
 tests.
@@ -362,13 +373,13 @@ Installing lmms-eval pulls in extra packages that can clash with a CUDA-pinned
 PyTorch. Two gotchas seen on the Kempner cluster:
 
 - **torchvision must match the CUDA build of torch.** The default-index
-  `torchvision` is ABI-incompatible with `torch …+cu128` (it fails
+  `torchvision` is ABI-incompatible with `torch …+cu130` (it fails
   `register_fake("torchvision::nms")`, which breaks `import lmms_eval`). Install
   the matching build from the same index:
 
   ```bash
   uv pip install --reinstall-package torchvision \
-      --index https://download.pytorch.org/whl/cu128 "torchvision==0.26.0"
+      --index https://download.pytorch.org/whl/cu130 "torchvision==0.29.1"
   ```
 
 - **`GLIBCXX_… not found` when importing the evaluator.** lmms-eval's

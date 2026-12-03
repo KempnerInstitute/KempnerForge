@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 
 from kempnerforge.config.schema import ModelConfig
-from kempnerforge.model.attention import Attention
+from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
+from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
+from kempnerforge.model.attention import Attention, KVCache
 from kempnerforge.model.embedding import OutputHead, TokenEmbedding
 from kempnerforge.model.init import init_weights
 from kempnerforge.model.mlp import StandardMLP, SwiGLUMLP, build_mlp
@@ -174,6 +178,162 @@ class TestAttention:
     def test_sdpa_backend_stored_on_module(self):
         attn = Attention(dim=128, n_heads=4, n_kv_heads=4, sdpa_backend="math")
         assert attn.sdpa_backend == "math"
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_flash_refuses_a_dense_mask_on_cuda_before_running_sdpa(self):
+        """PyTorch's CUDA flash kernel takes no mask; the refusal says so instead of its error."""
+        device = torch.device("cuda")
+        attn = Attention(dim=64, n_heads=4, n_kv_heads=2, sdpa_backend="flash").to(device)
+        cos, sin = precompute_rope_frequencies(16, 16, device=device)
+        mask = torch.ones(1, 1, 8, 8, dtype=torch.bool, device=device).tril()
+        x = torch.randn(1, 8, 64, device=device)
+        match = "sdpa_backend='flash' cannot run a forward with an attention mask"
+        with pytest.raises(ValueError, match=match):
+            attn(x, cos[:8], sin[:8], attn_mask=mask)
+
+    def test_flash_refuses_a_dense_mask_on_a_query_that_reports_cuda(self, monkeypatch):
+        """The refusal follows the query's is_cuda, so a CPU query that reports CUDA reaches it."""
+        attn = Attention(dim=64, n_heads=4, n_kv_heads=2, sdpa_backend="flash")
+        cos, sin = precompute_rope_frequencies(16, 16)
+        mask = torch.ones(1, 1, 8, 8, dtype=torch.bool).tril()
+        x = torch.randn(1, 8, 64)
+        monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+        match = "sdpa_backend='flash' cannot run a forward with an attention mask"
+        with pytest.raises(ValueError, match=match):
+            attn(x, cos[:8], sin[:8], attn_mask=mask)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    @pytest.mark.parametrize("past", [0, 4])
+    def test_flash_refuses_a_cached_mask_on_cuda_before_writing_the_cache(self, past):
+        device = torch.device("cuda")
+        attn = Attention(dim=64, n_heads=4, n_kv_heads=2, sdpa_backend="flash")
+        attn = attn.to(device=device, dtype=torch.bfloat16)
+        cos, sin = precompute_rope_frequencies(16, 16, device=device)
+        cache = KVCache(
+            batch_size=1,
+            max_seq_len=16,
+            n_kv_heads=2,
+            head_dim=16,
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        with torch.no_grad():
+            if past:
+                attn(
+                    torch.randn(1, past, 64, device=device, dtype=torch.bfloat16),
+                    cos[:past],
+                    sin[:past],
+                    kv_cache=cache,
+                )
+            before = (cache.k.clone(), cache.v.clone())
+            mask = torch.ones(1, 1, 3, past + 3, dtype=torch.bool, device=device)
+            with pytest.raises(ValueError, match="sdpa_backend='flash' cannot run"):
+                attn(
+                    torch.randn(1, 3, 64, device=device, dtype=torch.bfloat16),
+                    cos[past : past + 3],
+                    sin[past : past + 3],
+                    kv_cache=cache,
+                    attn_mask=mask,
+                )
+        assert cache.seq_len == past
+        assert torch.equal(cache.k, before[0]) and torch.equal(cache.v, before[1])
+
+    def test_flash_runs_a_dense_mask_on_cpu(self):
+        """PyTorch's CPU flash kernel takes the mask, so the refusal is for CUDA alone."""
+        attn = Attention(dim=64, n_heads=4, n_kv_heads=2, sdpa_backend="flash")
+        cos, sin = precompute_rope_frequencies(16, 16)
+        mask = torch.ones(1, 1, 8, 8, dtype=torch.bool).tril()
+        assert attn(torch.randn(1, 8, 64), cos[:8], sin[:8], attn_mask=mask).shape == (1, 8, 64)
+
+    @pytest.mark.parametrize("capture", [False, True])
+    @pytest.mark.parametrize("past", [0, 4])
+    def test_a_mask_not_over_the_cached_keys_is_refused_before_writing_the_cache(
+        self, capture, past
+    ):
+        attn = Attention(dim=64, n_heads=4, n_kv_heads=2)
+        attn.capture_attention_weights = capture
+        cos, sin = precompute_rope_frequencies(16, 16)
+        cache = KVCache(
+            batch_size=1,
+            max_seq_len=16,
+            n_kv_heads=2,
+            head_dim=16,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+        )
+        with torch.no_grad():
+            if past:
+                attn(torch.randn(1, past, 64), cos[:past], sin[:past], kv_cache=cache)
+            x = torch.randn(1, 3, 64)
+            short = torch.ones(1, 1, 3, past + 2, dtype=torch.bool)
+            long = torch.ones(1, 1, 3, past + 4, dtype=torch.bool)
+            flat = torch.ones(3, past + 3, dtype=torch.bool)
+            wrongs: list[torch.Tensor | BlockMask] = [short, long, flat]
+            if past:
+                wrongs.append(
+                    create_block_mask(lambda b, h, q, kv: q >= kv, 1, 1, 3, 3, device="cpu")
+                )
+            for wrong in wrongs:
+                with pytest.raises(ValueError, match="cannot be combined with kv_cache"):
+                    attn(
+                        x,
+                        cos[past : past + 3],
+                        sin[past : past + 3],
+                        kv_cache=cache,
+                        attn_mask=wrong,
+                    )
+                assert cache.seq_len == past
+
+    @pytest.mark.parametrize("capture", [False, True])
+    def test_a_mask_over_the_cached_keys_matches_the_uncached_forward(self, capture):
+        """A prefill mask on an empty cache, then a rectangular one, give the full masked output."""
+        torch.manual_seed(0)
+        attn = Attention(dim=64, n_heads=4, n_kv_heads=2, sdpa_backend="math")
+        attn.capture_attention_weights = capture
+        cos, sin = precompute_rope_frequencies(16, 16)
+        x = torch.randn(2, 8, 64)
+        mask = torch.ones(8, 8, dtype=torch.bool).tril().expand(2, 1, 8, 8).clone()
+        mask[0, :, :, 2] = False
+        mask[1, :, 1:3, :3] = True
+        cache = KVCache(
+            batch_size=2,
+            max_seq_len=16,
+            n_kv_heads=2,
+            head_dim=16,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+        )
+        with torch.no_grad():
+            full = attn(x, cos[:8], sin[:8], attn_mask=mask)
+            prefill = attn(x[:, :5], cos[:5], sin[:5], kv_cache=cache, attn_mask=mask[..., :5, :5])
+            rest = attn(x[:, 5:], cos[5:8], sin[5:8], kv_cache=cache, attn_mask=mask[..., 5:, :])
+        torch.testing.assert_close(torch.cat([prefill, rest], dim=1), full)
+
+    @pytest.mark.parametrize("capture", [False, True])
+    def test_a_layer_on_its_own_appends_tokens_under_a_pinned_kernel(self, capture):
+        """Without a mask from the transformer, a layer derives the lower-right one itself."""
+        torch.manual_seed(0)
+        attn = Attention(dim=64, n_heads=4, n_kv_heads=2, sdpa_backend="math")
+        attn.capture_attention_weights = capture
+        cos, sin = precompute_rope_frequencies(16, 16)
+        x = torch.randn(1, 8, 64)
+        cache = KVCache(
+            batch_size=1,
+            max_seq_len=16,
+            n_kv_heads=2,
+            head_dim=16,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+        )
+        with torch.no_grad():
+            full = attn(x, cos[:8], sin[:8])
+            prefill = attn(x[:, :4], cos[:4], sin[:4], kv_cache=cache)
+            appended = attn(x[:, 4:7], cos[4:7], sin[4:7], kv_cache=cache)
+            last = attn(x[:, 7:], cos[7:8], sin[7:8], kv_cache=cache)
+        torch.testing.assert_close(torch.cat([prefill, appended, last], dim=1), full)
+        if capture:
+            assert attn.last_attention_weights is not None
+            assert attn.last_attention_weights.shape == (1, 4, 1, 8)
 
 
 class TestMLP:
@@ -345,6 +505,160 @@ class TestTransformer:
         assert sum(p.numel() for p in m1.parameters()) == sum(p.numel() for p in m2.parameters())
 
 
+_BLOCK_KEYS = (
+    "attention_norm.weight",
+    "attention.q_proj.weight",
+    "attention.k_proj.weight",
+    "attention.v_proj.weight",
+    "attention.o_proj.weight",
+    "mlp_norm.weight",
+    "mlp.gate_proj.weight",
+    "mlp.up_proj.weight",
+    "mlp.down_proj.weight",
+)
+_EMBEDDING_KEY = "token_embedding.embedding.weight"
+_HEAD_KEY = "output_head.proj.weight"
+
+
+def _expected_keys(n_layers: int, *, embedding: bool = True, head: bool = True) -> set[str]:
+    keys = {f"layers.{i}.{k}" for i in range(n_layers) for k in _BLOCK_KEYS} | {"norm.weight"}
+    if embedding:
+        keys.add(_EMBEDDING_KEY)
+    if head:
+        keys.add(_HEAD_KEY)
+    return keys
+
+
+class _UntouchedMesh:
+    """DeviceMesh stand-in that fails the test on any attribute access."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"device mesh accessed: {name}")
+
+
+class TestTransformerOptionalModules:
+    """Constructor knobs include_token_embedding / include_output_head."""
+
+    @pytest.fixture
+    def small_config(self):
+        return ModelConfig(
+            dim=128, n_layers=2, n_heads=4, n_kv_heads=4, vocab_size=256, max_seq_len=64
+        )
+
+    @pytest.fixture
+    def full(self, small_config):
+        return Transformer(small_config).to(DEVICE).eval()
+
+    @staticmethod
+    def _sharing_weights(full, config, **knobs):
+        """A knob-built model holding ``full``'s weights for every module it keeps."""
+        model = Transformer(config, **knobs).to(DEVICE).eval()
+        kept = model.state_dict().keys()
+        model.load_state_dict({k: v for k, v in full.state_dict().items() if k in kept})
+        return model
+
+    def test_no_embedding_accepts_inputs_embeds(self, small_config, full):
+        model = self._sharing_weights(full, small_config, include_token_embedding=False)
+        assert model.token_embedding is None
+        tokens = torch.randint(0, 256, (2, 16), device=DEVICE)
+        with torch.no_grad():
+            out = model(modality=ModalityContext(inputs_embeds=full.token_embedding(tokens)))
+            expected = full(tokens)
+        assert out.shape == (2, 16, 256)
+        assert torch.equal(out, expected)
+
+    def test_no_embedding_rejects_tokens(self, small_config):
+        model = Transformer(small_config, include_token_embedding=False).to(DEVICE)
+        tokens = torch.randint(0, 256, (1, 8), device=DEVICE)
+        with pytest.raises(
+            ValueError, match=r"include_token_embedding=False.*modality\.inputs_embeds"
+        ):
+            model(tokens)
+
+    def test_no_head_returns_hidden_states(self, small_config, full):
+        model = self._sharing_weights(full, small_config, include_output_head=False)
+        assert model.output_head is None
+        tokens = torch.randint(0, 256, (2, 16), device=DEVICE)
+        with torch.no_grad():
+            hidden = model(tokens)
+            logits = full(tokens)
+            sliced = model(tokens, modality=ModalityContext(output_slice=slice(10, None)))
+        assert hidden.shape == (2, 16, 128)
+        assert sliced.shape == (2, 6, 128)
+        assert torch.equal(full.output_head(hidden), logits)
+
+    def test_both_absent(self, small_config, full):
+        model = self._sharing_weights(
+            full, small_config, include_token_embedding=False, include_output_head=False
+        )
+        assert model.token_embedding is None
+        assert model.output_head is None
+        tokens = torch.randint(0, 256, (2, 16), device=DEVICE)
+        with torch.no_grad():
+            hidden = model(modality=ModalityContext(inputs_embeds=full.token_embedding(tokens)))
+            logits = full(tokens)
+        assert hidden.shape == (2, 16, 128)
+        assert torch.equal(full.output_head(hidden), logits)
+        with pytest.raises(ValueError, match="include_token_embedding=False"):
+            model(tokens)
+
+    @pytest.mark.parametrize(("embedding", "head"), [(False, True), (True, False), (False, False)])
+    def test_tie_embeddings_requires_both_modules(self, embedding, head):
+        config = ModelConfig(
+            dim=128, n_layers=2, n_heads=4, vocab_size=256, max_seq_len=64, tie_embeddings=True
+        )
+        with pytest.raises(ValueError, match="tie_embeddings=True requires both"):
+            Transformer(config, include_token_embedding=embedding, include_output_head=head)
+
+    @pytest.mark.parametrize(
+        ("embedding", "head"), [(True, True), (False, True), (True, False), (False, False)]
+    )
+    def test_omitted_modules_have_no_keys_or_parameters(self, small_config, embedding, head):
+        model = Transformer(
+            small_config, include_token_embedding=embedding, include_output_head=head
+        )
+        assert set(model.state_dict()) == _expected_keys(2, embedding=embedding, head=head)
+        omitted = (0 if embedding else 256 * 128) + (0 if head else 256 * 128)
+        n_params = sum(p.numel() for p in model.parameters())
+        assert n_params == small_config.num_params_estimate - omitted
+
+    def test_defaults_unchanged(self, small_config):
+        torch.manual_seed(0)
+        default = Transformer(small_config).to(DEVICE).eval()
+        torch.manual_seed(0)
+        explicit = (
+            Transformer(small_config, include_token_embedding=True, include_output_head=True)
+            .to(DEVICE)
+            .eval()
+        )
+        assert set(default.state_dict()) == _expected_keys(2)
+        assert set(explicit.state_dict()) == _expected_keys(2)
+        tokens = torch.randint(0, 256, (2, 16), device=DEVICE)
+        with torch.no_grad():
+            assert torch.equal(default(tokens), explicit(tokens))
+
+    @pytest.mark.parametrize(
+        "omitted",
+        [("token_embedding",), ("output_head",), ("token_embedding", "output_head")],
+    )
+    def test_tensor_parallel_rejected_before_mesh_or_module_changes(self, small_config, omitted):
+        model = Transformer(small_config, **{f"include_{name}": False for name in omitted})
+        with pytest.raises(ValueError, match="tensor parallelism") as exc_info:
+            apply_tensor_parallel(model, _UntouchedMesh())
+        message = str(exc_info.value)
+        for name in ("token_embedding", "output_head"):
+            assert (f"include_{name}=True" in message) == (name in omitted)
+        assert not any(module._forward_hooks for module in model.modules())
+
+    def test_tensor_parallel_check_spares_complete_and_stage_models(self, small_config):
+        stage = PipelineStageModule(small_config, stage_id=1, num_stages=3, layer_range=(0, 1))
+        assert stage.token_embedding is None
+        assert stage.output_head is None
+        no_tp_mesh = SimpleNamespace(mesh_dim_names=("dp",))
+        for model in (Transformer(small_config), stage):
+            apply_tensor_parallel(model, no_tp_mesh)
+
+
 _EPS_VALUES = (1e-6, 1e-3)
 _N_IMAGE = 4
 _NORM_COUNTS = {
@@ -437,7 +751,7 @@ def _norms(model: torch.nn.Module) -> dict[str, torch.nn.Module]:
     return {
         name: module
         for name, module in model.named_modules()
-        if isinstance(module, (RMSNorm, torch.nn.LayerNorm))
+        if isinstance(module, RMSNorm | torch.nn.LayerNorm)
     }
 
 
@@ -1125,7 +1439,7 @@ class TestInitWeights:
             model = Transformer(config)
         model.to_empty(device="cpu")
         for tensor in (*model.parameters(), *model.buffers()):
-            tensor.detach().fill_(float("nan"))
+            tensor.detach().fill_(float("nan") if tensor.is_floating_point() else -1)
         model.init_weights_and_freqs()
 
         for name, param in model.named_parameters():
@@ -1286,3 +1600,141 @@ class TestHeadDimDefaultsUnchanged:
         with torch.no_grad():
             second = again(tokens)
         assert torch.equal(first, second)
+
+
+class TestInlineEmbeds:
+    def _inline(self, model, tokens, rows, positions, embeds):
+        return model(
+            tokens,
+            modality=ModalityContext(
+                inline_embeds=embeds, inline_rows=rows, inline_positions=positions
+            ),
+        )
+
+    def test_matches_embeddings_written_by_hand(self):
+        """The inline route equals embedding the tokens and overwriting the slots."""
+        model = Transformer(_KWARG_CONFIG).to(DEVICE).eval()
+        tokens = torch.randint(0, 256, (2, 16), device=DEVICE)
+        rows = torch.tensor([0, 0, 1, 1, 1], device=DEVICE)
+        positions = torch.tensor([3, 4, 0, 1, 2], device=DEVICE)
+        embeds = torch.randn(5, 128, device=DEVICE)
+        with torch.no_grad():
+            by_hand = model.token_embedding(tokens).clone()
+            by_hand[rows, positions] = embeds
+            expected = model(modality=ModalityContext(inputs_embeds=by_hand))
+            out = self._inline(model, tokens, rows, positions, embeds)
+        assert torch.equal(out, expected)
+
+    def test_gradients_reach_the_inline_embeds_and_the_embedding(self):
+        model = Transformer(_KWARG_CONFIG).to(DEVICE)
+        tokens = torch.randint(0, 256, (1, 8), device=DEVICE)
+        embeds = torch.randn(3, 128, device=DEVICE, requires_grad=True)
+        rows = torch.zeros(3, dtype=torch.long, device=DEVICE)
+        positions = torch.tensor([1, 2, 3], device=DEVICE)
+        self._inline(model, tokens, rows, positions, embeds).sum().backward()
+        assert embeds.grad is not None and torch.isfinite(embeds.grad).all()
+        assert all(p.grad is not None for p in model.token_embedding.parameters())
+
+    def test_output_gather_runs_the_head_on_the_chosen_positions(self):
+        model = Transformer(_KWARG_CONFIG).to(DEVICE).eval()
+        tokens = torch.randint(0, 256, (2, 16), device=DEVICE)
+        rows = torch.tensor([0, 1, 1], device=DEVICE)
+        positions = torch.tensor([5, 0, 15], device=DEVICE)
+        with torch.no_grad():
+            full = model(tokens)
+            picked = model(
+                tokens, modality=ModalityContext(output_rows=rows, output_positions=positions)
+            )
+        assert picked.shape == (1, 3, 256)
+        torch.testing.assert_close(picked[0], full[rows, positions])
+
+    def test_output_gather_rejects_a_slice_and_a_cache(self):
+        with pytest.raises(ValueError, match="both trim the head"):
+            ModalityContext(
+                output_rows=torch.zeros(1, dtype=torch.long),
+                output_positions=torch.zeros(1, dtype=torch.long),
+                output_slice=slice(1, None),
+            )
+        with pytest.raises(ValueError, match="must be given together"):
+            ModalityContext(output_rows=torch.zeros(1, dtype=torch.long))
+
+    def test_width_mismatch_raises(self):
+        model = Transformer(_KWARG_CONFIG).to(DEVICE)
+        tokens = torch.randint(0, 256, (1, 8), device=DEVICE)
+        with pytest.raises(ValueError, match="inline_embeds width"):
+            self._inline(model, tokens, torch.tensor([0]), torch.tensor([0]), torch.randn(1, 64))
+
+    def test_context_requires_both_indices(self):
+        embeds = torch.randn(2, 128)
+        with pytest.raises(ValueError, match="requires both inline_rows and inline_positions"):
+            ModalityContext(inline_embeds=embeds, inline_rows=torch.zeros(2, dtype=torch.long))
+        with pytest.raises(ValueError, match="require inline_embeds"):
+            ModalityContext(inline_rows=torch.zeros(2, dtype=torch.long))
+        with pytest.raises(ValueError, match="inline_positions must be \\(2,\\)"):
+            ModalityContext(
+                inline_embeds=embeds,
+                inline_rows=torch.zeros(2, dtype=torch.long),
+                inline_positions=torch.zeros(3, dtype=torch.long),
+            )
+        with pytest.raises(ValueError, match="at most one of"):
+            ModalityContext(
+                inline_embeds=embeds,
+                inline_rows=torch.zeros(2, dtype=torch.long),
+                inline_positions=torch.zeros(2, dtype=torch.long),
+                prefix_embeds=torch.randn(1, 2, 128),
+            )
+
+    def test_inline_embeddings_fill_kv_caches(self) -> None:
+        from kempnerforge.model.attention import KVCache
+
+        model = Transformer(_KWARG_CONFIG).to(DEVICE).eval()
+        caches = [
+            KVCache(
+                batch_size=1,
+                max_seq_len=32,
+                n_kv_heads=4,
+                head_dim=32,
+                dtype=torch.float32,
+                device=DEVICE,
+            )
+            for _ in range(_KWARG_CONFIG.n_layers)
+        ]
+        modality = ModalityContext(
+            inline_embeds=torch.randn(2, 128, device=DEVICE),
+            inline_rows=torch.zeros(2, dtype=torch.long, device=DEVICE),
+            inline_positions=torch.arange(2, device=DEVICE),
+        )
+        tokens = torch.randint(0, 256, (1, 4), device=DEVICE)
+        with torch.no_grad():
+            full = model(tokens, modality=modality)
+            cached = model(tokens, modality=modality, kv_caches=caches)
+        torch.testing.assert_close(cached, full)
+        assert caches[0].seq_len == 4
+
+    def test_inline_embeddings_require_a_matrix(self) -> None:
+        with pytest.raises(ValueError, match=r"inline_embeds must be \(M, dim\)"):
+            ModalityContext(
+                inline_embeds=torch.randn(2, 1, 128),
+                inline_rows=torch.zeros(2, dtype=torch.long),
+                inline_positions=torch.arange(2),
+            )
+
+    @pytest.mark.parametrize("name", ["inline_rows", "inline_positions"])
+    def test_inline_indices_require_int64(self, name: str) -> None:
+        indices = {
+            "inline_rows": torch.zeros(2, dtype=torch.long),
+            "inline_positions": torch.arange(2),
+        }
+        indices[name] = indices[name].to(torch.int32)
+        with pytest.raises(ValueError, match=rf"{name}\.dtype must be torch.long"):
+            ModalityContext(inline_embeds=torch.randn(2, 128), **indices)
+
+    def test_inline_embeddings_accept_key_padding_mask(self) -> None:
+        mask = torch.ones(1, 4, dtype=torch.bool)
+        context = ModalityContext(
+            inline_embeds=torch.randn(2, 128),
+            inline_rows=torch.zeros(2, dtype=torch.long),
+            inline_positions=torch.arange(2),
+            key_padding_mask=mask,
+        )
+        assert context.key_padding_mask is mask

@@ -3,9 +3,10 @@
 KempnerForge uses
 [`torch.distributed.checkpoint`](https://pytorch.org/docs/stable/distributed.checkpoint.html)
 (DCP) to save and load model and optimizer state. DCP is designed
-for sharded state — each rank writes only its local slice, the
-reader automatically reshards into whatever parallelism the loader
-has. No "rank 0 gathers everything" step.
+for sharded state: each rank writes only its local slice, and the
+reader reshards into whatever parallelism the loader has, except a
+change of `pp` (see [Resharding § PP](resharding.md#pp-the-one-special-case)).
+No "rank 0 gathers everything" step.
 
 Entry point:
 [`CheckpointManager.save()`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/checkpoint/manager.py)
@@ -20,10 +21,21 @@ dcp_state = {
     "optimizer":               optim_state,
     "optimizer_never_stepped": _never_stepped_record(optim_state),
 }
-self._async_ckpt.save(
-    dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group
-)
+dcp_state, layout = self._present_experts(dcp_state)
+save = self._async_ckpt.save
+if layout is not None:
+    save = partial(save, planner=DefaultSavePlanner(dedup_save_to_lowest_rank=True))
+save(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
 ```
+
+`_present_experts` returns the state as it is unless a layer splits its
+experts with expert parallelism. Then it places each rank's experts,
+and their optimizer state, among all of the layer's experts, so the
+checkpoint holds every expert; `load` does the same before DCP and
+undoes it after. Such a save also writes each chunk that several ranks
+hold from its lowest rank, so the EP ranks' copies of the other weights
+are not mixed. See
+[Expert parallelism § Checkpoints](../distributed/expert-parallelism.md#checkpoints).
 
 `checkpointed_optimizers` is the optimizer plus any inner optimizers it
 hands parameters to — see [Inner optimizers](#inner-optimizers).
@@ -49,12 +61,18 @@ What's in each:
 - **model state** — every parameter and buffer: weights,
   RMSNorm scales, learned RoPE frequencies (if present), and any
   registered buffer. Under FSDP2 these are `DTensor`s; under TP
-  they're `DTensor`s on a 2D mesh. DCP handles both.
+  they're `DTensor`s on a 2D mesh. DCP handles both. A
+  `schedule_free_adamw` run saves its averaged weights `x` here rather
+  than the training point `y` its parameters hold between steps: the
+  save swaps `x` in with the optimizer's `eval_params()` and back with
+  `train_params()` once DCP has staged the state.
 - **optimizer state** — AdamW's `exp_avg`, `exp_avg_sq`,
   `step` counters; Lion's `exp_avg`; Muon's `momentum_buffer`s plus
-  its inner AdamW's moments. All per-parameter tensors live on the
-  same device and parallelism shape as the parameter, so DCP saves
-  them symmetrically.
+  its inner AdamW's moments; Schedule-Free AdamW's `z`, `v`, `x`,
+  `weight_sum` and each parameter's `step`. All per-parameter state
+  tensors except the scalar `step` counts (and Schedule-Free's float
+  `weight_sum`) live on the same device and parallelism shape as the
+  parameter, so DCP saves them symmetrically.
 - **never-stepped record** — one entry per parameter the optimizer
   holds without any state, i.e. one that had not yet received a
   gradient. An optimizer creates per-parameter state lazily, so there
@@ -67,8 +85,8 @@ Before the first optimizer step (the step-0 checkpoint of a
 holds state, so the save writes neither the optimizer nor the record.
 There is nothing to save then, and reading the optimizer would create
 state: `get_optimizer_state_dict` first gives an optimizer that holds
-none a dummy `lr=0` step, which leaves AdamW one step ahead in its bias
-correction and makes `ScheduleFreeAdamW` divide by zero. A load that
+none a dummy `lr=0` step, which leaves AdamW and `ScheduleFreeAdamW`
+one step ahead in their bias correction. A load that
 finds no optimizer in a checkpoint — this one, or one holding model
 weights alone — loads it like a pretrained model: the weights and train
 state, with every checkpointed optimizer reset to its freshly built
@@ -85,12 +103,12 @@ metadata. Those go in `train_state.pt` alongside —
 
 `get_optimizer_state_dict` keeps only an optimizer's own `state` and
 `param_groups`; any other key its `state_dict()` returns is dropped.
-Muon hands the parameters Newton-Schulz cannot take — norms and
-biases, plus the embedding and output head whenever
-`vocab_size / dim > 10` — to an inner `torch.optim.AdamW` that its own
-`param_groups` do not list, so passing Muon alone would leave that
-AdamW's moments out of the checkpoint and restart them from zero on
-every resume.
+Muon hands every parameter but the hidden `nn.Linear` weights — the
+embedding and output head, conv kernels, packed expert weights, MoE
+router gates unless `optimizer.muon_router` is set, norms and biases —
+to an inner `torch.optim.AdamW` that its own `param_groups` do not list, so
+passing Muon alone would leave that AdamW's moments out of the
+checkpoint and restart them from zero on every resume.
 
 `Muon.inner_optimizers` names the inner AdamW, and the manager's
 `checkpointed_optimizers` — `[optimizer, *optimizer.inner_optimizers]` —
@@ -145,8 +163,19 @@ checkpoints/step_1000/
 │   └── __*_0.distcp
 ├── pp2/                           ← ...
 ├── pp3/                           ← last stage (final norm + output head)
+├── metadata.json                  ← records "pp": 4
 └── train_state.pt                 ← one per checkpoint, written by global rank 0
 ```
+
+`metadata.json` records the degree as `pp`, and a load compares it
+with the run's before it reads any shard: a stage checkpoint loads
+only at the `pp` it was saved with, and a PP run loads each stage's
+own layers from a checkpoint saved without PP, but not its optimizer
+state. The
+module `kempnerforge/checkpoint/layout.py` reads a checkpoint's
+layout; see
+[Resharding § PP](resharding.md#pp-the-one-special-case) for what each
+mismatch does and how to move weights to another `pp`.
 
 Each stage also gets a process group of its own ranks: every rank at
 the same `pp` coordinate, whatever the other mesh dimensions are (all
@@ -176,19 +205,39 @@ wraps DCP's `save` / `async_save` behind a mode flag:
 
 | Config | Behavior | Use |
 |--------|----------|-----|
-| `async_mode = "disabled"` | `dcp.save()` — blocking | Simple, debugging, small models |
-| `async_mode = "async"` | `dcp.async_save()` — snapshots to CPU, writes in background | Default for production |
-| `async_mode = "async_with_pinned_mem"` | Async with pinned-memory staging (faster GPU→CPU copy) | Very large models where GPU→CPU throughput bottlenecks the snapshot |
+| `async_mode = "disabled"` (the default) | `dcp.save()`, blocking | Simple, debugging, small models |
+| `async_mode = "async"` | `dcp.async_save()`: snapshots to CPU, writes in the background | Runs where the save stall matters |
+| `async_mode = "async_with_pinned_mem"` | Like `"async"`, with the snapshot copied into pinned CPU memory by a reused `DefaultStager`; saves as `"async"` without a CUDA device | Large states, where the copy to CPU dominates the save stall |
 
 Every `save()` call first does `self.wait()` — the previous async
 save must fully complete before starting a new one. This avoids
 holding two CPU snapshots at once and avoids racing on the same
 directory.
 
-The returned future is an `AsyncCheckpointerFuture`; `wait()` calls
-`.result()` which blocks until the background writer has flushed to
-disk. Training calls `ckpt_mgr.wait()` once before shutdown
-(`training/loop.py::run_training_loop`) to flush any pending save.
+With `"async_with_pinned_mem"`, the first save allocates and pins a CPU
+copy of the rank's state. Later saves refill the copy of every tensor whose
+storage is unchanged, as for parameters and optimizer state updated in
+place, and pin a new copy only for new storage, so about the size of each
+rank's model and optimizer state stays pinned until the checkpointer is
+closed or collected. On torch 2.12 the stager cannot be reused, so each
+save pins a new copy. The copy itself is synchronous: `save()` returns once
+the snapshot is in CPU memory, and planning, serialization and the write
+run in the background. Timed around `CheckpointManager.save()` with torch
+2.14.1, FSDP2 over 4 H200s and 4 GB of model and optimizer state per rank,
+the slowest rank stalled for 0.67 s on the first pinned save and 0.13 to
+0.18 s on later ones, against about 0.6 s for `"async"`.
+
+`dcp.async_save()` returns a future, and `wait()` calls its `.result()`,
+which blocks until the background writer has flushed to disk, then moves
+`latest` to the save. The training loop does not leave that to the next
+save: at the end of every step its shutdown vote also all-reduces each
+rank's `CheckpointManager.flushing`, which reads the future's `done()`
+without blocking, and at the first step at which no rank is still
+writing, every rank calls `ckpt_mgr.wait()`, which no longer blocks on
+the write (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)). The
+loop calls `ckpt_mgr.wait()` once more before shutdown
+(`training/loop.py::run_training_loop`) to flush a save still pending.
 
 ## Process groups
 
@@ -213,12 +262,36 @@ dcp_state = {
     "model":     get_model_state_dict(self.model),
     "optimizer": get_optimizer_state_dict(self.model, self.checkpointed_optimizers),
 }
+local_names = list(dcp_state["model"])
+dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
+every_rank = layout.group_names(local_names) if layout is not None else ()
+self._check_model_fits(dcp_state["model"], every_rank, dcp_dir, restaged, saved_keys)
 dcp.load(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
+if layout is not None:
+    dcp_state = layout.to_local(dcp_state)
 set_model_state_dict(self.model, dcp_state["model"])
 set_optimizer_state_dict(
     self.model, self.checkpointed_optimizers, optim_state_dict=dcp_state["optimizer"]
 )
 ```
+
+Under expert parallelism `_present_experts` places each rank's experts
+among all of them before `dcp.load`, as on save, and `layout.to_local`
+gives the setters this rank's names and tensors back. For any model with
+MoE layers it first refuses a checkpoint that holds fewer experts than
+the model. See
+[Expert parallelism § Checkpoints](../distributed/expert-parallelism.md#checkpoints).
+
+Before `dcp.load` reads anything, `_check_model_fits` compares the model
+entry with the checkpoint's DCP index, which lists each tensor's global
+size. Every rank sends rank 0 the index it reads and the shape of each
+model tensor it loads, keyed as DCP flattens the state, with the names
+of every expert-parallel rank's experts; rank 0 reads each index once and
+broadcasts one verdict, so every rank refuses alike a checkpoint that
+holds a model tensor none of them loads, or one of another size, or that
+lacks one a rank loads, before any rank's `dcp.load` could fail on it
+alone. See
+[Resharding § What to check if resharding fails](resharding.md#what-to-check-if-resharding-fails).
 
 A Muon checkpoint saved before the inner AdamW was checkpointed is the
 one exception: the load passes Muon alone — see
@@ -229,7 +302,14 @@ the saved data, just the tensor metadata (and, crucially, the
 *allocated* optimizer moment tensors) DCP needs to know what to load
 where. `dcp.load` mutates those tensors in place with the loaded
 values; the setters then write them back into the live model and
-optimizer.
+optimizer. An optimizer with a `train_params()` method, as
+`ScheduleFreeAdamW` has, is then put back at its training point: the
+model entry held the averaged weights `x`, and `train_params()` rebuilds
+`y = (1 - beta1) * z + beta1 * x` from the loaded `z` and `x`: exactly
+the point the run was at when the parameter dtype is unchanged, and
+recomputed from the cast `z` and `x` in the new dtype when it changed.
+Excluding `model` does not keep the live weights of such an optimizer:
+restoring `z` and `x` restores `y`.
 
 > **Why the DCP-aware helpers, not `optimizer.state_dict()`?** On
 > resume the optimizer is freshly built, so `optimizer.state_dict()`
@@ -254,9 +334,42 @@ saved optimizer did not hold, fails the load.
 A checkpoint written before the record existed carries no such evidence,
 and an absent state cannot be told apart from one that went missing, so
 a never-stepped parameter in one of those still fails the load. Start
-from it with `[checkpoint].load_path` and
-`exclude_from_loading = ["optimizer"]`, which restores the weights and
-begins with a fresh optimizer.
+from it in a new `checkpoint.dir`, with `[checkpoint].load_path`
+pointing at it and `exclude_from_loading = ["optimizer"]`, which
+restores the weights and begins with a fresh optimizer
+(`["optimizer", "train_state"]` also starts the step, schedule and data
+order fresh). In the old
+`checkpoint.dir` the resume would take precedence over `load_path`.
+
+A parameter whose optimizer changed since the save holds another
+optimizer's state. An embedding or output head that Muon
+orthogonalized before it routed parameters by module has a saved
+`momentum_buffer` where its AdamW now keeps `exp_avg`, `exp_avg_sq` and
+`step`. The same holds for any other parameter that change moved, such
+as a vision tower's position table or an MQA key projection, for a
+router gate when `optimizer.muon_router` changes, and for every
+parameter when `optimizer.name` changes. The load compares the template's state
+entries with the checkpoint's metadata before reading anything and fails
+naming those parameters, instead of leaving `dcp.load` to stop at the
+first missing key. Continuing from the weights takes the same warm start,
+from a `checkpoint.dir` that holds no checkpoint yet. A parameter saved
+with only part of the state its optimizer keeps now fails the same way,
+before anything is read: a `schedule_free_adamw` checkpoint written
+before each parameter kept its own `step` has `z`, `v`, `x` and
+`weight_sum` but no `step`, so its run's step counts are gone and it
+cannot be continued exactly. The comparison
+covers only the optimizers the load restores, so a Muon checkpoint saved
+before the inner AdamW was checkpointed is not checked: a parameter that
+moved to the inner AdamW starts fresh, and one that moved to Muon still
+fails inside `dcp.load`.
+
+Each rank runs these checks on its own part of the checkpoint, so under
+pipeline parallelism one stage can fail them while the others pass. A
+load that restores optimizer state therefore ends its checks with one
+all-reduce on the manager's gloo group, which every rank enters: a rank
+whose check failed raises its error, and every other rank raises a
+`RuntimeError` naming the ranks that failed, before any rank loads
+anything.
 
 The template also holds every param-group key the optimizer has now,
 and DCP requires each one. An optimizer whose param groups gained a key

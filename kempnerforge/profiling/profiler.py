@@ -28,7 +28,8 @@ def build_profiler(
 
     Args:
         config: Profiling configuration.
-        rank: Current rank (for output directory naming).
+        rank: Global rank of this process. Its trace files are named after it, zero
+            padded to five digits: ``rank00003.<time_ns>.pt.trace.json`` for rank 3.
 
     Returns:
         A torch.profiler.profile context manager, or None.
@@ -50,7 +51,7 @@ def build_profiler(
             active=active_steps,
             repeat=1,
         ),
-        on_trace_ready=tensorboard_trace_handler(str(trace_dir)),
+        on_trace_ready=tensorboard_trace_handler(str(trace_dir), worker_name=f"rank{rank:05d}"),
         record_shapes=True,
         profile_memory=True,
         with_stack=False,
@@ -192,7 +193,7 @@ def _save_profiler_summary(stats: dict, prof: torch.profiler.profile, trace_dir:
         cuda_us = evt.self_device_time_total
         pct = 100 * cuda_us / max(stats["total_cuda_time_us"], 1)
         calls = evt.count
-        flops_str = f"{evt.flops / 1e9:.1f}" if evt.flops else "—"
+        flops_str = f"{evt.flops / 1e9:.1f}" if evt.flops else "-"
         if len(name) > 60:
             name = name[:57] + "..."
         kernel_rows.append(f"| {name} | {cuda_us / 1e3:.1f} | {pct:.1f} | {calls} | {flops_str} |")

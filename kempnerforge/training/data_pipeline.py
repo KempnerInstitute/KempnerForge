@@ -8,7 +8,7 @@ streaming), multi-dataset mixtures, and the VLM image/video paths.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import torch
@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader as TorchDataLoader
 
 from kempnerforge.config.data import TrainingPhase
 from kempnerforge.config.job import JobConfig
-from kempnerforge.data.dataloader import StatefulDataLoader
+from kempnerforge.data.dataloader import StatefulDataLoader, StreamingDataLoader
 from kempnerforge.data.dataset import (
     HuggingFaceDataset,
     MemoryMappedDataset,
@@ -27,7 +27,6 @@ from kempnerforge.data.dataset import (
 from kempnerforge.data.sampler import DistributedSampler, MixtureSampler
 from kempnerforge.distributed.utils import get_dp_info
 from kempnerforge.metrics.logger import get_logger
-from kempnerforge.resilience.signal_handler import ignore_shutdown_signals_in_worker
 from kempnerforge.training.eval import should_build_eval_dataloader
 from kempnerforge.training.runtime import RuntimeContext
 
@@ -94,8 +93,30 @@ def _resolve_pad_id(tokenizer_path: str) -> int:
     return int(resolve_pad_id(build_tokenizer(tokenizer_path)))
 
 
-def _build_vlm_pipeline(config: JobConfig, dp_rank: int, dp_size: int) -> DataPipeline:
-    """Image (Joint-Decoder) or video VLM loader, selected by ``config.is_video``."""
+def _row_tokens_per_image(tokens_per_image: int | None, setting: str) -> int:
+    """The built model's tokens per image, which laying out image slots in rows needs."""
+    if not tokens_per_image:
+        raise ValueError(
+            f"{setting} on a VLM run needs the built model's tokens per image; pass the "
+            "wrapper's packed_tokens_per_image(model) as tokens_per_image"
+        )
+    return tokens_per_image
+
+
+def _build_vlm_pipeline(
+    config: JobConfig,
+    dp_rank: int,
+    dp_size: int,
+    tokens_per_image: int | None,
+    on_cuda: bool = False,
+) -> DataPipeline:
+    """Image (Joint-Decoder) or video VLM loader, selected by ``config.is_video``.
+
+    On CUDA, a dataset with text-only rows on the single-image route, unpacked with
+    ``data.hf_max_images = 1``, is refused under ``sdpa_backend="flash"`` where its frame
+    mask reaches attention under that backend (see
+    ``JobConfig.masks_frames_in_backend_attention``).
+    """
     tc = config.train
     vlm_cfg = config.vlm
     assert vlm_cfg is not None
@@ -116,8 +137,26 @@ def _build_vlm_pipeline(config: JobConfig, dp_rank: int, dp_size: int) -> DataPi
         if not config.data.hf_dataset_name or not config.data.tokenizer_path:
             raise ValueError("VLM training requires data.hf_dataset_name and data.tokenizer_path")
 
-        from kempnerforge.data.vlm_dataset import HuggingFaceVLMDataset, VLMCollator
+        from kempnerforge.data.vlm_dataset import (
+            HuggingFaceVLMDataset,
+            PackedVLMCollator,
+            VLMCollator,
+        )
 
+        laid_out = config.data.pack_sequences or config.data.hf_max_images != 1
+        row_tokens = 0
+        if laid_out:
+            setting = "data.pack_sequences" if config.data.pack_sequences else "data.hf_max_images"
+            row_tokens = _row_tokens_per_image(tokens_per_image, setting)
+            visual_tokens = config.data.hf_max_images * config.views_per_sample * row_tokens
+            footprint = visual_tokens + vlm_cfg.max_text_len
+            if footprint > tc.seq_len:
+                raise ValueError(
+                    f"train.seq_len ({tc.seq_len}) cannot hold one document: {visual_tokens} "
+                    f"image tokens (data.hf_max_images={config.data.hf_max_images} x "
+                    f"{config.views_per_sample} views x {row_tokens}) + vlm.max_text_len "
+                    f"({vlm_cfg.max_text_len})"
+                )
         dataset = HuggingFaceVLMDataset(
             dataset_name=config.data.hf_dataset_name,
             split=config.data.hf_dataset_split,
@@ -128,12 +167,44 @@ def _build_vlm_pipeline(config: JobConfig, dp_rank: int, dp_size: int) -> DataPi
             prompt_field=config.data.hf_dataset_prompt_field or None,
             image_size=config.data.hf_image_size,
             dataset_config=config.data.hf_dataset_config,
+            max_images=config.data.hf_max_images,
+            tile_grid=vlm_cfg.tile_grid,
+            tile_global=vlm_cfg.tile_global,
         )
-        collator = VLMCollator(
-            pad_id=_resolve_pad_id(config.data.tokenizer_path),
-            max_text_len=vlm_cfg.max_text_len,
-        )
-        logger.info(f"VLM dataset: {len(dataset):,} samples from {config.data.hf_dataset_name}")
+        pad_id = _resolve_pad_id(config.data.tokenizer_path)
+        if laid_out:
+            collator = PackedVLMCollator(
+                pad_id=pad_id,
+                seq_len=tc.seq_len,
+                tokens_per_image=row_tokens,
+                max_docs_per_row=0 if config.data.pack_sequences else 1,
+            )
+            layout = "packed" if config.data.pack_sequences else "one per row"
+            logger.info(
+                f"VLM dataset: {len(dataset):,} samples from {config.data.hf_dataset_name}, "
+                f"up to {config.data.hf_max_images} images x {row_tokens} tokens + text "
+                f"per document, {layout} in rows of {tc.seq_len}"
+            )
+        else:
+            flash = (
+                on_cuda
+                and config.model.sdpa_backend == "flash"
+                and config.masks_frames_in_backend_attention()
+            )
+            if dataset.has_text_only_rows and flash:
+                raise ValueError(
+                    "A dataset with text-only rows is not supported with model.sdpa_backend='flash'"
+                )
+            collator = VLMCollator(
+                pad_id=pad_id,
+                max_text_len=vlm_cfg.max_text_len,
+                frame_mask=dataset.has_text_only_rows,
+            )
+            rows = "with" if dataset.has_text_only_rows else "without"
+            logger.info(
+                f"VLM dataset: {len(dataset):,} samples from {config.data.hf_dataset_name}, "
+                f"{rows} text-only rows"
+            )
 
     sampler = DistributedSampler(
         dataset,
@@ -152,10 +223,29 @@ def _build_vlm_pipeline(config: JobConfig, dp_rank: int, dp_size: int) -> DataPi
     return DataPipeline(dataloader=dataloader, dp_rank=dp_rank, dp_size=dp_size)
 
 
+def _configured_phases(config: JobConfig) -> list[TrainingPhase]:
+    """The run's data phases in start order: ``data.phases``, or the one ``anneal_*`` sets."""
+    if config.data.phases:
+        return sorted(config.data.phases, key=lambda p: p.start_step)
+    if config.data.anneal_start_step > 0 and config.data.anneal_weights:
+        return [
+            TrainingPhase(
+                start_step=config.data.anneal_start_step,
+                dataset_weights=dict(config.data.anneal_weights),
+            )
+        ]
+    return []
+
+
 def _build_mixture_pipeline(
     config: JobConfig, dp_rank: int, dp_size: int, eos_token_id: int | None
 ) -> DataPipeline:
-    """Weighted mixture over ``[[data.datasets]]`` sources."""
+    """Weighted mixture over ``[[data.datasets]]`` sources.
+
+    The sampler is built with the weights a data phase at step 0 sets, if one
+    does, and the weights of every later phase are checked against it here, so
+    weights the sampler would refuse stop the run before training starts.
+    """
     tc = config.train
 
     sub_datasets = []
@@ -169,6 +259,7 @@ def _build_mixture_pipeline(
                 file_pattern=config.data.file_pattern,
                 pack_sequences=config.data.pack_sequences,
                 eos_token_id=eos_token_id,
+                token_dtype=src.token_dtype or config.data.token_dtype,
             )
         elif src.hf_name:
             if not config.data.tokenizer_path:
@@ -185,19 +276,31 @@ def _build_mixture_pipeline(
         else:
             continue
         sub_datasets.append(ds)
-        names.append(src.name or src.path or src.hf_name)
+        names.append(src.mixture_name)
         weights.append(src.weight)
 
     mixture_dataset = MixtureDataset(sub_datasets, names)
+    base: dict[str, float] = dict(zip(names, weights, strict=True))
+    schedule = [
+        (phase.start_step, [phase.dataset_weights.get(name, base[name]) for name in names])
+        for phase in _configured_phases(config)
+    ]
     sampler = MixtureSampler(
         cumulative_sizes=mixture_dataset.cumulative_sizes,
-        weights=weights,
+        weights=next((w for start, w in schedule if start == 0), weights),
         num_replicas=dp_size,
         rank=dp_rank,
         shuffle=True,
         seed=tc.effective_data_seed,
         temperature=config.data.mix_temperature,
+        names=names,
     )
+    for start, phase_weights in schedule:
+        if start > 0:
+            try:
+                sampler.check_weights(phase_weights)
+            except ValueError as error:
+                raise ValueError(f"Data phase at step {start}: {error}") from error
     dataloader = StatefulDataLoader(
         mixture_dataset,
         batch_size=tc.batch_size,
@@ -228,6 +331,7 @@ def _build_mmap_pipeline(
         file_pattern=config.data.file_pattern,
         pack_sequences=config.data.pack_sequences,
         eos_token_id=eos_token_id,
+        token_dtype=config.data.token_dtype,
     )
     sampler = DistributedSampler(
         dataset,
@@ -268,15 +372,7 @@ def _build_hf_pipeline(config: JobConfig, dp_rank: int, dp_size: int) -> DataPip
             seed=tc.effective_data_seed,
             pack_sequences=config.data.pack_sequences,
         )
-        dataloader: Any = TorchDataLoader(
-            dataset,
-            batch_size=tc.batch_size,
-            num_workers=config.data.num_workers,
-            pin_memory=config.data.pin_memory,
-            prefetch_factor=(config.data.prefetch_factor if config.data.num_workers > 0 else None),
-            persistent_workers=config.data.num_workers > 0,
-            worker_init_fn=ignore_shutdown_signals_in_worker,
-        )
+        dataloader: Any = StreamingDataLoader(dataset, batch_size=tc.batch_size, config=config.data)
         logger.info(
             f"Dataset: streaming from {config.data.hf_dataset_name} "
             f"({config.data.hf_dataset_split}), rank={dp_rank}/{dp_size}"
@@ -311,17 +407,46 @@ def _build_hf_pipeline(config: JobConfig, dp_rank: int, dp_size: int) -> DataPip
     return DataPipeline(dataloader=dataloader, dp_rank=dp_rank, dp_size=dp_size)
 
 
-def build_data_pipeline(config: JobConfig, runtime: RuntimeContext) -> DataPipeline:
+class DataFn(Protocol):
+    """Builds the training data pipeline; ``build_data_pipeline`` is the default."""
+
+    def __call__(
+        self,
+        config: JobConfig,
+        runtime: RuntimeContext,
+        /,
+        *,
+        tokens_per_image: int | None = None,
+    ) -> DataPipeline:
+        """The pipeline this rank trains on.
+
+        The builder shards its own loader over the data-parallel ranks and
+        returns the ``dp_rank`` and ``dp_size`` it used, which must be
+        ``get_dp_info(runtime.device_mesh)``: the loop scales token counts by
+        ``dp_size``, and ``run_training`` refuses any other pair. Annealing
+        phases need ``mixture_dataset``, ``mixture_sampler`` and
+        ``mixture_weights``, and a resume restores the loader's position only
+        if it has ``state_dict`` and ``load_state_dict``.
+        """
+        ...
+
+
+def build_data_pipeline(
+    config: JobConfig, runtime: RuntimeContext, *, tokens_per_image: int | None = None
+) -> DataPipeline:
     """Build the training data pipeline for whichever ``[data]`` source is set.
 
     Returns an empty pipeline when no source is configured — the text and PP
-    step bodies then run on random tokens.
+    step bodies then run on random tokens. ``tokens_per_image`` is the slots one
+    image takes in a laid-out VLM row, packed or one document per row, read off
+    the built wrapper (``packed_tokens_per_image``).
     """
     eos_token_id = _resolve_eos_token_id(config)
     dp_rank, dp_size = get_dp_info(runtime.device_mesh)
 
     if config.is_vlm:
-        return _build_vlm_pipeline(config, dp_rank, dp_size)
+        on_cuda = runtime.device.type == "cuda"
+        return _build_vlm_pipeline(config, dp_rank, dp_size, tokens_per_image, on_cuda)
     if config.data.datasets:
         return _build_mixture_pipeline(config, dp_rank, dp_size, eos_token_id)
     if config.data.dataset_path:
@@ -336,6 +461,10 @@ def build_eval_dataloader(config: JobConfig, runtime: RuntimeContext) -> Any | N
 
     VLM + eval is out of scope on this branch: ``run_eval`` calls
     ``model(input_ids)``, which does not match ``VLMWrapper.forward``.
+
+    Raises:
+        ValueError: Under pipeline parallelism, the eval set gives a data-parallel
+            rank less than one full batch.
     """
     tc = config.train
     eval_config = config.eval
@@ -357,6 +486,7 @@ def build_eval_dataloader(config: JobConfig, runtime: RuntimeContext) -> Any | N
             data_dir=eval_config.dataset_path,
             seq_len=tc.seq_len + 1,
             file_pattern=eval_config.file_pattern,
+            token_dtype=eval_config.token_dtype,
         )
         logger.info(f"Eval dataset: {len(eval_dataset):,} samples from {eval_config.dataset_path}")
     elif eval_config.hf_dataset_name:
@@ -399,7 +529,19 @@ def build_eval_dataloader(config: JobConfig, runtime: RuntimeContext) -> Any | N
         shuffle=False,
         seed=tc.seed,
     )
-    return TorchDataLoader(eval_dataset, batch_size=tc.batch_size, sampler=eval_sampler)
+    loader = TorchDataLoader(
+        eval_dataset,
+        batch_size=tc.batch_size,
+        sampler=eval_sampler,
+        drop_last=config.distributed.pp > 1,
+    )
+    if config.distributed.pp > 1 and len(loader) == 0:
+        raise ValueError(
+            f"The eval set gives each data-parallel rank {len(eval_sampler)} samples, fewer "
+            f"than train.batch_size ({tc.batch_size}); pipeline-parallel eval drops a partial "
+            f"batch, so each rank needs at least one full batch."
+        )
+    return loader
 
 
 class _EvalTensorDataset(torch.utils.data.Dataset):
@@ -417,17 +559,14 @@ class _EvalTensorDataset(torch.utils.data.Dataset):
 
 
 def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> PhaseState:
-    """Resolve data-annealing phases and re-derive the active one on resume."""
-    phases: list[TrainingPhase] = []
-    if config.data.phases:
-        phases = sorted(config.data.phases, key=lambda p: p.start_step)
-    elif config.data.anneal_start_step > 0 and config.data.anneal_weights:
-        phases = [
-            TrainingPhase(
-                start_step=config.data.anneal_start_step,
-                dataset_weights=dict(config.data.anneal_weights),
-            )
-        ]
+    """Resolve data-annealing phases and apply each one active at ``step``, the run's first.
+
+    Every phase with ``start_step <= step`` is applied in order, so a phase at step 0 sets
+    the ``lr_scale``, and on a mixture the sampler weights, the first step of a fresh run
+    uses, and a resume re-derives the phase it stopped in. The ``lr_scale`` applies with or
+    without a mixture.
+    """
+    phases = _configured_phases(config)
 
     state = PhaseState(
         phases=phases,
@@ -435,49 +574,49 @@ def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> Phase
         temperature=config.data.mix_temperature,
     )
 
-    mixture, sampler = data.mixture_dataset, data.mixture_sampler
-    if step > 0 and phases and mixture is not None and sampler is not None:
-        for i, phase in enumerate(phases):
-            if step >= phase.start_step:
-                _apply_phase(phase, state, mixture, sampler)
-                state.next_idx = i + 1
-        if state.next_idx > 0:
-            logger.info(f"Resumed into phase {state.next_idx - 1}, lr_scale={state.lr_scale}")
+    for i, phase in enumerate(phases):
+        if step >= phase.start_step:
+            _apply_phase(phase, state, data)
+            state.next_idx = i + 1
+    if state.next_idx > 0:
+        logger.info(
+            f"Starting step {step} in phase {state.next_idx - 1}, lr_scale={state.lr_scale}"
+        )
 
     return state
 
 
-def _apply_phase(
-    phase: TrainingPhase,
-    state: PhaseState,
-    mixture: MixtureDataset,
-    sampler: MixtureSampler,
-) -> None:
+def _apply_phase(phase: TrainingPhase, state: PhaseState, data: DataPipeline) -> bool:
+    """Make ``phase`` the active one: its ``lr_scale``, and its weights on ``data``'s mixture.
+
+    Returns whether it reweighted a mixture.
+    """
+    state.lr_scale = phase.lr_scale
+    mixture, sampler = data.mixture_dataset, data.mixture_sampler
+    if mixture is None or sampler is None:
+        return False
     new_weights = [
         phase.dataset_weights.get(name, state.original_weights[name])
         for name in mixture.dataset_names
     ]
     sampler.update_weights(new_weights, temperature=state.temperature)
-    state.lr_scale = phase.lr_scale
+    return True
 
 
 def advance_phases(state: PhaseState, data: DataPipeline, step: int) -> bool:
     """Activate every phase whose ``start_step`` has been reached.
 
-    Returns True when at least one phase fired, so the caller can drop the
-    materialized data iterator and pick up the new sampler weights.
+    Each one sets the active ``lr_scale``, with or without a mixture, and the sampler
+    weights of ``data``'s mixture. Returns True when a phase reweighted the mixture, so the
+    caller can drop the materialized data iterator and pick up the new weights; a run
+    without a mixture keeps its iterator.
     """
-    mixture, sampler = data.mixture_dataset, data.mixture_sampler
-    if not state.phases or mixture is None or sampler is None:
-        return False
-
-    fired = False
+    reweighted = False
     while state.next_idx < len(state.phases) and step >= state.phases[state.next_idx].start_step:
         phase = state.phases[state.next_idx]
-        _apply_phase(phase, state, mixture, sampler)
+        reweighted |= _apply_phase(phase, state, data)
         logger.info(
             f"Phase transition at step {step}: phase={state.next_idx}, lr_scale={state.lr_scale}"
         )
         state.next_idx += 1
-        fired = True
-    return fired
+    return reweighted

@@ -3,8 +3,9 @@
 #
 # Mode: smoke.
 #
-# Runs end-to-end in <2 minutes on 1 GPU. Uses RandomVisionEncoder so no
-# HF download is needed. Shared Q/K/V/O self-attention + per-modality
+# Runs end-to-end in <2 minutes on 1 GPU. Uses RandomVisionEncoder, so no
+# encoder download; the dataset and the gpt2 tokenizer download from
+# Hugging Face on first use. Shared Q/K/V/O self-attention + per-modality
 # MoE FFN groups with expert-choice + Sigmoid routing (Lin et al. 2024,
 # arXiv:2407.21770). 2 text experts + 2 image experts at every layer.
 #
@@ -65,7 +66,8 @@ warmup_steps = 5
 min_lr_ratio = 0.1
 
 [data]
-# 30-sample COCO val substitute (sayakpaul/coco-30-val-2014). For a real
+# sayakpaul/coco-30-val-2014: 30,000 image-caption pairs sampled from the
+# COCO 2014 val split, about 4.9 GB to download on first use. For a real
 # training run, override via CLI: --data.hf_dataset_name=<your-dataset>
 hf_dataset_name = "sayakpaul/coco-30-val-2014"
 hf_dataset_split = "train"

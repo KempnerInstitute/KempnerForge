@@ -20,9 +20,9 @@ Registered optimizers: adamw, lion, schedule_free_adamw, muon
 Registry: kempnerforge/config/registry.py (registry.register_optimizer("<name>"))
 Optimizer builders live in: kempnerforge/training/optimizer.py
 Top-level builder: kempnerforge/training/optimizer.py::build_optimizer(model, config) — creates decay/no-decay param groups, looks up builder from registry, calls it
-Builder signature: fn(param_groups: list[dict], config: OptimizerConfig) -> torch.optim.Optimizer
+Builder signature: fn(param_groups: list[dict], config: OptimizerConfig, model: torch.nn.Module) -> torch.optim.Optimizer
 Config dataclass: kempnerforge/config/optimizer.py::OptimizerConfig
-Existing fields: name, lr, weight_decay, betas, eps, fused, muon_momentum, muon_ns_steps, muon_adam_lr, schedule_free_warmup_steps
+Existing fields: name, lr, weight_decay, betas, eps, fused, muon_momentum, muon_ns_steps, muon_adam_lr, muon_nesterov, muon_adjust_lr, muon_orthogonalize, muon_router, schedule_free_warmup_steps
 Existing tests: tests/unit/test_optimizer.py, tests/unit/test_additional_optimizers.py
 <!-- context-end -->
 
@@ -57,6 +57,7 @@ Assume preflight has passed.
         def _build_my_opt(
             param_groups: list[dict],
             config: OptimizerConfig,
+            model: torch.nn.Module,
         ) -> torch.optim.Optimizer:
             return MyOpt(
                 param_groups,
@@ -64,7 +65,7 @@ Assume preflight has passed.
                 ...,
             )
 
-    The builder MUST accept `param_groups` (a list of dicts built by `build_optimizer`) rather than a flat `model.parameters()`, because `build_optimizer` pre-splits decay and no-decay groups.
+    The builder MUST accept `param_groups` (a list of dicts built by `build_optimizer`) rather than a flat `model.parameters()`, because `build_optimizer` pre-splits decay and no-decay groups. It also gets the model, for a builder that routes parameters by the module that owns them; ignore it otherwise.
 
 3. Add optimizer-specific fields to `OptimizerConfig` in `kempnerforge/config/optimizer.py` if needed. Validate them in `__post_init__`. Keep defaults backward-compatible so existing configs do not break.
 
@@ -80,14 +81,16 @@ Assume preflight has passed.
 
 ## Verification
 - `uv run pytest tests/unit/test_optimizer.py tests/unit/test_additional_optimizers.py -v` passes.
-- `uv run ruff check kempnerforge/ tests/` is clean.
-- `uv run ruff format --check kempnerforge/ tests/` passes (CI runs this too).
+- `uv run ruff check .` is clean.
+- `uv run ruff format --check .` passes (CI runs this too).
 - Smoke test with the new optimizer: `uv run python scripts/train.py configs/train/debug.toml --data.dataset_path=<path> --optimizer.name=my_opt --train.max_steps=20`. Loss must decrease.
 
 ## Gotchas
-- `build_optimizer` passes a `param_groups` list, not a parameter generator. The builder signature must be `(param_groups, config)`.
+- `build_optimizer` passes a `param_groups` list, not a parameter generator. The builder signature must be `(param_groups, config, model)`.
 - `fused=True` paths require CUDA tensors. Guard with `config.fused and torch.cuda.is_available()` when passing `fused=` to a torch optimizer.
 - Schedule-free optimizers should be paired with `scheduler.name="none"`. Adding a scheduler on top of one that manages its own warmup inside `step()` will double-count.
+- Keep every counter `step()` reads in `state` or `param_groups`. Checkpoints go through `get_optimizer_state_dict`, which keeps only those two, so an extra top-level key from a custom `state_dict()` is lost on resume. A per-parameter step count belongs in the parameter's state under the key `step`, which torch does not cast to the parameter's dtype.
+- An optimizer that evaluates at another point than it trains at (as `schedule_free_adamw` does) exposes `eval_params()` and `train_params()`. The training loop evaluates between them, the checkpoint manager saves the model at the evaluation point and calls `train_params()` after a load, so `train_params()` must restore the training point exactly, and neither method may create state for a parameter that has none.
 - Do not add the optimizer to `__init__.py` re-exports. Discovery is via the registry only — re-exports create a second source of truth that drifts.
 - FSDP2 sharded params: optimizers see local shards via DTensor. Most torch optimizers handle this transparently; custom ops (like Muon's Newton-Schulz) need to be careful about `.to_local()` vs DTensor ops.
 - Registry entries are global. A second module registering the same name raises `ValueError` at import time — choose a unique name.

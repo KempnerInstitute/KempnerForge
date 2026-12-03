@@ -10,7 +10,9 @@ Two orthogonal features that work together:
   then 20% web + 80% books").
 
 Both are opt-in. Ignore this page unless you want multiple data
-sources in the same run.
+sources in the same run, or a phase that only scales the learning
+rate, which works on any run (see
+[Phases without a mixture](#phases-without-a-mixture)).
 
 ## Enabling mixing
 
@@ -39,7 +41,36 @@ name   = "books"
 
 Each source can be either a mmap directory (`path`) or a HuggingFace
 dataset (`hf_name`). `DataConfig.__post_init__` rejects a
-`DatasetSource` that has neither.
+`DatasetSource` that has neither. A source goes by its `name`, else its
+`path`, else its `hf_name`: its per-dataset metrics carry that name, and
+phase weights name the source by it. No two sources may go by one name,
+so `JobConfig.validate` refuses them, naming each shared name and its
+sources (see
+[Validation rules](../configuration/validation-rules.md#mixture-sources-that-share-a-name)).
+Two sources of one `hf_name`, under different `hf_config` values, need a
+`name` each.
+
+Only a text run builds the mixture. A VLM run reads its data from
+`data.hf_dataset_name` or `[video]`, so `JobConfig.validate` refuses
+`[[data.datasets]]` there (see
+[Validation rules](../configuration/validation-rules.md#a-mixture-on-a-vlm-run)).
+
+Every mmap source globs the same `data.file_pattern`, and each matched
+file is read by its own suffix, so one pattern can cover a `.bin` source
+and an `.npy` source. The `.bin` dtype is resolved per source: its own
+`token_dtype`, else `data.token_dtype`. Whichever applies must agree with
+the `metadata.yaml` in the source's directory, which decides when neither
+is set (see [Memory-mapped dataset](memory-mapped.md)). Set it on the
+source when sources differ, since `data.token_dtype` must agree with
+every source's `metadata.yaml`:
+
+```toml
+[[data.datasets]]
+path        = "/data/code_tokens"   # no metadata.yaml
+token_dtype = "uint16"
+weight      = 0.3
+name        = "code"
+```
 
 When `data.datasets` is non-empty, it overrides `data.dataset_path`
 and `data.hf_dataset_name` — the single-source paths are ignored.
@@ -50,7 +81,8 @@ In `training/data_pipeline.py`:
 
 1. Each `DatasetSource` builds a sub-dataset — `MemoryMappedDataset`
    or `HuggingFaceDataset` — with the global `tokenizer_path` and
-   `pack_sequences` setting.
+   `pack_sequences` setting, and its own `token_dtype` (or
+   `data.token_dtype`).
 2. `MixtureDataset(sub_datasets, names)` concatenates them:
 
    ```python
@@ -73,18 +105,19 @@ In `training/data_pipeline.py`:
 
 ## Weights, temperature, and oversampling
 
-The sampler normalizes raw `weights` into probabilities. Temperature
-`> 1` flattens the distribution:
+The sampler normalizes raw `weights` into probabilities in
+`_mixture_probs` (`kempnerforge/data/sampler.py`). Temperature `> 1`
+flattens the distribution:
 
 ```python
-# kempnerforge/data/sampler.py — MixtureSampler.__init__
 if temperature != 1.0:
     log_w = [math.log(max(w, 1e-12)) / temperature for w in weights]
     max_lw = max(log_w)
     scaled = [math.exp(lw - max_lw) for lw in log_w]
-    self._probs = [s / sum(scaled) for s in scaled]
-else:
-    self._probs = [w / sum(weights) for w in weights]
+    total = sum(scaled)
+    return [s / total for s in scaled]
+total_w = sum(weights)
+return [w / total_w for w in weights]
 ```
 
 After normalization, each dataset contributes `round(p * total) `
@@ -130,6 +163,13 @@ Constraints (enforced in `DataConfig.__post_init__`):
   `dataset_weights` falls back to its original weight from
   `[[data.datasets]]`.
 
+`dataset_weights` and the annealing shortcut below need the
+`[[data.datasets]]` mixture (see
+[Phases without a mixture](#phases-without-a-mixture)), and each of
+their keys must name one of its sources: `JobConfig.validate` refuses a
+key that names none, listing the sources' names (see
+[Validation rules](../configuration/validation-rules.md#mixture-weights-for-unknown-sources)).
+
 ### Annealing shortcut
 
 For the common "run normally, then switch for the last N steps"
@@ -154,37 +194,61 @@ Inside `training/loop.py`:
 while (current_phase_idx < len(active_phases)
        and step >= active_phases[current_phase_idx].start_step):
     phase = active_phases[current_phase_idx]
-    new_weights = [
-        phase.dataset_weights.get(name, original_weights_dict[name])
-        for name in dataset_names
-    ]
-    sampler.update_weights(new_weights, temperature=config.data.mix_temperature)
     phase_lr_scale = phase.lr_scale
+    if sampler is not None:                   # a [[data.datasets]] mixture
+        new_weights = [
+            phase.dataset_weights.get(name, original_weights_dict[name])
+            for name in dataset_names
+        ]
+        sampler.update_weights(new_weights, temperature=config.data.mix_temperature)
     current_phase_idx += 1
 ```
 
 Two effects:
 
-- **Sampler re-weighting** — `MixtureSampler.update_weights` recomputes
-  probabilities and target counts. Takes effect on the *next*
-  `__iter__()` call (so within the current epoch, the previous weights
-  are still in play; phase changes are clean at epoch boundaries).
-- **LR scale** — `phase_lr_scale` is applied to every optimizer param
-  group on each step: `pg["lr"] *= phase_lr_scale`. The base LR comes
-  from the scheduler; the phase scale is an overlay.
+- **Sampler re-weighting**, with a mixture: `MixtureSampler.update_weights`
+  recomputes probabilities and target counts, and the loop drops the batch
+  iterator, so the next step draws with the new weights. Inside an epoch,
+  that is the rest of the epoch, drawn from the samples the epoch has not
+  drawn yet (see [Phase changes inside an epoch](#phase-changes-inside-an-epoch)).
+- **LR scale**, on any run: `phase_lr_scale` is applied to every
+  optimizer param group on each step: `pg["lr"] *= phase_lr_scale`. The
+  base LR comes from the scheduler; the phase scale is an overlay.
+
+### Phases without a mixture
+
+A run on one source (`data.dataset_path` or `data.hf_dataset_name`) and
+every VLM run build no mixture. Their phases scale the learning rate
+from each `start_step`, at the same steps and across a resume as on a
+mixture run, and leave the data iterator alone:
+
+```toml
+[[data.phases]]
+start_step = 180_000
+lr_scale   = 0.3                       # cool down for the last steps
+```
+
+With nothing to reweight, a phase's `dataset_weights` and the annealing
+shortcut would be ignored, so `JobConfig.validate` refuses them on such
+a run, before the process group starts, with an error that names each
+field (see
+[Validation rules](../configuration/validation-rules.md#mixture-weights-without-a-mixture)).
+On a VLM run the same error also names any `[[data.datasets]]`.
 
 ### Resume into the right phase
 
-On auto-resume, `build_phase_state` replays the phase activations
-against the current `step` so the sampler and LR scale are correct
+At startup, `build_phase_state` replays the phase activations
+against the step the run starts at, the resumed step or a fresh run's
+step 0, so the LR scale, and the sampler of a mixture, are correct
 before the training loop starts:
 
 ```python
 # On load — re-derive phase state
 for i, phase in enumerate(active_phases):
     if step >= phase.start_step:
-        sampler.update_weights([...], temperature=...)
         phase_lr_scale = phase.lr_scale
+        if sampler is not None:
+            sampler.update_weights([...], temperature=...)
         current_phase_idx = i + 1
 ```
 
@@ -192,33 +256,73 @@ for i, phase in enumerate(active_phases):
 so the resume logic matches what was live at save time — see
 [Checkpointing § Train state](../checkpointing/train-state.md).
 
+### Phase changes inside an epoch
+
+A phase's `start_step` seldom falls on an epoch boundary. From that step
+on, the rest of the epoch draws with the new weights: its remaining
+positions are split across the datasets in proportion to the new weights,
+and each dataset fills its part from the samples this rank has not drawn
+in the epoch, before it repeats any. A dataset that no weighting of the
+epoch oversamples (asks for more samples than the rank's share holds)
+takes at most the samples it has left, and the positions it cannot fill go
+to the datasets with samples to spare, the most weighted first, so it
+draws no sample twice in the epoch. A dataset that a weighting of the
+epoch oversamples repeats samples once its undrawn ones run out, as that
+weighting does on its own. The epoch keeps its length, and the next epoch
+draws with the new weights from its start.
+
+The sampler records the weights the epoch drew with, from its start and
+from each position where they changed, and its state dict carries that
+record as `epoch_weights`. A resume at any step, before, at or after a
+change, draws what the uninterrupted run draws. Weights that differ at a
+resume, say from an added or edited phase or `anneal_start_step`, or an
+edited base weight or `mix_temperature`, take effect at the saved position
+like any other change. A checkpoint saved without the record resumes the
+epoch as if the current weights had held from its start, which can skip or
+repeat samples for the rest of that epoch.
+
 ## Per-source metrics
 
-Each `MixtureDataset` sample has a `dataset_idx` field. The training
-loop breaks the loss down per source so you can see which dataset is
-contributing what:
+Each `MixtureDataset` sample has a `dataset_idx` field. On each logged
+step the training loop breaks the loss down per source so you can see
+which dataset is contributing what; the overall loss stays `train/loss`:
 
 ```
-loss/total  = 2.41
-loss/web    = 2.18    (0.5 of samples)
-loss/code   = 3.02    (0.3 of samples)
-loss/books  = 2.22    (0.2 of samples)
+loss/web          = 2.18
+loss/code         = 3.02
+loss/books        = 2.22
+data/web/tokens   = 65536
+data/code/tokens  = 40960
+data/books/tokens = 24576
 ```
+
+`loss/{name}` is the token-weighted cross-entropy of that source's
+labeled tokens and `data/{name}/tokens` the positions drawn from it in
+that step, both over every data-parallel rank (see
+[Data mixing how-to § Per-dataset metrics](../how-to/data-mixing-annealing.md#per-dataset-metrics)).
 
 Exposed names come from `DatasetSource.name` (auto-derived from
 `path` / `hf_name` if left blank).
 
 ## Limitations
 
-- Sampler weight changes are per-epoch: `update_weights` takes effect
-  on the next iteration, not mid-epoch.
-- `MixtureSampler` doesn't expose a true `load_state_dict` for
-  skip-ahead — `StatefulDataLoader` calls `set_skip()` on it, which
-  the sampler honors, but mid-epoch exact reproducibility across
-  weight changes is not guaranteed.
+- A mixture's resume position counts this rank's samples, so it resumes
+  only on the data-parallel size that saved it; on another size the
+  loader raises `DataPositionError`, and a warm start, or an auto-resume
+  with `checkpoint.ignore_rank_state_mismatch = true`, starts the data at
+  its first sample with a warning instead (see
+  [Stateful dataloader § Resuming on another data-parallel size](stateful-dataloader.md#resuming-on-another-data-parallel-size)).
 - All sub-datasets share the same global `tokenizer_path` and
   `pack_sequences` setting. Multiple tokenizers in one run is not
   supported.
+- A source with fewer samples than data-parallel ranks can only have
+  weight 0. A rank's share of a source is `size // dp_size` samples, so
+  such a source would never be drawn. The run refuses it when it builds
+  the mixture, naming it, unless a data phase at step 0 gives it weight 0
+  (a `[[data.datasets]]` weight must be positive), and it refuses any
+  later phase that gives it a positive weight, including a phase that
+  leaves it out and so gives it back its base weight, before training
+  starts (see [Sampler § `MixtureSampler`](sampler.md#mixturesampler)).
 
 ## See also
 

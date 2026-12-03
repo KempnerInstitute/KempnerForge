@@ -100,11 +100,17 @@ def _build_random(
 class _HFVisionEncoder(VisionEncoder):
     """Shared wrapper for HuggingFace vision encoders (SigLIP2, CLIP, ...).
 
+    ``feature_dim`` is the width of the features the tower returns. Left
+    ``None``, it is read from the tower config's ``hidden_size``, and a config
+    without one raises ``ValueError`` asking for ``vision_encoder.feature_dim``.
+
     The HF model's vision tower produces patch tokens. CLIP-family towers
     prepend a CLS token at position 0; SigLIP/SigLIP2 towers do not. The
     ``has_cls_token`` flag tells the encoder which architecture it wraps so
     ``num_tokens`` reflects the actual forward output shape, and the
     ``strip_cls`` flag controls whether to drop position 0 before returning.
+    ``drop_pooling_head`` removes the tower's attention-pooling head (SigLIP's
+    ``head``), which HF runs for a pooled output this encoder discards.
     """
 
     def __init__(
@@ -112,6 +118,8 @@ class _HFVisionEncoder(VisionEncoder):
         path: str,
         strip_cls: bool = False,
         has_cls_token: bool = True,
+        drop_pooling_head: bool = False,
+        feature_dim: int | None = None,
     ) -> None:
         super().__init__()
         if strip_cls and not has_cls_token:
@@ -127,9 +135,17 @@ class _HFVisionEncoder(VisionEncoder):
                 "Install it or use the 'random' encoder for tests."
             ) from e
         if not path:
-            raise ValueError("vlm.vision_encoder_path must be set for HF-backed vision encoders")
+            raise ValueError(
+                "vision_encoder.path must be set for HF-backed vision encoders: set it to the "
+                "Hugging Face Hub id or the local directory of the pretrained model"
+            )
         model = AutoModel.from_pretrained(path)
         vision_tower = getattr(model, "vision_model", model)
+        if drop_pooling_head:
+            if not getattr(vision_tower, "use_head", False):
+                raise ValueError(f"{path} has no pooling head to drop")
+            vision_tower.use_head = False
+            del vision_tower.head
         self.vision_tower = vision_tower
         self._strip_cls = strip_cls
         self._has_cls_token = has_cls_token
@@ -139,7 +155,15 @@ class _HFVisionEncoder(VisionEncoder):
         patch_size = getattr(cfg, "patch_size", 16) if cfg is not None else 16
         hidden = getattr(cfg, "hidden_size", None) if cfg is not None else None
         n_patches = (image_size // patch_size) ** 2
-        self.feature_dim = int(hidden) if hidden else -1
+        if feature_dim is None:
+            if not hidden:
+                raise ValueError(
+                    f"The vision tower loaded from vision_encoder.path = {path!r} has no "
+                    "hidden_size in its config, so the width of its features is unknown; set "
+                    "vision_encoder.feature_dim to that width"
+                )
+            feature_dim = int(hidden)
+        self.feature_dim = feature_dim
         if has_cls_token and not strip_cls:
             self.num_tokens = n_patches + 1
         else:
@@ -158,14 +182,19 @@ def _build_siglip2(
     path: str,
     num_tokens: int | None = None,
     feature_dim: int | None = None,
+    drop_pooling_head: bool = False,
     **_: Any,
 ) -> VisionEncoder:
     """Builder for a SigLIP2 vision tower. SigLIP2 has no CLS token."""
-    enc = _HFVisionEncoder(path, strip_cls=False, has_cls_token=False)
+    enc = _HFVisionEncoder(
+        path,
+        strip_cls=False,
+        has_cls_token=False,
+        feature_dim=feature_dim,
+        drop_pooling_head=drop_pooling_head,
+    )
     if num_tokens is not None:
         enc.num_tokens = num_tokens
-    if feature_dim is not None:
-        enc.feature_dim = feature_dim
     return enc
 
 
@@ -180,9 +209,7 @@ def _build_clip(
     token; we strip it so ``num_tokens`` matches the number of image
     patches.
     """
-    enc = _HFVisionEncoder(path, strip_cls=True, has_cls_token=True)
+    enc = _HFVisionEncoder(path, strip_cls=True, has_cls_token=True, feature_dim=feature_dim)
     if num_tokens is not None:
         enc.num_tokens = num_tokens
-    if feature_dim is not None:
-        enc.feature_dim = feature_dim
     return enc

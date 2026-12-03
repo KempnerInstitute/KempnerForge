@@ -25,12 +25,17 @@ lr = 0.003
 All four go through
 [`build_optimizer`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/optimizer.py),
 which splits parameters into two groups before handing them to the
-chosen builder:
+chosen builder.
+
+Under the default `optimizer.weight_decay_scope`:
 
 - **Decay group** — 2D+ parameters without `"bias"` in the name get
   `weight_decay = config.weight_decay`.
 - **No-decay group** — 1D parameters (norm scales, biases) and any
   parameter whose name contains `"bias"` get `weight_decay = 0.0`.
+
+With `weight_decay_scope = "all"` every parameter joins the decay group
+and the no-decay group is empty.
 
 So `weight_decay` and `lr` mean the same thing across optimizers;
 `betas` is shared by AdamW, Lion (interpretation differs), Muon's
@@ -79,11 +84,11 @@ optimizers read it.
 ```toml
 [optimizer]
 name = "muon"
-lr = 0.003            # for 2D matrices (Newton-Schulz orthogonalized)
+lr = 0.003            # for the matrices Muon orthogonalizes
 weight_decay = 0.1
 muon_momentum = 0.95
 muon_ns_steps = 5
-muon_adam_lr = 3e-4   # Optional: LR for 1D params. Default = same as `lr`.
+muon_adam_lr = 3e-4   # Optional: LR for the AdamW fallback group. Default = same as `lr`.
 ```
 
 Muon orthogonalizes the 2D momentum update via a 5-step Newton-Schulz
@@ -93,15 +98,17 @@ much larger than an AdamW LR on the same model.
 [`configs/train/7b_16gpu_muon.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_muon.toml)
 uses `lr = 0.003` as a working reference.
 
-**Split under the hood.** `build_optimizer` routes each parameter
-based on [`_is_muon_eligible`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/optimizer.py):
+**Split under the hood.** Muon's builder routes each parameter by the
+module that owns it, with
+[`_muon_matrices`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/optimizer.py):
 
-- **Muon group**: 2D+ parameters with a reasonable aspect ratio
-  (`max(m, n) / min(m, n) <= 10`). Transformer blocks' weight matrices
-  qualify.
-- **AdamW fallback group**: 1D params (biases, norm scales) and
-  highly-rectangular matrices (embeddings, output heads — where
-  `X @ X^T` would be `vocab_size × vocab_size`).
+- **Muon group**: the weight of every `nn.Linear` except the output
+  head and, unless `muon_router = true`, the MoE router gates, whatever
+  its shape: the attention, MLP and unpacked expert projections.
+- **AdamW fallback group**: the token embedding and output head, any
+  other `nn.Embedding` or conv kernel, MoE router gates (unless
+  `muon_router = true`), packed expert weights, and 1D params (biases,
+  norm scales).
 
 The builder logs the two counts. For `7b_16gpu_muon.toml`:
 
@@ -110,21 +117,25 @@ Muon: 6,979,321,856 params (NS-orthogonalized), 1,050,939,392 params (AdamW fall
 ```
 
 Nearly all of the AdamW share is the embedding and the output head,
-128256 × 4096 each: the head is untied by default (`tie_embeddings = false`)
-and just as rectangular, so both fall back.
+128256 × 4096 each: the head is untied by default (`tie_embeddings = false`),
+so both are there.
 
 **LR coupling.** Muon's scheduler sees only the Muon param groups.
-Before every Muon `step()`, the internal AdamW LR is rescaled by
-`muon_current_lr / muon_initial_lr` so both groups follow the same
-warmup/decay curve. If you set `muon_adam_lr`, it's the *initial* LR
-for the 1D group, then tracks the Muon schedule shape.
+In every Muon `step()`, before the internal AdamW steps, its LR is set
+to its base LR times `muon_current_lr / muon_peak_lr` so both groups
+follow the same warmup/decay curve. If you set `muon_adam_lr`, it's the
+peak LR for the AdamW fallback group, times a module's multiplier under
+`optimizer.lr_multipliers`, and `muon_peak_lr` is the peak the scheduler
+runs Muon from, so a resume or warm start that continues a schedule
+saved under another `optimizer.lr` keeps the fallback at `muon_adam_lr`
+times the schedule's factor. Unset, the fallback runs at Muon's LR.
 
-**FSDP2 interaction.** Newton-Schulz runs on each rank's local shard
-of the weight matrix rather than the fully gathered matrix — an
-approximation documented in the
-[`Muon` docstring](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/optimizer.py).
-Works in practice at 16+ GPU scale; the reference Muon config has been
-validated there.
+**FSDP2 interaction.** Under the default `muon_orthogonalize = "local"`,
+Newton-Schulz runs on each rank's shard of a weight on its own, an
+approximation whose measured gap the
+[`Muon` docstring](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/optimizer.py)
+states; `muon_orthogonalize = "exact"` orthogonalizes the full matrix
+(see [Optimizers § muon](../training/optimizers.md#muon)).
 
 ## Schedule-Free AdamW
 
@@ -156,16 +167,17 @@ Internal LR warmup is controlled by `schedule_free_warmup_steps`
 (default 0 = no warmup). Use a few hundred to stabilize early training.
 
 **Memory.** Three state tensors per parameter (`z`, `v` = second
-moment, `x` = Polyak average) + the `weight_sum` scalar — larger
-footprint than AdamW's two.
+moment, `x` = Polyak average) + the `weight_sum` and `step` scalars, a
+larger footprint than AdamW's two.
 
-**Eval quirk.** Best downstream numbers come from evaluating the
-Polyak-averaged `x` rather than the training point `y`. The class
-exposes `eval_params()` and `train_params()` to swap the parameters
-in place, but the training loop does **not** call them automatically.
-If you run `scripts/eval.py` on a schedule-free checkpoint, you're
-evaluating `y` unless you patch in those calls — usually close, but
-not optimal.
+**Eval point.** Best downstream numbers come from evaluating the
+Polyak-averaged `x` rather than the training point `y` the gradients
+are taken at, and that is what both eval paths see. The training loop
+swaps `x` in around `run_eval` with `eval_params()` and back to `y`
+with `train_params()`, bit for bit, and a checkpoint's model entry
+holds `x`, so `scripts/eval.py` on a schedule-free checkpoint evaluates
+`x` too. A checkpoint written before checkpoints held `x` has `y` in
+its model entry.
 
 ## Running a fair comparison
 

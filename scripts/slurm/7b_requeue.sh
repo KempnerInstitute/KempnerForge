@@ -11,13 +11,13 @@
 #SBATCH --time=7-00:00:00
 #SBATCH --output=logs/%j_%x.out
 #SBATCH --error=logs/%j_%x.err
-#SBATCH --signal=B:SIGTERM@120
+#SBATCH --signal=SIGTERM@120
 #SBATCH --requeue
 
 set -euo pipefail
 
 CONFIG="configs/train/7b_16gpu_adamw.toml"
-OVERRIDES="$@"
+OVERRIDES=("$@")
 
 NNODES="${SLURM_NNODES}"
 NGPUS_PER_NODE="${SLURM_GPUS_PER_NODE:-4}"
@@ -33,8 +33,8 @@ export NCCL_SOCKET_IFNAME="${IB_IFNAME}"
 export NCCL_IB_DISABLE=0
 export NCCL_NET_GDR_LEVEL=2
 export NCCL_IB_GID_INDEX=3
-export NCCL_TIMEOUT=1800
 export GLOO_SOCKET_IFNAME="${IB_IFNAME}"
+export KEMPNERFORGE_SHUTDOWN_LEAD_SEC="${KEMPNERFORGE_SHUTDOWN_LEAD_SEC:-120}"
 
 mkdir -p logs
 
@@ -46,9 +46,9 @@ echo "Total GPUs:   $((NNODES * NGPUS_PER_NODE))"
 echo "Master:       ${MASTER_ADDR}:${MASTER_PORT}"
 echo "IB interface: ${IB_IFNAME}"
 echo "Config:       ${CONFIG}"
-echo "Overrides:    ${OVERRIDES}"
+echo "Overrides:    ${OVERRIDES[*]}"
 echo "Restart cnt:  ${SLURM_RESTART_COUNT:-0}"
 echo "=================================================="
 
 srun --kill-on-bad-exit=1 \
-    uv run python scripts/train.py "${CONFIG}" ${OVERRIDES}
+    uv run python scripts/train.py "${CONFIG}" "${OVERRIDES[@]}"

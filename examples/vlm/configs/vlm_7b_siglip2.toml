@@ -4,8 +4,10 @@
 #
 # Tokenizer: meta-llama/Meta-Llama-3-8B (vocab_size = 128256). The SigLIP2
 # family uses the Llama-3 vocab to match a real Llama-3 + SigLIP2
-# production target. Other configs in this folder use gpt2 (vocab_size =
+# production target. Most other configs in this folder use gpt2 (vocab_size =
 # 50257) for fast smoke iteration.
+# The Llama-3 tokenizer is gated: it needs access granted on its Hugging
+# Face page and a token (HF_TOKEN or hf auth login) before the first run.
 #
 # max_seq_len allocation (JD/MoT): residual_image_tokens + max_text_len.
 # Image tokens prepend the text sequence in the residual stream, so the
@@ -16,20 +18,26 @@
 # Target: 4-8 GPU single node via FSDP2. Pipeline parallelism with VLM is
 # not supported on this branch (JobConfig.validate raises).
 #
-# Memory per GPU (4x GPU, bf16 params, bf16 activations with full AC):
-#   Backbone sharded: 7B / 4 * 16 bytes = 28 GB
-#   SigLIP2 vision tower (frozen): ~1.5 GB full replica per rank
-#   Adapter: negligible
-#   Leaves ~90 GB / H100 for activations and grad accumulation headroom.
+# Memory per GPU, measured on 4x H200 over 10 optimizer steps (full AC,
+# grad_accum_steps = 4):
+#   peak allocated ~52.3 GiB, peak reserved ~65.1 GiB, of 140 GiB
+#   ~11.7 GiB stays allocated between steps: the 8.05B trainable params and
+#   their AdamW moments in bf16, sharded 4 ways, plus the frozen SigLIP2
+#   vision tower (93M params), a full replica per rank
+#   with grad_accum_steps > 1, every GPU also keeps the unsharded fp32
+#   gradient of each trainable param until the last micro-step:
+#   8.05B x 4 bytes = ~30 GiB of the peak
 #
 # Usage:
 #   uv run torchrun --nproc_per_node=4 examples/vlm/train.py examples/vlm/configs/vlm_7b_siglip2.toml
 #
 # Data:
-#   Default hf_dataset_name is a 30-sample COCO val substitute
-#   (sayakpaul/coco-30-val-2014) so a fresh clone runs without external
-#   setup. This config runs 5000 steps; the 30-sample default will
-#   memorize in <1 epoch. Override via CLI for real training, e.g.:
+#   Default hf_dataset_name is sayakpaul/coco-30-val-2014: 30,000
+#   image-caption pairs sampled from the COCO 2014 val split, about 4.9 GB
+#   to download on first use.
+#   On 4 GPUs a step takes 64 samples (batch_size 4 x grad_accum_steps 4 x
+#   4 ranks), so the 5000 steps pass over the default data about 11 times.
+#   Override via CLI for real training, e.g.:
 #     --data.hf_dataset_name=<larger-dataset-or-local-path>
 #   For a local Karpathy-split COCO dataset, see examples/vlm/scripts/prep_vlm_coco.py
 #   which writes a save_to_disk directory you can point this field at.

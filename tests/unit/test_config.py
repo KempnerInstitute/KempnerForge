@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import logging
 import random
+import re
+import shlex
 import sys
+import typing
 from pathlib import Path
 
 import numpy as np
@@ -32,7 +37,8 @@ from kempnerforge.config.schema import (
     VisionEncoderConfig,
     VLMConfig,
 )
-from kempnerforge.config.vlm import MoMaConfig
+from kempnerforge.config.video import VideoConfig
+from kempnerforge.config.vlm import DEFAULT_MODULE_PATTERNS
 
 
 class TestModelConfig:
@@ -147,6 +153,23 @@ class TestModelConfig:
         m = ModelConfig(num_experts=0, moe_top_k=99)
         assert m.is_moe is False
 
+    @pytest.mark.parametrize(
+        ("num_experts", "tie_embeddings", "expected"),
+        [
+            pytest.param(0, False, True, id="dense-untied"),
+            pytest.param(2, False, False, id="moe"),
+            pytest.param(0, True, False, id="tied"),
+            pytest.param(2, True, False, id="moe-tied"),
+        ],
+    )
+    def test_tp_sequence_parallel_only_for_dense_untied_models(
+        self, num_experts, tie_embeddings, expected
+    ):
+        """Tensor parallelism shards activations along the sequence only when the model is
+        dense and does not tie its embeddings."""
+        m = ModelConfig(num_experts=num_experts, moe_top_k=1, tie_embeddings=tie_embeddings)
+        assert m.tp_sequence_parallel is expected
+
     def test_moe_rejects_zero_top_k(self):
         with pytest.raises(ValueError, match="moe_top_k must be positive"):
             ModelConfig(num_experts=8, moe_top_k=0)
@@ -154,6 +177,10 @@ class TestModelConfig:
     def test_moe_rejects_zero_frequency(self):
         with pytest.raises(ValueError, match="moe_frequency must be positive"):
             ModelConfig(num_experts=8, moe_frequency=0)
+
+    def test_moe_rejects_negative_shared_experts(self):
+        with pytest.raises(ValueError, match="moe_shared_experts must be >= 0, got -1"):
+            ModelConfig(num_experts=8, moe_shared_experts=-1)
 
     def test_moe_param_estimate(self):
         dense = ModelConfig(dim=256, n_layers=2, n_heads=4, vocab_size=1000)
@@ -251,6 +278,43 @@ class TestTrainConfig:
         with pytest.raises(ValueError, match="'fp16' is not supported: .*no loss scaling"):
             _ = config.param_dtype
 
+    def test_fp32_master_weights_default_off(self) -> None:
+        t = TrainConfig()
+        assert t.fp32_master_weights is False
+        assert t.master_dtype == t.param_dtype == torch.bfloat16
+
+    @pytest.mark.parametrize(
+        ("mixed_precision", "compute"),
+        [("bf16", torch.bfloat16), ("fp8", torch.bfloat16)],
+    )
+    def test_fp32_master_weights_keep_the_compute_dtype(
+        self, mixed_precision: str, compute: torch.dtype
+    ) -> None:
+        t = TrainConfig(mixed_precision=mixed_precision, fp32_master_weights=True)
+        assert t.param_dtype == compute
+        assert t.master_dtype == torch.float32
+
+    def test_fp32_master_weights_rejected_with_fp32(self) -> None:
+        with pytest.raises(ValueError, match="no effect with mixed_precision='fp32'"):
+            TrainConfig(mixed_precision="fp32", fp32_master_weights=True)
+
+    def test_fp32_master_weights_from_cli(self) -> None:
+        config = load_config(cli_args=["--train.fp32_master_weights=true"])
+        assert config.train.master_dtype == torch.float32
+
+    def test_tf32_defaults_off(self) -> None:
+        assert TrainConfig().tf32 is False
+
+    def test_tf32_from_cli(self) -> None:
+        assert load_config(cli_args=["--train.tf32=true"]).train.tf32 is True
+
+    def test_fp32_cross_entropy_defaults_off(self) -> None:
+        assert TrainConfig().fp32_cross_entropy is False
+
+    def test_fp32_cross_entropy_from_cli(self) -> None:
+        config = load_config(cli_args=["--train.fp32_cross_entropy=true"])
+        assert config.train.fp32_cross_entropy is True
+
     def test_data_seed_defaults_to_none(self):
         assert TrainConfig().data_seed is None
 
@@ -262,6 +326,35 @@ class TestTrainConfig:
         t = TrainConfig(seed=123, data_seed=456)
         assert t.effective_data_seed == 456
         assert t.seed == 123
+
+    def test_nan_detection_defaults_keep_the_shipped_behavior(self) -> None:
+        """A config that sets neither field, as every config before them, keeps warn and 10."""
+        for t in (TrainConfig(), load_config("configs/train/debug.toml", cli_args=[]).train):
+            assert (t.nan_action, t.nan_max_consecutive) == ("warn", 10)
+
+    @pytest.mark.parametrize("action", ["warn", "skip", "raise"])
+    def test_nan_action_accepts_the_detector_actions(self, action: str) -> None:
+        assert TrainConfig(nan_action=action).nan_action == action  # type: ignore[arg-type]
+
+    def test_rejects_an_unknown_nan_action(self) -> None:
+        with pytest.raises(ValueError, match="nan_action must be one of"):
+            TrainConfig(nan_action="ignore")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("count", [0, -1])
+    def test_rejects_a_non_positive_nan_max_consecutive(self, count: int) -> None:
+        with pytest.raises(ValueError, match="nan_max_consecutive must be positive"):
+            TrainConfig(nan_max_consecutive=count)
+
+    def test_nan_detection_from_cli(self) -> None:
+        config = load_config(cli_args=["--train.nan_action=raise", "--train.nan_max_consecutive=3"])
+        assert config.train.nan_action == "raise"
+        assert config.train.nan_max_consecutive == 3
+
+    def test_unknown_nan_action_is_rejected_from_toml(self, tmp_path: Path) -> None:
+        toml = tmp_path / "nan.toml"
+        toml.write_text('[train]\nnan_action = "ignore"\n')
+        with pytest.raises(ValueError, match="not in allowed Literal"):
+            load_config(str(toml), cli_args=[])
 
 
 class TestOptimizerConfig:
@@ -380,9 +473,38 @@ class TestCheckpointConfig:
         with pytest.raises(ValueError, match="interval must be positive"):
             CheckpointConfig(interval=0)
 
-    @pytest.mark.parametrize("keys", [[], ["model"], ["optimizer"], ["model", "optimizer"]])
-    def test_exclude_from_loading_accepts_the_two_state_keys(self, keys):
+    @pytest.mark.parametrize(
+        "keys",
+        [
+            [],
+            ["model"],
+            ["optimizer"],
+            ["model", "optimizer"],
+            ["optimizer", "train_state"],
+            ["train_state", "optimizer"],
+        ],
+    )
+    def test_exclude_from_loading_accepts_the_state_keys(self, keys):
         assert CheckpointConfig(exclude_from_loading=keys).exclude_from_loading == keys
+
+    @pytest.mark.parametrize(
+        "keys",
+        [["train_state"], ["model", "train_state"], ["model", "optimizer", "train_state"]],
+    )
+    def test_train_state_is_rejected_outside_the_weights_only_pair(self, keys):
+        with pytest.raises(ValueError, match="must be \\['optimizer', 'train_state'\\]"):
+            CheckpointConfig(exclude_from_loading=keys)
+
+    @pytest.mark.parametrize(
+        "keys", [["optimizer", "optimizer"], ["optimizer", "train_state", "train_state"]]
+    )
+    def test_exclude_from_loading_rejects_a_repeated_key(self, keys):
+        with pytest.raises(ValueError, match="repeats a key"):
+            CheckpointConfig(exclude_from_loading=keys)
+
+    def test_exclude_from_loading_rejects_a_bare_string(self):
+        with pytest.raises(ValueError, match="must be a list"):
+            CheckpointConfig(exclude_from_loading="optimizer")  # type: ignore[arg-type]
 
     @pytest.mark.parametrize(
         "keys",
@@ -397,6 +519,19 @@ class TestCheckpointConfig:
         toml = tmp_path / "ckpt.toml"
         toml.write_text('[checkpoint]\nexclude_from_loading = ["lm_head"]\n')
         with pytest.raises(ValueError, match="exclude_from_loading"):
+            load_config(str(toml), cli_args=[])
+
+    @pytest.mark.parametrize("keys", [[["optimizer", "train_state"]], [{"optimizer": True}]])
+    def test_exclude_from_loading_rejects_unhashable_elements(self, keys):
+        with pytest.raises(
+            ValueError, match="accepts only 'model', 'optimizer' and/or 'train_state'"
+        ):
+            CheckpointConfig(exclude_from_loading=keys)
+
+    def test_nested_exclude_from_loading_is_validated_from_toml(self, tmp_path):
+        toml = tmp_path / "ckpt.toml"
+        toml.write_text('[checkpoint]\nexclude_from_loading = [["optimizer", "train_state"]]\n')
+        with pytest.raises(ValueError, match="accepts only"):
             load_config(str(toml), cli_args=[])
 
     def test_dyn_ckpt_window_defaults_to_none(self):
@@ -493,6 +628,46 @@ class TestDataConfig:
         with pytest.raises(ValueError, match="prefetch_factor must be >= 1"):
             DataConfig(prefetch_factor=0)
 
+    def test_token_dtype_defaults_to_empty(self):
+        assert DataConfig().token_dtype == ""
+
+    @pytest.mark.parametrize("dtype", ["uint16", "uint32"])
+    def test_token_dtype_accepts_uint16_and_uint32(self, dtype):
+        assert DataConfig(token_dtype=dtype).token_dtype == dtype
+
+    @pytest.mark.parametrize("dtype", ["int32", "uint8", "u2", "UINT16"])
+    def test_token_dtype_rejects_anything_else(self, dtype):
+        with pytest.raises(ValueError, match="data.token_dtype must be 'uint16' or 'uint32'"):
+            DataConfig(token_dtype=dtype)
+
+    def test_token_dtypes_load_from_toml_and_cli(self, tmp_path):
+        toml = tmp_path / "data.toml"
+        toml.write_text(
+            '[data]\ntoken_dtype = "uint16"\n\n'
+            '[[data.datasets]]\npath = "/d/a"\ntoken_dtype = "uint32"\n\n'
+            '[eval]\ntoken_dtype = "uint16"\n'
+        )
+        config = load_config(str(toml), cli_args=["--eval.token_dtype=uint32"])
+        assert config.data.token_dtype == "uint16"
+        assert config.data.datasets[0].token_dtype == "uint32"
+        assert config.eval.token_dtype == "uint32"
+
+    def test_invalid_token_dtype_override_fails_at_load(self):
+        with pytest.raises(ValueError, match="data.token_dtype must be 'uint16' or 'uint32'"):
+            load_config(cli_args=["--data.token_dtype=int32"])
+
+    @pytest.mark.parametrize("value", ["0", "False", "None"])
+    def test_falsy_non_string_override_fails_at_load(self, value):
+        """The loader keeps ``0``, ``False`` and ``None`` as non-strings, so they fail too."""
+        with pytest.raises(ValueError, match="data.token_dtype must be 'uint16' or 'uint32'"):
+            load_config(cli_args=[f"--data.token_dtype={value}"])
+
+    def test_falsy_toml_value_fails_at_load(self, tmp_path):
+        toml = tmp_path / "data.toml"
+        toml.write_text("[data]\ntoken_dtype = false\n")
+        with pytest.raises(ValueError, match="data.token_dtype must be 'uint16' or 'uint32'"):
+            load_config(str(toml), cli_args=[])
+
 
 class TestMetricsConfig:
     def test_rejects_zero_log_interval(self):
@@ -569,6 +744,31 @@ class TestJobConfig:
         )
         config.validate(world_size=1)
 
+    def test_validate_moe_fp32_master_weights_on_one_gpu_rejected(self) -> None:
+        config = JobConfig(
+            model=ModelConfig(num_experts=8, moe_top_k=2),
+            train=TrainConfig(fp32_master_weights=True),
+        )
+        with pytest.raises(ValueError, match="fp32_master_weights with an MoE model"):
+            config.validate(world_size=1)
+
+    def test_validate_moe_fp32_master_weights_under_fsdp2_passes(self) -> None:
+        config = JobConfig(
+            model=ModelConfig(num_experts=8, moe_top_k=2),
+            train=TrainConfig(fp32_master_weights=True),
+        )
+        config.validate(world_size=2)
+
+    @pytest.mark.parametrize("arch", [None, "joint_decoder", "cross_attention", "mot"])
+    @pytest.mark.parametrize("router", ["sigmoid_topk", "softmax_topk"])
+    @pytest.mark.parametrize("mode", list(ActivationCheckpointing))
+    def test_validate_every_router_passes_with_every_ac_mode(self, arch, router, mode) -> None:
+        """A checkpoint's recompute leaves the routers' state alone, so no pairing is refused."""
+        config = _vlm_job(arch, num_experts=2)
+        config.model.moe_router = router
+        config.train.activation_checkpointing = mode
+        config.validate(world_size=1)
+
     def test_validate_dense_with_pp_passes(self):
         config = JobConfig(
             model=ModelConfig(tie_embeddings=False),
@@ -609,6 +809,20 @@ class TestJobConfig:
         config = JobConfig(distributed=DistributedConfig(pp=2, dp_shard=1))
         config.validate(world_size=2)
 
+    def test_pp_eval_steps_must_be_a_multiple_of_grad_accum_steps(self):
+        def job(pp: int, steps: int, enabled: bool = True) -> JobConfig:
+            return JobConfig(
+                distributed=DistributedConfig(pp=pp, dp_shard=1),
+                train=TrainConfig(grad_accum_steps=2),
+                eval=EvalConfig(enabled=enabled, steps=steps, dataset_path="/data"),
+            )
+
+        with pytest.raises(ValueError, match=r"eval.steps \(3\) must be a multiple"):
+            job(2, 3).validate(world_size=2)
+        job(2, 4).validate(world_size=2)
+        job(1, 3).validate(world_size=1)
+        job(2, 3, enabled=False).validate(world_size=2)
+
     def test_flex_rejects_seq_len_below_block_size_at_construction(self):
         """Decidable from the config alone, so it fires in __post_init__."""
         with pytest.raises(ValueError, match="requires train.seq_len >= 128"):
@@ -639,6 +853,291 @@ class TestJobConfig:
         )
         with pytest.raises(ValueError, match="train.seq_len.*insufficient for VLM"):
             config.validate(world_size=1)
+
+    def test_several_images_per_document_rules(self):
+        kwargs = dict(
+            model=ModelConfig(max_seq_len=1024),
+            vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+            adapter=AdapterConfig(),
+        )
+        JobConfig(vlm=VLMConfig(max_text_len=64), data=DataConfig(hf_max_images=2), **kwargs)
+        JobConfig(
+            vlm=VLMConfig(max_text_len=64),
+            data=DataConfig(hf_max_images=3, pack_sequences=True),
+            **kwargs,
+        )
+        with pytest.raises(ValueError, match="not text runs or"):
+            JobConfig(data=DataConfig(hf_max_images=2))
+        with pytest.raises(ValueError, match="requires vlm.arch='joint_decoder'"):
+            JobConfig(
+                vlm=VLMConfig.for_arch("cross_attention", max_text_len=64),
+                data=DataConfig(hf_max_images=2),
+                **kwargs,
+            )
+        with pytest.raises(ValueError, match="requires vlm.arch='joint_decoder'"):
+            JobConfig(
+                model=ModelConfig(max_seq_len=64),
+                vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+                adapter=AdapterConfig(),
+                vlm=VLMConfig.for_arch("mot", max_text_len=64),
+                data=DataConfig(hf_max_images=4),
+            )
+        for cap in (0, -1):
+            with pytest.raises(ValueError, match="hf_max_images must be >= 1"):
+                DataConfig(hf_max_images=cap)
+
+    def test_the_image_cap_counts_against_the_context(self):
+        """Three images of 16 tokens plus 64 text tokens is 112, over a context of 100."""
+        kwargs = dict(
+            vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+            adapter=AdapterConfig(),
+            vlm=VLMConfig(max_text_len=64),
+        )
+        JobConfig(model=ModelConfig(max_seq_len=100), data=DataConfig(hf_max_images=2), **kwargs)
+        with pytest.raises(ValueError, match="max_seq_len.*insufficient for VLM"):
+            JobConfig(
+                model=ModelConfig(max_seq_len=100), data=DataConfig(hf_max_images=3), **kwargs
+            )
+        config = JobConfig(
+            model=ModelConfig(max_seq_len=128),
+            data=DataConfig(hf_max_images=3),
+            train=TrainConfig(seq_len=100),
+            **kwargs,
+        )
+        with pytest.raises(ValueError, match="train.seq_len.*insufficient for VLM"):
+            config.validate(world_size=1)
+
+    def test_vlm_packing_requires_joint_decoder_and_no_video(self):
+        kwargs = dict(
+            model=ModelConfig(max_seq_len=1024),
+            vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+            adapter=AdapterConfig(),
+            data=DataConfig(pack_sequences=True),
+        )
+        JobConfig(vlm=VLMConfig(max_text_len=64), **kwargs)
+        with pytest.raises(ValueError, match="requires vlm.arch='joint_decoder'"):
+            JobConfig(vlm=VLMConfig.for_arch("cross_attention", max_text_len=64), **kwargs)
+
+    def test_vlm_packing_is_refused_alongside_a_video_section(self):
+        from kempnerforge.config.video import VideoConfig
+
+        with pytest.raises(ValueError, match=r"not supported with \[video\]"):
+            JobConfig(
+                model=ModelConfig(max_seq_len=1024),
+                vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+                adapter=AdapterConfig(),
+                vlm=VLMConfig(max_text_len=64),
+                data=DataConfig(pack_sequences=True),
+                video=VideoConfig(max_frames=2, min_frames=1, frame_size=16),
+            )
+
+    def test_vlm_packing_is_refused_with_fp8(self):
+        with pytest.raises(ValueError, match="does not support train.mixed_precision='fp8'"):
+            JobConfig(
+                model=ModelConfig(max_seq_len=1024),
+                train=TrainConfig(seq_len=512, mixed_precision="fp8"),
+                vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+                adapter=AdapterConfig(),
+                vlm=VLMConfig(max_text_len=64),
+                data=DataConfig(pack_sequences=True),
+            )
+
+    @pytest.mark.parametrize("pack", [False, True])
+    def test_several_images_per_document_are_refused_with_fp8(self, pack):
+        with pytest.raises(ValueError, match="hf_max_images != 1 is not supported with train"):
+            JobConfig(
+                model=ModelConfig(max_seq_len=1024),
+                train=TrainConfig(seq_len=512, mixed_precision="fp8"),
+                vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+                adapter=AdapterConfig(),
+                vlm=VLMConfig(max_text_len=64),
+                data=DataConfig(hf_max_images=2, pack_sequences=pack),
+            )
+
+    @pytest.mark.parametrize("pack", [False, True])
+    def test_several_images_per_document_are_refused_with_flash_attention(self, pack):
+        def config(attention_backend: str) -> JobConfig:
+            return JobConfig(
+                model=ModelConfig(
+                    max_seq_len=1024, sdpa_backend="flash", attention_backend=attention_backend
+                ),
+                train=TrainConfig(seq_len=512),
+                vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+                adapter=AdapterConfig(),
+                vlm=VLMConfig(max_text_len=64),
+                data=DataConfig(hf_max_images=2, pack_sequences=pack),
+            )
+
+        with pytest.raises(ValueError, match="hf_max_images != 1 is not supported with model"):
+            config("sdpa")
+        config("flex")
+
+    @pytest.mark.parametrize("attention_backend", ["sdpa", "flex"])
+    def test_packed_sequences_are_refused_with_flash_attention_under_sdpa(self, attention_backend):
+        """Packed rows mask their documents; flex expresses that as a block mask, not SDPA's."""
+
+        def config(sdpa_backend: str, **data) -> JobConfig:
+            return JobConfig(
+                model=ModelConfig(
+                    max_seq_len=1024, sdpa_backend=sdpa_backend, attention_backend=attention_backend
+                ),
+                train=TrainConfig(seq_len=512),
+                data=DataConfig(pack_sequences=True, **data),
+            )
+
+        refused = config("flash", dataset_path="/some/data")
+        if attention_backend == "sdpa":
+            match = "sdpa_backend='flash' is not supported with data.pack_sequences"
+            with pytest.raises(ValueError, match=match):
+                refused.check_flash_attention_masks()
+        else:
+            refused.check_flash_attention_masks()
+        config("flash").check_flash_attention_masks()
+        config("auto", dataset_path="/some/data").check_flash_attention_masks()
+
+    def test_a_cli_override_lifts_the_flash_refusal(self, tmp_path):
+        """The check runs on the merged config, so the command line can correct the TOML."""
+        path = tmp_path / "c.toml"
+        path.write_text(
+            '[model]\nsdpa_backend = "flash"\n[data]\npack_sequences = true\n'
+            'dataset_path = "/some/data"\n'
+        )
+        with pytest.raises(ValueError, match="sdpa_backend='flash'"):
+            load_config(str(path), cli_args=[]).check_flash_attention_masks()
+        for override in ("--model.sdpa_backend=auto", "--data.pack_sequences=false"):
+            load_config(str(path), cli_args=[override]).check_flash_attention_masks()
+
+    @pytest.mark.parametrize("attention_backend", ["sdpa", "flex"])
+    @pytest.mark.parametrize("arch", ["joint_decoder", "moma", "mot", "cross_attention"])
+    def test_video_is_refused_with_flash_attention_where_frames_are_masked(
+        self, arch, attention_backend
+    ):
+        """Joint-Decoder and MoMa mask padded frames in self-attention, under flex as well."""
+
+        def config(sdpa_backend: str) -> JobConfig:
+            return JobConfig(
+                model=ModelConfig(
+                    max_seq_len=1024, sdpa_backend=sdpa_backend, attention_backend=attention_backend
+                ),
+                train=TrainConfig(seq_len=512),
+                vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+                adapter=AdapterConfig(),
+                vlm=VLMConfig.for_arch(arch, max_text_len=64),
+                video=VideoConfig(data_root="/some/root"),
+            )
+
+        if arch in ("joint_decoder", "moma"):
+            with pytest.raises(ValueError, match=rf"\[video\] on vlm.arch='{arch}'"):
+                config("flash").check_flash_attention_masks()
+        else:
+            config("flash").check_flash_attention_masks()
+        config("auto").check_flash_attention_masks()
+
+    @pytest.mark.parametrize(
+        ("built", "named", "refused"),
+        [
+            ("moma", "mot", True),
+            ("mot", "moma", False),
+            ("cross_attention", "joint_decoder", True),
+            ("joint_decoder", "cross_attention", False),
+        ],
+    )
+    def test_the_video_rule_follows_the_strategy_and_the_attention_built(
+        self, built, named, refused
+    ):
+        """The arch field picks the strategy that masks frames; the class, the attention."""
+        config = JobConfig(
+            model=ModelConfig(max_seq_len=1024, sdpa_backend="flash"),
+            train=TrainConfig(seq_len=512),
+            vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+            adapter=AdapterConfig(),
+            vlm=VLMConfig.for_arch(built, max_text_len=64),
+            video=VideoConfig(data_root="/some/root"),
+        )
+        assert config.vlm is not None
+        config.vlm.arch = named
+        if refused:
+            with pytest.raises(ValueError, match=rf"\[video\] on vlm.arch='{named}'"):
+                config.check_flash_attention_masks()
+        else:
+            config.check_flash_attention_masks()
+
+    def test_a_run_without_a_vlm_masks_no_frames(self):
+        assert not JobConfig().masks_frames_in_backend_attention()
+
+    def test_vlm_packing_inherits_the_sequence_parallel_refusal(self):
+        """Packed rows are indexed as plain tensors, which sequence parallelism cannot carry."""
+        config = JobConfig(
+            model=ModelConfig(max_seq_len=1024),
+            train=TrainConfig(seq_len=512),
+            distributed=DistributedConfig(tp=2),
+            vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+            adapter=AdapterConfig(),
+            vlm=VLMConfig(max_text_len=64),
+            data=DataConfig(pack_sequences=True),
+        )
+        assert config.model.tp_sequence_parallel
+        with pytest.raises(ValueError, match="sequence parallelism on"):
+            config.validate(world_size=2)
+
+    def test_tiled_views_count_toward_the_vlm_budget(self):
+        """3 × 3 crops plus the whole image are 10 views of 16 tokens: 160 + 64 text."""
+        config = JobConfig(
+            model=ModelConfig(max_seq_len=1024),
+            vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+            adapter=AdapterConfig(),
+            vlm=VLMConfig(max_text_len=64, tile_grid=3),
+            train=TrainConfig(seq_len=200),
+        )
+        assert config.views_per_sample == 10
+        with pytest.raises(ValueError, match=r"residual_image_tokens \(160\)"):
+            config.validate(world_size=1)
+        config.train.seq_len = 224
+        config.validate(world_size=1)
+
+    def test_the_video_tiling_refusal_precedes_the_budget_check(self):
+        from kempnerforge.config.video import VideoConfig
+
+        with pytest.raises(ValueError, match="leave vlm.tile_grid at 0"):
+            JobConfig(
+                model=ModelConfig(max_seq_len=64),
+                vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+                adapter=AdapterConfig(),
+                vlm=VLMConfig(max_text_len=64, tile_grid=3),
+                video=VideoConfig(max_frames=8, min_frames=1, frame_size=16),
+            )
+
+    def test_tiled_views_must_fit_max_seq_len_at_construction(self):
+        with pytest.raises(ValueError, match=r"residual_image_tokens \(160\)"):
+            JobConfig(
+                model=ModelConfig(max_seq_len=200),
+                vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+                adapter=AdapterConfig(),
+                vlm=VLMConfig(max_text_len=64, tile_grid=3),
+            )
+
+    def test_tiling_is_refused_alongside_a_video_section(self):
+        from kempnerforge.config.video import VideoConfig
+
+        with pytest.raises(ValueError, match="leave vlm.tile_grid at 0"):
+            JobConfig(
+                model=ModelConfig(max_seq_len=1024),
+                vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+                adapter=AdapterConfig(),
+                vlm=VLMConfig(max_text_len=64, tile_grid=2),
+                video=VideoConfig(max_frames=2, min_frames=1, frame_size=16),
+                train=TrainConfig(seq_len=512),
+            ).validate(world_size=1)
+
+    def test_views_per_sample_is_one_for_text_and_untiled_runs(self):
+        assert JobConfig().views_per_sample == 1
+        config = JobConfig(
+            model=ModelConfig(max_seq_len=1024),
+            vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+            adapter=AdapterConfig(),
+            vlm=VLMConfig(max_text_len=64),
+        )
+        assert config.views_per_sample == 1
 
     def test_validate_vlm_pp_rejected(self):
         config = JobConfig(
@@ -677,9 +1176,190 @@ class TestJobConfig:
         config.validate(world_size=1)
 
 
+def _vlm_job(
+    arch: str | None,
+    *,
+    tp: int = 1,
+    ep: int = 1,
+    pp: int = 1,
+    n_heads: int = 4,
+    num_experts: int = 0,
+    tie_embeddings: bool = False,
+) -> JobConfig:
+    """A small job on ``tp * ep * pp`` ranks, text-only when ``arch`` is None, that is
+    otherwise valid, so the only check it can fail is the one a test sets up.
+
+    Cross-attention gets a block on every layer: the default cadence of 4 would give these
+    2 layers none, a model that runs like a text-only one.
+    """
+    vlm_sections = {}
+    if arch is not None:
+        arch_fields = {"cross_attention_every_n_layers": 1} if arch == "cross_attention" else {}
+        vlm_sections = {
+            "vision_encoder": VisionEncoderConfig(type="random", num_tokens=8),
+            "adapter": AdapterConfig(),
+            "vlm": VLMConfig.for_arch(arch, max_text_len=32, **arch_fields),
+        }
+    return JobConfig(
+        model=ModelConfig(
+            dim=16 * n_heads,
+            n_layers=2,
+            n_heads=n_heads,
+            vocab_size=256,
+            max_seq_len=128,
+            num_experts=num_experts,
+            moe_top_k=1,
+            tie_embeddings=tie_embeddings,
+        ),
+        train=TrainConfig(seq_len=64),
+        distributed=DistributedConfig(dp_shard=1, tp=tp, ep=ep, pp=pp),
+        **vlm_sections,
+    )
+
+
+class TestVLMParallelismSupport:
+    """``JobConfig.validate`` rejects the VLM jobs that tensor or expert parallelism cannot
+    run, and names the arch ahead of the generic head and expert-count checks."""
+
+    @pytest.mark.parametrize(
+        ("arch", "reason"),
+        [
+            pytest.param("mot", "MoTBlock renames the attention modules", id="mot"),
+            pytest.param("joint_decoder", "mixed torch.Tensor and DTensor", id="joint_decoder"),
+            pytest.param("moma", "mixed torch.Tensor and DTensor", id="moma"),
+            pytest.param("cross_attention", "mixed torch.Tensor and DTensor", id="cross_attention"),
+        ],
+    )
+    def test_tensor_parallel_rejected(self, arch, reason):
+        """A dense model with untied embeddings runs tensor parallelism with sequence
+        parallelism, whose first forward no VLM arch survives."""
+        match = (
+            rf"vlm.arch='{arch}' does not support tensor parallelism.*\(distributed.tp=2\)"
+            rf".*{reason}.*tp = 1"
+        )
+        with pytest.raises(ValueError, match=match):
+            _vlm_job(arch, tp=2).validate(world_size=2)
+
+    @pytest.mark.parametrize(
+        ("arch", "ways"),
+        [
+            pytest.param(
+                "joint_decoder", "an MoE model or tied embeddings give", id="joint_decoder"
+            ),
+            pytest.param(
+                "cross_attention", "an MoE model or tied embeddings give", id="cross_attention"
+            ),
+            pytest.param("moma", r"tied embeddings give \(MoMa keeps", id="moma"),
+        ],
+    )
+    def test_sequence_parallel_error_names_the_ways_to_turn_it_off(self, arch, ways):
+        """MoMa keeps ``model.num_experts = 0``, so tied embeddings are its only way."""
+        match = rf"only with sequence parallelism off, which {ways}"
+        with pytest.raises(ValueError, match=match):
+            _vlm_job(arch, tp=2).validate(world_size=2)
+
+    @pytest.mark.parametrize(
+        ("num_experts", "tie_embeddings"),
+        [pytest.param(2, False, id="moe"), pytest.param(0, True, id="tied")],
+    )
+    def test_mot_tensor_parallel_rejected_without_sequence_parallelism(
+        self, num_experts, tie_embeddings
+    ):
+        """MoE or tied embeddings turn sequence parallelism off, so a MoT run starts, but the
+        plan shards none of its parameters."""
+        job = _vlm_job("mot", tp=2, num_experts=num_experts, tie_embeddings=tie_embeddings)
+        with pytest.raises(ValueError, match=r"vlm.arch='mot' does not support tensor"):
+            job.validate(world_size=2)
+
+    @pytest.mark.parametrize(
+        ("arch", "num_experts", "tie_embeddings"),
+        [
+            pytest.param("joint_decoder", 2, False, id="joint_decoder-moe"),
+            pytest.param("joint_decoder", 0, True, id="joint_decoder-tied"),
+            pytest.param("cross_attention", 2, False, id="cross_attention-moe"),
+            pytest.param("cross_attention", 0, True, id="cross_attention-tied"),
+            pytest.param("moma", 0, True, id="moma-tied"),
+        ],
+    )
+    def test_tensor_parallel_without_sequence_parallelism_validates(
+        self, arch, num_experts, tie_embeddings
+    ):
+        """With sequence parallelism off these train and match an unsharded copy: the plan
+        shards the transformer blocks, and the cross-attention blocks and MoMa's expert
+        groups stay whole on every rank, as MoE experts do in text models."""
+        job = _vlm_job(arch, tp=2, num_experts=num_experts, tie_embeddings=tie_embeddings)
+        job.validate(world_size=2)
+
+    def test_a_pipeline_parallel_vlm_gets_the_pipeline_error_under_tensor_parallelism(self):
+        """Pipeline stages run tensor parallelism without sequence parallelism, so a dense VLM
+        with pp > 1 reaches the VLM + pipeline-parallel error, not the sequence-parallel one."""
+        with pytest.raises(ValueError, match=r"VLM \+ Pipeline Parallelism is not supported"):
+            _vlm_job("joint_decoder", tp=2, pp=2).validate(world_size=4)
+
+    def test_errors_name_the_arch_of_the_config_class(self):
+        """The checks act on the config's class, and the arch field can name another arch
+        after an assignment to it, so the error names the class's arch."""
+        job = _vlm_job("moma", ep=2)
+        assert job.vlm is not None
+        job.vlm.arch = "joint_decoder"
+        with pytest.raises(ValueError, match=r"vlm.arch='moma' does not support expert"):
+            job.validate(world_size=2)
+
+    @pytest.mark.parametrize("arch", ["mot", "joint_decoder", "moma", "cross_attention"])
+    def test_tensor_parallel_reason_precedes_head_divisibility(self, arch):
+        """6 heads do not split over tp = 4, but the arch's reason comes first."""
+        job = _vlm_job(arch, tp=4, n_heads=6)
+        with pytest.raises(ValueError, match=rf"vlm.arch='{arch}' does not support tensor"):
+            job.validate(world_size=4)
+
+    @pytest.mark.parametrize(
+        ("arch", "reason"),
+        [
+            pytest.param("mot", "expects layer.attention and layer.mlp", id="mot"),
+            pytest.param("moma", "partitions MoEMLP experts only", id="moma"),
+        ],
+    )
+    @pytest.mark.parametrize("num_experts", [0, 2, 3])
+    def test_expert_parallel_rejected(self, arch, reason, num_experts):
+        """0 experts would fail the MoE check, 3 the divisibility check by ep = 2, and any
+        count above 0 MoMa's own num_experts check; the arch's reason comes first."""
+        match = (
+            rf"vlm.arch='{arch}' does not support expert parallelism \(distributed.ep=2\)"
+            rf".*{reason}.*ep = 1"
+        )
+        with pytest.raises(ValueError, match=match):
+            _vlm_job(arch, ep=2, num_experts=num_experts).validate(world_size=2)
+
+    def test_moe_pipeline_error_offers_mot_only_fsdp(self):
+        """MoT runs neither tensor nor expert parallelism, so the MoE + PP error offers it FSDP
+        alone, and still offers all three to a text MoE model."""
+        with pytest.raises(ValueError, match=r"Use FSDP instead; MoT runs neither TP nor EP"):
+            _vlm_job("mot", pp=2, num_experts=2).validate(world_size=2)
+        with pytest.raises(ValueError, match=r"Use FSDP, TP, or EP instead"):
+            _vlm_job(None, pp=2, num_experts=2).validate(world_size=2)
+
+    @pytest.mark.parametrize(
+        ("arch", "tp", "ep", "num_experts"),
+        [
+            pytest.param(None, 2, 1, 0, id="text-tp"),
+            pytest.param("joint_decoder", 1, 2, 2, id="joint_decoder-moe-ep"),
+            pytest.param("cross_attention", 1, 2, 2, id="cross_attention-moe-ep"),
+            pytest.param("mot", 1, 1, 2, id="mot-moe"),
+            pytest.param("moma", 1, 1, 0, id="moma"),
+        ],
+    )
+    def test_other_combinations_still_validate(self, arch, tp, ep, num_experts):
+        """The guards stop at what fails: a dense text model still passes under tensor
+        parallelism with sequence parallelism on, joint_decoder and cross-attention MoE under
+        expert parallelism, and MoT MoE and MoMa without either."""
+        _vlm_job(arch, tp=tp, ep=ep, num_experts=num_experts).validate(world_size=tp * ep)
+
+
 class TestFlexSdpaBackendWarning:
-    """``sdpa_backend`` selects an SDPA kernel, which the flex path never uses,
-    so setting both is a silent no-op worth warning about.
+    """Under ``attention_backend="flex"`` only a forward given a ``BlockMask`` runs
+    FlexAttention, and every other forward runs exactly as under
+    ``attention_backend="sdpa"``, so the warning names the forwards that ignore
+    ``sdpa_backend`` instead of calling it ignored.
 
     ``kempnerforge.metrics.logger._configure_root`` sets ``propagate = False``
     on the ``kempnerforge`` logger, which blocks pytest's caplog (attached at
@@ -696,17 +1376,26 @@ class TestFlexSdpaBackendWarning:
     def teardown_method(self):
         self._kf_logger.propagate = self._old_propagate
 
-    def test_warns_when_sdpa_backend_set_under_flex(self, caplog):
+    @staticmethod
+    def _messages(caplog, **overrides) -> list[str]:
         with caplog.at_level(logging.WARNING, logger="kempnerforge.config.model"):
-            ModelConfig(attention_backend="flex", sdpa_backend="flash")
-        assert any(
-            "ignored when attention_backend='flex'" in r.getMessage() for r in caplog.records
-        )
+            ModelConfig(**overrides)
+        return [r.getMessage() for r in caplog.records if r.name == "kempnerforge.config.model"]
 
-    def test_silent_when_sdpa_backend_set_under_sdpa(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="kempnerforge.config.model"):
-            ModelConfig(attention_backend="sdpa", sdpa_backend="flash")
-        assert not any("ignored when attention_backend" in r.getMessage() for r in caplog.records)
+    def test_warning_names_the_forwards_that_ignore_sdpa_backend(self, caplog):
+        assert self._messages(caplog, attention_backend="flex", sdpa_backend="math") == [
+            "With attention_backend='flex', only a forward given a BlockMask (document or "
+            "attention-group ids without a key padding mask) runs FlexAttention, which ignores "
+            "sdpa_backend='math'. Every other forward runs exactly as with "
+            "attention_backend='sdpa', and sdpa_backend applies to it as it does there."
+        ]
+
+    @pytest.mark.parametrize(
+        ("attention_backend", "sdpa_backend"), [("sdpa", "flash"), ("flex", "auto")]
+    )
+    def test_silent_unless_both_are_set(self, caplog, attention_backend, sdpa_backend):
+        overrides = {"attention_backend": attention_backend, "sdpa_backend": sdpa_backend}
+        assert self._messages(caplog, **overrides) == []
 
 
 class TestHfEncoderOverrideWarning:
@@ -751,10 +1440,16 @@ class TestHfEncoderOverrideWarning:
         )
 
     def test_warns_when_clip_paired_with_feature_dim(self, caplog):
+        """The warning also says when feature_dim is needed, which the build's
+        error for a model config without hidden_size asks for."""
         with caplog.at_level("WARNING", logger="kempnerforge.config.job"):
             self._vlm_config_with(type="clip", feature_dim=768)
         assert any(
-            "clip" in r.getMessage() and "feature_dim=768" in r.getMessage() for r in caplog.records
+            "clip" in r.getMessage()
+            and "feature_dim=768" in r.getMessage()
+            and "feature_dim is needed only for a model whose config has no hidden_size"
+            in r.getMessage()
+            for r in caplog.records
         )
 
     def test_warns_with_both_overrides(self, caplog):
@@ -777,95 +1472,6 @@ class TestHfEncoderOverrideWarning:
         with caplog.at_level("WARNING", logger="kempnerforge.config.job"):
             self._vlm_config_with(type="random", feature_dim=384, num_tokens=64)
         assert not any("random" in r.getMessage() for r in caplog.records)
-
-
-class TestMoMaAcFullWarning:
-    """``JobConfig.validate`` warns when MoMa is paired with
-    ``activation_checkpointing="full"`` because ``apply_ac`` matches
-    ``isinstance(m, TransformerBlock)`` only — and ``MoMaBlock`` is a
-    sibling ``nn.Module``, so AC=full silently no-ops on MoMa. The
-    ``selective`` branch wraps ``isinstance(m, Attention)`` and
-    ``MoMaBlock.attention`` is a standard ``Attention``, so
-    ``selective`` and ``none`` are correct and MUST NOT warn. Non-MoMa
-    arches are unaffected and must not warn either.
-
-    Mirrors ``TestHfEncoderOverrideWarning``'s caplog plumbing: the
-    ``kempnerforge`` logger has propagation disabled by
-    ``metrics.logger._configure_root``, so we re-enable it for the
-    duration of each test so pytest's root-attached caplog can observe
-    records from ``kempnerforge.config.job``.
-    """
-
-    def setup_method(self):
-        import logging
-
-        self._kf_logger = logging.getLogger("kempnerforge")
-        self._old_propagate = self._kf_logger.propagate
-        self._kf_logger.propagate = True
-
-    def teardown_method(self):
-        self._kf_logger.propagate = self._old_propagate
-
-    def _moma_job(self, ac: ActivationCheckpointing) -> JobConfig:
-        return JobConfig(
-            model=ModelConfig(max_seq_len=1024),
-            train=TrainConfig(
-                seq_len=576,
-                activation_checkpointing=ac,
-                compile_model=False,
-            ),
-            vision_encoder=VisionEncoderConfig(type="random", feature_dim=256, num_tokens=64),
-            adapter=AdapterConfig(),
-            vlm=MoMaConfig(max_text_len=512),
-        )
-
-    def test_warns_on_full(self, caplog):
-        cfg = self._moma_job(ActivationCheckpointing.full)
-        with caplog.at_level("WARNING", logger="kempnerforge.config.job"):
-            cfg.validate(world_size=1)
-        assert any(
-            "AC=full is currently a no-op for MoMa" in r.getMessage()
-            and "selective" in r.getMessage()
-            for r in caplog.records
-        )
-
-    def test_no_warning_on_selective(self, caplog):
-        cfg = self._moma_job(ActivationCheckpointing.selective)
-        with caplog.at_level("WARNING", logger="kempnerforge.config.job"):
-            cfg.validate(world_size=1)
-        assert not any(
-            "AC=full is currently a no-op for MoMa" in r.getMessage() for r in caplog.records
-        )
-
-    def test_no_warning_on_none(self, caplog):
-        cfg = self._moma_job(ActivationCheckpointing.none)
-        with caplog.at_level("WARNING", logger="kempnerforge.config.job"):
-            cfg.validate(world_size=1)
-        assert not any(
-            "AC=full is currently a no-op for MoMa" in r.getMessage() for r in caplog.records
-        )
-
-    def test_no_warning_for_non_moma_arch_with_full(self, caplog):
-        """A non-MoMa arch (default joint_decoder) with AC=full uses
-        TransformerBlock-shaped layers, which apply_ac handles correctly.
-        The MoMa-only warning must not fire.
-        """
-        cfg = JobConfig(
-            model=ModelConfig(max_seq_len=1024),
-            train=TrainConfig(
-                seq_len=576,
-                activation_checkpointing=ActivationCheckpointing.full,
-                compile_model=False,
-            ),
-            vision_encoder=VisionEncoderConfig(type="random", feature_dim=256, num_tokens=64),
-            adapter=AdapterConfig(),
-            vlm=VLMConfig(max_text_len=512),
-        )
-        with caplog.at_level("WARNING", logger="kempnerforge.config.job"):
-            cfg.validate(world_size=1)
-        assert not any(
-            "AC=full is currently a no-op for MoMa" in r.getMessage() for r in caplog.records
-        )
 
 
 class TestTomlLoading:
@@ -1009,33 +1615,6 @@ freeze_schedule = [
         assert sched[0].specs[0].frozen is True
         assert sched[1].specs[0].frozen is False
 
-    def test_vlm_reserved_arch_in_toml_raises(self, tmp_path):
-        """A TOML aiming at a reserved arch should surface
-        ``NotImplementedError`` from the loader's arch resolver, not the
-        generic ``Unknown vlm.arch`` message. Reads ``_RESERVED_ARCHS``
-        dynamically so the test stays portable across branches where
-        the reserved set differs."""
-        from kempnerforge.config.vlm import _RESERVED_ARCHS
-
-        if not _RESERVED_ARCHS:
-            pytest.skip("No reserved arches on this branch")
-
-        reserved_arch = _RESERVED_ARCHS[0]
-        toml = tmp_path / "vlm_reserved.toml"
-        toml.write_text(
-            f"""
-[vision_encoder]
-type = "random"
-num_tokens = 16
-
-[vlm]
-arch = "{reserved_arch}"
-max_text_len = 32
-"""
-        )
-        with pytest.raises(NotImplementedError, match="reserved"):
-            load_config(str(toml), cli_args=[])
-
     def test_vlm_unknown_arch_in_toml_raises_value_error(self, tmp_path):
         toml = tmp_path / "vlm_unknown.toml"
         toml.write_text(
@@ -1123,6 +1702,69 @@ class TestCliOverrides:
         assert config.model.n_layers == 4
 
 
+_SHELL_OPERATORS = frozenset("|&;<>()")
+
+
+def _fenced_commands(markdown: str) -> list[str]:
+    """The commands in the fenced blocks of ``markdown``, each joined across backslash
+    continuations and across the lines of a quoted value."""
+    commands = []
+    fence, command = None, ""
+    for line in markdown.splitlines():
+        marker = line.lstrip()[:3]
+        if marker in ("```", "~~~") and (fence is None or marker == fence):
+            fence, command = (marker if fence is None else None), ""
+            continue
+        if fence is None:
+            continue
+        command += line
+        if command.endswith("\\"):
+            command = command[:-1] + " "
+            continue
+        try:
+            shlex.split(command, comments=True)
+        except ValueError:
+            command += "\n"
+            continue
+        commands.append(command)
+        command = ""
+    return commands
+
+
+def _space_separated_overrides(markdown: str) -> list[str]:
+    """The fenced commands in ``markdown`` that pass the value of a dotted override, or of a
+    top-level key such as plugins, as the argument after it.
+
+    A bare section name is not checked, since other tools' flags share those names
+    (``--checkpoint`` of scripts/eval_harness.py).
+    """
+    hints = typing.get_type_hints(JobConfig)
+    names = {field.name for field in dataclasses.fields(JobConfig)}
+    sections = {
+        name
+        for name in names
+        if any(dataclasses.is_dataclass(t) for t in (hints[name], *typing.get_args(hints[name])))
+    }
+    found = []
+    for command in _fenced_commands(markdown):
+        lexer = shlex.shlex(
+            re.sub(r"(?<!\S)\d+(?=[<>])", "", command), posix=True, punctuation_chars=True
+        )
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+        for flag, value in zip(tokens, tokens[1:], strict=False):
+            name = flag.removeprefix("--")
+            in_config = name.split(".")[0] in sections if "." in name else name in names - sections
+            if not (flag.startswith("--") and "=" not in flag and in_config):
+                continue
+            quoted = f"'{value}'" in command or f'"{value}"' in command
+            operator = bool(value) and set(value) <= _SHELL_OPERATORS and not quoted
+            if not value.startswith("--") and not operator:
+                found.append(command.strip())
+                break
+    return found
+
+
 class TestCliParsing:
     def test_parse_int(self):
         result = _parse_cli_overrides(["--model.dim=512"])
@@ -1143,6 +1785,134 @@ class TestCliParsing:
     def test_ignores_non_flag_args(self):
         result = _parse_cli_overrides(["config.toml", "--model.dim=512"])
         assert result == {"model": {"dim": 512}}
+
+    def test_skips_an_interpreters_own_arguments(self):
+        """A notebook kernel's argv, read when load_config gets no cli_args, is skipped."""
+        assert _parse_cli_overrides(["-f", "/run/kernel-1.json"]) == {}
+
+    @pytest.mark.parametrize(
+        "args,fix",
+        [
+            (["--model.dim=512", "extra"], "'--model.dim=512 extra'"),
+            (["--metrics.wandb_run_name=7b", "baseline"], "'--metrics.wandb_run_name=7b baseline'"),
+            (["--checkpoint.dir=/some", "dir"], "'--checkpoint.dir=/some dir'"),
+            (
+                ["--metrics.wandb_run_name=my", "long", "name", "--train.max_steps=7"],
+                "'--metrics.wandb_run_name=my long name'",
+            ),
+            (["--checkpoint.dir", "/some", "dir"], "'--checkpoint.dir=/some dir'"),
+        ],
+    )
+    def test_an_argument_after_an_override_is_refused_with_the_fix(self, args, fix):
+        """An argument without -- after an override, such as the rest of a value with a
+        space that a shell split off, is refused instead of dropped, and the message
+        joins the arguments up to the next override back into the override."""
+        with pytest.raises(ValueError, match=f"write {re.escape(fix)}$"):
+            _parse_cli_overrides(args)
+
+    @pytest.mark.parametrize("value", ["7b baseline", "/some dir", "a  b", "x -7"])
+    def test_following_the_suggestion_after_a_split_value_gives_the_value(self, value):
+        """Typing the suggestion for a value a shell split on spaces passes it whole."""
+        with pytest.raises(ValueError) as refused:
+            _parse_cli_overrides(f"--metrics.wandb_run_name={value}".split())
+        suggestion = str(refused.value).split("write ", 1)[1]
+        expected = {"metrics": {"wandb_run_name": " ".join(value.split())}}
+        assert _parse_cli_overrides(shlex.split(suggestion)) == expected
+
+    @pytest.mark.parametrize(
+        "args,fix",
+        [
+            (["--optimizer.lr", "1e-3"], "--optimizer.lr=1e-3"),
+            (["--train.max_steps", "7"], "--train.max_steps=7"),
+            (["--train.compile_model", "false"], "--train.compile_model=false"),
+            (["--model.dim=512", "--checkpoint.dir", "/some/dir"], "--checkpoint.dir=/some/dir"),
+            (["--checkpoint.dir", "/some dir"], "'--checkpoint.dir=/some dir'"),
+        ],
+    )
+    def test_a_space_separated_value_is_refused_with_the_fix(self, args, fix):
+        """The value after a bare key is refused instead of dropped while the key reads
+        as true, and the message shows the override as it should be written."""
+        with pytest.raises(ValueError, match=f"write {fix}$"):
+            _parse_cli_overrides(args)
+
+    @pytest.mark.parametrize("value", ["/some dir", "1e-3", "it's", "[0.9,0.95]", "-7"])
+    def test_following_the_suggestion_gives_the_value(self, value):
+        """The suggested override is quoted for a shell, so typing it as shown passes the
+        value whole."""
+        with pytest.raises(ValueError) as refused:
+            _parse_cli_overrides(["--checkpoint.dir", value])
+        suggestion = str(refused.value).split("write ", 1)[1]
+        expected = _parse_cli_overrides([f"--checkpoint.dir={value}"])
+        assert _parse_cli_overrides(shlex.split(suggestion)) == expected
+
+    def test_load_config_refuses_a_space_separated_override(self):
+        with pytest.raises(ValueError, match="write --train.max_steps=7"):
+            load_config("configs/train/debug.toml", cli_args=["--train.max_steps", "7"])
+
+    def test_load_config_refuses_an_argument_after_a_complete_override(self):
+        with pytest.raises(ValueError, match="write '--metrics.wandb_run_name=7b baseline'"):
+            load_config(
+                "configs/train/debug.toml",
+                cli_args=["--metrics.wandb_run_name=7b", "baseline"],
+            )
+
+    def test_documented_commands_write_each_override_with_an_equals_sign(self):
+        """Commands in the docs pass --section.key=value, since a value after a space is
+        refused."""
+        root = Path(__file__).resolve().parents[2]
+        pages = [root / "README.md"]
+        for folder in ("docs", "examples", "plugins"):
+            pages += sorted((root / folder).rglob("*.md"))
+        commands = [command for page in pages for command in _fenced_commands(page.read_text())]
+        assert len(pages) > 50
+        assert any("scripts/train.py" in command and "--train." in command for command in commands)
+        found = [
+            f"{page.relative_to(root)}: {command}"
+            for page in pages
+            for command in _space_separated_overrides(page.read_text())
+        ]
+        assert not found, "\n".join(found)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "train.py c.toml --train.seed -7",
+            "train.py c.toml --checkpoint.dir -scratch",
+            "train.py c.toml --train.fp8 true",
+            "train.py c.toml --train.max_steps\t7",
+            "train.py c.toml --checkpoint.dir \\\n    /scratch/run",
+            "train.py c.toml --plugins my_module",
+            "train.py c.toml --vlm.arch joint_decoder",
+            "train.py c.toml --optimizer.betas '[0.9,\n    0.95]'",
+            "train.py c.toml --checkpoint.dir ''",
+            "train.py c.toml --train.max_steps 7 >train.log",
+            "train.py c.toml --checkpoint.dir '(run)'",
+            "train.py c.toml --data.sep '|'",
+        ],
+    )
+    def test_the_docs_scan_finds_a_value_after_a_space(self, command):
+        assert _space_separated_overrides(f"```bash\n{command}\n```")
+        assert _space_separated_overrides(f"~~~bash\n{command}\n~~~")
+
+    @pytest.mark.parametrize(
+        "markdown",
+        [
+            "```bash\ntrain.py c.toml --model.dim=512 --train.max_steps=7\n```",
+            "```bash\ntrain.py c.toml --train.compile_model --model.dim=512\n```",
+            "```bash\ntrain.py c.toml --train.compile_model | tee log\n```",
+            "```bash\ntrain.py c.toml --train.compile_model  # a bare key means true\n```",
+            '```bash\ngenerate.py c.toml --prompt "Hi there" --max_tokens 64\n```',
+            "```bash\ntorchrun --nproc_per_node 4 scripts/train.py c.toml\n```",
+            "```bash\ntrain.py c.toml --train.compile_model 2>/dev/null\n```",
+            "```bash\ntrain.py c.toml --train.compile_model >train.log\n```",
+            "```bash\ntrain.py c.toml --train.compile_model; echo done\n```",
+            "```bash\ntrain.py c.toml --train.compile_model 2>&1 | tee log\n```",
+            "```bash\neval_harness.py --checkpoint checkpoints/step_10\n```",
+            "Prose that names `--train.max_steps 7` outside a fence.",
+        ],
+    )
+    def test_the_docs_scan_passes_overrides_written_with_an_equals_sign(self, markdown):
+        assert _space_separated_overrides(markdown) == []
 
     def test_multiple_overrides(self):
         result = _parse_cli_overrides(["--model.dim=512", "--model.n_layers=8"])
@@ -1366,6 +2136,43 @@ class TestRegistry:
         assert reg.get("model", "x") == "model_x"
         assert reg.get("optimizer", "x") == "opt_x"
 
+    def test_unregister_removes_the_entry_and_returns_it(self):
+        reg = Registry()
+        reg.register("model", "a", "model_a")
+        reg.register("model", "b", "model_b")
+        assert reg.unregister("model", "a") == "model_a"
+        assert reg.list("model") == ["b"]
+        reg.register("model", "a", "model_a2")
+        assert reg.get("model", "a") == "model_a2"
+
+    def test_unregister_unknown_raises(self):
+        reg = Registry()
+        reg.register("model", "a", None)
+        with pytest.raises(KeyError, match=r"Unknown model: 'b'\. Available: \['a'\]"):
+            reg.unregister("model", "b")
+
+    def test_unregister_adapter_drops_its_declarations(self):
+        """The adapter and its ``accepts`` and ``output_num_tokens`` declarations
+        leave together, so a later adapter under the same name does not inherit
+        the old ones."""
+        reg = Registry()
+
+        def build(in_dim, out_dim, **_):
+            return None
+
+        def quarter(config, num_input_tokens):
+            return num_input_tokens // 4
+
+        reg.register_adapter("a", accepts=("pool_window",), output_num_tokens=quarter)(build)
+        assert reg.get_adapter_output_num_tokens("a") is quarter
+        assert reg.unregister("adapter", "a") is build
+        assert reg.list_adapters() == []
+        assert reg.get_adapter_accepts("a") is None
+        assert reg.get_adapter_output_num_tokens("a") is None
+        reg.register_adapter("a")(build)
+        assert reg.get_adapter_accepts("a") is None
+        assert reg.get_adapter_output_num_tokens("a") is None
+
     def test_builtin_optimizer_registered(self):
         from kempnerforge.config.registry import registry
         from kempnerforge.training import optimizer as _  # noqa: F401
@@ -1406,6 +2213,543 @@ class TestRegistry:
             assert callable(registry.get("norm", name))
 
 
+class TestDottedDictOverrides:
+    """A dotted CLI override below a dict-valued field sets one key and keeps the rest (#509)."""
+
+    _VLM = '[vision_encoder]\ntype = "random"\n\n[adapter]\ntype = "mlp_2layer"\n'
+
+    @staticmethod
+    def _tables_with(args: list[str]):
+        """An Optional and a nested dict field, which no built-in config has, after ``args``."""
+        from dataclasses import dataclass, field
+
+        @dataclass
+        class Tables:
+            optional: dict[str, str] | None = None
+            nested: dict[str, dict[str, int]] = field(
+                default_factory=lambda: {"a": {"x": 1, "y": 2}, "b": {"z": 3}}
+            )
+            tree: dict[str, typing.Any] = field(default_factory=dict)
+
+        return loader._instantiate_from_dict(Tables, _parse_cli_overrides(args))
+
+    @staticmethod
+    def _toml(tmp_path: Path, body: str) -> str:
+        path = tmp_path / "base.toml"
+        path.write_text(body)
+        return str(path)
+
+    def test_a_dotted_key_keeps_the_rest_of_a_toml_table(self, tmp_path):
+        path = self._toml(tmp_path, '[metrics.mlflow_tags]\nteam = "kf"\nstage = "one"\n')
+        tags = load_config(path, cli_args=["--metrics.mlflow_tags.stage=two"]).metrics.mlflow_tags
+        assert tags == {"team": "kf", "stage": "two"}
+        assert type(tags) is dict
+
+    def test_dotted_keys_set_and_add_keys_of_the_table(self, tmp_path):
+        path = self._toml(tmp_path, "[data.anneal_weights]\na = 0.5\nb = 0.5\n")
+        args = ["--data.anneal_weights.c=0.25", "--data.anneal_weights.a=0.9"]
+        weights = load_config(path, cli_args=args).data.anneal_weights
+        assert weights == {"a": 0.9, "b": 0.5, "c": 0.25}
+
+    def test_a_dict_literal_replaces_the_table(self, tmp_path):
+        path = self._toml(tmp_path, '[metrics.mlflow_tags]\nteam = "kf"\nstage = "one"\n')
+        override = "--metrics.mlflow_tags={'stage': 'two'}"
+        assert load_config(path, cli_args=[override]).metrics.mlflow_tags == {"stage": "two"}
+
+    def test_a_dotted_key_keeps_the_defaults_of_a_toml_vlm_section(self, tmp_path):
+        path = self._toml(tmp_path, self._VLM + '\n[vlm]\narch = "joint_decoder"\n')
+        defaults = load_config(path, cli_args=[]).vlm
+        assert defaults is not None and len(defaults.module_patterns) > 1
+        override = "--vlm.module_patterns.adapter=['adapter.*', 'extra.*']"
+        vlm = load_config(path, cli_args=[override]).vlm
+        assert vlm is not None
+        assert vlm.module_patterns == {
+            **defaults.module_patterns,
+            "adapter": ["adapter.*", "extra.*"],
+        }
+
+    def test_a_dotted_key_keeps_the_defaults_of_a_vlm_section_the_cli_builds(self, tmp_path):
+        path = self._toml(tmp_path, self._VLM)
+        defaults = load_config(path, cli_args=["--vlm.arch=mot"]).vlm
+        assert defaults is not None and "mot" in defaults.module_patterns
+        args = ["--vlm.arch=mot", "--vlm.module_patterns.adapter=['adapter.*']"]
+        vlm = load_config(path, cli_args=args).vlm
+        assert vlm is not None
+        assert vlm.module_patterns == {**defaults.module_patterns, "adapter": ["adapter.*"]}
+
+    def test_dotted_keys_merge_nested_tables_into_plain_dicts(self):
+        args = ["--nested.a.x=5", "--nested.b.w=4"]
+        tables = self._tables_with(args)
+        assert tables.nested == {"a": {"x": 5, "y": 2}, "b": {"z": 3, "w": 4}}
+        assert all(type(t) is dict for t in (tables.nested, *tables.nested.values()))
+
+    def test_an_optional_dict_left_at_none_takes_dotted_keys_as_a_plain_dict(self):
+        tables = self._tables_with(["--optional.k=v"])
+        assert tables.optional == {"k": "v"}
+        assert type(tables.optional) is dict
+
+    def test_a_given_table_does_not_build_the_field_default(self):
+        """A dataclass built from a dict reads a field's default only for dotted keys."""
+        from dataclasses import dataclass, field
+
+        def no_default() -> dict[str, str]:
+            raise AssertionError("the default was built")
+
+        @dataclass
+        class Raising:
+            table: dict[str, str] = field(default_factory=no_default)
+
+        for raw in ({"k": "v"}, _parse_cli_overrides(["--table={'k': 'v'}"])["table"]):
+            assert loader._instantiate_from_dict(Raising, {"table": raw}).table == {"k": "v"}
+
+    def test_dotted_keys_inside_an_earlier_literal_give_plain_dicts(self):
+        args = ["--tree={'a': {}}", "--tree.a.p.q=1", "--tree.c.d=2"]
+        tables = self._tables_with(args)
+        assert tables.tree == {"a": {"p": {"q": 1}}, "c": {"d": 2}}
+        assert type(tables.tree["a"]["p"]) is dict and type(tables.tree["c"]) is dict
+
+    def test_a_dotted_key_takes_the_value_type_of_the_table(self, tmp_path):
+        path = self._toml(tmp_path, self._VLM + '\n[vlm]\narch = "joint_decoder"\n')
+        override = "--vlm.module_patterns.vision_encoder=vision_encoder.*"
+        vlm = load_config(path, cli_args=[override]).vlm
+        assert vlm is not None
+        assert vlm.module_patterns["vision_encoder"] == ["vision_encoder.*"]
+        weights = load_config(path, cli_args=["--data.anneal_weights.c=1"]).data.anneal_weights
+        assert weights == {"c": 1.0} and type(weights["c"]) is float
+
+    def test_a_table_built_from_a_dict_takes_the_value_type(self):
+        from dataclasses import dataclass, field
+
+        @dataclass
+        class Tables:
+            patterns: dict[str, list[str]] = field(default_factory=dict)
+            weights: dict[str, float] = field(default_factory=dict)
+
+        for raw in ({"k": "v.*"}, _parse_cli_overrides(["--patterns.k=v.*"])["patterns"]):
+            built = loader._instantiate_from_dict(Tables, {"patterns": raw})
+            assert built.patterns == {"k": ["v.*"]}
+        with pytest.raises(ValueError, match=r"^Tables\.weights: key 'a': expected a float"):
+            loader._instantiate_from_dict(Tables, {"weights": {"a": "x"}})
+
+    @pytest.mark.parametrize(
+        ("toml", "args", "got"),
+        [
+            ('[data.anneal_weights]\nc4 = "x"\n', [], "'x'"),
+            ("", ["--data.anneal_weights.c4.en=0.9"], "{'en': 0.9}"),
+        ],
+    )
+    def test_a_value_the_value_type_refuses_names_the_field_and_key(
+        self, tmp_path, toml, args, got
+    ):
+        path = self._toml(tmp_path, toml)
+        refusal = rf"^DataConfig\.anneal_weights: key 'c4': expected a float, got {re.escape(got)}$"
+        with pytest.raises(ValueError, match=refusal):
+            load_config(path, cli_args=args)
+
+    def test_values_of_nested_tables_are_coerced(self):
+        tables = self._tables_with(["--nested.a.x=2.0"])
+        assert tables.nested["a"] == {"x": 2, "y": 2} and type(tables.nested["a"]["x"]) is int
+        with pytest.raises(ValueError, match=r"^Tables\.nested: key 'a': key 'x': expected an int"):
+            self._tables_with(["--nested.a.x=2.5"])
+
+
+_VLM_SECTIONS: dict[str, typing.Any] = {
+    "vision_encoder.type": "random",
+    "vlm.arch": "joint_decoder",
+}
+_EXTRA_MODULE_PATTERNS = {**DEFAULT_MODULE_PATTERNS, "extra": ["extra.*"]}
+
+_SPLIT_RULES: dict[str, tuple[dict[str, typing.Any], ...]] = {
+    "profiling-end-after-start": ({}, {"profiling.start_step": 20}, {"profiling.end_step": 30}),
+    "model-dim-over-heads": ({}, {"model.dim": 80}, {"model.head_dim_override": 64}),
+    "model-even-head-dim": (
+        {},
+        {"model.dim": 4128},
+        {"model.n_heads": 16, "model.n_kv_heads": 16},
+    ),
+    "model-heads-over-kv-heads": (
+        {},
+        {"model.n_kv_heads": 6},
+        {"model.n_heads": 12, "model.dim": 1536},
+    ),
+    "model-flex-head-dim": (
+        {},
+        {"model.attention_backend": "flex", "model.dim": 256},
+        {"model.n_heads": 8, "model.n_kv_heads": 8},
+    ),
+    "model-top-k-within-experts": ({}, {"model.num_experts": 1}, {"model.moe_top_k": 1}),
+    **{
+        f"model-{field}-with-experts": (
+            {},
+            {"model.num_experts": 4, f"model.{field}": refused},
+            {f"model.{field}": accepted},
+        )
+        for field, refused, accepted in (
+            ("moe_top_k", 0, 1),
+            ("moe_frequency", 0, 2),
+            ("moe_sequence_aux_loss_weight", -1.0, 0.001),
+            ("moe_bias_schedule", "step", "cosine_decay"),
+            ("moe_expert_ffn_multiplier", 0.0, 0.5),
+            ("moe_shared_experts", -1, 1),
+            ("moe_router_z_loss_weight", -1.0, 0.001),
+        )
+    },
+    "train-fp32-master-weights": (
+        {},
+        {"train.fp32_master_weights": True, "train.mixed_precision": "fp32"},
+        {"train.mixed_precision": "bf16"},
+    ),
+    "train-fp32-cross-entropy": (
+        {},
+        {"train.fp32_cross_entropy": True, "train.loss_fn": "plugin_loss"},
+        {"train.loss_fn": "chunked_cross_entropy"},
+    ),
+    "data-phases-or-anneal": (
+        {},
+        {"data.phases": [{"start_step": 0}], "data.anneal_start_step": 100},
+        {"data.anneal_start_step": 0},
+    ),
+    "checkpoint-window-stop-after-start": (
+        {},
+        {"checkpoint.dyn_ckpt_window.start": 600},
+        {"checkpoint.dyn_ckpt_window.stop": 1000},
+    ),
+    "metrics-registration-needs-mlflow": (
+        {},
+        {"metrics.mlflow_register_checkpoints": True},
+        {"metrics.enable_mlflow": True},
+    ),
+    "metrics-databricks-experiment-path": (
+        {},
+        {"metrics.enable_mlflow": True, "metrics.mlflow_experiment": "proj"},
+        {"metrics.mlflow_tracking_uri": "file:./mlruns"},
+    ),
+    "video-min-frames-within-max": (
+        {**_VLM_SECTIONS, "video.data_root": "root"},
+        {"video.min_frames": 20},
+        {"video.max_frames": 32},
+    ),
+    "adapter-fields-of-its-type": ({}, {"adapter.pool_window": 3}, {"adapter.type": "avgpool"}),
+    "vlm-freeze-names-a-module": (
+        _VLM_SECTIONS,
+        {"vlm.freeze": [{"module": "extra"}]},
+        {"vlm.module_patterns": _EXTRA_MODULE_PATTERNS},
+    ),
+    "vlm-mot-warm-start-path": (
+        {**_VLM_SECTIONS, "vlm.arch": "mot"},
+        {"vlm.mot_warm_start_from_text": True},
+        {"vlm.mot_warm_start_path": "text.pt"},
+    ),
+    "vlm-moma-experts-per-modality": (
+        {**_VLM_SECTIONS, "vlm.arch": "moma"},
+        {"vlm.moma_modalities": ["image", "text", "audio"]},
+        {"vlm.moma_experts_per_modality": {"image": 4, "text": 4, "audio": 2}},
+    ),
+    "job-max-images-on-a-vlm": ({}, {"data.hf_max_images": 2}, _VLM_SECTIONS),
+    "job-max-images-on-joint-decoder": (
+        {"vision_encoder.type": "random"},
+        {"vlm.arch": "mot", "data.hf_max_images": 2},
+        {"data.hf_max_images": 1},
+    ),
+    "job-max-images-without-fp8": (
+        _VLM_SECTIONS,
+        {"data.hf_max_images": 2, "train.mixed_precision": "fp8"},
+        {"train.mixed_precision": "bf16"},
+    ),
+    "job-max-images-without-flash": (
+        _VLM_SECTIONS,
+        {"data.hf_max_images": 2, "model.sdpa_backend": "flash"},
+        {"model.sdpa_backend": "auto"},
+    ),
+    "job-video-on-a-vlm": ({}, {"video.data_root": "root"}, _VLM_SECTIONS),
+    "job-video-without-tiles": (
+        _VLM_SECTIONS,
+        {"video.data_root": "root", "vlm.tile_grid": 2},
+        {"vlm.tile_grid": 0},
+    ),
+    "job-vlm-with-an-encoder": (
+        {},
+        {"vlm.arch": "joint_decoder"},
+        {"vision_encoder.type": "random"},
+    ),
+    "job-image-tokens-within-max-seq-len": (
+        _VLM_SECTIONS,
+        {"vision_encoder.num_tokens": 4096},
+        {"model.max_seq_len": 8192},
+    ),
+    "job-vlm-packing-without-video": (
+        _VLM_SECTIONS,
+        {"data.pack_sequences": True, "video.data_root": "root"},
+        {"data.pack_sequences": False},
+    ),
+    "job-vlm-packing-on-joint-decoder": (
+        {"vision_encoder.type": "random"},
+        {"data.pack_sequences": True, "vlm.arch": "mot"},
+        {"data.pack_sequences": False},
+    ),
+    "job-vlm-packing-without-fp8": (
+        _VLM_SECTIONS,
+        {"data.pack_sequences": True, "train.mixed_precision": "fp8"},
+        {"train.mixed_precision": "bf16"},
+    ),
+    "job-lr-multipliers-on-a-vlm": (
+        {},
+        {"optimizer.lr_multipliers": {"adapter": 2.0}},
+        _VLM_SECTIONS,
+    ),
+    "job-lr-multipliers-name-modules": (
+        _VLM_SECTIONS,
+        {"optimizer.lr_multipliers": {"extra": 2.0}},
+        {"vlm.module_patterns": _EXTRA_MODULE_PATTERNS},
+    ),
+    "job-flex-seq-len": (
+        {},
+        {"model.attention_backend": "flex", "train.seq_len": 64},
+        {"train.seq_len": 256},
+    ),
+}
+
+
+def _toml_value(value: typing.Any) -> str:
+    """``value`` written as a TOML value, a dict as an inline table."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        pairs = (f"{json.dumps(key)} = {_toml_value(item)}" for key, item in value.items())
+        return "{" + ", ".join(pairs) + "}"
+    return repr(value)
+
+
+def _layered(
+    tmp_path: Path, toml: dict[str, typing.Any], cli: dict[str, typing.Any]
+) -> JobConfig | str:
+    """What ``load_config`` gives for the dotted settings ``toml`` in a TOML and ``cli`` on the
+    command line: the config, or the message of the ``ValueError`` it raises."""
+    sections: dict[str, list[str]] = {}
+    for key, value in toml.items():
+        section, name = key.rsplit(".", 1)
+        sections.setdefault(section, []).append(f"{name} = {_toml_value(value)}\n")
+    path = tmp_path / "layered.toml"
+    path.write_text(
+        "".join(f"[{section}]\n" + "".join(lines) for section, lines in sections.items())
+    )
+    try:
+        return load_config(path, cli_args=[f"--{key}={value!r}" for key, value in cli.items()])
+    except ValueError as e:
+        return str(e)
+
+
+class TestChecksReadTheMergedLayers:
+    """``load_config`` merges the TOML and the command-line overrides before it builds the
+    config, so a check reads the merged config whichever layer sets each field."""
+
+    def test_a_toml_start_step_and_an_override_end_step_load_together(self, tmp_path):
+        path = tmp_path / "layer.toml"
+        path.write_text("[profiling]\nstart_step = 20\n")
+        split = load_config(path, cli_args=["--profiling.end_step=30"]).profiling
+        together = load_config(cli_args=["--profiling.start_step=20", "--profiling.end_step=30"])
+        assert split == together.profiling == ProfilingConfig(start_step=20, end_step=30)
+
+    @pytest.mark.parametrize(
+        ("base", "first", "second"),
+        [pytest.param(*case, id=name) for name, case in _SPLIT_RULES.items()],
+    )
+    def test_a_split_gives_what_its_merged_settings_give_in_one_layer(
+        self, tmp_path, monkeypatch, base, first, second
+    ):
+        """``first`` and ``second`` meet in one rule and ``base`` stays in the TOML. Each part
+        goes in the TOML with the other on the command line, and the outcome, a config or a
+        refusal, is what the merged settings give from the TOML alone and from the command
+        line alone. In one of the two splits the TOML is refused on its own and the split
+        loads."""
+        monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+        rescued = False
+        for toml, cli in ((first, second), (second, first)):
+            split = _layered(tmp_path, {**base, **toml}, cli)
+            assert split == _layered(tmp_path, {**base, **toml, **cli}, {})
+            assert split == _layered(tmp_path, base, {**toml, **cli})
+            alone = _layered(tmp_path, {**base, **toml}, {})
+            rescued |= isinstance(split, JobConfig) and isinstance(alone, str)
+        assert rescued
+
+    @pytest.mark.parametrize(
+        ("toml", "args", "refusal"),
+        [
+            pytest.param(
+                "[profiling]\nstart_step = 20\n",
+                ["--profiling.end_step=10"],
+                "end_step must be greater than start_step",
+                id="profiling",
+            ),
+            pytest.param(
+                '[adapter]\ntype = "avgpool"\n',
+                ["--adapter.pool_heads=8"],
+                "adapter.type = 'avgpool' does not use adapter.pool_heads = 8; with these "
+                "settings it uses hidden_dim, pool_window. Leave unused fields at their "
+                "defaults (pool_heads = 16).",
+                id="adapter",
+            ),
+            pytest.param(
+                "[model]\nnum_experts = 4\n",
+                ["--model.moe_frequency=0"],
+                "moe_frequency must be positive",
+                id="moe",
+            ),
+            pytest.param(
+                '[train]\nmixed_precision = "fp32"\n',
+                ["--train.fp32_master_weights=true"],
+                "train.fp32_master_weights has no effect with mixed_precision='fp32': the "
+                "weights are already fp32. Use it with 'bf16' or 'fp8', or turn it off.",
+                id="train",
+            ),
+        ],
+    )
+    def test_a_split_the_merge_leaves_invalid_is_refused_as_before(
+        self, tmp_path, toml, args, refusal
+    ):
+        path = tmp_path / "layer.toml"
+        path.write_text(toml)
+        with pytest.raises(ValueError) as excinfo:
+            load_config(path, cli_args=args)
+        assert str(excinfo.value) == refusal
+
+    def test_an_unknown_override_key_is_refused_below_a_toml_section(self, tmp_path):
+        path = tmp_path / "layer.toml"
+        path.write_text("[model]\ndim = 512\n")
+        with pytest.raises(ValueError, match=r"^Unknown config keys in ModelConfig: \['dimm'\]\."):
+            load_config(path, cli_args=["--model.dimm=512"])
+
+    def test_an_arch_override_keeps_the_class_of_the_toml_vlm_section(self, tmp_path):
+        """The ``[vlm]`` table's own arch picks the class its other keys were written for."""
+        toml = {**_VLM_SECTIONS, "vlm.max_text_len": 32}
+        same = _layered(tmp_path, toml, {"vlm.arch": "joint_decoder", "vlm.max_text_len": 16})
+        assert isinstance(same, JobConfig)
+        assert same.vlm == VLMConfig.for_arch("joint_decoder", max_text_len=16)
+        assert _layered(tmp_path, toml, {"vlm.arch": "mot"}) == (
+            "vlm.arch='mot' cannot be applied as an override: the [vlm] section was built as "
+            "JointDecoderConfig (arch 'joint_decoder'), and an override keeps that class. Set "
+            'arch = "mot" in the TOML\'s [vlm] section instead.'
+        )
+
+    def test_a_check_reads_the_table_an_override_leaves_below_a_toml_table(self, tmp_path):
+        """A dotted key adds to the TOML's ``module_patterns`` and a literal replaces it, and
+        ``optimizer.lr_multipliers`` is checked against the table that results."""
+        toml = {**_VLM_SECTIONS, "vlm.module_patterns": _EXTRA_MODULE_PATTERNS}
+        dotted = _layered(
+            tmp_path,
+            toml,
+            {"vlm.module_patterns.more": ["more.*"], "optimizer.lr_multipliers": {"extra": 2.0}},
+        )
+        assert isinstance(dotted, JobConfig) and dotted.vlm is not None
+        assert dotted.vlm.module_patterns == {**_EXTRA_MODULE_PATTERNS, "more": ["more.*"]}
+        replaced = _layered(
+            tmp_path,
+            toml,
+            {
+                "vlm.module_patterns": dict(DEFAULT_MODULE_PATTERNS),
+                "optimizer.lr_multipliers": {"extra": 2.0},
+            },
+        )
+        assert replaced == (
+            "optimizer.lr_multipliers names unknown modules ['extra']; the modules of "
+            f"vlm.module_patterns are {sorted(DEFAULT_MODULE_PATTERNS)}"
+        )
+
+    @pytest.mark.parametrize(
+        ("toml", "cli", "logger", "fragment"),
+        [
+            pytest.param(
+                {"model.attention_backend": "flex", "model.sdpa_backend": "flash"},
+                {"model.sdpa_backend": "auto"},
+                "kempnerforge.config.model",
+                "runs FlexAttention, which ignores sdpa_backend",
+                id="flex-cleared",
+            ),
+            pytest.param(
+                {"model.attention_backend": "flex", "model.sdpa_backend": "flash"},
+                {"model.n_layers": 2},
+                "kempnerforge.config.model",
+                "runs FlexAttention, which ignores sdpa_backend",
+                id="flex-once",
+            ),
+            pytest.param(
+                {**_VLM_SECTIONS, "vision_encoder.type": "siglip2", "vision_encoder.num_tokens": 8},
+                {"vision_encoder.num_tokens": 0},
+                "kempnerforge.config.job",
+                "is HF-backed and probes its own dims",
+                id="encoder-dims-cleared",
+            ),
+        ],
+    )
+    def test_a_warning_reads_the_merged_config_once(
+        self, tmp_path, monkeypatch, caplog, toml, cli, logger, fragment
+    ):
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+
+        def warnings(toml_part, cli_part):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger=logger):
+                assert isinstance(_layered(tmp_path, toml_part, cli_part), JobConfig)
+            return [record for record in caplog.records if fragment in record.getMessage()]
+
+        assert warnings(toml, {})
+        assert len(warnings(toml, cli)) == len(warnings({**toml, **cli}, {}))
+
+
+class TestDerivedDefaultsFollowTheMergedLayers:
+    """A field whose ``None`` default ``__post_init__`` derives from other fields reads the
+    configured fields, whichever layer sets them: ``load_config`` builds each section from its
+    field defaults and the merged layers, never over a section built from the defaults."""
+
+    def test_n_heads_alone_gives_as_many_kv_heads_from_either_layer(self, tmp_path):
+        assert ModelConfig(n_heads=64).n_kv_heads == 64
+        assert load_config(None, cli_args=["--model.n_heads=64"]).model.n_kv_heads == 64
+        for n_heads in (64, 16):
+            path = tmp_path / "model.toml"
+            path.write_text(f"[model]\nn_heads = {n_heads}\n")
+            assert load_config(path, cli_args=[]).model.n_kv_heads == n_heads
+
+    @pytest.mark.parametrize(
+        ("toml", "cli", "n_kv_heads"),
+        [
+            pytest.param({"model.n_heads": 64}, {}, 64, id="n_heads-in-toml"),
+            pytest.param({}, {"model.n_heads": 64}, 64, id="n_heads-on-cli"),
+            pytest.param({"model.dim": 2048}, {}, 32, id="n_heads-unset"),
+            pytest.param({"model.n_heads": 64}, {"model.n_kv_heads": 8}, 8, id="n_kv_heads-on-cli"),
+            pytest.param(
+                {"model.n_kv_heads": 8}, {"model.n_heads": 64}, 8, id="n_kv_heads-in-toml"
+            ),
+        ],
+    )
+    def test_n_kv_heads_follows_the_merged_n_heads(self, tmp_path, toml, cli, n_kv_heads):
+        config = _layered(tmp_path, toml, cli)
+        assert isinstance(config, JobConfig)
+        settings = {key.removeprefix("model."): value for key, value in {**toml, **cli}.items()}
+        assert config.model == ModelConfig(**settings)
+        assert config.model.n_kv_heads == n_kv_heads
+
+    @pytest.mark.parametrize(
+        ("toml", "cli", "adapter"),
+        [
+            pytest.param(_VLM_SECTIONS, {}, {}, id="vlm-in-toml"),
+            pytest.param({}, _VLM_SECTIONS, {}, id="vlm-on-cli"),
+            pytest.param({"vision_encoder.type": "random"}, {}, None, id="vlm-unset"),
+            pytest.param(_VLM_SECTIONS, {"vlm": None}, None, id="vlm-cleared-on-cli"),
+            pytest.param(
+                _VLM_SECTIONS, {"adapter.type": "avgpool"}, {"type": "avgpool"}, id="adapter-on-cli"
+            ),
+        ],
+    )
+    def test_adapter_follows_the_merged_vlm(self, tmp_path, toml, cli, adapter):
+        config = _layered(tmp_path, toml, cli)
+        assert isinstance(config, JobConfig)
+        assert config.adapter == (None if adapter is None else AdapterConfig(**adapter))
+
+
 class TestEvalConfig:
     def test_defaults(self):
         ec = EvalConfig()
@@ -1420,6 +2764,13 @@ class TestEvalConfig:
     def test_rejects_zero_steps(self):
         with pytest.raises(ValueError, match="eval steps must be positive"):
             EvalConfig(steps=0)
+
+    def test_token_dtype_defaults_to_empty(self):
+        assert EvalConfig().token_dtype == ""
+
+    def test_token_dtype_rejects_anything_else(self):
+        with pytest.raises(ValueError, match="eval.token_dtype must be 'uint16' or 'uint32'"):
+            EvalConfig(token_dtype="int64")
 
     def test_validation_requires_data_source(self):
         config = JobConfig()
@@ -1535,3 +2886,109 @@ class TestModelConfigHeadDim:
         model = load_config(str(path), cli_args=[]).model
         assert model.head_dim_override == 0
         assert model.head_dim == 64
+
+
+class TestScalarCoercion:
+    """A bool or int value that does not stand for one is refused, naming the field (#580)."""
+
+    @staticmethod
+    def _toml(tmp_path: Path, section: str, line: str) -> JobConfig:
+        path = tmp_path / "c.toml"
+        path.write_text(f"[{section}]\n{line}\n")
+        return load_config(str(path), cli_args=[])
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("true", True),
+            ("True", True),
+            ("YES", True),
+            ("1", True),
+            ("1.0", True),
+            ("false", False),
+            ("No", False),
+            ("0", False),
+            ("0.0", False),
+        ],
+    )
+    def test_bool_spellings_from_the_cli(self, raw, expected):
+        assert (
+            load_config(cli_args=[f"--train.compile_model={raw}"]).train.compile_model is expected
+        )
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("true", True),
+            ("false", False),
+            ("1", True),
+            ("0", False),
+            ("1.0", True),
+            ("0.0", False),
+        ],
+    )
+    def test_bool_values_from_toml(self, tmp_path, raw, expected):
+        train = self._toml(tmp_path, "train", f"compile_model = {raw}").train
+        assert train.compile_model is expected
+
+    @pytest.mark.parametrize("raw", ["ture", "on", "''", "2", "-1", "0.5"])
+    def test_a_value_that_is_no_bool_is_refused(self, raw):
+        with pytest.raises(ValueError, match=r"TrainConfig\.compile_model: expected a bool"):
+            load_config(cli_args=[f"--train.compile_model={raw}"])
+
+    @pytest.mark.parametrize("raw", ['"ture"', "2", "0.5"])
+    def test_a_toml_value_that_is_no_bool_is_refused(self, tmp_path, raw):
+        with pytest.raises(ValueError, match=r"TrainConfig\.tf32: expected a bool"):
+            self._toml(tmp_path, "train", f"tf32 = {raw}")
+
+    @pytest.mark.parametrize(("raw", "expected"), [("4", 4), ("4.0", 4), ("'4'", 4)])
+    def test_whole_numbers_load_as_ints(self, raw, expected):
+        batch_size = load_config(cli_args=[f"--train.batch_size={raw}"]).train.batch_size
+        assert batch_size == expected and type(batch_size) is int
+
+    @pytest.mark.parametrize("raw", ["2.7", "True", "False", "'2.7'", "'4.0'", "'four'"])
+    def test_a_value_that_is_no_int_is_refused(self, raw):
+        with pytest.raises(ValueError, match=r"TrainConfig\.batch_size: expected an int"):
+            load_config(cli_args=[f"--train.batch_size={raw}"])
+
+    @pytest.mark.parametrize("raw", ["2.7", "true"])
+    def test_a_toml_value_that_is_no_int_is_refused(self, tmp_path, raw):
+        with pytest.raises(ValueError, match=r"TrainConfig\.batch_size: expected an int"):
+            self._toml(tmp_path, "train", f"batch_size = {raw}")
+
+    @pytest.mark.parametrize(("raw", "expected"), [("3e-4", 3e-4), ("1", 1.0), ("'0.5'", 0.5)])
+    def test_numbers_load_as_floats(self, raw, expected):
+        lr = load_config(cli_args=[f"--optimizer.lr={raw}"]).optimizer.lr
+        assert lr == expected and type(lr) is float
+
+    @pytest.mark.parametrize("raw", ["True", "'fast'", "1" + "0" * 400])
+    def test_a_value_that_is_no_float_is_refused(self, raw):
+        """An int too large for a float is refused too, rather than raising OverflowError."""
+        with pytest.raises(ValueError, match=r"OptimizerConfig\.lr: expected a float"):
+            load_config(cli_args=[f"--optimizer.lr={raw}"])
+
+    def test_a_toml_bool_for_a_float_is_refused(self, tmp_path):
+        with pytest.raises(ValueError, match=r"OptimizerConfig\.lr: expected a float"):
+            self._toml(tmp_path, "optimizer", "lr = true")
+
+    @pytest.mark.parametrize(
+        ("override", "field", "kind"),
+        [
+            ("--train.data_seed={'seed': 4}", "TrainConfig.data_seed", "an int"),
+            ("--train.batch_size=[4]", "TrainConfig.batch_size", "an int"),
+            ("--optimizer.lr=None", "OptimizerConfig.lr", "a float"),
+        ],
+    )
+    def test_a_value_of_another_type_is_refused(self, override, field, kind):
+        with pytest.raises(ValueError, match=rf"{field}: expected {kind}"):
+            load_config(cli_args=[override])
+
+    def test_a_literal_refusal_names_the_field(self):
+        with pytest.raises(ValueError, match=r"TrainConfig\.mixed_precision: Value 'bf61'"):
+            load_config(cli_args=["--train.mixed_precision=bf61"])
+
+    def test_a_nested_value_names_its_own_field(self, tmp_path):
+        path = tmp_path / "c.toml"
+        path.write_text('[[data.datasets]]\npath = "/d"\nweight = "heavy"\n')
+        with pytest.raises(ValueError, match=r"DatasetSource\.weight: expected a float"):
+            load_config(str(path), cli_args=[])

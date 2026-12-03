@@ -107,6 +107,29 @@ def test_moma_ffn_excludes_padded_from_routing():
     assert torch.equal(out[0, real], out2[0, real])
 
 
+def test_moma_ffn_gives_a_masked_modality_zero_gradients():
+    """With every image token masked, the image experts get zero, not missing, gradients."""
+    torch.manual_seed(0)
+    cfg = ModelConfig(dim=32, n_layers=2, n_heads=4, vocab_size=128, max_seq_len=64)
+    ffn = MoMaFFN(
+        cfg,
+        modalities=("image", "text"),
+        experts_per_modality={"image": 2, "text": 2},
+        capacity_factor_per_modality={"image": 1.0, "text": 1.0},
+        gumbel_noise=False,
+    )
+    modality_ids = torch.tensor([[0, 0, 1, 1, 1, 1]])
+    kpm = torch.tensor([[False, False, True, True, True, True]])
+    out = ffn(torch.randn(1, 6, cfg.dim), modality_ids, key_padding_mask=kpm)
+    assert torch.count_nonzero(out[0, :2]) == 0
+    out.sum().backward()
+    image = list(ffn.experts["image"].named_parameters())
+    assert image
+    for name, parameter in image:
+        assert parameter.grad is not None, name
+        assert torch.count_nonzero(parameter.grad) == 0, name
+
+
 class TestMoMaConfig:
     def test_defaults(self):
         cfg = MoMaConfig()
@@ -389,6 +412,21 @@ class TestExpertChoiceMoE:
         y = moe(x)
         zero_rows = (y.abs().sum(dim=-1) == 0).sum().item()
         assert zero_rows >= 8
+
+    @pytest.mark.parametrize("training", [True, False])
+    @pytest.mark.parametrize("gumbel_noise", [True, False])
+    def test_fp32_weights_under_bf16_autocast(self, training: bool, gumbel_noise: bool) -> None:
+        """fp32 weights under bf16 autocast, the fp32 master weights fallback on one GPU."""
+        torch.manual_seed(0)
+        moe = ExpertChoiceMoE(
+            dim=16, hidden_dim=32, num_experts=4, capacity_factor=0.5, gumbel_noise=gumbel_noise
+        )
+        moe.train(training)
+        x = torch.randn(8, 16)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            y = moe(x)
+        assert y.dtype == torch.float32
+        assert torch.isfinite(y).all()
 
     def test_expert_counts_property(self):
         moe = ExpertChoiceMoE(dim=16, hidden_dim=32, num_experts=4, capacity_factor=0.5)

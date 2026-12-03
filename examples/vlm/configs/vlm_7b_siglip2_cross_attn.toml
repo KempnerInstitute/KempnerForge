@@ -4,8 +4,10 @@
 #
 # Tokenizer: meta-llama/Meta-Llama-3-8B (vocab_size = 128256). The SigLIP2
 # family uses the Llama-3 vocab to match a real Llama-3 + SigLIP2
-# production target. Other configs in this folder use gpt2 (vocab_size =
+# production target. Most other configs in this folder use gpt2 (vocab_size =
 # 50257) for fast smoke iteration.
+# The Llama-3 tokenizer is gated: it needs access granted on its Hugging
+# Face page and a token (HF_TOKEN or hf auth login) before the first run.
 #
 # max_seq_len allocation (CA): max_text_len only. The residual stream is
 # text-only; image features flow as K/V into separate CrossAttentionBlocks.
@@ -15,10 +17,14 @@
 # at cadence 4 (n_layers=32 -> 8 CA blocks); the residual stream
 # itself carries text only.
 #
-# Measured on 4x H200 (50-step smoke on 2k COCO Karpathy captions):
-#   memory: ~37 / 140 GB per GPU (27%, full AC)
-#   throughput: ~28k tok/s, ~33% MFU
-#   model: 9.45B total, 9.36B trainable (encoder frozen)
+# Measured on 4x H200 over 10 optimizer steps (full AC, grad_accum_steps = 4):
+#   memory: peak allocated ~62.3 GiB, peak reserved ~75.9 GiB per GPU, of
+#   140 GiB; ~14.4 GiB stays allocated between steps
+#   throughput: ~28k tok/s, ~34% MFU
+#   model: 10.09B total, 10.00B trainable (encoder frozen)
+#   with grad_accum_steps > 1, every GPU also keeps the unsharded fp32
+#   gradient of each trainable param until the last micro-step:
+#   10.00B x 4 bytes = ~37 GiB of the peak
 # CA layers add 8 blocks (cadence=4 with n_layers=32). Real SigLIP2
 # encoder feeds 196 tokens into the K/V side channel; residual stream
 # carries text only.
@@ -27,9 +33,9 @@
 #   uv run torchrun --nproc_per_node=4 examples/vlm/train.py \
 #       examples/vlm/configs/vlm_7b_siglip2_cross_attn.toml
 #
-# Default points at a 30-sample COCO val substitute (sayakpaul/coco-30-val-2014)
-# so a fresh clone runs without external setup. For real training, override
-# the dataset (and tokenizer) via CLI:
+# Default points at sayakpaul/coco-30-val-2014: 30,000 image-caption pairs
+# sampled from the COCO 2014 val split, about 4.9 GB to download on first use.
+# For real training, override the dataset (and tokenizer) via CLI:
 #   --data.hf_dataset_name=<dataset> --data.tokenizer_path=<tokenizer>
 
 [model]

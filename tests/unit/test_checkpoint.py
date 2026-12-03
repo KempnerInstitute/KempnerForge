@@ -7,9 +7,7 @@ import json
 import os
 import random
 import re
-import shutil
 import stat
-import sys
 import threading
 from concurrent.futures import Future
 from pathlib import Path
@@ -35,7 +33,8 @@ from kempnerforge.config.schema import (
     OptimizerConfig,
 )
 from kempnerforge.model.transformer import Transformer
-from kempnerforge.training.optimizer import build_optimizer
+from kempnerforge.training.optimizer import Muon, _should_decay, build_optimizer
+from tests.gloo_ranks import gloo_group, spawn
 
 
 class TestRNGState:
@@ -211,7 +210,11 @@ class TestCheckpointRetention:
         assert remaining == [0, 1, 2, 4, 256, 512, 2000, 3000]
 
     def test_cleanup_retries_a_checkpoint_it_could_not_remove(self, tmp_path, monkeypatch):
-        """A failed removal is logged instead of raised, and the next cleanup retries it."""
+        """A removal that keeps failing is logged, and the next cleanup retries it.
+
+        It is tried five times with 0.75 s of waits, each try under the sidecar lock and no
+        wait under it.
+        """
         import errno
 
         from kempnerforge.checkpoint import manager as mgr_mod
@@ -220,22 +223,182 @@ class TestCheckpointRetention:
         model = torch.nn.Linear(4, 4)
         opt = torch.optim.SGD(model.parameters(), lr=0.1)
         mgr = CheckpointManager(CheckpointConfig(dir=str(tmp_path), keep_last_n=2), model, opt)
+        lock = _HeldLock()
+        mgr._sidecar_lock = lock
         for i in [10, 20, 30]:
             (tmp_path / f"step_{i}").mkdir()
+        attempts: list[tuple[str, bool]] = []
 
         def busy(path, *args, **kwargs):
+            attempts.append((Path(path).name, lock.held))
             raise OSError(errno.ENOTEMPTY, "Directory not empty", str(path))
 
+        slept: list[tuple[float, bool]] = []
         warnings: list[str] = []
         monkeypatch.setattr(mgr_mod.shutil, "rmtree", busy)
+        monkeypatch.setattr(mgr_mod.time, "sleep", lambda s: slept.append((s, lock.held)))
         monkeypatch.setattr(mgr_mod.logger, "warning", warnings.append)
         mgr._cleanup()
         assert (tmp_path / "step_10").is_dir()
+        assert attempts == [("step_10", True)] * 5
+        assert slept == [(0.05, False), (0.1, False), (0.2, False), (0.4, False)]
         assert len(warnings) == 1 and "step_10" in warnings[0], warnings
 
         monkeypatch.undo()
         mgr._cleanup()
         assert sorted(d.name for d in tmp_path.iterdir() if d.is_dir()) == ["step_20", "step_30"]
+
+    @pytest.mark.parametrize(
+        ("failures", "attempts", "left"),
+        [
+            pytest.param(
+                {"step_10": 9, "step_20": 9, "step_30": 9},
+                ["step_10"] * 5 + ["step_20", "step_30"],
+                ["step_10", "step_20", "step_30"],
+                id="the_first_outlasts_the_waits",
+            ),
+            pytest.param(
+                {"step_10": 1, "step_20": 9, "step_30": 9},
+                ["step_10"] * 2 + ["step_20"] * 4 + ["step_30"],
+                ["step_20", "step_30"],
+                id="the_first_needs_one_retry",
+            ),
+        ],
+    )
+    def test_a_cleanup_waits_at_most_0_75_s_in_all(
+        self, tmp_path, monkeypatch, failures, attempts, left
+    ):
+        """The removals of one cleanup share the 0.05, 0.1, 0.2 and 0.4 s waits.
+
+        One that fails once they are spent is logged and left for the next cleanup.
+        """
+        import errno
+
+        from kempnerforge.checkpoint import manager as mgr_mod
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = torch.nn.Linear(4, 4)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        mgr = CheckpointManager(CheckpointConfig(dir=str(tmp_path), keep_last_n=1), model, opt)
+        for i in [10, 20, 30, 40]:
+            (tmp_path / f"step_{i}").mkdir()
+        rmtree = mgr_mod.shutil.rmtree
+        remaining = dict(failures)
+        tried: list[str] = []
+
+        def flaky(path, *args, **kwargs):
+            name = Path(path).name
+            tried.append(name)
+            if remaining.get(name, 0):
+                remaining[name] -= 1
+                raise OSError(errno.ENOTEMPTY, "Directory not empty", str(path))
+            return rmtree(path, *args, **kwargs)
+
+        slept: list[float] = []
+        warnings: list[str] = []
+        monkeypatch.setattr(mgr_mod.shutil, "rmtree", flaky)
+        monkeypatch.setattr(mgr_mod.time, "sleep", slept.append)
+        monkeypatch.setattr(mgr_mod.logger, "warning", warnings.append)
+        mgr._cleanup()
+        assert tried == attempts
+        assert slept == [0.05, 0.1, 0.2, 0.4]
+        assert len(warnings) == len(left)
+        remaining_dirs = sorted(d.name for d in tmp_path.iterdir() if d.is_dir())
+        assert remaining_dirs == [*left, "step_40"]
+
+    def test_cleanup_retries_a_directory_nfs_briefly_keeps_non_empty(self, tmp_path, monkeypatch):
+        """The errors NFS gives while it still holds a just-deleted file pass on a retry.
+
+        Each attempt holds the sidecar lock and the waits do not.
+        """
+        import errno
+
+        from kempnerforge.checkpoint import manager as mgr_mod
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = torch.nn.Linear(4, 4)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        mgr = CheckpointManager(CheckpointConfig(dir=str(tmp_path), keep_last_n=1), model, opt)
+        lock = _HeldLock()
+        mgr._sidecar_lock = lock
+        for i in [10, 20]:
+            (tmp_path / f"step_{i}").mkdir()
+        rmtree = mgr_mod.shutil.rmtree
+        transient = [errno.ENOTEMPTY, errno.EBUSY, errno.ENOENT]
+        attempts: list[bool] = []
+
+        def held(path, *args, **kwargs):
+            attempts.append(lock.held)
+            if transient:
+                code = transient.pop(0)
+                raise OSError(code, os.strerror(code), str(path))
+            return rmtree(path, *args, **kwargs)
+
+        slept: list[tuple[float, bool]] = []
+        warnings: list[str] = []
+        monkeypatch.setattr(mgr_mod.shutil, "rmtree", held)
+        monkeypatch.setattr(mgr_mod.time, "sleep", lambda s: slept.append((s, lock.held)))
+        monkeypatch.setattr(mgr_mod.logger, "warning", warnings.append)
+        mgr._cleanup()
+
+        assert sorted(d.name for d in tmp_path.iterdir() if d.is_dir()) == ["step_20"]
+        assert attempts == [True] * 4
+        assert slept == [(0.05, False), (0.1, False), (0.2, False)]
+        assert warnings == []
+
+    @pytest.mark.parametrize("case", ["permission", "already_gone"])
+    def test_cleanup_tries_other_errors_once(self, tmp_path, monkeypatch, case):
+        """A permission error, or a directory that is already gone, is logged after one try."""
+        import errno
+
+        from kempnerforge.checkpoint import manager as mgr_mod
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = torch.nn.Linear(4, 4)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        mgr = CheckpointManager(CheckpointConfig(dir=str(tmp_path), keep_last_n=1), model, opt)
+        for i in [10, 20]:
+            (tmp_path / f"step_{i}").mkdir()
+        rmtree = mgr_mod.shutil.rmtree
+        attempts: list[str] = []
+
+        def failing(path, *args, **kwargs):
+            attempts.append(Path(path).name)
+            if case == "permission":
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            rmtree(path, *args, **kwargs)
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+
+        slept: list[float] = []
+        warnings: list[str] = []
+        monkeypatch.setattr(mgr_mod.shutil, "rmtree", failing)
+        monkeypatch.setattr(mgr_mod.time, "sleep", slept.append)
+        monkeypatch.setattr(mgr_mod.logger, "warning", warnings.append)
+        mgr._cleanup()
+
+        assert attempts == ["step_10"]
+        assert slept == []
+        assert len(warnings) == 1 and "step_10" in warnings[0], warnings
+
+
+_PINNED_WITHOUT_GPU_CHILD = """
+import sys
+
+import torch
+import torch.distributed.checkpoint as dcp
+
+from kempnerforge.checkpoint.async_save import AsyncCheckpointer
+from kempnerforge.config.schema import AsyncCheckpointMode
+
+state = {"weight": torch.arange(12.0).reshape(3, 4), "bias": torch.full((5,), 0.25)}
+ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_pinned)
+ckpt.save(state, checkpoint_id=sys.argv[1])
+ckpt.wait()
+loaded = {"weight": torch.zeros(3, 4), "bias": torch.zeros(5)}
+dcp.load(loaded, checkpoint_id=sys.argv[1])
+equal = all(torch.equal(loaded[name], state[name]) for name in state)
+print(f"cuda={torch.cuda.is_available()} equal={equal}")
+"""
 
 
 class TestAsyncCheckpointer:
@@ -298,20 +461,279 @@ class TestAsyncCheckpointer:
         ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
         mock_future1.result.assert_called_once()
 
+    def test_is_flushing_until_the_write_ends(self, monkeypatch, tmp_path):
+        """The write's end clears ``is_flushing`` at once; the save stays pending until
+        ``wait()`` drains it."""
+        from concurrent.futures import Future
+        from unittest.mock import MagicMock
+
+        future: Future = Future()
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=future)
+        )
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        assert not ckpt.is_flushing
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        assert ckpt.is_flushing and ckpt.is_pending
+        future.set_result(None)
+        assert not ckpt.is_flushing and ckpt.is_pending
+        ckpt.wait()
+        assert not ckpt.is_flushing and not ckpt.is_pending
+
+    @staticmethod
+    def _recording_stager(monkeypatch) -> list:
+        """Replace DefaultStager in async_save with a fake that records its options."""
+        made: list = []
+
+        class _FakeStager:
+            def __init__(self, options):
+                self.options = options
+                self.closed = 0
+                made.append(self)
+
+            def close(self):
+                self.closed += 1
+
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.DefaultStager", _FakeStager)
+        return made
+
+    def test_pinned_mode_reuses_one_pinned_stager_where_cuda_is_available(
+        self, monkeypatch, tmp_path
+    ):
+        """With a CUDA device, the pinned mode hands DCP one stager, built to copy into
+        pinned memory synchronously, and reuses it for every save."""
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.torch.cuda.is_available", lambda: True
+        )
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save._reuses_stager", lambda: True)
+        made = self._recording_stager(monkeypatch)
+        mock_async = MagicMock(return_value=MagicMock())
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", mock_async)
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_pinned)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        assert len(made) == 1
+        assert [call.kwargs["async_stager"] for call in mock_async.call_args_list] == made * 2
+        options = made[0].options
+        assert options.use_pinned_memory is True
+        assert options.use_shared_memory is False
+        assert options.use_async_staging is False
+        assert options.use_non_blocking_copy is True
+
+    def test_pinned_mode_builds_a_stager_per_save_before_torch_2_13(self, monkeypatch, tmp_path):
+        """Torch 2.12's stager fails when used again, so each save gets a new one, and
+        close() closes the last."""
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.torch.cuda.is_available", lambda: True
+        )
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save._reuses_stager", lambda: False)
+        made = self._recording_stager(monkeypatch)
+        mock_async = MagicMock(return_value=MagicMock())
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", mock_async)
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_pinned)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        assert len(made) == 2
+        assert [call.kwargs["async_stager"] for call in mock_async.call_args_list] == made
+        ckpt.close()
+        assert made[1].closed == 1
+
+    def test_close_waits_then_releases_the_stager(self, monkeypatch, tmp_path):
+        """close() waits for the pending save and closes the stager once; a later save
+        builds a new one."""
+        import gc
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.torch.cuda.is_available", lambda: True
+        )
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save._reuses_stager", lambda: True)
+        made = self._recording_stager(monkeypatch)
+        future = MagicMock()
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=future)
+        )
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_pinned)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        ckpt.close()
+        future.result.assert_called_once()
+        assert [stager.closed for stager in made] == [1]
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        assert len(made) == 2
+        ckpt.close()
+        del ckpt
+        gc.collect()
+        assert [stager.closed for stager in made] == [1, 1]
+
+    def test_close_after_a_failed_save_still_releases_the_stager(self, monkeypatch, tmp_path):
+        """A failed save's error reaches close(), which still releases the stager and
+        drops the save, so the next save starts clean."""
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.torch.cuda.is_available", lambda: True
+        )
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save._reuses_stager", lambda: True)
+        made = self._recording_stager(monkeypatch)
+        failed = MagicMock()
+        failed.result.side_effect = OSError("disk full")
+        mock_async = MagicMock(side_effect=[failed, MagicMock()])
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", mock_async)
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_pinned)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        with pytest.raises(OSError, match="disk full"):
+            ckpt.close()
+        assert [stager.closed for stager in made] == [1]
+        assert not ckpt.is_pending
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        assert len(made) == 2
+
+    @pytest.mark.parametrize(
+        ("version", "reuses"),
+        [("2.12.1", False), ("2.13.0a0", False), ("2.13.0", True), ("2.14.1+cu130", True)],
+    )
+    def test_the_stager_is_reused_from_torch_2_13(self, monkeypatch, version, reuses):
+        """Torch 2.13 is the first release whose stager serves more than one save; a 2.13
+        pre-release still gets a stager per save."""
+        from torch.torch_version import TorchVersion
+
+        from kempnerforge.checkpoint import async_save
+
+        monkeypatch.setattr(async_save.torch, "__version__", TorchVersion(version))
+        assert async_save._reuses_stager() is reuses
+
+    @pytest.mark.parametrize("mode", [AsyncCheckpointMode.disabled, AsyncCheckpointMode.async_])
+    def test_close_without_a_stager_only_waits(self, monkeypatch, tmp_path, mode):
+        """A checkpointer that never staged into pinned memory has nothing to release."""
+        from unittest.mock import MagicMock
+
+        future = MagicMock()
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=future)
+        )
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.save", MagicMock())
+        ckpt = AsyncCheckpointer(mode=mode)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        ckpt.close()
+        assert future.result.call_count == (mode == AsyncCheckpointMode.async_)
+        assert not ckpt.is_pending
+
+    def test_a_collected_checkpointer_closes_its_reused_stager(self, monkeypatch, tmp_path):
+        """Dropping the checkpointer releases the pinned copies without an explicit close."""
+        import gc
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.torch.cuda.is_available", lambda: True
+        )
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save._reuses_stager", lambda: True)
+        made = self._recording_stager(monkeypatch)
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=None)
+        )
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_pinned)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        assert made[0].closed == 0
+        del ckpt
+        gc.collect()
+        assert made[0].closed == 1
+
+    def test_pinned_mode_saves_as_async_without_cuda_and_warns_once(self, monkeypatch, tmp_path):
+        """Without a CUDA device, pinning would raise, so the pinned mode saves as async
+        and says so once."""
+        import logging
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.torch.cuda.is_available", lambda: False
+        )
+        mock_async = MagicMock(return_value=MagicMock())
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", mock_async)
+        records: list[logging.LogRecord] = []
+
+        class _CaptureHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        target = logging.getLogger("kempnerforge.checkpoint.async_save")
+        capture = _CaptureHandler(level=logging.WARNING)
+        target.addHandler(capture)
+        try:
+            ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_pinned)
+            ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+            ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        finally:
+            target.removeHandler(capture)
+        assert mock_async.call_count == 2
+        assert all("async_stager" not in call.kwargs for call in mock_async.call_args_list)
+        assert [r.getMessage() for r in records] == [
+            "async_with_pinned_mem needs a CUDA device to pin memory; saving as async"
+        ]
+
+    def test_async_mode_passes_no_stager(self, monkeypatch, tmp_path):
+        """Plain async keeps DCP's default staging even where a CUDA device is available."""
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.torch.cuda.is_available", lambda: True
+        )
+        mock_async = MagicMock(return_value=MagicMock())
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", mock_async)
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        assert "async_stager" not in mock_async.call_args.kwargs
+
+    def test_pinned_mode_without_a_gpu_writes_a_checkpoint_that_loads(self, tmp_path):
+        """A real save in the pinned mode, in a process that sees no GPU, stages nonempty
+        tensors and writes a checkpoint that loads back exactly; pinning them would raise
+        there. The save runs in a child that sees no GPU, so this holds on GPU hosts too,
+        within the CI per-test timeout."""
+        import subprocess
+        import sys
+
+        child = tmp_path / "pinned_child.py"
+        child.write_text(_PINNED_WITHOUT_GPU_CHILD)
+        result = subprocess.run(
+            [sys.executable, str(child), str(tmp_path / "step_1")],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": ""},
+            timeout=50,
+        )
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert result.stdout.split() == ["cuda=False", "equal=True"]
+
 
 def _mock_dcp_load(monkeypatch):
-    """Mock out ``dcp.load`` and the metadata read before it, for a checkpoint with an optimizer."""
+    """Mock out ``dcp.load`` and the metadata read before it, for a checkpoint with an optimizer
+    of the ``torch.nn.Linear`` the mocked managers hold, whose weights it lists."""
     from unittest.mock import MagicMock
 
     reader = MagicMock()
-    reader.read_metadata.return_value.state_dict_metadata = {"optimizer": None}
+    reader.read_metadata.return_value.state_dict_metadata = {
+        "optimizer": None,
+        "model.weight": None,
+        "model.bias": None,
+    }
     monkeypatch.setattr(
         "kempnerforge.checkpoint.manager.dcp.FileSystemReader", MagicMock(return_value=reader)
     )
     monkeypatch.setattr("kempnerforge.checkpoint.manager.dcp.load", MagicMock())
 
 
-def _make_mock_mgr(tmp_path, monkeypatch, *, ignore_freeze_mismatch=False):
+def _listing(directory: Path) -> list[str]:
+    """The names in ``directory``, without the ``.nfs*`` entries an NFS client keeps for a
+    replaced or removed file that is still open, until its last reference closes."""
+    return sorted(p.name for p in directory.iterdir() if not p.name.startswith(".nfs"))
+
+
+def _make_mock_mgr(
+    tmp_path, monkeypatch, *, ignore_freeze_mismatch=False, ignore_plugins_mismatch=False
+):
     """Build a CheckpointManager with DCP calls mocked out (no distributed)."""
     from unittest.mock import MagicMock
 
@@ -320,12 +742,48 @@ def _make_mock_mgr(tmp_path, monkeypatch, *, ignore_freeze_mismatch=False):
     model = torch.nn.Linear(4, 4)
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
     config = CheckpointConfig(
-        dir=str(tmp_path), keep_last_n=5, ignore_freeze_mismatch=ignore_freeze_mismatch
+        dir=str(tmp_path),
+        keep_last_n=5,
+        ignore_freeze_mismatch=ignore_freeze_mismatch,
+        ignore_plugins_mismatch=ignore_plugins_mismatch,
     )
     mgr = CheckpointManager(config, model, opt)
     monkeypatch.setattr(mgr._async_ckpt, "save", MagicMock())
     _mock_dcp_load(monkeypatch)
     return mgr
+
+
+def _fake_world_of_two(mgr, monkeypatch):
+    """Let ``mgr`` save as either rank of a two-rank job.
+
+    ``save()`` gathers every rank's dataloader/RNG payload and then agrees on the
+    save's status, so a manager driven as a non-zero rank needs a world size, a
+    gather and an all-reduce that cover the whole world; the gather hands back one
+    payload per rank, as the real collective would, and the agreement reports no
+    failure on any rank.
+    """
+    from kempnerforge.checkpoint import manager as mgr_mod
+
+    mgr._world_size = 2
+    monkeypatch.setattr(mgr_mod.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(mgr_mod.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(mgr_mod.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(mgr_mod.dist, "all_reduce", lambda flags, group=None: None)
+
+    def fake_all_gather(obj_list, obj, group=None):
+        _, dp_info, payload = obj
+        for r in range(len(obj_list)):
+            obj_list[r] = (r, dp_info, payload)
+
+    monkeypatch.setattr(mgr_mod.dist, "all_gather_object", fake_all_gather)
+
+
+def _fake_gather_of_one(monkeypatch):
+    """Answer ``save()``'s per-rank gather with this rank's own payload: a world of one."""
+    monkeypatch.setattr(
+        "kempnerforge.checkpoint.manager.dist.all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(0, obj),
+    )
 
 
 class TestDataloaderStatePersistence:
@@ -569,6 +1027,22 @@ class TestPeekSavedStep:
         (ckpt_dir / "metadata.json").write_text(json.dumps({"tokens_seen": 1024}))
         assert mgr.peek_saved_step(path=str(ckpt_dir)) is None
 
+    @pytest.mark.parametrize(
+        "content",
+        [b"null", b"[]", b'"step"', b"\xff\xfe", b'{"step": "7"}', b'{"step": true}'],
+        ids=["null", "list", "string", "bad-encoding", "step-as-text", "step-as-bool"],
+    )
+    def test_returns_none_for_a_record_that_is_not_an_object_with_an_integer_step(
+        self, tmp_path, monkeypatch, content
+    ):
+        """Valid JSON that is not an object, or bytes that are not UTF-8, used to escape as
+        AttributeError or UnicodeDecodeError instead of the documented None."""
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        ckpt_dir = tmp_path / "step_2"
+        ckpt_dir.mkdir()
+        (ckpt_dir / "metadata.json").write_bytes(content)
+        assert mgr.peek_saved_step(path=str(ckpt_dir)) is None
+
 
 class TestFlushPendingSave:
     def test_delegates_to_async_wait(self, tmp_path, monkeypatch):
@@ -579,6 +1053,73 @@ class TestFlushPendingSave:
         monkeypatch.setattr(mgr._async_ckpt, "wait", wait_mock)
         mgr.flush_pending_save()
         wait_mock.assert_called_once()
+
+
+class TestHasPendingSave:
+    """``has_pending_save`` tells the training loop whether a drain (its final ``wait()``, a
+    shutdown's ``wait()`` or a freeze stage's ``flush_pending_save()``) has anything to
+    drain, so it times only a drain that happens."""
+
+    @staticmethod
+    def _mgr(tmp_path, mode):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = torch.nn.Linear(4, 4)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        return CheckpointManager(CheckpointConfig(dir=str(tmp_path), async_mode=mode), model, opt)
+
+    def test_an_async_save_is_pending_until_wait(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=MagicMock())
+        )
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        assert not mgr.has_pending_save
+        mgr.save(step=1)
+        assert mgr.has_pending_save
+        mgr.wait()
+        assert not mgr.has_pending_save
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
+
+    def test_a_synchronous_save_leaves_nothing_pending(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.save", MagicMock())
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.disabled)
+        mgr.save(step=1)
+        assert not mgr.has_pending_save
+        assert not mgr.flushing
+
+    @pytest.mark.parametrize("fails", [False, True], ids=["succeeds", "fails"])
+    def test_flushing_lasts_as_long_as_this_ranks_write(self, tmp_path, monkeypatch, fails):
+        """``flushing`` turns False when the write ends, however it ends, while the save is
+        still pending; the drain then commits a write that succeeded and raises for one that
+        failed, leaving ``latest`` unset."""
+        from concurrent.futures import Future
+        from unittest.mock import MagicMock
+
+        future: Future = Future()
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=future)
+        )
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        assert not mgr.flushing
+        mgr.save(step=1)
+        assert mgr.flushing and mgr.has_pending_save
+        if fails:
+            future.set_exception(OSError(28, "No space left on device"))
+        else:
+            future.set_result(None)
+        assert not mgr.flushing and mgr.has_pending_save
+        if fails:
+            with pytest.raises(OSError, match="No space left on device"):
+                mgr.wait()
+            assert not (tmp_path / "latest").exists()
+        else:
+            mgr.wait()
+            assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
+            assert not mgr.has_pending_save
 
 
 class TestSaveVLMFreezeMetadata:
@@ -688,6 +1229,7 @@ class TestSaveTrackingSidecar:
 
     def test_only_rank_zero_asks_the_source(self, tmp_path, monkeypatch):
         mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        _fake_world_of_two(mgr, monkeypatch)
         asked: list[int] = []
 
         def source():
@@ -715,11 +1257,10 @@ class TestSaveTrackingSidecar:
             def items(self):
                 raise RuntimeError("no items")
 
-        def deeply_nested():
-            nested: list = []
-            for _ in range(sys.getrecursionlimit()):
-                nested = [nested]
-            return [{"backend": "custom", "deep": nested}]
+        def circular():
+            loop: list = []
+            loop.append(loop)
+            return [{"backend": "custom", "deep": loop}]
 
         def raises():
             raise RuntimeError("no run object")
@@ -732,10 +1273,12 @@ class TestSaveTrackingSidecar:
             ),
             "truth-value": (lambda: BadBool([{"backend": "custom"}]), "no truth value"),
             "items": (lambda: [BadItems(backend="custom")], "no items"),
-            "nested": (deeply_nested, "recursion"),
+            "circular": (circular, "Circular reference"),
         }
 
-    @pytest.mark.parametrize("failure", ["raises", "unwritable", "truth-value", "items", "nested"])
+    @pytest.mark.parametrize(
+        "failure", ["raises", "unwritable", "truth-value", "items", "circular"]
+    )
     def test_failing_source_costs_the_key_not_the_save(self, tmp_path, monkeypatch, failure):
         from kempnerforge.checkpoint import manager as mgr_mod
 
@@ -934,6 +1477,51 @@ class _HeldLock:
         self._lock.release()
 
 
+class _PrunedDirs(list):
+    """Directories passed to ``shutil.rmtree``, in order; ``refused`` holds those NFS kept."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refused: list[Path] = []
+
+    def still_present(self) -> list[Path]:
+        """The directories that exist although their removal went through."""
+        return [d for d in self if d not in self.refused and d.exists()]
+
+
+@pytest.fixture
+def pruned_dirs(tmp_path, monkeypatch) -> _PrunedDirs:
+    """The directories under ``tmp_path`` passed to ``shutil.rmtree``, in order.
+
+    ``tmp_path`` is the manager's base directory in the tests that use this; other paths
+    go to ``shutil.rmtree`` unchanged. On NFS, removing a directory a moment after writing
+    into it can fail with ``ENOTEMPTY`` or ``EBUSY`` (an ``.nfsXXXX`` entry keeps it
+    non-empty), so such a failure is noted in ``refused`` instead of raised, and a test
+    asserts on this list rather than on what the filesystem still holds. Any other error
+    is raised as usual.
+    """
+    import errno
+
+    from kempnerforge.checkpoint import manager as mgr_mod
+
+    rmtree = mgr_mod.shutil.rmtree
+    pruned = _PrunedDirs()
+
+    def record(path, *args, **kwargs):
+        if not Path(path).is_relative_to(tmp_path):
+            return rmtree(path, *args, **kwargs)
+        pruned.append(Path(path))
+        try:
+            rmtree(path, *args, **kwargs)
+        except OSError as e:
+            if e.errno not in (errno.ENOTEMPTY, errno.EBUSY):
+                raise
+            pruned.refused.append(Path(path))
+
+    monkeypatch.setattr(mgr_mod.shutil, "rmtree", record)
+    return pruned
+
+
 class TestSaveCheckpointRegistration:
     """A registrar adds fields to a save's ``tracking`` records, and registers it on commit."""
 
@@ -1011,6 +1599,7 @@ class TestSaveCheckpointRegistration:
 
     def test_only_rank_zero_asks_for_fields_or_registers(self, tmp_path, monkeypatch):
         mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        _fake_world_of_two(mgr, monkeypatch)
         registrar = _Registrar()
         mgr.set_tracking_source(lambda: [self.MLFLOW])
         mgr.set_checkpoint_registrar(registrar)
@@ -1158,7 +1747,9 @@ class TestSaveCheckpointRegistration:
         assert registrar.registered == []
         assert not (tmp_path / "latest").exists()
 
-    def test_a_registrar_that_raises_costs_only_the_registration(self, tmp_path, monkeypatch):
+    def test_a_registrar_that_raises_costs_only_the_registration(
+        self, tmp_path, monkeypatch, pruned_dirs
+    ):
         warnings = self._log(monkeypatch, "warning")
         mgr = _make_mock_mgr(tmp_path, monkeypatch)
         mgr.config.keep_last_n = 1
@@ -1167,7 +1758,8 @@ class TestSaveCheckpointRegistration:
         mgr.save(step=1, tokens_seen=8)
         mgr.save(step=2, tokens_seen=16)
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_2").resolve()
-        assert not (tmp_path / "step_1").exists()
+        assert pruned_dirs == [tmp_path / "step_1"]
+        assert pruned_dirs.still_present() == []
         assert self._sidecar(tmp_path, 2)["tracking"] == [self.MLFLOW]
         assert len(warnings) == 2 and "step_2" in warnings[1] and "no server" in warnings[1]
 
@@ -1207,7 +1799,12 @@ class TestSaveCheckpointRegistration:
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
         assert len(warnings) == 1 and "<unprintable Unprintable>" in warnings[0]
 
-    def test_record_amends_one_record_atomically_through_a_temp_file(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("nfs_held", [False, True], ids=["local", "nfs-held"])
+    def test_record_amends_one_record_atomically_through_a_temp_file(
+        self, tmp_path, monkeypatch, nfs_held
+    ):
+        """With ``nfs-held`` the replace keeps the old sidecar under a ``.nfs`` name, as an NFS
+        client does while that file is still open; the listing leaves that entry out."""
         _, registrar = self._registered(tmp_path, monkeypatch, {"mlflow": {"model_name": "m"}})
         sidecar = tmp_path / "step_1" / "metadata.json"
         sidecar.chmod(0o640)
@@ -1216,6 +1813,8 @@ class TestSaveCheckpointRegistration:
 
         def spy(src, dst):
             replaced.append((Path(src), Path(dst), Path(src).read_text()))
+            if nfs_held:
+                os.link(dst, Path(dst).with_name(".nfs000000000000000200000002"))
             replace(src, dst)
 
         monkeypatch.setattr(os, "replace", spy)
@@ -1229,7 +1828,7 @@ class TestSaveCheckpointRegistration:
         }
         assert sidecar.read_text() == text == json.dumps(expected, indent=2)
         assert stat.S_IMODE(sidecar.stat().st_mode) == 0o640
-        assert sorted(p.name for p in sidecar.parent.iterdir()) == [
+        assert _listing(sidecar.parent) == [
             "metadata.json",
             "train_state.pt",
         ]
@@ -1269,7 +1868,7 @@ class TestSaveCheckpointRegistration:
         warnings = self._log(monkeypatch, "warning")
         registrar.records[0]("mlflow", {"model_id": "m-1"})
         assert sidecar.read_bytes() == before
-        assert sorted(p.name for p in sidecar.parent.iterdir()) == [
+        assert _listing(sidecar.parent) == [
             "metadata.json",
             "train_state.pt",
         ]
@@ -1290,7 +1889,7 @@ class TestSaveCheckpointRegistration:
         with pytest.raises(OSError, match="disk full"):
             mgr.save(step=1, tokens_seen=16)
         assert sidecar.read_bytes() == before
-        assert sorted(p.name for p in sidecar.parent.iterdir()) == [
+        assert _listing(sidecar.parent) == [
             "metadata.json",
             "train_state.pt",
         ]
@@ -1307,6 +1906,10 @@ class TestSaveCheckpointRegistration:
     def test_record_skips_quietly_when_the_checkpoint_or_its_record_is_gone(
         self, tmp_path, monkeypatch
     ):
+        """step_1 is removed as the manager prunes, with _remove_tree's retries, since NFS
+        can keep a directory written a moment ago non-empty for a moment."""
+        from kempnerforge.checkpoint.manager import _remove_tree
+
         mgr = _make_mock_mgr(tmp_path, monkeypatch)
         live: list = [self.MLFLOW]
         registrar = _Registrar()
@@ -1318,7 +1921,7 @@ class TestSaveCheckpointRegistration:
         live.clear()
         mgr.save(step=3)
         texts = {step: (tmp_path / f"step_{step}" / "metadata.json").read_text() for step in (2, 3)}
-        shutil.rmtree(tmp_path / "step_1")
+        _remove_tree(tmp_path / "step_1", threading.Lock(), iter([0.05] * 40))
         warnings = self._log(monkeypatch, "warning")
         notes = self._log(monkeypatch, "debug")
         for record in registrar.records:
@@ -1350,6 +1953,10 @@ class TestSaveCheckpointRegistration:
         assert len(warnings) == 1 and reason in warnings[0]
 
     def test_sidecar_writes_amends_and_removals_hold_the_sidecar_lock(self, tmp_path, monkeypatch):
+        """Every sidecar write, amend and removal attempt holds the sidecar lock.
+
+        A removal that NFS makes the cleanup retry is recorded once per lock state.
+        """
         from kempnerforge.checkpoint import manager as mgr_mod
 
         mgr = _make_mock_mgr(tmp_path, monkeypatch)
@@ -1364,7 +1971,9 @@ class TestSaveCheckpointRegistration:
             return replace(src, dst)
 
         def removed(path, *args, **kwargs):
-            held.append((f"remove {Path(path).name}", lock.held))
+            entry = (f"remove {Path(path).name}", lock.held)
+            if entry not in held:
+                held.append(entry)
             return rmtree(path, *args, **kwargs)
 
         monkeypatch.setattr(os, "replace", replaced)
@@ -1411,6 +2020,85 @@ class TestSaveCheckpointRegistration:
         assert self._sidecar(tmp_path, 3)["tracking"] == [
             {**self.MLFLOW, "model_name": "m-step_3", "model_id": "step_3-registered"}
         ]
+
+
+class TestWeightsOnlyWarmStart:
+    def _saved(self, tmp_path, monkeypatch, freeze):
+        from types import SimpleNamespace
+
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        sched = torch.optim.lr_scheduler.StepLR(mgr.checkpointed_optimizers[0], step_size=1)
+        sched.step()
+        sched.step()
+        loader = SimpleNamespace(state_dict=lambda: {"epoch": 3})
+        mgr.save(
+            step=9,
+            tokens_seen=900,
+            scheduler=sched,
+            dataloader=loader,
+            extra={"vlm_freeze": freeze},
+        )
+        return tmp_path / "step_9"
+
+    def test_train_state_is_skipped(self, tmp_path, monkeypatch):
+        from unittest.mock import MagicMock
+
+        ckpt_dir = self._saved(tmp_path, monkeypatch, _freeze_meta(("vision_encoder", True)))
+        assert (ckpt_dir / "train_state.pt").exists()
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        sched = torch.optim.lr_scheduler.StepLR(mgr.checkpointed_optimizers[0], step_size=1)
+        loader = MagicMock(spec=["load_state_dict"])
+        step, tokens, extra = mgr.load(
+            path=str(ckpt_dir),
+            scheduler=sched,
+            dataloader=loader,
+            exclude_keys=["optimizer", "train_state"],
+        )
+        assert (step, tokens, extra) == (0, 0, {})
+        assert sched.last_epoch == 0
+        loader.load_state_dict.assert_not_called()
+        assert mgr._pending_dataloader_state is None
+        import kempnerforge.checkpoint.manager as manager_mod
+
+        manager_mod.dcp.load.assert_called_once()
+        assert set(manager_mod.dcp.load.call_args.args[0]) == {"model"}
+
+    def test_without_a_dataloader_no_state_is_stashed(self, tmp_path, monkeypatch):
+        ckpt_dir = self._saved(tmp_path, monkeypatch, _freeze_meta(("vision_encoder", True)))
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        step, _, _ = mgr.load(path=str(ckpt_dir), exclude_keys=["optimizer", "train_state"])
+        assert step == 0
+        assert mgr._pending_dataloader_state is None
+
+    def test_freeze_comparison_is_skipped(self, tmp_path, monkeypatch):
+        ckpt_dir = self._saved(tmp_path, monkeypatch, _freeze_meta(("vision_encoder", True)))
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        step, _, _ = mgr.load(
+            path=str(ckpt_dir),
+            exclude_keys=["optimizer", "train_state"],
+            vlm_freeze_expected=_freeze_meta(("vision_encoder", False)),
+        )
+        assert step == 0
+
+    @pytest.mark.parametrize(
+        "keys", [["train_state"], ["model", "train_state"], ["model", "optimizer", "train_state"]]
+    )
+    def test_train_state_outside_the_pair_is_refused(self, tmp_path, monkeypatch, keys):
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        with pytest.raises(ValueError, match="must be \\['optimizer', 'train_state'\\]"):
+            mgr.load(path=str(tmp_path / "absent"), exclude_keys=keys)
+
+    def test_nested_exclude_is_refused_before_loading(self, tmp_path, monkeypatch):
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        with pytest.raises(ValueError, match="accepts only"):
+            mgr.load(path=str(tmp_path / "absent"), exclude_keys=[["optimizer", "train_state"]])
+
+    def test_without_the_key_the_train_state_is_restored(self, tmp_path, monkeypatch):
+        ckpt_dir = self._saved(tmp_path, monkeypatch, _freeze_meta(("vision_encoder", True)))
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        step, tokens, _ = mgr.load(path=str(ckpt_dir), exclude_keys=["optimizer"])
+        assert (step, tokens) == (9, 900)
+        assert mgr._pending_dataloader_state == {"epoch": 3}
 
 
 class TestLoadVLMFreezeCompare:
@@ -1520,7 +2208,70 @@ class TestLoadVLMFreezeCompare:
         finally:
             target.removeHandler(capture)
         assert step == 1
-        assert any("Could not read" in rec.getMessage() for rec in records)
+        assert any("VLM freeze is not compared" in rec.getMessage() for rec in records)
+
+    @pytest.mark.parametrize(
+        "content", [b"null", b"[]", b"\xff\xfe"], ids=["null", "list", "bad-encoding"]
+    )
+    def test_a_record_that_is_not_an_object_is_not_compared(self, tmp_path, monkeypatch, content):
+        """Such a record used to raise AttributeError or UnicodeDecodeError on the rank that
+        read it."""
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.save(step=1, extra={"vlm_freeze": _freeze_meta(("vision_encoder", True))})
+        (tmp_path / "step_1" / "metadata.json").write_bytes(content)
+        mgr2 = _make_mock_mgr(tmp_path, monkeypatch)
+        (step, _, _), warnings = _manager_warnings(
+            lambda: mgr2.load(
+                path=str(tmp_path / "step_1"),
+                vlm_freeze_expected=_freeze_meta(("vision_encoder", False)),
+            )
+        )
+        assert step == 1
+        assert any("VLM freeze is not compared" in w for w in warnings), warnings
+
+    def test_a_checkpoint_without_a_record_is_not_compared(self, tmp_path, monkeypatch):
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.save(step=1, extra={"vlm_freeze": _freeze_meta(("vision_encoder", True))})
+        (tmp_path / "step_1" / "metadata.json").unlink()
+        mgr2 = _make_mock_mgr(tmp_path, monkeypatch)
+        (step, _, _), warnings = _manager_warnings(
+            lambda: mgr2.load(
+                path=str(tmp_path / "step_1"),
+                vlm_freeze_expected=_freeze_meta(("vision_encoder", False)),
+            )
+        )
+        assert step == 1
+        assert any("not compared" in w and "has no metadata.json" in w for w in warnings)
+
+    def test_an_expectation_of_the_step_takes_the_recorded_one(self, tmp_path, monkeypatch):
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.save(step=4, extra={"vlm_freeze": _freeze_meta(("vision_encoder", True))})
+        steps: list[int] = []
+
+        def expected(step):
+            steps.append(step)
+            return _freeze_meta(("vision_encoder", step < 5))
+
+        mgr2 = _make_mock_mgr(tmp_path, monkeypatch)
+        assert mgr2.load(path=str(tmp_path / "step_4"), vlm_freeze_expected=expected)[0] == 4
+        assert steps == [4]
+
+    @pytest.mark.parametrize("recorded", ["4", None, -1, True], ids=["text", "null", "neg", "bool"])
+    def test_an_expectation_of_the_step_needs_a_recorded_step(
+        self, tmp_path, monkeypatch, recorded
+    ):
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.save(step=4, extra={"vlm_freeze": _freeze_meta(("vision_encoder", True))})
+        meta = tmp_path / "step_4" / "metadata.json"
+        meta.write_text(json.dumps({**json.loads(meta.read_text()), "step": recorded}))
+        steps: list[int] = []
+        mgr2 = _make_mock_mgr(tmp_path, monkeypatch)
+        (step, _, _), warnings = _manager_warnings(
+            lambda: mgr2.load(path=str(tmp_path / "step_4"), vlm_freeze_expected=steps.append)
+        )
+        assert step == 4
+        assert steps == []
+        assert any("VLM freeze is not compared" in w and "step=" in w for w in warnings)
 
     def test_cross_arch_extra_expected_key_drops_out(self, tmp_path, monkeypatch):
         """Saved {vision_encoder=True}; expected adds a future-arch key.
@@ -1558,6 +2309,160 @@ class TestLoadVLMFreezeCompare:
         assert "future_arch" in str(exc_info.value)
 
 
+def _manager_warnings(call):
+    """Run ``call`` and return its result and the warnings the checkpoint manager logged."""
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    target = logging.getLogger("kempnerforge.checkpoint.manager")
+    capture = _Capture(level=logging.WARNING)
+    target.addHandler(capture)
+    try:
+        result = call()
+    finally:
+        target.removeHandler(capture)
+    return result, [record.getMessage() for record in records]
+
+
+class TestPluginsRecord:
+    """The plugins list is recorded in metadata.json and compared before any state is read."""
+
+    @staticmethod
+    def _saved(tmp_path, monkeypatch, plugins):
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.save(step=1, extra=None if plugins is None else {"plugins": plugins})
+        return tmp_path / "step_1"
+
+    def test_save_records_the_plugins_list(self, tmp_path, monkeypatch):
+        path = self._saved(tmp_path, monkeypatch, ["pkg.a"])
+        assert json.loads((path / "metadata.json").read_text())["plugins"] == ["pkg.a"]
+
+    @pytest.mark.parametrize(
+        ("saved", "current"),
+        [([], ["pkg.big"]), (["pkg.big"], []), (["pkg.a", "pkg.b"], ["pkg.b", "pkg.a"])],
+        ids=["added", "removed", "reordered"],
+    )
+    def test_another_list_is_refused_before_any_state_is_read(
+        self, tmp_path, monkeypatch, saved, current
+    ):
+        """A plugin can register a component the model is built from, or override another's
+        names, so the lists compare in order, and the refusal comes before DCP reads."""
+        from kempnerforge.checkpoint import manager as mgr_mod
+
+        path = self._saved(tmp_path, monkeypatch, saved)
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        with pytest.raises(ValueError, match=r"was saved with plugins = .*\. Set plugins as"):
+            mgr.load(path=str(path), plugins_expected=current)
+        mgr_mod.dcp.FileSystemReader.assert_not_called()
+        mgr_mod.dcp.load.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("saved", "current"),
+        [
+            ([], []),
+            (["pkg.a"], ["pkg.a", "pkg.a"]),
+            (["pkg.a", "pkg.b", "pkg.a"], ["pkg.a", "pkg.b"]),
+        ],
+        ids=["empty", "repeated", "repeat-saved"],
+    )
+    def test_the_same_modules_in_the_same_order_load(self, tmp_path, monkeypatch, saved, current):
+        """A module listed again is imported once, so a repeat does not change the list."""
+        path = self._saved(tmp_path, monkeypatch, saved)
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        assert mgr.load(path=str(path), plugins_expected=current)[0] == 1
+
+    @pytest.mark.parametrize(
+        ("record", "reason"),
+        [
+            (None, "records no plugins list"),
+            ("pkg.a", "records plugins = 'pkg.a'"),
+            ("unreadable", "cannot read"),
+        ],
+        ids=["none", "invalid", "unreadable"],
+    )
+    def test_a_checkpoint_without_a_valid_record_loads_with_one_warning(
+        self, tmp_path, monkeypatch, record, reason
+    ):
+        """A missing, invalid or unreadable record is not compared, and rank 0 alone warns,
+        once."""
+        path = self._saved(tmp_path, monkeypatch, None)
+        meta_path = path / "metadata.json"
+        if record == "unreadable":
+            meta_path.write_text("{")
+        elif record is not None:
+            meta_path.write_text(
+                json.dumps({**json.loads(meta_path.read_text()), "plugins": record})
+            )
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        (step, _, _), warnings = _manager_warnings(
+            lambda: mgr.load(path=str(path), plugins_expected=["pkg.a"])
+        )
+        assert step == 1
+        skipped = [w for w in warnings if "is not compared" in w]
+        assert len(skipped) == 1 and reason in skipped[0]
+        mgr._rank = 1
+        _, quiet = _manager_warnings(
+            lambda: mgr._check_plugins(mgr._broadcast_metadata(path), path, ["pkg.a"])
+        )
+        assert quiet == []
+
+    def test_ignore_plugins_mismatch_loads_with_a_warning(self, tmp_path, monkeypatch):
+        path = self._saved(tmp_path, monkeypatch, ["pkg.big"])
+        mgr = _make_mock_mgr(tmp_path, monkeypatch, ignore_plugins_mismatch=True)
+        (step, _, _), warnings = _manager_warnings(
+            lambda: mgr.load(path=str(path), plugins_expected=[])
+        )
+        assert step == 1
+        assert any("checkpoint.ignore_plugins_mismatch is set" in w for w in warnings)
+
+    @pytest.mark.parametrize("expected", [None, ["pkg.other"]], ids=["not-given", "weights-only"])
+    def test_no_list_or_a_weights_only_load_is_not_compared(self, tmp_path, monkeypatch, expected):
+        path = self._saved(tmp_path, monkeypatch, ["pkg.big"])
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        exclude = ["optimizer", "train_state"] if expected is not None else None
+        _, warnings = _manager_warnings(
+            lambda: mgr.load(path=str(path), exclude_keys=exclude, plugins_expected=expected)
+        )
+        assert not any("plugins" in w for w in warnings)
+
+    def test_every_rank_decides_from_rank_zeros_read(self, tmp_path, monkeypatch):
+        """A rank other than 0 does not read metadata.json: it refuses from the record rank 0
+        broadcast, and under ignore_plugins_mismatch it goes on without a warning of its own."""
+        from kempnerforge.checkpoint import manager as mgr_mod
+
+        path = self._saved(tmp_path, monkeypatch, ["pkg.big"])
+        record = (json.loads((path / "metadata.json").read_text()), None)
+
+        def broadcast(objects, src):
+            if isinstance(objects[0], dict) and objects[0].keys() == {"dir", "layout", "error"}:
+                objects[0] = {"dir": str(path.resolve()), "layout": None, "error": None}
+            else:
+                objects[0] = record
+
+        reads = []
+
+        def unread(ckpt_dir):
+            reads.append(ckpt_dir)
+            raise AssertionError("only rank 0 reads metadata.json")
+
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        quiet = _make_mock_mgr(tmp_path, monkeypatch, ignore_plugins_mismatch=True)
+        mgr._rank = quiet._rank = 1
+        monkeypatch.setattr(mgr_mod.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(mgr_mod.dist, "broadcast_object_list", broadcast)
+        monkeypatch.setattr(mgr_mod, "_read_metadata", unread)
+        with pytest.raises(ValueError, match="was saved with plugins"):
+            mgr.load(path=str(path), plugins_expected=[])
+        assert reads == []
+        _, warnings = _manager_warnings(lambda: quiet._check_plugins(record, path, []))
+        assert warnings == []
+
+
 class TestAsyncLatestSymlinkSafety:
     """`latest` must never resolve to a checkpoint whose DCP shards are not
     durable, and auto-resume must fall back off an interrupted async flush.
@@ -1570,13 +2475,13 @@ class TestAsyncLatestSymlinkSafety:
     """
 
     @staticmethod
-    def _mgr(tmp_path, mode):
+    def _mgr(tmp_path, mode, pp_rank=None):
         from kempnerforge.checkpoint.manager import CheckpointManager
 
         model = torch.nn.Linear(4, 4)
         opt = torch.optim.SGD(model.parameters(), lr=0.1)
         cfg = CheckpointConfig(dir=str(tmp_path), keep_last_n=2, async_mode=mode)
-        return CheckpointManager(cfg, model, opt)
+        return CheckpointManager(cfg, model, opt, pp_rank=pp_rank)
 
     @staticmethod
     def _install_async_mock(mgr, monkeypatch):
@@ -1588,18 +2493,18 @@ class TestAsyncLatestSymlinkSafety:
         last dispatched flush to durability.
         """
 
-        from kempnerforge.checkpoint.manager import _DCP_METADATA_FILE
+        from kempnerforge.checkpoint.layout import DCP_INDEX_FILE
 
         st = {"prev": None}
 
         def _save(state_dict, checkpoint_id, process_group=None):
             if st["prev"] is not None:
-                (Path(st["prev"]) / _DCP_METADATA_FILE).write_text("ok")
+                (Path(st["prev"]) / DCP_INDEX_FILE).write_text("ok")
             st["prev"] = checkpoint_id
 
         def _wait():
             if st["prev"] is not None:
-                (Path(st["prev"]) / _DCP_METADATA_FILE).write_text("ok")
+                (Path(st["prev"]) / DCP_INDEX_FILE).write_text("ok")
 
         monkeypatch.setattr(mgr._async_ckpt, "save", _save)
         monkeypatch.setattr(mgr._async_ckpt, "wait", _wait)
@@ -1646,10 +2551,10 @@ class TestAsyncLatestSymlinkSafety:
 
     def test_sync_mode_commits_latest_immediately(self, tmp_path, monkeypatch):
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.disabled)
-        from kempnerforge.checkpoint.manager import _DCP_METADATA_FILE
+        from kempnerforge.checkpoint.layout import DCP_INDEX_FILE
 
         def _save(state_dict, checkpoint_id, process_group=None):
-            (Path(checkpoint_id) / _DCP_METADATA_FILE).write_text("ok")
+            (Path(checkpoint_id) / DCP_INDEX_FILE).write_text("ok")
 
         monkeypatch.setattr(mgr._async_ckpt, "save", _save)
         _mock_dcp_load(monkeypatch)
@@ -1671,6 +2576,7 @@ class TestAsyncLatestSymlinkSafety:
     def test_resume_falls_back_to_newest_complete(self, tmp_path, monkeypatch):
         import logging
 
+        self._build_ckpt(tmp_path, 5, complete=True)
         self._build_ckpt(tmp_path, 10, complete=True)
         incomplete = self._build_ckpt(tmp_path, 20, complete=False)
         latest = Path(tmp_path) / "latest"
@@ -1691,22 +2597,22 @@ class TestAsyncLatestSymlinkSafety:
         mgr_logger.setLevel(logging.WARNING)
         mgr_logger.addHandler(handler)
         try:
-            step, tokens, _ = mgr.load()
+            step, tokens, _ = mgr.load(exact_resume=True)
         finally:
             mgr_logger.removeHandler(handler)
             mgr_logger.setLevel(prior_level)
 
         assert step == 10, "did not fall back to the newest COMPLETE checkpoint"
         assert tokens == 1000
-        assert any("interrupted async flush" in r.getMessage() for r in records)
+        switch = f"Resuming from {(tmp_path / 'step_10').resolve()} instead"
+        assert any(switch in r.getMessage() for r in records), [r.getMessage() for r in records]
 
     def test_auto_resume_falls_back_when_given_the_resolved_path(self, tmp_path, monkeypatch):
         """Auto-resume passes the path it resolved, and must still fall back.
 
         This is the shape production takes: ``training/entry.py`` calls
-        ``resolve_resume_path()`` and hands the result to ``load(path=...)``.
-        Treating a passed path as "the user asked for this" made every
-        production call explicit and left the fallback unreachable.
+        ``resolve_resume_path()`` and hands the result to
+        ``load(path=..., exact_resume=True)``.
         """
 
         self._build_ckpt(tmp_path, 10, complete=True)
@@ -1715,7 +2621,7 @@ class TestAsyncLatestSymlinkSafety:
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_pinned)
         _mock_dcp_load(monkeypatch)
 
-        step, tokens, _ = mgr.load(path=str(incomplete))
+        step, tokens, _ = mgr.load(path=str(incomplete), exact_resume=True)
 
         assert step == 10, "auto-resume did not fall back to the newest COMPLETE checkpoint"
         assert tokens == 1000
@@ -1739,6 +2645,53 @@ class TestAsyncLatestSymlinkSafety:
 
         assert step == 20, "explicit load_path was not honored as-is"
         assert tokens == 2000
+
+    def test_a_requeued_warm_start_falls_back_like_any_resume(self, tmp_path, monkeypatch):
+        """A run started from ``load_path`` resumes its own checkpoints, and falls back off them.
+
+        Requeued, it auto-resumes from ``checkpoint.dir`` with ``load_path`` still set.
+        """
+        warm_start = self._build_ckpt(tmp_path / "pretrained", 5, complete=True)
+        run = tmp_path / "run"
+        self._build_ckpt(run, 10, complete=True)
+        incomplete = self._build_ckpt(run, 20, complete=False)
+
+        mgr = self._mgr(run, AsyncCheckpointMode.async_pinned)
+        mgr.config.load_path = str(warm_start)
+        _mock_dcp_load(monkeypatch)
+
+        step, tokens, _ = mgr.load(path=str(incomplete), exact_resume=True)
+
+        assert (step, tokens) == (10, 1000), "the requeued warm start did not fall back"
+
+    def test_a_named_checkpoint_elsewhere_is_loaded_as_named(self, tmp_path, monkeypatch):
+        """A load that names a checkpoint outside ``checkpoint.dir`` never gets one from it."""
+        run = tmp_path / "run"
+        self._build_ckpt(run, 200, complete=True)
+        self._build_ckpt(tmp_path / "other", 5, complete=True)
+        requested = self._build_ckpt(tmp_path / "other", 999, complete=False)
+
+        mgr = self._mgr(run, AsyncCheckpointMode.async_pinned)
+        _mock_dcp_load(monkeypatch)
+
+        step, tokens, _ = mgr.load(path=str(requested))
+
+        assert (step, tokens) == (999, 99900), "the named checkpoint was swapped for another"
+
+    def test_an_exact_resume_falls_back_only_beside_its_checkpoint(self, tmp_path, monkeypatch):
+        """The fallback is the newest complete step next to the one requested, not in ``dir``."""
+        run = tmp_path / "run"
+        self._build_ckpt(run, 300, complete=True)
+        other = tmp_path / "other"
+        self._build_ckpt(other, 10, complete=True)
+        incomplete = self._build_ckpt(other, 20, complete=False)
+
+        mgr = self._mgr(run, AsyncCheckpointMode.async_pinned)
+        _mock_dcp_load(monkeypatch)
+
+        step, tokens, _ = mgr.load(path=str(incomplete), exact_resume=True)
+
+        assert (step, tokens) == (10, 1000), "the fallback came from another directory"
 
     def test_missing_load_path_raises(self, tmp_path):
         """A typo'd or moved ``load_path`` must not silently train from scratch."""
@@ -1787,10 +2740,11 @@ class TestAsyncLatestSymlinkSafety:
         assert step == 20
         assert tokens == 2000
 
-    def test_cleanup_never_deletes_latest_or_in_flight(self, tmp_path, monkeypatch):
+    def test_cleanup_never_deletes_latest_or_in_flight(self, tmp_path, pruned_dirs):
+        """Step 6 is newest, so only the latest and in-flight protections keep steps 3 and 5."""
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_pinned)
         mgr.config.keep_last_n = 1
-        dirs = {s: self._build_ckpt(tmp_path, s, complete=True) for s in (1, 2, 3, 4, 5)}
+        dirs = {s: self._build_ckpt(tmp_path, s, complete=True) for s in (1, 2, 3, 4, 5, 6)}
 
         latest = Path(tmp_path) / "latest"
         latest.symlink_to(dirs[3].name)
@@ -1800,13 +2754,65 @@ class TestAsyncLatestSymlinkSafety:
 
         assert dirs[3].exists(), "cleanup deleted the live `latest` target"
         assert dirs[5].exists(), "cleanup deleted the in-flight pending checkpoint"
-        assert not dirs[1].exists()
-        assert not dirs[2].exists()
+        assert pruned_dirs == [dirs[1], dirs[2], dirs[4]]
+        assert pruned_dirs.still_present() == []
+
+    @pytest.mark.parametrize("pp_rank", [None, 0], ids=["no_pp", "pp_stage_0"])
+    @pytest.mark.parametrize(
+        "mode",
+        [AsyncCheckpointMode.async_, AsyncCheckpointMode.async_pinned],
+        ids=["async", "async_with_pinned_mem"],
+    )
+    def test_an_async_save_after_a_rewind_keeps_the_directory_it_writes(
+        self, tmp_path, monkeypatch, mode, pp_rank
+    ):
+        """Newer leftovers fill ``keep_last_n``, yet the save in flight keeps its directory.
+
+        Under pipeline parallelism a stage writes into ``step_N/pp<rank>``, and it is
+        ``step_N`` itself that retention must spare.
+        """
+        mgr = self._mgr(tmp_path, mode, pp_rank)
+        self._install_async_mock(mgr, monkeypatch)
+        for step in (100, 300, 400, 500):
+            self._build_ckpt(tmp_path, step, complete=True)
+        (Path(tmp_path) / "latest").symlink_to("step_100")
+
+        mgr.save(step=150)
+        mgr.save(step=200)
+        mgr.wait()
+
+        written = Path(tmp_path) / "step_200"
+        shards = written / f"pp{pp_rank}" if pp_rank is not None else written
+        assert self._latest_target(tmp_path) == written.resolve()
+        assert (shards / ".metadata").exists()
+        assert (written / "train_state.pt").exists()
+        step, _, _ = mgr.load()
+        assert step == 200
+
+    def test_a_saves_directory_is_pruned_once_a_newer_save_is_under_way(
+        self, tmp_path, monkeypatch
+    ):
+        """Only the latest save is spared as in flight; older ones fall to ``keep_last_n``."""
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        mgr.config.keep_last_n = 1
+        self._install_async_mock(mgr, monkeypatch)
+
+        for step in (1, 2, 3):
+            mgr.save(step=step)
+        mgr.wait()
+
+        assert sorted(p.name for p in Path(tmp_path).glob("step_*")) == ["step_3"]
+        assert self._latest_target(tmp_path) == (Path(tmp_path) / "step_3").resolve()
 
     @staticmethod
     def _record_agreements(monkeypatch) -> list[object]:
-        """Run the manager's status agreement as a one-rank all-reduce, recording each one."""
+        """Run the manager's status agreement as a one-rank all-reduce, recording each one.
+
+        ``save()`` also gathers every rank's loader/RNG payload, over the same
+        one-rank world.
+        """
         groups: list[object] = []
+        _fake_gather_of_one(monkeypatch)
         monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.is_initialized", lambda: True)
         monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.get_rank", lambda group=None: 0)
         monkeypatch.setattr(
@@ -1834,20 +2840,134 @@ class TestAsyncLatestSymlinkSafety:
         mgr.flush_pending_save()
         assert len(agreements) == 2
 
-    def test_newest_complete_none_when_base_dir_missing(self, tmp_path):
-        mgr = self._mgr(tmp_path / "does_not_exist", AsyncCheckpointMode.async_pinned)
-        assert mgr._newest_complete_checkpoint() is None
+    def test_a_checkpoint_every_stage_saved_is_kept(self, tmp_path):
+        from kempnerforge.checkpoint.manager import CheckpointManager
 
-    def test_newest_complete_none_when_no_durable_checkpoint(self, tmp_path):
-        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_pinned)
+        self._build_ckpt(tmp_path, 9, complete=True)
+        kept = self._build_ckpt(tmp_path, 5, complete=True)
+        assert CheckpointManager._newest_saved_beside(kept) == kept
+
+    def test_a_torn_checkpoint_with_nothing_complete_beside_it_is_kept(self, tmp_path):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
         self._build_ckpt(tmp_path, 1, complete=False)
-        self._build_ckpt(tmp_path, 2, complete=False)
-        assert mgr._newest_complete_checkpoint() is None
+        incomplete = self._build_ckpt(tmp_path, 2, complete=False)
+        assert CheckpointManager._newest_saved_beside(incomplete) == incomplete
 
-    def test_resolve_dcp_load_dir_returns_resolved_when_no_fallback(self, tmp_path):
+    def test_the_newest_step_every_stage_saved_replaces_a_torn_one(self, tmp_path):
+        """Other names, files and a step one stage did not save are passed over."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        self._build_ckpt(tmp_path, 3, complete=True)
+        self._build_ckpt(tmp_path, 12, complete=True)
+        torn = self._build_ckpt(tmp_path, 40, complete=False)
+        one_stage = self._build_ckpt(tmp_path, 30, complete=False)
+        for stage in ("pp0", "pp1"):
+            (one_stage / stage).mkdir()
+        (one_stage / "pp0" / ".metadata").write_text("ok")
+        for name in ("step_abc", "other"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / ".metadata").write_text("ok")
+        (tmp_path / "step_50").write_text("not a directory")
+        assert CheckpointManager._newest_saved_beside(torn) == tmp_path / "step_12"
+
+    @pytest.mark.parametrize("lost", ["train_state.pt", "metadata.json"])
+    def test_a_step_that_lost_a_file_of_its_train_state_is_passed_over(self, tmp_path, lost):
+        """The fallback counts a checkpoint as saved by the rule auto-resume applies, so a step
+        whose shards hold optimizer state needs ``train_state.pt`` and ``metadata.json``."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        self._build_ckpt(tmp_path, 5, complete=True)
+        stepped = self._build_ckpt(tmp_path, 10, complete=False)
+        state = {"model": {"w": torch.zeros(2)}, "optimizer": {"state": {"w": torch.ones(2)}}}
+        dcp.save(state, checkpoint_id=str(stepped))
+        (stepped / lost).unlink()
+        torn = self._build_ckpt(tmp_path, 20, complete=False)
+
+        assert CheckpointManager._newest_saved_beside(torn) == tmp_path / "step_5"
+        assert CheckpointManager._newest_saved_beside(stepped) == tmp_path / "step_5"
+
+    def test_an_exact_resume_falls_back_past_a_step_that_lost_its_train_state(
+        self, tmp_path, monkeypatch
+    ):
+        """Resolved, then without ``train_state.pt``: the load resumes the step auto-resume
+        would now choose, instead of refusing the one it was given."""
+        self._build_ckpt(tmp_path, 5, complete=True)
+        stepped = self._build_ckpt(tmp_path, 10, complete=True)
+        (stepped / "train_state.pt").unlink()
+
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_pinned)
-        incomplete = self._build_ckpt(tmp_path, 5, complete=False)
-        assert mgr._resolve_dcp_load_dir(incomplete, None) == incomplete
+        _mock_dcp_load(monkeypatch)
+
+        assert mgr.load(path=str(stepped), exact_resume=True)[:2] == (5, 500)
+
+    def test_an_exact_resume_without_shards_takes_its_checkpoint(self, tmp_path, monkeypatch):
+        """A resume that reads only the train state needs no shards, so it does not fall back."""
+        self._build_ckpt(tmp_path, 10, complete=True)
+        incomplete = self._build_ckpt(tmp_path, 20, complete=False)
+
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_pinned)
+        _mock_dcp_load(monkeypatch)
+
+        loaded = mgr.load(
+            path=str(incomplete), exclude_keys=["model", "optimizer"], exact_resume=True
+        )
+        assert loaded[:2] == (20, 2000)
+
+    def test_a_named_symlink_is_loaded_at_the_target_rank_0_resolved(self, tmp_path, monkeypatch):
+        """A checkpoint.load_path that is a link loads the directory it named when rank 0
+        resolved it, even if the link moves before the files are read."""
+        self._build_ckpt(tmp_path, 5, complete=True)
+        moved_to = self._build_ckpt(tmp_path, 6, complete=True)
+        link = Path(tmp_path) / "pick"
+        link.symlink_to("step_5")
+
+        mgr = self._mgr(tmp_path / "new_run", AsyncCheckpointMode.async_pinned)
+        mgr.config.load_path = str(link)
+        _mock_dcp_load(monkeypatch)
+        agreed = mgr._agreed_load_dir
+
+        def agree_then_move(path, fall_back):
+            chosen = agreed(path, fall_back)
+            link.unlink()
+            link.symlink_to(moved_to.name)
+            return chosen
+
+        monkeypatch.setattr(mgr, "_agreed_load_dir", agree_then_move)
+        assert mgr.load()[:2] == (5, 500)
+
+    def test_a_fallback_that_is_a_link_is_loaded_at_its_target(self, tmp_path, monkeypatch):
+        """An exact resume falls back to the directory a step_N link pointed to when rank 0
+        resolved it, even if the link moves before the files are read."""
+        self._build_ckpt(tmp_path / "external", 5, complete=True)
+        moved_to = self._build_ckpt(tmp_path / "external", 6, complete=True)
+        incomplete = self._build_ckpt(tmp_path, 20, complete=False)
+        link = Path(tmp_path) / "step_10"
+        link.symlink_to(Path("external") / "step_5")
+
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_pinned)
+        _mock_dcp_load(monkeypatch)
+        agreed = mgr._agreed_load_dir
+
+        def agree_then_move(path, fall_back):
+            chosen = agreed(path, fall_back)
+            link.unlink()
+            link.symlink_to(Path("external") / moved_to.name)
+            return chosen
+
+        monkeypatch.setattr(mgr, "_agreed_load_dir", agree_then_move)
+        assert mgr.load(path=str(incomplete), exact_resume=True)[:2] == (5, 500)
+
+    def test_a_load_that_is_not_a_resume_takes_latest_as_is(self, tmp_path, monkeypatch):
+        """Without ``exact_resume`` the checkpoint ``latest`` names loads, torn or not."""
+        self._build_ckpt(tmp_path, 10, complete=True)
+        incomplete = self._build_ckpt(tmp_path, 20, complete=False)
+        (Path(tmp_path) / "latest").symlink_to(incomplete.name)
+
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_pinned)
+        _mock_dcp_load(monkeypatch)
+
+        assert mgr.load()[:2] == (20, 2000)
 
 
 def _no_space(*args: object, **kwargs: object) -> None:
@@ -1903,6 +3023,7 @@ class TestAFailedSaveCommitsNothing:
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.disabled)
         monkeypatch.setattr(mgr._async_ckpt, "save", write)
         reported: list[list[int]] = []
+        _fake_gather_of_one(monkeypatch)
         monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.is_initialized", lambda: True)
         monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.get_rank", lambda group=None: 0)
         monkeypatch.setattr(
@@ -2015,9 +3136,9 @@ class TestSyncBarrierGroup:
 
     def test_agree_without_a_process_group_raises_only_its_own_error(self, tmp_path):
         mgr = self._mgr(tmp_path)
-        mgr._agree(None)
+        mgr.agree(None)
         with pytest.raises(OSError, match="No space left"):
-            mgr._agree(OSError(28, "No space left on device"))
+            mgr.agree(OSError(28, "No space left on device"))
 
     def test_init_creates_dedicated_gloo_group(self, tmp_path, monkeypatch):
         import kempnerforge.checkpoint.manager as mgr_mod
@@ -2031,6 +3152,7 @@ class TestSyncBarrierGroup:
         monkeypatch.setattr(mgr_mod.dist, "is_initialized", lambda: True)
         monkeypatch.setattr(mgr_mod.dist, "new_group", fake_new_group)
         monkeypatch.setattr(mgr_mod.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(mgr_mod.dist, "get_world_size", lambda: 1)
 
         mgr = self._mgr(tmp_path)
         assert calls["backend"] == "gloo"
@@ -2059,18 +3181,18 @@ class TestSyncBarrierGroup:
 
     def test_agree_uses_dedicated_group_not_default(self, tmp_path, monkeypatch):
         groups = self._four_ranks(monkeypatch, [])
-        self._mgr(tmp_path)._agree(None)
+        self._mgr(tmp_path).agree(None)
         assert groups == ["GLOO_PG"]
 
     def test_agree_raises_on_every_rank_when_others_failed(self, tmp_path, monkeypatch):
         self._four_ranks(monkeypatch, [1, 3])
         with pytest.raises(RuntimeError, match=r"Checkpoint save failed on ranks \[1, 3\]"):
-            self._mgr(tmp_path)._agree(None)
+            self._mgr(tmp_path).agree(None)
 
     def test_agree_reraises_this_ranks_own_error(self, tmp_path, monkeypatch):
         self._four_ranks(monkeypatch, [2])
         with pytest.raises(OSError, match="No space left"):
-            self._mgr(tmp_path)._agree(OSError(28, "No space left on device"))
+            self._mgr(tmp_path).agree(OSError(28, "No space left on device"))
 
 
 class TestCheckpointManagerLoad:
@@ -2326,16 +3448,13 @@ class TestResumeWithUnsteppedParameters:
         self._assert_same_run(model, optimizer, model2, optimizer2, stepped=("used.", "unused."))
 
     def test_a_stepped_parameter_missing_part_of_its_state_still_fails(self, tmp_path):
-        from torch.distributed.checkpoint.api import CheckpointException
-
         model, optimizer, manager = self._build(0, tmp_path)
         self._step(model, optimizer, 1)
         del optimizer.state[model.used.weight]["exp_avg_sq"]
         manager.save(step=1)
 
         _, _, manager2 = self._build(1, tmp_path)
-        missing = r"Missing key in checkpoint state_dict: optimizer\.state\.used\.weight\."
-        with pytest.raises(CheckpointException, match=missing + "exp_avg_sq"):
+        with pytest.raises(RuntimeError, match=r"used\.weight was saved without \['exp_avg_sq'\]"):
             manager2.load()
 
     @pytest.mark.parametrize(
@@ -2356,6 +3475,9 @@ class TestResumeWithUnsteppedParameters:
         if case == "integer_keyed":
             state = {"model": model.state_dict(), "optimizer": optimizer.state_dict()}
             dcp.save(state, checkpoint_id=str(tmp_path / "step_1"))
+            torch.save(
+                build_train_state(step=1, tokens_seen=0), tmp_path / "step_1" / "train_state.pt"
+            )
         else:
             manager.save(step=1)
 
@@ -2466,6 +3588,7 @@ class TestResumeWithUnsteppedParameters:
         }
         mutate(saved)
         dcp.save(saved, checkpoint_id=str(tmp_path / "step_1"))
+        torch.save(build_train_state(step=1, tokens_seen=0), tmp_path / "step_1" / "train_state.pt")
 
         _, _, manager2 = self._build(1, tmp_path)
         with pytest.raises(
@@ -2474,7 +3597,8 @@ class TestResumeWithUnsteppedParameters:
             manager2.load(path=str(tmp_path / "step_1"))
 
     def test_an_opaque_optimizer_entry_keeps_its_loaded_state(self, tmp_path, monkeypatch):
-        """A checkpoint that stores the optimizer as one entry loads it whole."""
+        """A checkpoint that stores the optimizer as one entry loads it whole, and no named
+        parameter counts as left out of it."""
         from torch.distributed.checkpoint import FileSystemReader, _version
         from torch.distributed.checkpoint.state_dict import (
             get_model_state_dict,
@@ -2498,12 +3622,13 @@ class TestResumeWithUnsteppedParameters:
         monkeypatch.setattr(_version, "_derived_version", "2_3")
         dcp.save(saved, checkpoint_id=str(tmp_path / "step_1"))
         monkeypatch.undo()
+        torch.save(build_train_state(step=2, tokens_seen=0), tmp_path / "step_1" / "train_state.pt")
         index = FileSystemReader(str(tmp_path / "step_1")).read_metadata()
         assert "optimizer" in index.state_dict_metadata
 
         model2, optimizer2 = build(1)
         manager2 = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, optimizer2)
-        manager2.load(path=str(tmp_path / "step_1"))
+        manager2.load(path=str(tmp_path / "step_1"), fresh_if_unheld=["unused.weight"])
         assert [optimizer2.state[p] for p in model2.parameters()] == [{"step": 2}] * 4
 
     def test_a_resumed_run_saves_and_resumes_again(self, tmp_path):
@@ -2521,6 +3646,184 @@ class TestResumeWithUnsteppedParameters:
         assert manager3.load() == (2, 0, {})
         self._step(model, optimizer, 2)
         self._assert_same_run(model, optimizer, model3, optimizer3)
+
+
+class TestFreshIfUnheld:
+    """``load(fresh_if_unheld=...)`` resumes the named parameters a saved optimizer did not
+    hold with empty state, and every other parameter with its saved state."""
+
+    _build = staticmethod(TestResumeWithUnsteppedParameters._build)
+    _step = staticmethod(TestResumeWithUnsteppedParameters._step)
+    _assert_same_run = staticmethod(TestResumeWithUnsteppedParameters._assert_same_run)
+    UNUSED = ("unused.weight", "unused.bias")
+
+    def test_a_module_the_saved_optimizer_left_out_resumes_without_state(self, tmp_path):
+        model, optimizer, manager = self._build(0, tmp_path, freeze_unused=True)
+        self._step(model, optimizer, 1)
+        manager.save(step=1)
+
+        model2, optimizer2, manager2 = self._build(1, tmp_path)
+        loaded = manager2.load(path=str(tmp_path / "step_1"), fresh_if_unheld=self.UNUSED)
+        assert loaded == (1, 0, {})
+        self._assert_same_run(model, optimizer, model2, optimizer2)
+        assert [len(g["params"]) for g in optimizer2.param_groups] == [4]
+        assert optimizer2.param_groups[0]["lr"] == 1e-2
+
+        self._step(model2, optimizer2, 2, both=True)
+        steps = {name: optimizer2.state[p]["step"].item() for name, p in model2.named_parameters()}
+        assert steps == {"used.weight": 2, "used.bias": 2, "unused.weight": 1, "unused.bias": 1}
+
+    def test_a_left_out_parameter_that_is_not_named_still_fails(self, tmp_path):
+        from torch.distributed.checkpoint.api import CheckpointException
+
+        model, optimizer, manager = self._build(0, tmp_path, freeze_unused=True)
+        self._step(model, optimizer, 1)
+        manager.save(step=1)
+
+        _, _, manager2 = self._build(1, tmp_path)
+        missing = r"Missing key in checkpoint state_dict: optimizer\.state\.unused\.bias\."
+        with pytest.raises(CheckpointException, match=missing):
+            manager2.load(path=str(tmp_path / "step_1"), fresh_if_unheld=["unused.weight"])
+
+    def test_a_never_stepped_record_keeps_its_parameter_out_of_the_left_out(self, tmp_path):
+        model, optimizer, manager = self._build(0, tmp_path)
+        self._step(model, optimizer, 1)
+        manager.save(step=1)
+
+        model2, optimizer2, manager2 = self._build(1, tmp_path)
+        manager2.load(path=str(tmp_path / "step_1"), fresh_if_unheld=self.UNUSED)
+        self._assert_same_run(model, optimizer, model2, optimizer2)
+
+    def test_names_are_compared_without_the_activation_checkpoint_prefix(self, tmp_path):
+        model, optimizer, manager = self._build(0, tmp_path, freeze_unused=True)
+        self._step(model, optimizer, 1)
+        manager.save(step=1)
+
+        model2, optimizer2, manager2 = self._build(1, tmp_path)
+        manager2.load(
+            path=str(tmp_path / "step_1"),
+            fresh_if_unheld=[
+                "unused._checkpoint_wrapped_module.weight",
+                "unused._checkpoint_wrapped_module.bias",
+            ],
+        )
+        self._assert_same_run(model, optimizer, model2, optimizer2)
+
+    @staticmethod
+    def _grouped(seed, tmp_path, groups_of, lrs):
+        """A model with ``unused`` frozen unless a group holds it, and an AdamW whose groups
+        ``groups_of`` picks from the model, each with the lr in ``lrs``."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        torch.manual_seed(seed)
+        model = _UsedAndUnused()
+        groups = [
+            {"params": params, "lr": lr} for params, lr in zip(groups_of(model), lrs, strict=True)
+        ]
+        held = {id(p) for group in groups for p in group["params"]}
+        model.unused.requires_grad_(any(id(p) in held for p in model.unused.parameters()))
+        optimizer = torch.optim.AdamW(groups)
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, optimizer)
+        return model, optimizer, manager
+
+    def test_left_out_parameters_join_the_empty_saved_group_in_their_groups_place(self, tmp_path):
+        """With no saved peer, they take the saved settings of the empty group in their place."""
+        model, optimizer, manager = self._grouped(
+            0, tmp_path, lambda m: [list(m.used.parameters()), []], [5e-3, 2e-3]
+        )
+        self._step(model, optimizer, 1)
+        manager.save(step=1)
+
+        model2, optimizer2, manager2 = self._grouped(
+            1,
+            tmp_path,
+            lambda m: [list(m.used.parameters()), list(m.unused.parameters())],
+            [1e-2, 1e-2],
+        )
+        manager2.load(path=str(tmp_path / "step_1"), fresh_if_unheld=self.UNUSED)
+        assert [g["lr"] for g in optimizer2.param_groups] == [5e-3, 2e-3]
+        assert [len(g["params"]) for g in optimizer2.param_groups] == [2, 2]
+        assert not any(optimizer2.state.get(p) for p in model2.unused.parameters())
+        self._step(model2, optimizer2, 2, both=True)
+        assert all(optimizer2.state[p]["step"].item() == 1 for p in model2.unused.parameters())
+
+    def test_a_group_no_saved_group_fits_is_refused(self, tmp_path):
+        """The saved group in their group's place holds other parameters, so no saved group
+        gives the left-out parameters their settings."""
+        model, optimizer, manager = self._grouped(
+            0, tmp_path, lambda m: [[m.used.weight], [m.used.bias]], [1e-2, 1e-2]
+        )
+        self._step(model, optimizer, 1)
+        manager.save(step=1)
+
+        _, _, manager2 = self._grouped(
+            1,
+            tmp_path,
+            lambda m: [list(m.used.parameters()), list(m.unused.parameters())],
+            [1e-2, 1e-2],
+        )
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "has no param group for 2 parameters its optimizer did not hold: "
+                "['unused.weight', 'unused.bias']"
+            ),
+        ):
+            manager2.load(path=str(tmp_path / "step_1"), fresh_if_unheld=self.UNUSED)
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            pytest.param(
+                lambda state: state["optimizer"]["state"].pop("unused.weight"),
+                id="whole_state_missing",
+            ),
+            pytest.param(
+                lambda state: state["optimizer"]["state"].update(
+                    renamed=state["optimizer"]["state"].pop("unused.weight")
+                ),
+                id="state_key_renamed",
+            ),
+        ],
+    )
+    def test_a_parameter_the_saved_optimizer_held_without_state_still_fails(self, tmp_path, mutate):
+        """The saved groups list it, so its state went missing; naming it does not let it
+        resume without state."""
+        from torch.distributed.checkpoint.state_dict import (
+            get_model_state_dict,
+            get_optimizer_state_dict,
+        )
+
+        model, optimizer, _ = self._build(0, tmp_path)
+        self._step(model, optimizer, 1, both=True)
+        saved = {
+            "model": get_model_state_dict(model),
+            "optimizer": get_optimizer_state_dict(model, optimizer),
+        }
+        mutate(saved)
+        dcp.save(saved, checkpoint_id=str(tmp_path / "step_1"))
+        torch.save(build_train_state(step=1, tokens_seen=0), tmp_path / "step_1" / "train_state.pt")
+
+        _, _, manager2 = self._build(1, tmp_path)
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape("for 1 parameters the saved optimizer held: ['unused.weight']"),
+        ):
+            manager2.load(path=str(tmp_path / "step_1"), fresh_if_unheld=["unused.weight"])
+
+    def test_never_stepped_and_left_out_parameters_resume_together(self, tmp_path):
+        """``extra`` was held but never stepped, ``unused`` was left out: both resume without
+        state, ``used`` with its saved state."""
+        model, optimizer, manager = self._build(
+            0, tmp_path, model_cls=_WithExtra, freeze_unused=True
+        )
+        self._step(model, optimizer, 1)
+        manager.save(step=1)
+
+        model2, optimizer2, manager2 = self._build(1, tmp_path, model_cls=_WithExtra)
+        manager2.load(path=str(tmp_path / "step_1"), fresh_if_unheld=self.UNUSED)
+        self._assert_same_run(model, optimizer, model2, optimizer2)
+        assert [len(g["params"]) for g in optimizer2.param_groups] == [6]
 
 
 class TestMuonResume:
@@ -2609,6 +3912,16 @@ class TestMuonResume:
         for (name, ref), p in zip(ref_model.named_parameters(), model2.parameters(), strict=True):
             assert torch.equal(ref, p), f"{name} diverged from the uninterrupted run"
 
+    def test_saved_inner_groups_show_by_settings_only_the_inner_groups_have(self):
+        """Muon's own settings do not mark an inner group, AdamW's do, whatever the count."""
+        from kempnerforge.checkpoint.manager import _saved_inner_groups
+
+        _, opt = self._build(seed=0)
+        own = {f"optimizer.param_groups.{i}.ns_steps" for i in range(2)}
+        assert not _saved_inner_groups(own, opt, [opt._adam])
+        assert _saved_inner_groups(own | {"optimizer.param_groups.1.betas"}, opt, [opt._adam])
+        assert not _saved_inner_groups({"optimizer.state.w.exp_avg"}, opt, [opt._adam])
+
     def test_checkpoint_without_inner_state_resumes_muon_and_warns(self, tmp_path):
         """A checkpoint without the inner AdamW resumes Muon alone and warns."""
         import logging
@@ -2628,6 +3941,7 @@ class TestMuonResume:
             "optimizer": get_optimizer_state_dict(model, opt),
         }
         dcp.save(state, checkpoint_id=str(step_dir))
+        torch.save(build_train_state(step=3, tokens_seen=0), step_dir / "train_state.pt")
 
         records: list[logging.LogRecord] = []
 
@@ -2669,6 +3983,54 @@ class TestMuonResume:
         dcp.load(state, checkpoint_id=str(tmp_path / "step_3"))
         set_optimizer_state_dict(model2, opt2, optim_state_dict=state["optimizer"])
         self._assert_same_state(opt, opt2, "Muon")
+
+    @staticmethod
+    def _save_stepped(model, opt, ckpt_dir):
+        """Step ``opt`` once on random gradients and save it."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        for p in model.parameters():
+            p.grad = torch.randn_like(p)
+        opt.step()
+        CheckpointManager(CheckpointConfig(dir=str(ckpt_dir)), model, opt).save(step=1)
+
+    def test_checkpoint_from_the_shape_split_fails_naming_what_moved(self, tmp_path):
+        """A checkpoint with the embedding and head on Muon fails to resume, naming both."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        config = ModelConfig(dim=64, n_layers=1, n_heads=2, vocab_size=256, max_seq_len=64)
+        model = Transformer(config).to(self.DEVICE)
+        matrices = [p for p in model.parameters() if p.ndim == 2]
+        rest = [p for p in model.parameters() if p.ndim != 2]
+        old = Muon([{"params": matrices}], [{"params": rest, "weight_decay": 0.0}], lr=1e-3)
+        self._save_stepped(model, old, tmp_path)
+
+        model2 = Transformer(config).to(self.DEVICE)
+        opt2 = build_optimizer(model2, OptimizerConfig(name="muon", lr=1e-3, fused=False))
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, opt2)
+        moved = "2 parameters: ['output_head.proj.weight', 'token_embedding.embedding.weight']"
+        with pytest.raises(RuntimeError, match=re.escape(moved)) as raised:
+            manager.load()
+        assert "exclude_from_loading" in str(raised.value)
+
+    def test_resume_with_muon_router_flipped_fails_naming_the_gate(self, tmp_path):
+        """Flipping muon_router across a resume fails, naming the router gate."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        config = ModelConfig(
+            dim=64, n_layers=1, n_heads=2, vocab_size=256, max_seq_len=64, num_experts=4
+        )
+        model = Transformer(config).to(self.DEVICE)
+        opt = build_optimizer(model, OptimizerConfig(name="muon", lr=1e-3, fused=False))
+        self._save_stepped(model, opt, tmp_path)
+
+        model2 = Transformer(config).to(self.DEVICE)
+        options = OptimizerConfig(name="muon", lr=1e-3, fused=False, muon_router=True)
+        manager = CheckpointManager(
+            CheckpointConfig(dir=str(tmp_path)), model2, build_optimizer(model2, options)
+        )
+        with pytest.raises(RuntimeError, match=re.escape("['layers.0.mlp.router.gate.weight']")):
+            manager.load()
 
     def test_checkpoint_saved_before_orthogonalize_resumes_as_local(self, tmp_path):
         """A checkpoint saved before ``orthogonalize`` existed resumes with "local" and matches."""
@@ -2828,6 +4190,7 @@ class TestMuonResume:
             "optimizer": get_optimizer_state_dict(model, opt),
         }
         dcp.save(state, checkpoint_id=str(step_dir))
+        torch.save(build_train_state(step=3, tokens_seen=0), step_dir / "train_state.pt")
 
         model2, opt2 = self._build(seed=1)
         CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, opt2).load(
@@ -2837,19 +4200,351 @@ class TestMuonResume:
         assert groups == {("local", False, "original")}
         self._assert_same_state(opt, opt2, "Muon")
 
+    LEFT_OUT = ("token_embedding.embedding.weight", "output_head.proj.weight")
+
+    def _build_without_the_embeddings(self, seed):
+        """A model whose token embedding and output head do not train, and its Muon."""
+        torch.manual_seed(seed)
+        model = Transformer(self.MODEL_CONFIG).to(self.DEVICE)
+        for name, param in model.named_parameters():
+            param.requires_grad_(name not in self.LEFT_OUT)
+        return model, build_optimizer(model, OptimizerConfig(name="muon", lr=1e-3, fused=False))
+
+    def test_a_checkpoint_without_the_inner_group_of_an_unfrozen_module_resumes(self, tmp_path):
+        """A checkpoint whose inner AdamW kept no group for left-out parameters resumes.
+
+        The save left out the embedding and head, so the checkpoint holds one group fewer.
+        They resume in their group as built, without state, and every other parameter with
+        its saved state.
+        """
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model, opt = self._build_without_the_embeddings(seed=0)
+        self._train(model, opt, self._batches(2))
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, opt).save(step=2)
+        assert [len(g["params"]) for g in opt._adam.param_groups] == [5]
+
+        model2, opt2 = self._build(seed=1)
+        built = [
+            {k: v for k, v in g.items() if k not in ("params", "lr")}
+            for g in opt2._adam.param_groups
+        ]
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, opt2).load(
+            path=str(tmp_path / "step_2"), fresh_if_unheld=self.LEFT_OUT
+        )
+        self._assert_same_state(opt, opt2, "Muon")
+        self._assert_same_state(opt._adam, opt2._adam, "inner AdamW")
+        assert [len(g["params"]) for g in opt2._adam.param_groups] == [2, 5]
+        kept = {k: v for k, v in opt2._adam.param_groups[0].items() if k not in ("params", "lr")}
+        assert kept == built[0]
+        left_out = dict(model2.named_parameters())
+        assert not any(opt2._adam.state.get(left_out[name]) for name in self.LEFT_OUT)
+
+        before = {name: left_out[name].detach().clone() for name in self.LEFT_OUT}
+        self._train(model2, opt2, self._batches(1))
+        assert [g["lr"] for g in opt2._adam.param_groups] == [1e-3, 1e-3]
+        for name in self.LEFT_OUT:
+            assert opt2._adam.state[left_out[name]]["step"].item() == 1
+            assert not torch.equal(before[name], left_out[name]), f"{name} did not train"
+
+    def test_a_checkpoint_with_fewer_groups_for_other_parameters_names_the_way_out(self, tmp_path):
+        """A group mismatch the left-out names do not explain names the way out.
+
+        The missing group holds parameters the load was not told to resume fresh, so the
+        groups cannot be matched; the error says how to continue from the weights.
+        """
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model, opt = self._build_without_the_embeddings(seed=0)
+        self._train(model, opt, self._batches(2))
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, opt).save(step=2)
+
+        model2, opt2 = self._build(seed=1)
+        manager2 = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, opt2)
+        way_out = (
+            r'holds 2 optimizer param groups and the optimizer being loaded has 3.*\["optimizer"\]'
+        )
+        with pytest.raises(RuntimeError, match=way_out):
+            manager2.load(path=str(tmp_path / "step_2"))
+
+    def test_a_checkpoint_that_lists_left_out_names_without_their_state_still_fails(self, tmp_path):
+        """Fewer saved groups do not excuse missing state for names a saved group lists.
+
+        The saved inner groups are merged into one that still lists the embedding and head,
+        whose state is gone, so the save held them and their state went missing.
+        """
+        from torch.distributed.checkpoint.state_dict import (
+            get_model_state_dict,
+            get_optimizer_state_dict,
+        )
+
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model, opt = self._build(seed=0)
+        self._train(model, opt, self._batches(2))
+        optim_state = get_optimizer_state_dict(model, [opt, opt._adam])
+        muon_group, embeddings, norms = optim_state["param_groups"]
+        optim_state["param_groups"] = [
+            muon_group,
+            {**norms, "params": [*embeddings["params"], *norms["params"]]},
+        ]
+        for name in self.LEFT_OUT:
+            del optim_state["state"][name]
+        step_dir = tmp_path / "step_2"
+        dcp.save(
+            {"model": get_model_state_dict(model), "optimizer": optim_state},
+            checkpoint_id=str(step_dir),
+        )
+        torch.save(build_train_state(step=2, tokens_seen=0), step_dir / "train_state.pt")
+
+        model2, opt2 = self._build(seed=1)
+        manager2 = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, opt2)
+        held = re.escape(f"for 2 parameters the saved optimizer held: {sorted(self.LEFT_OUT)}")
+        with pytest.raises(RuntimeError, match=held):
+            manager2.load(path=str(step_dir), fresh_if_unheld=self.LEFT_OUT)
+
+    def test_a_group_of_the_fixed_optimizer_is_never_taken(self):
+        """A scheduler other than a LambdaLR restores its rates by position, so the optimizer
+        it drives keeps every group; nothing is taken when its group would be."""
+        from kempnerforge.checkpoint.manager import _take_groups_the_save_lacks
+
+        outer, inner = object(), object()
+        state = {"param_groups": [{"params": ["a"]}, {"params": ["b"]}]}
+        owners = [outer, inner]
+        assert _take_groups_the_save_lacks(state, owners, outer, {"a"}, 1) is None
+        assert state["param_groups"] == [{"params": ["a"]}, {"params": ["b"]}]
+        assert owners == [outer, inner]
+
+        taken = _take_groups_the_save_lacks(state, owners, outer, {"b"}, 1)
+        assert taken == [(1, {"params": ["b"]})]
+        assert state["param_groups"] == [{"params": ["a"]}]
+        assert owners == [outer]
+
+    def test_with_no_fixed_optimizer_any_left_out_group_is_taken(self):
+        """A LambdaLR's state is laid out for the groups the optimizer has, so the group of
+        the optimizer it drives is taken like any other."""
+        from kempnerforge.checkpoint.manager import _take_groups_the_save_lacks
+
+        outer, inner = object(), object()
+        state = {"param_groups": [{"params": ["a"]}, {"params": ["b"]}]}
+        owners = [outer, inner]
+        taken = _take_groups_the_save_lacks(state, owners, None, {"a"}, 1)
+        assert taken == [(0, {"params": ["a"]})]
+        assert state["param_groups"] == [{"params": ["b"]}]
+        assert owners == [inner]
+
+    def test_groups_the_left_out_names_do_not_explain_are_not_taken(self):
+        from kempnerforge.checkpoint.manager import _take_groups_the_save_lacks
+
+        outer = object()
+        state = {"param_groups": [{"params": ["a"]}, {"params": ["b"]}, {"params": ["c"]}]}
+        owners = [outer, outer, outer]
+        assert _take_groups_the_save_lacks(state, owners, None, {"a"}, 1) is None
+        assert len(state["param_groups"]) == 3
+        assert owners == [outer, outer, outer]
+
+    @staticmethod
+    def _three_groups(lambda_fn=None):
+        params = [torch.nn.Parameter(torch.zeros(1)) for _ in range(3)]
+        rates = (1e-3, 1e-4, 1e-3)
+        optimizer = torch.optim.SGD(
+            [{"params": [p], "lr": lr} for p, lr in zip(params, rates, strict=True)]
+        )
+        if lambda_fn is None:
+            return optimizer, torch.optim.lr_scheduler.StepLR(optimizer, step_size=2)
+        return optimizer, torch.optim.lr_scheduler.LambdaLR(optimizer, lambda_fn)
+
+    def test_a_taken_group_runs_at_its_scheduled_rate_scaled_as_the_saved_ones(self):
+        """It gets its base rate times the lambda at the restored step, times the phase scale
+        the saved groups carry."""
+        from kempnerforge.checkpoint.manager import _rate_taken_groups
+
+        optimizer, scheduler = self._three_groups(lambda step: 0.5 + step / 10)
+        for _ in range(4):
+            optimizer.step()
+            scheduler.step()
+        for group in optimizer.param_groups:
+            group["lr"] *= 0.5
+        expected = [g["lr"] for g in optimizer.param_groups]
+        optimizer.param_groups[1]["lr"] = 123.0
+        _rate_taken_groups(optimizer, scheduler, [1])
+        assert [g["lr"] for g in optimizer.param_groups] == expected
+
+    def test_a_taken_group_rests_while_the_schedule_is_at_zero(self):
+        from kempnerforge.checkpoint.manager import _rate_taken_groups
+
+        optimizer, scheduler = self._three_groups(lambda step: 0.0 if step == 0 else 1.0)
+        optimizer.param_groups[1]["lr"] = 123.0
+        _rate_taken_groups(optimizer, scheduler, [1])
+        assert optimizer.param_groups[1]["lr"] == 0.0
+
+    def test_a_scheduler_that_does_not_cover_every_group_is_refused(self):
+        """A group added after the scheduler was built has no base rate or lambda of its own."""
+        from kempnerforge.checkpoint.manager import _rate_taken_groups
+
+        optimizer, scheduler = self._three_groups(lambda step: 1.0)
+        optimizer.add_param_group({"params": [torch.nn.Parameter(torch.zeros(1))], "lr": 1e-3})
+        before = [g["lr"] for g in optimizer.param_groups]
+        with pytest.raises(ValueError, match="zip"):
+            _rate_taken_groups(optimizer, scheduler, [3])
+        assert [g["lr"] for g in optimizer.param_groups] == before
+
+    def test_a_scheduler_without_lambdas_leaves_the_taken_rates(self):
+        from kempnerforge.checkpoint.manager import _rate_taken_groups
+
+        optimizer, scheduler = self._three_groups()
+        optimizer.param_groups[1]["lr"] = 123.0
+        _rate_taken_groups(optimizer, scheduler, [1])
+        assert optimizer.param_groups[1]["lr"] == 123.0
+
 
 REGISTERED_OPTIMIZERS = sorted(registry.list("optimizer"))
-RESUMABLE_OPTIMIZERS = [
-    pytest.param(
-        name,
-        marks=pytest.mark.xfail(
-            raises=ZeroDivisionError, strict=True, reason="#236: schedule_free_adamw cannot resume"
-        ),
-    )
-    if name == "schedule_free_adamw"
-    else name
-    for name in REGISTERED_OPTIMIZERS
-]
+
+
+class TestOptimizerTypeChangeOnResume:
+    """A checkpoint saved with another optimizer fails to load, whichever has more state (#239)."""
+
+    DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    CONFIG = ModelConfig(dim=64, n_layers=1, n_heads=2, vocab_size=256, max_seq_len=64)
+
+    def _resume(self, saved_with: str, resumed_with: str, tmp_path):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = Transformer(self.CONFIG).to(self.DEVICE)
+        saver = build_optimizer(model, OptimizerConfig(name=saved_with, lr=1e-3, fused=False))
+        TestMuonResume._save_stepped(model, saver, tmp_path)
+        model2 = Transformer(self.CONFIG).to(self.DEVICE)
+        optimizer = build_optimizer(
+            model2, OptimizerConfig(name=resumed_with, lr=1e-4, fused=False)
+        )
+        return CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, optimizer)
+
+    def test_an_adamw_checkpoint_fails_to_load_into_a_lion_run(self, tmp_path):
+        manager = self._resume("adamw", "lion", tmp_path)
+        entries = "saved with ['exp_avg', 'exp_avg_sq', 'step'] and is now kept with ['exp_avg']"
+        with pytest.raises(RuntimeError, match="holds another optimizer's state") as raised:
+            manager.load()
+        assert entries in str(raised.value)
+        assert "exclude_from_loading" in str(raised.value)
+
+    def test_a_lion_checkpoint_fails_to_load_into_an_adamw_run(self, tmp_path):
+        """Lion keeps less state than AdamW, so its checkpoint is refused as partial state,
+        with the optimizer.name change named as a cause."""
+        manager = self._resume("lion", "adamw", tmp_path)
+        with pytest.raises(RuntimeError, match="holds partial optimizer state") as raised:
+            manager.load()
+        assert "optimizer.name changed since the save" in str(raised.value)
+        assert "exclude_from_loading" in str(raised.value)
+
+    def test_the_same_optimizer_resumes(self, tmp_path):
+        assert self._resume("adamw", "adamw", tmp_path).load()[0] == 1
+
+    @staticmethod
+    def _expert_rank(
+        rank: int | None, optimizer: str, amsgrad: tuple[int, ...] = (), lr: float = 1e-3
+    ):
+        """A one-layer MoE model of four experts, or EP rank ``rank`` of two holding two of them.
+
+        Only the experts train, under ``build_optimizer``'s ``optimizer``, or with ``amsgrad`` under
+        an AdamW of two groups at ``lr``: the experts of those global indices with amsgrad, the rest
+        without.
+        """
+        torch.manual_seed(4)
+        config = ModelConfig(
+            dim=16, n_layers=1, n_heads=2, vocab_size=32, max_seq_len=16, num_experts=4
+        )
+        model = Transformer(config)
+        start = 0 if rank is None else 2 * rank
+        if rank is not None:
+            moe = model.layers["0"].mlp
+            moe.experts = torch.nn.ModuleList(list(moe.experts)[start : start + 2])
+            moe.ep_world_size, moe.local_expert_start, moe.num_local_experts = 2, start, 2
+        for name, param in model.named_parameters():
+            param.requires_grad_(".experts." in name)
+        if not amsgrad:
+            options = OptimizerConfig(name=optimizer, lr=1e-3, fused=False)
+            return model, build_optimizer(model, options)
+        groups: tuple[list, list] = ([], [])
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                index = start + int(name.split(".experts.")[1].split(".")[0])
+                groups[index not in amsgrad].append(param)
+        return model, torch.optim.AdamW(
+            [{"params": groups[0], "amsgrad": True}, {"params": groups[1]}], lr=lr
+        )
+
+    def test_each_expert_is_compared_with_its_own_saved_state_under_ep(self, tmp_path):
+        """Rank 1's local experts 0 and 1 resume the saved experts 2 and 3.
+
+        Their state, their groups' settings, and the update the next step makes all match the
+        saving run's, although the resumed optimizer was built with another learning rate.
+        """
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        source, saver = self._expert_rank(None, "adamw", amsgrad=(0, 3))
+        TestMuonResume._save_stepped(source, saver, tmp_path)
+        model, optimizer = self._expert_rank(1, "adamw", amsgrad=(0, 3), lr=5e-2)
+        assert (
+            CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, optimizer).load()[0] == 1
+        )
+
+        def settings(opt: torch.optim.Optimizer) -> list[dict]:
+            return [{k: v for k, v in group.items() if k != "params"} for group in opt.param_groups]
+
+        assert settings(optimizer) == settings(saver)
+        saved = dict(source.named_parameters())
+        held = {}
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                local = int(name.split(".experts.")[1].split(".")[0])
+                held[name] = saved[name.replace(f".experts.{local}.", f".experts.{local + 2}.")]
+                _assert_same_state_dict(saver.state[held[name]], optimizer.state[param], name)
+                assert torch.equal(param, held[name]), name
+                param.grad = torch.randn_like(param)
+                held[name].grad = param.grad.clone()
+        optimizer.step()
+        saver.step()
+        for name, param in model.named_parameters():
+            if name in held:
+                assert torch.equal(param, held[name]), f"{name} took another update"
+
+    def test_an_adamw_expert_state_fails_to_load_into_a_lion_ep_rank(self, tmp_path):
+        """Only experts 2 and 3 were stepped, so only rank 1's experts hold the AdamW state."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        source, saver = self._expert_rank(None, "adamw")
+        for name, param in source.named_parameters():
+            if ".experts.2." in name or ".experts.3." in name:
+                param.grad = torch.randn_like(param)
+        saver.step()
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), source, saver).save(step=1)
+        model, optimizer = self._expert_rank(1, "lion")
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, optimizer)
+        with pytest.raises(RuntimeError, match=r"holds another optimizer's state.*experts\.2\."):
+            manager.load()
+
+    def test_another_or_a_partial_state_is_refused(self):
+        """A frozen parameter keeps no state, so it is not compared; a state with entries the
+        optimizer does not keep is refused as another optimizer's, and one short of entries
+        as partial."""
+        from kempnerforge.checkpoint.manager import _check_saved_state_matches
+
+        adamw, lion = ("exp_avg", "exp_avg_sq", "step"), ("exp_avg",)
+
+        def check(kept: tuple, saved: tuple) -> None:
+            optim_state = {"state": {"frozen": {}, "w": dict.fromkeys(kept, 0)}}
+            keys = [f"optimizer.state.{fqn}.{entry}" for fqn in ("frozen", "w") for entry in saved]
+            _check_saved_state_matches(optim_state, keys, Path("ckpt"))
+
+        check(kept=adamw, saved=adamw)
+        with pytest.raises(
+            RuntimeError, match=re.escape("holds partial optimizer state for 1 parameters: ['w']")
+        ):
+            check(kept=adamw, saved=lion)
+        with pytest.raises(
+            RuntimeError, match=re.escape("holds another optimizer's state for 1 parameters: ['w']")
+        ):
+            check(kept=lion, saved=adamw)
 
 
 class TestSaveBeforeFirstStep:
@@ -2995,6 +4690,496 @@ class TestSaveBeforeFirstStep:
             assert torch.equal(before, p), "the load did not restore the initial weights"
 
 
+class TestResumeWithoutTrainState:
+    """A checkpoint that holds optimizer state resumes only together with its ``train_state.pt``."""
+
+    @staticmethod
+    def _build(seed, ckpt_dir, load_path=None):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        torch.manual_seed(seed)
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        config = CheckpointConfig(dir=str(ckpt_dir), load_path=load_path)
+        return model, optimizer, CheckpointManager(config, model, optimizer)
+
+    def _saved_without_train_state(self, tmp_path, lost=("train_state.pt",)):
+        """A step-500 checkpoint of a stepped run whose files in ``lost`` are gone."""
+        model, optimizer, manager = self._build(0, tmp_path / "run")
+        model(torch.ones(2, 4)).sum().backward()
+        optimizer.step()
+        manager.save(step=500, tokens_seen=1_000_000)
+        step_dir = tmp_path / "run" / "step_500"
+        for name in lost:
+            (step_dir / name).unlink()
+        return model, step_dir
+
+    @staticmethod
+    def _logged(call):
+        """Run ``call`` and return its result and the manager's records as (level, message)."""
+        import logging
+
+        records: list[logging.LogRecord] = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        target = logging.getLogger("kempnerforge.checkpoint.manager")
+        handler, prior_level = _Capture(level=logging.INFO), target.level
+        target.addHandler(handler)
+        target.setLevel(logging.INFO)
+        try:
+            result = call()
+        finally:
+            target.removeHandler(handler)
+            target.setLevel(prior_level)
+        return result, [(r.levelname, r.getMessage()) for r in records]
+
+    @staticmethod
+    def _fresh_start(ckpt_dir):
+        """The record of a load that found no ``train_state.pt`` in ``ckpt_dir``."""
+        return (
+            "INFO",
+            f"{ckpt_dir} has no train_state.pt; the step counter, token count, LR schedule, "
+            f"data position and RNG state start fresh at step 0",
+        )
+
+    @pytest.mark.parametrize(
+        "lost",
+        [("train_state.pt",), ("train_state.pt", "metadata.json")],
+        ids=["train_state_lost", "cut_short_before_both"],
+    )
+    @pytest.mark.parametrize(
+        ("via", "exclude"),
+        [("latest", None), ("resolved_path", None), ("load_path", None), ("load_path", ["model"])],
+    )
+    def test_loading_its_optimizer_state_is_refused_before_anything_loads(
+        self, tmp_path, via, exclude, lost
+    ):
+        """Auto-resume (``latest`` or the path it resolved) and ``load_path`` all refuse it.
+
+        A save cut short after its shards has written neither ``train_state.pt`` nor
+        ``metadata.json``, so a missing ``metadata.json`` does not make it an import.
+        """
+        _, step_dir = self._saved_without_train_state(tmp_path, lost)
+        if via == "load_path":
+            model, optimizer, manager = self._build(1, tmp_path / "fresh", str(step_dir))
+        else:
+            model, optimizer, manager = self._build(1, tmp_path / "run")
+        before = [p.detach().clone() for p in model.parameters()]
+
+        refused = f"Cannot resume {step_dir}: it holds optimizer state but no train_state.pt"
+        path = str(step_dir) if via == "resolved_path" else None
+        with pytest.raises(FileNotFoundError, match=re.escape(refused)):
+            manager.load(path=path, exclude_keys=exclude)
+
+        for want, got in zip(before, model.parameters(), strict=True):
+            assert torch.equal(want, got), "the refused load changed the weights"
+        assert not optimizer.state, "the refused load filled the optimizer"
+
+    def test_its_weights_alone_load_at_step_zero_and_say_what_starts_fresh(self, tmp_path):
+        """Excluding the optimizer loads the weights, as a warm start from them does."""
+        source, step_dir = self._saved_without_train_state(tmp_path)
+        model, optimizer, manager = self._build(1, tmp_path / "fresh", str(step_dir))
+
+        loaded, records = self._logged(lambda: manager.load(exclude_keys=["optimizer"]))
+
+        assert loaded == (0, 0, {})
+        for want, got in zip(source.parameters(), model.parameters(), strict=True):
+            assert torch.equal(want, got), "the weights were not loaded"
+        assert not optimizer.state, "the optimizer should start fresh"
+        assert self._fresh_start(step_dir) in records, records
+
+    def test_a_checkpoint_without_an_optimizer_says_what_starts_fresh(self, tmp_path):
+        """A weights-only checkpoint, like an ``hf-to-dcp`` import, loads at step 0 and says so."""
+        from torch.distributed.checkpoint.state_dict import get_model_state_dict
+
+        source, _, _ = self._build(0, tmp_path / "unused")
+        imported = tmp_path / "pretrained"
+        dcp.save({"model": get_model_state_dict(source)}, checkpoint_id=str(imported))
+        model, optimizer, manager = self._build(1, tmp_path / "fresh", str(imported))
+
+        loaded, records = self._logged(manager.load)
+
+        assert loaded == (0, 0, {})
+        for want, got in zip(source.parameters(), model.parameters(), strict=True):
+            assert torch.equal(want, got), "the weights were not loaded"
+        assert not optimizer.state, "the optimizer should start fresh"
+        assert [message for level, message in records if level != "INFO"] == []
+        assert self._fresh_start(imported) in records, records
+
+
+def _load_with_a_stale_view(rank: int, world: int, port: int, ckpt_dir: str, stale: int) -> None:
+    """Save on every rank, then load while rank ``stale`` cannot see ``train_state.pt``."""
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        model(torch.ones(2, 4)).sum().backward()
+        optimizer.step()
+        manager = CheckpointManager(CheckpointConfig(dir=ckpt_dir), model, optimizer)
+        manager.save(step=3, tokens_seen=30)
+        exists = Path.exists
+
+        def stale_exists(path: Path) -> bool:
+            return False if rank == stale and path.name == "train_state.pt" else exists(path)
+
+        with patch.object(Path, "exists", stale_exists):
+            if stale == 0:
+                refused = "holds optimizer state but no train_state.pt"
+                with pytest.raises(FileNotFoundError, match=refused):
+                    manager.load()
+            else:
+                assert manager.load() == (3, 30, {})
+
+
+class TestResumeWithoutTrainStateAcrossRanks:
+    """Every rank takes rank 0's view of ``train_state.pt``, so they refuse or load together."""
+
+    @pytest.mark.parametrize("stale", [0, 1], ids=["rank_0_sees_none", "rank_1_sees_none"])
+    def test_every_rank_follows_rank_zero(self, tmp_path, stale):
+        """No rank raises alone and leaves the others waiting in a collective."""
+        spawn(_load_with_a_stale_view, 2, str(tmp_path), stale)
+
+
+class _Unprintable(Exception):
+    """An error whose message cannot be formatted."""
+
+    def __str__(self) -> str:
+        raise RuntimeError("no message")
+
+
+def _load_an_unreadable_train_state(
+    rank: int, world: int, port: int, ckpt_dir: str, how: str
+) -> None:
+    """Save on every rank, then load while rank 0 cannot read ``train_state.pt``."""
+    import time
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from kempnerforge.checkpoint import manager as mgr_mod
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=60)):
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        model(torch.ones(2, 4)).sum().backward()
+        optimizer.step()
+        manager = CheckpointManager(CheckpointConfig(dir=ckpt_dir), model, optimizer)
+        manager.save(step=3, tokens_seen=30)
+        dist.barrier()
+        path = Path(ckpt_dir) / "step_3" / "train_state.pt"
+        if rank == 0 and how == "torn":
+            path.write_bytes(path.read_bytes()[:100])
+        dist.barrier()
+        error, reason = {
+            "torn": (RuntimeError, "PytorchStreamReader"),
+            "foreign": (PermissionError, "Refusing to load"),
+            "unprintable": (_Unprintable, ""),
+        }[how]
+        if rank != 0:
+            if how == "unprintable":
+                reason = "<unprintable _Unprintable>"
+            reason = f"Rank 0 could not read {path}: {error.__name__}: {reason}"
+            error = RuntimeError
+        uid = os.getuid() + (1 if rank == 0 and how == "foreign" else 0)
+        raising = (
+            patch.object(mgr_mod, "_load_train_state", side_effect=_Unprintable())
+            if rank == 0 and how == "unprintable"
+            else nullcontext()
+        )
+        start = time.monotonic()
+        with (
+            patch("os.getuid", return_value=uid),
+            raising,
+            pytest.raises(error, match=re.escape(reason) if reason else None),
+        ):
+            manager.load()
+        assert time.monotonic() - start < 20
+
+
+class TestUnreadableTrainStateAcrossRanks:
+    """A ``train_state.pt`` rank 0 cannot read fails every rank at once (#546)."""
+
+    @pytest.mark.parametrize("how", ["torn", "foreign", "unprintable"])
+    def test_every_rank_raises_rank_zeros_error(self, tmp_path, how):
+        """Rank 0 raises its own error; rank 1 names it, instead of waiting for the timeout."""
+        spawn(_load_an_unreadable_train_state, 2, str(tmp_path), how)
+
+
+def _refuse_on_one_stage(
+    rank: int, world: int, port: int, ckpt_dir: str, refusing: int, scope: str | None
+) -> None:
+    """Save one pipeline stage per rank, then load with stage ``refusing`` under SGD."""
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
+        stages = [dist.new_group([r]) for r in range(world)]
+
+        def manager(optimizer_name: str) -> tuple[torch.nn.Module, CheckpointManager]:
+            torch.manual_seed(rank)
+            model = torch.nn.Linear(4, 4)
+            optimizer = (
+                torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+                if optimizer_name == "sgd"
+                else torch.optim.AdamW(model.parameters(), lr=1e-3)
+            )
+            model(torch.ones(2, 4)).sum().backward()
+            optimizer.step()
+            optimizer.zero_grad()
+            config = CheckpointConfig(dir=ckpt_dir)
+            return model, CheckpointManager(
+                config,
+                model,
+                optimizer,
+                process_group=stages[rank],
+                pp_rank=rank,
+                weight_decay_scope=scope,
+            )
+
+        manager("adamw")[1].save(step=3)
+        model, loader = manager("sgd" if rank == refusing else "adamw")
+        before = model.weight.detach().clone()
+        expected = (
+            "holds another optimizer's state"
+            if rank == refusing
+            else rf"Checkpoint load failed on ranks \[{refusing}\]"
+        )
+        with pytest.raises(RuntimeError, match=expected):
+            loader.load()
+        assert torch.equal(model.weight, before), "a refused load changed the model"
+
+
+def _resume_with_a_torn_stage(rank: int, world: int, port: int, ckpt_dir: str, case: str) -> None:
+    """Save steps 10 and 20 one stage per rank, then resume step 20 in ``case``.
+
+    ``stage_0_torn`` and ``stage_1_torn`` drop that stage's step-20 shards, so every rank must
+    resume step 10; with ``rank_1_skewed`` nothing is dropped but rank 1 cannot see stage 1's
+    step-20 ``.metadata``, so every rank must resume step 20, as rank 0 sees it; with
+    ``rank_1_cannot_see_dir`` rank 1 cannot see step 20 at all, and every rank resumes it. With
+    ``rank_0_cannot_list`` stage 1's shards are dropped and rank 0 cannot list the checkpoint
+    directory, so rank 0 raises its error and rank 1 an error naming it. ``dcp_excluded`` drops
+    stage 1's shards, hides step 20 from rank 1 and loads the train state alone, so every rank
+    resumes step 20's train state with its weights untouched.
+    """
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
+        stages = [dist.new_group([r]) for r in range(world)]
+
+        def manager() -> tuple[torch.nn.Module, CheckpointManager]:
+            torch.manual_seed(rank)
+            model = torch.nn.Linear(4, 4)
+            optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+            config = CheckpointConfig(dir=ckpt_dir)
+            return model, CheckpointManager(
+                config, model, optimizer, process_group=stages[rank], pp_rank=rank
+            )
+
+        model, saver = manager()
+        saver.save(step=10, tokens_seen=100)
+        at_10 = model.weight.detach().clone()
+        with torch.no_grad():
+            model.weight.add_(1.0)
+        saver.save(step=20, tokens_seen=200)
+        at_20 = model.weight.detach().clone()
+        hidden = Path(ckpt_dir) / "step_20" / "pp1" / ".metadata"
+        dist.barrier()
+        torn = {"stage_0_torn": 0, "stage_1_torn": 1, "rank_0_cannot_list": 1, "dcp_excluded": 1}
+        torn = torn.get(case)
+        if rank == torn:
+            (Path(ckpt_dir) / "step_20" / f"pp{rank}" / ".metadata").unlink()
+        dist.barrier()
+
+        model, loader = manager()
+        with torch.no_grad():
+            model.weight.zero_()
+        exists, iterdir = Path.exists, Path.iterdir
+        skewed = case == "rank_1_skewed" and rank == 1
+        blind = case in ("rank_1_cannot_see_dir", "dcp_excluded") and rank == 1
+        unlisted = case == "rank_0_cannot_list" and rank == 0
+        step_20 = Path(ckpt_dir) / "step_20"
+
+        def view(path: Path) -> bool:
+            if (skewed and path == hidden) or (blind and path == step_20):
+                return False
+            return exists(path)
+
+        def listing(path: Path):
+            if unlisted and path == Path(ckpt_dir):
+                raise PermissionError(13, "Permission denied", str(path))
+            return iterdir(path)
+
+        resume = str(step_20)
+        exclude = ["model", "optimizer"] if case == "dcp_excluded" else None
+        with patch.object(Path, "exists", view), patch.object(Path, "iterdir", listing):
+            if case == "rank_0_cannot_list":
+                expected_error = PermissionError if rank == 0 else RuntimeError
+                reason = "Permission denied" if rank == 0 else "Rank 0 could not pick"
+                with pytest.raises(expected_error, match=reason):
+                    loader.load(path=resume, exact_resume=True)
+                return
+            step, tokens, _ = loader.load(path=resume, exclude_keys=exclude, exact_resume=True)
+        expected = {
+            "rank_1_skewed": (20, 200, at_20),
+            "rank_1_cannot_see_dir": (20, 200, at_20),
+            "dcp_excluded": (20, 200, torch.zeros_like(at_20)),
+        }.get(case, (10, 100, at_10))
+        assert (step, tokens) == expected[:2], f"rank {rank} resumed step {step}"
+        assert torch.equal(model.weight, expected[2]), f"rank {rank} loaded another step's weights"
+
+
+class TestTornStageAcrossRanks:
+    """Rank 0 picks the step an exact resume loads, so every stage resumes the same one."""
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "stage_0_torn",
+            "stage_1_torn",
+            "rank_1_skewed",
+            "rank_1_cannot_see_dir",
+            "rank_0_cannot_list",
+            "dcp_excluded",
+        ],
+    )
+    def test_every_stage_resumes_the_same_step(self, tmp_path, case):
+        """No stage loads a step another stage does not, whatever its own view."""
+        spawn(_resume_with_a_torn_stage, 2, str(tmp_path), case)
+
+
+def _load_with_a_blind_rank(rank: int, world: int, port: int, ckpt_dir: str, case: str) -> None:
+    """Save step 5, then load it in ``case`` while rank 1 cannot see the checkpoint it names."""
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        model(torch.ones(2, 4)).sum().backward()
+        optimizer.step()
+        CheckpointManager(CheckpointConfig(dir=ckpt_dir), model, optimizer).save(5, 50)
+        saved = model.weight.detach().clone()
+        dist.barrier()
+
+        step_5 = Path(ckpt_dir) / "step_5"
+        if case == "bare_latest":
+            config, hidden, kwargs = CheckpointConfig(dir=ckpt_dir), Path(ckpt_dir) / "latest", {}
+        elif case == "named_path":
+            config, hidden, kwargs = CheckpointConfig(dir=ckpt_dir), step_5, {"path": str(step_5)}
+        else:
+            config = CheckpointConfig(dir=str(Path(ckpt_dir) / "new_run"), load_path=str(step_5))
+            hidden = step_5
+            weights_only = {"exclude_keys": ["optimizer", "train_state"]}
+            kwargs = weights_only if case == "weights_only" else {}
+        with torch.no_grad():
+            model.weight.zero_()
+        loader = CheckpointManager(config, model, torch.optim.AdamW(model.parameters(), lr=1e-3))
+        exists = Path.exists
+
+        def view(path: Path) -> bool:
+            return False if rank == 1 and path == hidden else exists(path)
+
+        with patch.object(Path, "exists", view):
+            step, tokens, _ = loader.load(**kwargs)
+        expected = (0, 0) if case == "weights_only" else (5, 50)
+        assert (step, tokens) == expected, f"rank {rank} loaded step {step}"
+        assert torch.equal(model.weight, saved), f"rank {rank} did not load the saved weights"
+
+
+class TestBlindRankLoadsWhatRankZeroResolves:
+    """Every load takes the checkpoint rank 0 resolves, so a rank that cannot see it does not
+    fail alone or start from scratch while the others load."""
+
+    @pytest.mark.parametrize("case", ["warm_start", "weights_only", "named_path", "bare_latest"])
+    def test_every_rank_loads_the_checkpoint(self, tmp_path, case):
+        spawn(_load_with_a_blind_rank, 2, str(tmp_path), case)
+
+
+class TestOptimizerChecksAcrossStages:
+    """Under pipeline parallelism each stage checks its own optimizer state, so they agree."""
+
+    @pytest.mark.parametrize("scope", [None, "exclude_norms_and_biases"], ids=["plain", "scope"])
+    @pytest.mark.parametrize("refusing", [0, 1], ids=["stage_0_refuses", "stage_1_refuses"])
+    def test_every_rank_refuses_when_one_stage_does(self, tmp_path, refusing, scope):
+        """No rank goes on to load while another has refused, whatever the manager records."""
+        spawn(_refuse_on_one_stage, 2, str(tmp_path), refusing, scope)
+
+    def test_a_stage_without_saved_optimizer_state_resumes_with_the_others(self, tmp_path):
+        """A stage whose checkpoint holds no optimizer state still meets the other stages."""
+        spawn(_resume_with_one_stage_unstepped, 2, str(tmp_path))
+
+
+def _resume_with_one_stage_unstepped(rank: int, world: int, port: int, ckpt_dir: str) -> None:
+    """Save stage 0 after a step and stage 1 before any, then resume both stages.
+
+    Stage 1's checkpoint holds no optimizer state, so only stage 0 restores any; both stages
+    must still meet in the load's agreements and return the saved step and state.
+    """
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
+        stages = [dist.new_group([r]) for r in range(world)]
+
+        def manager(seed: int, step: bool):
+            torch.manual_seed(seed)
+            model = torch.nn.Linear(4, 4)
+            optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+            if step:
+                model(torch.ones(2, 4)).sum().backward()
+                optimizer.step()
+                optimizer.zero_grad()
+            config = CheckpointConfig(dir=ckpt_dir)
+            return (
+                model,
+                optimizer,
+                CheckpointManager(
+                    config, model, optimizer, process_group=stages[rank], pp_rank=rank
+                ),
+            )
+
+        model, optimizer, saver = manager(seed=rank, step=rank == 0)
+        saver.save(step=3)
+        resumed, resumed_optimizer, loader = manager(seed=rank + 2, step=False)
+        step, _, _ = loader.load()
+        assert step == 3
+        assert torch.equal(resumed.weight, model.weight)
+        if rank == 0:
+            _assert_same_state_dict(
+                optimizer.state_dict()["state"], resumed_optimizer.state_dict()["state"]
+            )
+        else:
+            assert not resumed_optimizer.state
+
+
 def _assert_same_state_dict(expected, actual, where="state_dict"):
     """Assert two optimizer ``state_dict()``s hold the same values, tensors bit for bit."""
     if isinstance(expected, torch.Tensor):
@@ -3055,7 +5240,7 @@ class TestCheckpointEveryOptimizer:
         for (n, ref), p in zip(reference.named_parameters(), model.parameters(), strict=True):
             assert torch.equal(ref, p), f"{n} differs from the run that never saved"
 
-    @pytest.mark.parametrize("name", RESUMABLE_OPTIMIZERS)
+    @pytest.mark.parametrize("name", REGISTERED_OPTIMIZERS)
     def test_resume_restores_the_optimizer_exactly(self, tmp_path, name):
         """A resume restores the saved optimizer state bit for bit and continues the run exactly."""
         from kempnerforge.checkpoint.manager import CheckpointManager
@@ -3078,13 +5263,127 @@ class TestCheckpointEveryOptimizer:
             assert torch.equal(ref, p), f"{n} differs from the uninterrupted run"
 
 
+class TestScheduleFreeCheckpoint:
+    """What a schedule-free checkpoint holds, and what a resume from one restores."""
+
+    MODEL_CONFIG = ModelConfig(dim=64, n_layers=2, n_heads=2, vocab_size=256, max_seq_len=64)
+
+    def _build(self, seed):
+        torch.manual_seed(seed)
+        model = Transformer(self.MODEL_CONFIG)
+        config = OptimizerConfig(name="schedule_free_adamw", lr=1e-2, fused=False)
+        return model, build_optimizer(model, config)
+
+    @staticmethod
+    def _train(model, opt, steps):
+        g = torch.Generator().manual_seed(1)
+        for _ in range(steps):
+            tokens = torch.randint(0, 256, (2, 32), generator=g)
+            logits = model(tokens)
+            torch.nn.functional.cross_entropy(logits.flatten(0, 1), tokens.flatten()).backward()
+            opt.step()
+            opt.zero_grad()
+
+    @staticmethod
+    def _points(model, opt):
+        y = [p.detach().clone() for p in model.parameters()]
+        x = [opt.state[p]["x"].clone() for p in model.parameters()]
+        assert not all(torch.equal(a, b) for a, b in zip(x, y, strict=True)), "fixture: x == y"
+        return x, y
+
+    @pytest.mark.parametrize("mode", [AsyncCheckpointMode.disabled, AsyncCheckpointMode.async_])
+    def test_the_model_entry_is_x_and_the_run_stays_at_y(self, tmp_path, mode):
+        """``save`` writes x as the model and returns with the parameters at y, bit for bit."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model, opt = self._build(0)
+        self._train(model, opt, 4)
+        x, y = self._points(model, opt)
+        config = CheckpointConfig(dir=str(tmp_path), async_mode=mode)
+        manager = CheckpointManager(config, model, opt)
+        manager.save(step=4)
+        assert all(torch.equal(a, p) for a, p in zip(y, model.parameters(), strict=True))
+        manager.wait()
+
+        torch.manual_seed(5)
+        fresh = Transformer(self.MODEL_CONFIG)
+        dummy = torch.optim.SGD(fresh.parameters(), lr=0.0)
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), fresh, dummy).load(
+            exclude_keys=["optimizer"]
+        )
+        assert all(torch.equal(a, p) for a, p in zip(x, fresh.parameters(), strict=True))
+
+    def test_a_resume_puts_the_parameters_back_at_y(self, tmp_path):
+        """Loading the optimizer rebuilds y from z and x, the exact point the run trained at."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model, opt = self._build(0)
+        self._train(model, opt, 4)
+        _, y = self._points(model, opt)
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, opt).save(step=4)
+
+        model2, opt2 = self._build(1)
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, opt2).load()
+        assert all(torch.equal(a, p) for a, p in zip(y, model2.parameters(), strict=True))
+
+    def test_a_save_that_fails_inside_the_swap_leaves_the_run_at_y(self, tmp_path, monkeypatch):
+        """An error while the parameters hold x still puts every one back at y."""
+        from kempnerforge.checkpoint import manager as mgr_mod
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model, opt = self._build(0)
+        self._train(model, opt, 4)
+        _, y = self._points(model, opt)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("state dict failed")
+
+        monkeypatch.setattr(mgr_mod, "get_optimizer_state_dict", fail)
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, opt)
+        with pytest.raises(RuntimeError, match="state dict failed"):
+            manager.save(step=4)
+        assert all(torch.equal(a, p) for a, p in zip(y, model.parameters(), strict=True))
+
+    def test_a_save_whose_swap_in_fails_partway_leaves_the_run_at_y(self, tmp_path):
+        """A swap to x that raises after moving some parameters leaves every one at y."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model, opt = self._build(0)
+        self._train(model, opt, 4)
+        _, y = self._points(model, opt)
+        params = list(model.parameters())
+
+        def swap_half_then_fail():
+            for p in params[: len(params) // 2]:
+                p.data.copy_(opt.state[p]["x"])
+            raise RuntimeError("swap failed")
+
+        opt.eval_params = swap_half_then_fail
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, opt)
+        with pytest.raises(RuntimeError, match="swap failed"):
+            manager.save(step=4)
+        assert all(torch.equal(a, p) for a, p in zip(y, params, strict=True))
+
+    def test_a_checkpoint_from_before_the_per_parameter_step_is_refused(self, tmp_path):
+        """A checkpoint saved without each parameter's ``step`` cannot continue the run."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model, opt = self._build(0)
+        self._train(model, opt, 2)
+        for state in opt.state.values():
+            del state["step"]
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, opt).save(step=2)
+
+        model2, opt2 = self._build(1)
+        with pytest.raises(RuntimeError, match=r"saved without \['step'\]"):
+            CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, opt2).load()
+
+
 class TestComponentSwapOnResume:
     def test_resume_into_a_different_component_is_rejected(self, tmp_path):
-        """The `plugins` list is not recorded in the checkpoint, so a resume
-        that builds a different component must fail the load rather than train
-        on a silently mismatched model."""
+        """A resume that builds a component with other parameter names is refused before
+        any tensor is read, rather than training a mismatched model."""
         import pytest
-        from torch.distributed.checkpoint.api import CheckpointException
 
         from kempnerforge.checkpoint.manager import CheckpointManager
         from kempnerforge.config.schema import AdapterConfig
@@ -3097,5 +5396,501 @@ class TestComponentSwapOnResume:
 
         resumed = build_adapter(AdapterConfig(type="mlp_2layer"), in_dim=8, out_dim=4)
         opt2 = build_optimizer(resumed, OptimizerConfig(lr=1e-3, fused=False))
-        with pytest.raises(CheckpointException, match="Missing key in checkpoint"):
+        with pytest.raises(ValueError, match="model tensors this run's model does not have"):
             CheckpointManager(CheckpointConfig(dir=ckpt_dir), resumed, opt2).load()
+
+    def test_resume_into_a_subset_component_is_refused(self, tmp_path):
+        """A component whose parameter names are a subset of the saved ones used to load
+        silently, caught only when the plugins list differed. The model check refuses it
+        whatever the list; another list is refused first, by the plugins check."""
+        import pytest
+
+        import kempnerforge.training.entry as entry
+        from kempnerforge.checkpoint.manager import CheckpointManager
+        from kempnerforge.config.schema import JobConfig
+
+        class Big(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj1 = torch.nn.Linear(8, 8)
+                self.proj2 = torch.nn.Linear(8, 4)
+
+        class Small(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj1 = torch.nn.Linear(8, 8)
+
+        config = JobConfig(checkpoint=CheckpointConfig(dir=str(tmp_path / "ckpt")))
+        big = Big()
+        manager = CheckpointManager(config.checkpoint, big, torch.optim.AdamW(big.parameters()))
+        manager.save(step=7, extra={"plugins": ["pkg.big_components"]})
+        manager.wait()
+
+        small = Small()
+        resumed = CheckpointManager(config.checkpoint, small, torch.optim.AdamW(small.parameters()))
+        extra = r"holds 2 model tensors this run's model does not have, such as \['model\.proj2\."
+        with pytest.raises(ValueError, match=extra):
+            resumed.load()
+        with pytest.raises(ValueError, match="saved with plugins"):
+            entry.restore_checkpoint(config, small, None, resumed)
+        config.plugins = ["pkg.big_components"]
+        with pytest.raises(ValueError, match=extra):
+            entry.restore_checkpoint(config, small, None, resumed)
+
+    def test_resume_into_a_superset_component_is_refused_before_dcp_reads_it(self, tmp_path):
+        """The model check refuses a parameter the checkpoint lacks, but the plugins list is
+        compared first, so the refusal names the lists instead of the missing tensors."""
+        import kempnerforge.training.entry as entry
+        from kempnerforge.checkpoint.manager import CheckpointManager
+        from kempnerforge.config.schema import JobConfig
+
+        class Big(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj1 = torch.nn.Linear(8, 8)
+                self.proj2 = torch.nn.Linear(8, 4)
+
+        class Small(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj1 = torch.nn.Linear(8, 8)
+
+        config = JobConfig(checkpoint=CheckpointConfig(dir=str(tmp_path / "ckpt")))
+        small = Small()
+        manager = CheckpointManager(config.checkpoint, small, torch.optim.AdamW(small.parameters()))
+        manager.save(step=7, extra={"plugins": []})
+        manager.wait()
+
+        big = Big()
+        resumed = CheckpointManager(config.checkpoint, big, torch.optim.AdamW(big.parameters()))
+        config.plugins = ["pkg.big_components"]
+        with pytest.raises(ValueError, match=r"saved with plugins = \[\], but this run sets"):
+            entry.restore_checkpoint(config, big, None, resumed)
+
+
+WEIGHT_DECAY = 0.5
+DEFAULT_SCOPE, ALL_SCOPE = "exclude_norms_and_biases", "all"
+
+
+class _ReachedTheModel(Exception):
+    """Raised in place of the model load, to observe that a load got past every check."""
+
+
+class TestWeightDecayScopeOnResume:
+    """A resume that restores optimizer state refuses one saved under another scope."""
+
+    MODEL_CONFIG = ModelConfig(dim=64, n_layers=2, n_heads=2, vocab_size=256, max_seq_len=64)
+
+    def _build(self, name, scope, seed):
+        torch.manual_seed(seed)
+        model = Transformer(self.MODEL_CONFIG)
+        config = OptimizerConfig(
+            name=name, lr=1e-3, weight_decay=WEIGHT_DECAY, weight_decay_scope=scope, fused=False
+        )
+        return model, build_optimizer(model, config)
+
+    @staticmethod
+    def _train(model, opt, steps):
+        g = torch.Generator().manual_seed(1)
+        for _ in range(steps):
+            tokens = torch.randint(0, 256, (2, 32), generator=g)
+            logits = model(tokens)
+            torch.nn.functional.cross_entropy(logits.flatten(0, 1), tokens.flatten()).backward()
+            opt.step()
+            opt.zero_grad()
+
+    @staticmethod
+    def _manager(tmp_path, model, opt, scope):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        return CheckpointManager(
+            CheckpointConfig(dir=str(tmp_path)), model, opt, weight_decay_scope=scope
+        )
+
+    def _save(self, tmp_path, name, scope, steps=3, record=True):
+        model, opt = self._build(name, scope, seed=0)
+        self._train(model, opt, steps)
+        self._manager(tmp_path, model, opt, scope if record else None).save(step=steps)
+        return tmp_path / f"step_{steps}"
+
+    def _resume(self, tmp_path, name, scope):
+        model, opt = self._build(name, scope, seed=1)
+        return model, opt, self._manager(tmp_path, model, opt, scope)
+
+    @staticmethod
+    def _by_name(model, manager):
+        names = {id(p): n for n, p in model.named_parameters()}
+        decay, state = {}, {}
+        for optimizer in manager.checkpointed_optimizers:
+            for group in optimizer.param_groups:
+                for p in group["params"]:
+                    decay[names[id(p)]] = group["weight_decay"]
+            for p, entries in optimizer.state.items():
+                for key, value in entries.items():
+                    copy_ = value.detach().clone() if torch.is_tensor(value) else value
+                    state[(names[id(p)], key)] = copy_
+        return decay, state
+
+    def test_the_save_records_the_scope(self, tmp_path):
+        """``metadata.json`` carries the scope the manager was built with."""
+        step_dir = self._save(tmp_path, "adamw", ALL_SCOPE)
+        assert json.loads((step_dir / "metadata.json").read_text())["weight_decay_scope"] == "all"
+
+    @pytest.mark.parametrize(
+        ("saved", "resumed"), [(DEFAULT_SCOPE, ALL_SCOPE), (ALL_SCOPE, DEFAULT_SCOPE)]
+    )
+    @pytest.mark.parametrize("name", REGISTERED_OPTIMIZERS)
+    def test_a_different_scope_is_refused_before_anything_loads(
+        self, tmp_path, name, saved, resumed
+    ):
+        """Every optimizer refuses a scope change both ways and leaves the live run untouched."""
+        self._save(tmp_path, name, saved)
+        model, _, manager = self._resume(tmp_path, name, resumed)
+        before = [p.detach().clone() for p in model.parameters()]
+        with pytest.raises(
+            ValueError, match=f"weight_decay_scope='{saved}', but this run uses '{resumed}'"
+        ):
+            manager.load()
+        for b, p in zip(before, model.parameters(), strict=True):
+            assert torch.equal(b, p), "a refused load changed the model"
+        assert not any(o.state for o in manager.checkpointed_optimizers)
+
+    @pytest.mark.parametrize("scope", [DEFAULT_SCOPE, ALL_SCOPE])
+    @pytest.mark.parametrize("name", REGISTERED_OPTIMIZERS)
+    def test_the_same_scope_resumes_exactly(self, tmp_path, name, scope):
+        """A resume under the saved scope restores all optimizer state and continues exactly."""
+        model, opt = self._build(name, scope, seed=0)
+        self._train(model, opt, 3)
+        manager = self._manager(tmp_path, model, opt, scope)
+        manager.save(step=3)
+        decay, state = self._by_name(model, manager)
+        self._train(model, opt, 2)
+        reference = [p.detach().clone() for p in model.parameters()]
+
+        model2, opt2, manager2 = self._resume(tmp_path, name, scope)
+        manager2.load()
+        decay2, state2 = self._by_name(model2, manager2)
+        expected = {
+            n: WEIGHT_DECAY if _should_decay(n, p, scope) else 0.0
+            for n, p in model2.named_parameters()
+        }
+        assert decay == decay2 == expected
+        assert state, "the saved optimizer held no state to compare"
+        assert state2.keys() == state.keys()
+        for key, value in state.items():
+            if torch.is_tensor(value):
+                assert torch.equal(state2[key], value), key
+            else:
+                assert state2[key] == value, key
+        self._train(model2, opt2, 2)
+        for a, b in zip(reference, model2.parameters(), strict=True):
+            assert torch.equal(a, b), "the resumed run diverged from the uninterrupted one"
+
+    def test_a_checkpoint_without_a_recorded_scope_counts_as_the_default(self, tmp_path):
+        """A checkpoint written before the scope was recorded resumes only under the default."""
+        self._save(tmp_path, "muon", DEFAULT_SCOPE, record=False)
+        self._resume(tmp_path, "muon", DEFAULT_SCOPE)[2].load()
+        with pytest.raises(ValueError, match=f"weight_decay_scope='{DEFAULT_SCOPE}'"):
+            self._resume(tmp_path, "muon", ALL_SCOPE)[2].load()
+
+    @pytest.mark.parametrize("resumed", [DEFAULT_SCOPE, ALL_SCOPE])
+    @pytest.mark.parametrize("saved", [DEFAULT_SCOPE, ALL_SCOPE])
+    @pytest.mark.parametrize("name", ["adamw", "muon"])
+    def test_a_missing_metadata_file_is_refused_without_naming_a_scope(
+        self, tmp_path, name, saved, resumed
+    ):
+        """A save stopped before ``metadata.json``, or a copy without it, records no scope.
+        It used to count as the legacy scope, so a resume under the scope it was saved with
+        was refused and the suggested one broke the optimizer: AdamW's first step raised
+        KeyError 'betas', and Muon decayed the norms and biases."""
+        (self._save(tmp_path, name, saved) / "metadata.json").unlink()
+        model, _, manager = self._resume(tmp_path, name, resumed)
+        before = [p.detach().clone() for p in model.parameters()]
+        with pytest.raises(ValueError, match="has no metadata.json") as caught:
+            manager.load()
+        assert "was saved with" not in str(caught.value)
+        assert 'exclude_from_loading=["optimizer"]' in str(caught.value)
+        for b, p in zip(before, model.parameters(), strict=True):
+            assert torch.equal(b, p), "a refused load changed the model"
+        assert not any(o.state for o in manager.checkpointed_optimizers)
+
+    @pytest.mark.parametrize("name", ["adamw", "muon"])
+    def test_the_route_a_missing_metadata_file_names_keeps_the_runs_groups(self, tmp_path, name):
+        """Its weights with a fresh optimizer: every group as this run builds it."""
+        (self._save(tmp_path, name, ALL_SCOPE) / "metadata.json").unlink()
+        model, opt, manager = self._resume(tmp_path, name, DEFAULT_SCOPE)
+        assert manager.load(exclude_keys=["optimizer"])[0] == 3
+        decay, _ = self._by_name(model, manager)
+        assert decay == {
+            n: WEIGHT_DECAY if _should_decay(n, p, DEFAULT_SCOPE) else 0.0
+            for n, p in model.named_parameters()
+        }
+        self._train(model, opt, 1)
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            b"\xff\xfe",
+            b"{not json",
+            b"null",
+            b"[]",
+            b'{"step": 3, "weight_decay_scope": "x"}',
+            b"[" * 100_000 + b"]" * 100_000,
+        ],
+        ids=["bad-encoding", "bad-json", "null", "list", "unknown-scope", "too-deep"],
+    )
+    def test_a_metadata_file_without_a_valid_scope_record_is_refused(self, tmp_path, content):
+        """Anything but a JSON object with a known scope fails the load with a clear error."""
+        (self._save(tmp_path, "adamw", ALL_SCOPE) / "metadata.json").write_bytes(content)
+        with pytest.raises(ValueError, match="Cannot check the weight_decay_scope"):
+            self._resume(tmp_path, "adamw", ALL_SCOPE)[2].load()
+
+    def test_an_unknown_recorded_scope_names_the_valid_ones(self, tmp_path):
+        """The error for an unknown recorded scope lists the scopes that exist."""
+        (self._save(tmp_path, "adamw", ALL_SCOPE) / "metadata.json").write_text(
+            json.dumps({"step": 3, "weight_decay_scope": "norms"})
+        )
+        with pytest.raises(ValueError, match="'norms', which is not one of"):
+            self._resume(tmp_path, "adamw", ALL_SCOPE)[2].load()
+
+    def test_excluding_the_optimizer_skips_the_check(self, tmp_path):
+        """A load that leaves out the optimizer state loads the model under any scope."""
+        self._save(tmp_path, "muon", DEFAULT_SCOPE)
+        model, _, manager = self._resume(tmp_path, "muon", ALL_SCOPE)
+        before = [p.detach().clone() for p in model.parameters()]
+        manager.load(exclude_keys=["optimizer"])
+        assert any(not torch.equal(b, p) for b, p in zip(before, model.parameters(), strict=True))
+        assert not any(o.state for o in manager.checkpointed_optimizers)
+
+    @pytest.mark.parametrize(
+        ("saved", "resumed"), [(DEFAULT_SCOPE, ALL_SCOPE), (ALL_SCOPE, DEFAULT_SCOPE)]
+    )
+    def test_a_checkpoint_without_optimizer_state_loads_under_the_other_scope(
+        self, tmp_path, saved, resumed
+    ):
+        """A step-0 checkpoint holds no optimizer state, so it loads with a fresh optimizer."""
+        self._save(tmp_path, "adamw", saved, steps=0)
+        model, opt, manager = self._resume(tmp_path, "adamw", resumed)
+        step, _, _ = manager.load()
+        assert step == 0
+        saved_model, _ = self._build("adamw", saved, seed=0)
+        for a, b in zip(saved_model.parameters(), model.parameters(), strict=True):
+            assert torch.equal(a, b), "the model was not loaded"
+        assert not any(o.state for o in manager.checkpointed_optimizers)
+        decay, _ = self._by_name(model, manager)
+        assert decay == {
+            n: WEIGHT_DECAY if _should_decay(n, p, resumed) else 0.0
+            for n, p in model.named_parameters()
+        }
+        self._train(model, opt, 1)
+        assert opt.state, "the fresh optimizer did not step"
+
+    @staticmethod
+    def _as_rank(monkeypatch, manager, rank, holding=(), failing=(), sent=None):
+        """Run ``manager`` as ``rank`` of two, with what the other rank reports scripted.
+
+        ``holding`` and ``failing`` list the other ranks whose DCP index holds optimizer state
+        or could not be read; ``sent`` is what rank 0's other broadcasts deliver to any other rank,
+        and its broadcast of the checkpoint it resolved delivers the one the manager resolves.
+        Returns the collectives issued, in order.
+        """
+        import kempnerforge.checkpoint.manager as mgr_mod
+
+        calls: list[tuple] = []
+        resolved = manager._resolve_load_path(None)
+
+        def all_reduce(flags, group=None):
+            calls.append(("all_reduce", group, flags.tolist()))
+            for r in failing:
+                flags[0, r] = 1
+            for r in holding:
+                flags[1, r] = 1
+
+        def broadcast_object_list(objects, src):
+            calls.append(("broadcast", src, list(objects)))
+            if (
+                rank != 0
+                and isinstance(objects[0], dict)
+                and objects[0].keys() == {"dir", "layout", "error"}
+            ):
+                objects[0] = {"dir": str(resolved), "layout": None, "error": None}
+            elif rank != 0:
+                objects[0] = sent
+
+        monkeypatch.setattr(mgr_mod.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(mgr_mod.dist, "get_rank", lambda group=None: rank)
+        monkeypatch.setattr(mgr_mod.dist, "get_world_size", lambda group=None: 2)
+        monkeypatch.setattr(mgr_mod.dist, "all_reduce", all_reduce)
+        monkeypatch.setattr(mgr_mod.dist, "broadcast_object_list", broadcast_object_list)
+        manager._rank = rank
+        manager._sync_group = "GLOO_GROUP"
+        return calls
+
+    @staticmethod
+    def _past_the_path(calls: list[tuple]) -> list[tuple]:
+        """The collectives after the first, rank 0's broadcast of the checkpoint it resolved."""
+        kind, src, objects = calls[0]
+        assert (kind, src) == ("broadcast", 0), calls[0]
+        assert objects[0].keys() == {"dir", "layout", "error"}, calls[0]
+        return calls[1:]
+
+    @staticmethod
+    def _stop_at_the_model_load(monkeypatch):
+        """Make the load stop, with ``_ReachedTheModel``, once it starts loading the model."""
+        import kempnerforge.checkpoint.manager as mgr_mod
+
+        def reached(_model):
+            raise _ReachedTheModel
+
+        monkeypatch.setattr(mgr_mod, "get_model_state_dict", reached)
+
+    @pytest.mark.parametrize("rank", [0, 1])
+    @pytest.mark.parametrize(
+        ("holds_here", "holds_elsewhere"),
+        [(False, False), (True, False), (False, True), (True, True)],
+        ids=["none", "here", "elsewhere", "both"],
+    )
+    def test_ranks_that_disagree_take_the_same_path(
+        self, tmp_path, monkeypatch, rank, holds_here, holds_elsewhere
+    ):
+        """Every rank checks the scope when any rank restores optimizer state, and none otherwise.
+
+        Each rank reports through one all-reduce on the manager's gloo group whether its DCP
+        index holds optimizer state, so a rank whose own part holds none still refuses a
+        scope mismatch when another rank's part holds some. Rank 0 broadcasts its read of
+        ``metadata.json`` as a ``(record, error)`` tuple, which tells it apart from the
+        train-state check's broadcast.
+        """
+        self._save(tmp_path, "adamw", DEFAULT_SCOPE, steps=3 if holds_here else 0)
+        _, _, manager = self._resume(tmp_path, "adamw", ALL_SCOPE)
+        calls = self._as_rank(
+            monkeypatch,
+            manager,
+            rank,
+            holding=[1 - rank] if holds_elsewhere else [],
+            sent=({"weight_decay_scope": DEFAULT_SCOPE}, None),
+        )
+        self._stop_at_the_model_load(monkeypatch)
+        if holds_here or holds_elsewhere:
+            with pytest.raises(ValueError, match="but this run uses 'all'"):
+                manager.load()
+        else:
+            with pytest.raises(_ReachedTheModel):
+                manager.load()
+        own = [[0, 0], [0, 0]]
+        own[1][rank] = int(holds_here)
+        assert self._past_the_path(calls)[0] == ("all_reduce", "GLOO_GROUP", own)
+        scope_broadcasts = [c for c in calls if c[0] == "broadcast" and isinstance(c[2][0], tuple)]
+        assert len(scope_broadcasts) == int(holds_here or holds_elsewhere)
+
+    def test_a_rank_that_cannot_read_its_index_still_reports_before_raising(
+        self, tmp_path, monkeypatch
+    ):
+        """A failed read still reaches the all-reduce, so the other ranks do not wait on it."""
+        step_dir = self._save(tmp_path, "adamw", DEFAULT_SCOPE)
+        (step_dir / ".metadata").unlink()
+        _, _, manager = self._resume(tmp_path, "adamw", DEFAULT_SCOPE)
+        calls = self._as_rank(monkeypatch, manager, 1)
+        with pytest.raises(FileNotFoundError):
+            manager.load(path=str(step_dir))
+        assert self._past_the_path(calls) == [("all_reduce", "GLOO_GROUP", [[0, 1], [0, 0]])]
+
+    def test_a_single_process_raises_its_own_read_failure(self, tmp_path):
+        """Without a process group a failed read of the DCP index raises as it is."""
+        step_dir = self._save(tmp_path, "adamw", DEFAULT_SCOPE)
+        (step_dir / ".metadata").unlink()
+        with pytest.raises(FileNotFoundError):
+            self._resume(tmp_path, "adamw", DEFAULT_SCOPE)[2].load(path=str(step_dir))
+
+    def test_every_other_rank_raises_when_one_cannot_read_its_index(self, tmp_path, monkeypatch):
+        """A rank that read its index raises too, naming the rank that could not."""
+        self._save(tmp_path, "adamw", DEFAULT_SCOPE)
+        _, _, manager = self._resume(tmp_path, "adamw", DEFAULT_SCOPE)
+        calls = self._as_rank(monkeypatch, manager, 0, failing=[1])
+        self._stop_at_the_model_load(monkeypatch)
+        with pytest.raises(RuntimeError, match=r"on ranks \[1\]"):
+            manager.load()
+        assert [c[0] for c in self._past_the_path(calls)] == ["all_reduce"]
+
+    def test_a_manager_without_a_scope_neither_records_nor_checks(self, tmp_path):
+        """Callers that do not pass a scope keep the previous behavior."""
+        step_dir = self._save(tmp_path, "adamw", ALL_SCOPE, record=False)
+        assert "weight_decay_scope" not in json.loads((step_dir / "metadata.json").read_text())
+        model, opt = self._build("adamw", ALL_SCOPE, seed=1)
+        step, _, _ = self._manager(tmp_path, model, opt, None).load()
+        assert step == 3
+
+    def test_rank_zero_broadcasts_what_it_reads(self, tmp_path, monkeypatch):
+        """Once the ranks agree that optimizer state is restored, rank 0 sends what it read."""
+        step_dir = self._save(tmp_path, "adamw", ALL_SCOPE)
+        meta = json.loads((step_dir / "metadata.json").read_text())
+        _, _, manager = self._resume(tmp_path, "adamw", DEFAULT_SCOPE)
+        calls = self._as_rank(monkeypatch, manager, 0)
+        with pytest.raises(ValueError, match="but this run uses"):
+            manager.load()
+        assert self._past_the_path(calls) == [
+            ("all_reduce", "GLOO_GROUP", [[0, 0], [1, 0]]),
+            ("broadcast", 0, [(meta, None)]),
+        ]
+
+    def test_other_ranks_act_on_what_rank_zero_sends(self, tmp_path, monkeypatch):
+        """A rank other than 0 never reads ``metadata.json``, so it cannot disagree with rank 0."""
+        step_dir = self._save(tmp_path, "adamw", DEFAULT_SCOPE)
+        (step_dir / "metadata.json").write_text("{not json")
+        _, _, manager = self._resume(tmp_path, "adamw", DEFAULT_SCOPE)
+        self._as_rank(monkeypatch, manager, 1, sent=({"weight_decay_scope": ALL_SCOPE}, None))
+        with pytest.raises(ValueError, match="weight_decay_scope='all', but this run uses"):
+            manager.load()
+
+    @pytest.mark.parametrize(
+        "error", [OSError("disk gone"), RecursionError("too deep")], ids=["oserror", "recursion"]
+    )
+    def test_any_failure_on_rank_zero_is_broadcast(self, tmp_path, monkeypatch, error):
+        """Whatever stops rank 0 reading still reaches the broadcast, so no rank waits forever."""
+        self._save(tmp_path, "adamw", DEFAULT_SCOPE)
+        _, _, manager = self._resume(tmp_path, "adamw", DEFAULT_SCOPE)
+
+        def fail(_ckpt_dir):
+            raise error
+
+        monkeypatch.setattr("kempnerforge.checkpoint.manager._read_metadata", fail)
+        calls = self._as_rank(monkeypatch, manager, 0)
+        with pytest.raises(ValueError, match="Cannot check the weight_decay_scope"):
+            manager.load()
+        assert calls[-1] == ("broadcast", 0, [(None, f"{type(error).__name__}: {error}")])
+
+    def test_other_ranks_raise_what_rank_zero_could_not_read(self, tmp_path, monkeypatch):
+        """A rank other than 0 raises the reason rank 0 sent, without reading anything itself."""
+        self._save(tmp_path, "adamw", DEFAULT_SCOPE)
+        _, _, manager = self._resume(tmp_path, "adamw", DEFAULT_SCOPE)
+        self._as_rank(monkeypatch, manager, 1, sent=(None, "rank 0 could not read it"))
+        with pytest.raises(ValueError, match="rank 0 could not read it"):
+            manager.load()
+
+
+class TestRestoredExtra:
+    """The manager records the extra keys its last load restored, for the caller to read."""
+
+    def test_a_load_records_the_extra_keys_it_restored(self, tmp_path):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        saver = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, optimizer)
+        assert saver.restored_extra == {}
+        saver.save(step=2, tokens_seen=8, extra={"documents_seen": 5})
+        loader = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, optimizer)
+        assert loader.load()[2]["documents_seen"] == 5
+        assert loader.restored_extra["documents_seen"] == 5
+        loader.restored_extra["documents_seen"] = 0
+        assert loader.restored_extra["documents_seen"] == 5
+
+    def test_a_load_that_finds_nothing_restores_no_extra(self, tmp_path):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path / "none")), model, optimizer)
+        manager._restored_extra = {"documents_seen": 3}
+        assert manager.load() == (0, 0, {})
+        assert manager.restored_extra == {}

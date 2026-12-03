@@ -9,10 +9,13 @@ real checkpoint, no network. Real-package fidelity is pinned by the gated contra
 
 from __future__ import annotations
 
+import dataclasses
 import json
+from collections.abc import Iterator
 
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 from lmms_adapter import (
     KempnerForgeVLM,
     _build_model,
@@ -42,7 +45,9 @@ from kempnerforge.data.vlm_dataset import (
     DEFAULT_IMAGE_MEAN,
     DEFAULT_IMAGE_STD,
     pil_to_tensor,
+    tile_image,
 )
+from kempnerforge.model.router import SigmoidTopKRouter
 from kempnerforge.model.vlm import VLMWrapper, build_vlm_wrapper
 
 DEVICE = torch.device("cpu")
@@ -277,6 +282,19 @@ class TestFramesToPixelValues:
         assert from_path.shape == (1, 3, 16, 16)
         assert torch.allclose(from_path, from_pil)
 
+    def test_tiling_matches_the_training_preprocessor(self):
+        img = Image.new("RGB", (40, 24), color=(200, 30, 10))
+        pv = _frames_to_pixel_values(
+            [img], image_size=16, device=DEVICE, dtype=torch.float32, tile_grid=2
+        )
+        assert pv.shape == (1, 5, 3, 16, 16)
+        expected = tile_image(img, 16, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, tile_grid=2)
+        assert torch.equal(pv[0], expected)
+        crops = _frames_to_pixel_values(
+            [img], image_size=16, device=DEVICE, dtype=torch.float32, tile_grid=2, tile_global=False
+        )
+        assert crops.shape == (1, 4, 3, 16, 16)
+
 
 class TestToPil:
     def test_passthrough_pil(self):
@@ -316,6 +334,49 @@ def test_video_checkpoint_accepts_str_image_path(
         metadata={"task": "t", "doc_id": "d0", "repeats": 1},
     )
     out = vlm.generate_until([inst])
+    assert len(out) == 1 and len(out[0].split()) == 3
+
+
+def test_tiled_checkpoint_tiles_the_request_image(tmp_path, monkeypatch, tiny_vlm_configs):
+    """generate_until cuts each image into the views the checkpoint was trained on."""
+    import lmms_adapter
+    from lmms_adapter import _build_model
+
+    mc, vc, ac, lc = tiny_vlm_configs
+    job = JobConfig(
+        model=mc,
+        vision_encoder=vc,
+        adapter=ac,
+        vlm=VLMConfig(max_text_len=lc.max_text_len, tile_grid=2, tile_global=False),
+        data=DataConfig(tokenizer_path="mock"),
+    )
+    model = _build_model(job, torch.device("cpu"), torch.float32).eval()
+    _patch_loaders(monkeypatch, job, model)
+    seen: dict = {}
+    untouched = lmms_adapter._frames_to_pixel_values
+
+    def recording(frames, *args, **kwargs):
+        seen.update(kwargs)
+        return untouched(frames, *args, **kwargs)
+
+    monkeypatch.setattr("lmms_adapter._frames_to_pixel_values", recording)
+    vlm = KempnerForgeVLM(config="x", checkpoint="y", device="cpu", dtype="float32")
+    path = tmp_path / "frame.png"
+    _img(16).save(path)
+
+    def doc_to_messages(doc):
+        del doc
+        return [{"role": "user", "content": [_text("describe"), _image(str(path))]}]
+
+    vlm.task_dict = {"t": {"test": {"d0": {}}}}
+    inst = Instance(
+        request_type="generate_until",
+        arguments=("ctx", doc_to_messages, {"max_new_tokens": 3}, "d0", "t", "test"),
+        idx=0,
+        metadata={"task": "t", "doc_id": "d0", "repeats": 1},
+    )
+    out = vlm.generate_until([inst])
+    assert seen == {"tile_grid": 2, "tile_global": False}
     assert len(out) == 1 and len(out[0].split()) == 3
 
 
@@ -657,6 +718,46 @@ class TestLoadWeights:
         with pytest.raises(FileNotFoundError, match="does not exist"):
             _load_weights(job, str(missing), torch.device("cpu"), torch.float32)
 
+    def test_a_sigmoid_checkpoint_without_the_fp32_masters_loads(self, tmp_path, tiny_vlm_configs):
+        """The masters a checkpoint saved before them predates start from the loaded EMA and
+        bias, instead of failing on their missing keys."""
+        mc, vc, ac, lc = tiny_vlm_configs
+        moe = dataclasses.replace(mc, num_experts=4, moe_top_k=2, moe_router="sigmoid_topk")
+        job = JobConfig(
+            model=moe, vision_encoder=vc, adapter=ac, vlm=lc, data=DataConfig(tokenizer_path="mock")
+        )
+        model = _build_model(job, torch.device("cpu"), torch.float32)
+        ema = torch.tensor([0.125, 0.25, 0.25, 0.375])
+        saved = []
+        for router in (m for m in model.modules() if isinstance(m, SigmoidTopKRouter)):
+            with torch.no_grad():
+                router.expert_ema.copy_(ema)
+                router.expert_bias.add_(torch.arange(4.0) / 8)
+            saved.append(router.expert_bias.detach().clone())
+            for name in router.derived_buffers:
+                router._buffers.pop(name)
+        dcp.save({"model": model.state_dict()}, checkpoint_id=str(tmp_path))
+        loaded = _load_weights(job, str(tmp_path), torch.device("cpu"), torch.float32)
+        routers = [m for m in loaded.modules() if isinstance(m, SigmoidTopKRouter)]
+        assert len(routers) == len(saved) > 0
+        for router, bias in zip(routers, saved, strict=True):
+            masters = router._masters()
+            assert torch.equal(router.expert_bias.detach(), bias)
+            assert torch.equal(masters[1], bias.float())
+            assert torch.equal(masters[0], ema)
+
+
+@pytest.fixture
+def restore_matmul_precision() -> Iterator[None]:
+    """Restore torch's fp32 matmul precision, both the legacy value and the per-backend ones."""
+    backends = (torch.backends.cuda.matmul, torch.backends.mkldnn.matmul)
+    legacy = torch.get_float32_matmul_precision()
+    saved = [backend.fp32_precision for backend in backends]
+    yield
+    torch.set_float32_matmul_precision(legacy)
+    for backend, value in zip(backends, saved, strict=True):
+        backend.fp32_precision = value
+
 
 class TestInitGuards:
     @pytest.mark.parametrize("arch", NON_GENERATIVE_ARCHES)
@@ -714,6 +815,23 @@ class TestInitGuards:
         vlm = KempnerForgeVLM(config="x", checkpoint="y", device="cpu", dtype="float16")
         assert vlm._dtype == torch.float16
 
+    @pytest.mark.usefixtures("restore_matmul_precision")
+    @pytest.mark.parametrize(("tf32", "expected"), [(True, "high"), (False, "highest")])
+    def test_tf32_follows_the_checkpoint_config(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tiny_vlm_configs: tuple,
+        tiny_vlm_wrapper: torch.nn.Module,
+        tf32: bool,
+        expected: str,
+    ) -> None:
+        job = _vlm_job_config(tiny_vlm_configs)
+        job.train.tf32 = tf32
+        _patch_loaders(monkeypatch, job, tiny_vlm_wrapper)
+        torch.set_float32_matmul_precision("highest")
+        KempnerForgeVLM(config="x", checkpoint="y", device="cpu", dtype="float32")
+        assert torch.get_float32_matmul_precision() == expected
+
 
 class TestBuildModel:
     def test_video_config_sets_frames_per_clip(self, tiny_video_configs):
@@ -726,6 +844,19 @@ class TestBuildModel:
         job = _vlm_job_config(tiny_vlm_configs)
         model = _build_model(job, torch.device("cpu"), torch.float32)
         assert model.frames_per_clip == 1
+
+    def test_tiled_image_config_builds_for_its_views(self, tiny_vlm_configs):
+        mc, vc, ac, lc = tiny_vlm_configs
+        job = JobConfig(
+            model=mc,
+            vision_encoder=vc,
+            adapter=ac,
+            vlm=VLMConfig(max_text_len=8, tile_grid=2),
+            data=DataConfig(tokenizer_path="mock"),
+        )
+        model = _build_model(job, torch.device("cpu"), torch.float32)
+        assert model.frames_per_clip == job.views_per_sample == 5
+        assert model.num_image_tokens == 40
 
 
 class TestGenerateUntil:

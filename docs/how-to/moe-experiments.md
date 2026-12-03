@@ -42,7 +42,7 @@ The two routers have different balance strategies — start with
 |------|--------|-----|
 | Mixtral reproduction | `softmax_topk` | Matches original recipe, aux-loss coefficient well-studied (0.01) |
 | First MoE run, any target | `softmax_topk` | Simpler: one knob (`moe_aux_loss_weight`) and balance is visible in the loss |
-| DeepSeek-V3 reproduction | `sigmoid_topk` | Bias-based balancer, matching paper |
+| DeepSeek-V3-style routing | `sigmoid_topk` | Bias-based balancer as in the paper, with the update rule and gate weights noted in [Aux loss and balancing](../moe/aux-loss-and-balancing.md#sigmoid-router--bias-based-balancing) |
 | Long runs where aux-loss coefficient is brittle | `sigmoid_topk` | Balance signal doesn't perturb the main loss gradient |
 
 See [Routers](../moe/routers.md) for the mechanics.
@@ -69,14 +69,31 @@ For `sigmoid_topk`, the coefficient has no effect by default
 `moe_sequence_aux_loss_weight > 0`; see
 [Aux loss § Sequence-level](../moe/aux-loss-and-balancing.md#sequence-level-aux-loss-sigmoid-only).
 
+On a MoT VLM each modality's router gets the same pressure per unit of
+the coefficient as a text model's router, but the logged
+`moe/aux_loss` sums one term per router, so with balanced routers an
+image + text MoT model reads about twice what a text model with the
+same MoE layers reads; see
+[Aux loss § Training-loop integration](../moe/aux-loss-and-balancing.md#training-loop-integration).
+
 ## Diagnose hot/cold experts
 
-The training loop logs two MoE-specific metrics when `num_experts > 0`:
+The training loop logs these MoE-specific metrics when `num_experts > 0`:
 
 ```
-moe/aux_loss        # scalar aux loss this step (dispatches to WandB/TB)
-moe/expert_balance  # min/max across (layer × expert) — 1.0 = perfect uniform
+moe/aux_loss                   # aux loss summed over routers (dispatches to WandB/TB)
+moe/router_z_loss              # router z-loss summed over routers
+moe/expert_balance             # min/max of expert loads across routers, 1.0 = perfect uniform
+moe/expert_balance/<modality>  # the same over one modality's routers, MoT only
 ```
+
+Each router's counts are first divided by that router's own total, so
+the balance compares each expert's share of its router's tokens. In a
+text model every router sees the same tokens, and this is min/max of
+the raw counts across (layer × expert). A MoT model has a router per
+modality, and its image and text routers see different numbers of
+tokens; `moe/expert_balance/image` and `moe/expert_balance/text` show
+which modality a collapse is in.
 
 Interpretation:
 
@@ -89,9 +106,11 @@ Interpretation:
   If it happens for one step, ignore. If it persists across many
   logging intervals, you have a dead expert.
 
-For per-layer detail, call `Transformer.get_expert_counts()` —
-returns `dict[layer_idx → tensor(num_experts,)]`. Useful to spot
-*which* layer is collapsing:
+For per-layer detail, call `Transformer.get_expert_counts()`, which
+returns `dict[layer_idx → tensor(num_experts,)]`; for a MoT model it
+is empty, and `Transformer.get_mot_expert_counts()` returns
+`dict[layer_idx → dict[modality → tensor(num_experts,)]]` instead.
+Useful to spot *which* layer is collapsing:
 
 ```python
 # In a custom script or notebook
@@ -108,8 +127,9 @@ Recovery options, in order of what to try first:
 
 1. **Raise `moe_aux_loss_weight`** from 0.01 → 0.02 (softmax) or turn
    on `moe_sequence_aux_loss_weight = 0.001` (sigmoid).
-2. **Set `moe_capacity_factor = 1.25`** — caps hot experts at 25%
-   above average, spilling overflow to residual.
+2. **Set `moe_capacity_factor = 1.25`**: routes past an expert's
+   capacity, 25% above the average per expert rounded up, go to the
+   residual.
 3. **Enable `moe_gradient_scale = true`** — normalizes per-expert
    gradient magnitudes so cold experts aren't starved of learning
    signal.
@@ -125,9 +145,9 @@ to go faster.
 
 Rule of thumb — turn on EP when:
 
-1. **Expert weights > 50% of total model memory.** For a 4B-total
-   MoE with 8 experts and `moe_frequency=1`, experts are typically
-   70-80% of parameters. EP=2 cuts that in half per rank.
+1. **Expert weights > 50% of total model memory.** In the 9.2B-total
+   MoE presets (8 experts, `moe_frequency=1`), the experts hold 8.46B
+   of the 9.23B parameters, about 92%. EP=2 cuts that in half per rank.
 2. **You're OOMing with FSDP alone.** FSDP shards by tensor, but
    experts live as `(E, dim, hidden)` parameters (packed) or as
    `ModuleList`. FSDP wraps them but can't split across the expert
@@ -142,7 +162,7 @@ Rule of thumb — turn on EP when:
 Constraints:
 
 - `num_experts` must be divisible by `ep` (validated in
-  `JobConfig.__post_init__`).
+  `JobConfig.validate`).
 - `ep > 1` with `num_experts == 0` is rejected — EP requires MoE.
 - Typical combinations: `ep=2` for 8 experts, `ep=4` for 8-16 experts,
   `ep=8` for 32+ experts.
@@ -159,26 +179,31 @@ dp_shard = 4    # unchanged
 See [Expert parallelism](../distributed/expert-parallelism.md) for the
 all-to-all mechanics and throughput measurements.
 
-## Capacity factor: only when EP is on
+## Capacity factor
 
-`moe_capacity_factor` caps tokens per expert. It's almost always the
-wrong knob to turn on without EP:
+`moe_capacity_factor` caps the routes each expert keeps: a route past
+the cap gets routing weight 0, so its expert's output no longer counts
+for that token, while the token's other routes, any shared experts and
+the residual still do. It changes the model, and it saves no memory,
+compute or communication, with or without EP:
 
-- **Without EP**: capacity factor drops tokens (residual still flows),
-  which is wasted compute with no memory upside. Leave at `0.0`.
-- **With EP**: dispatch all-to-all buffers are sized for the
-  *worst-case* token distribution. Without a cap, one rank can
-  overflow its buffer when many tokens happen to prefer its experts.
-  `moe_capacity_factor = 1.25` (Switch default) bounds the buffer
-  predictably.
+- Dropped routes are still dispatched and computed. `_apply_capacity`
+  zeroes their weights and leaves their expert indices alone, so the
+  local path computes them and the EP all-to-all sends them like any
+  other route, and the zero weight discards their output.
+- No fixed-size buffer overflows without a cap. The EP dispatch
+  exchanges token counts first and sizes each receive buffer to the
+  count it gets, so a rank that many routes pick receives more rows.
+
+Leave it at `0.0` unless you want the drops themselves, e.g. to match
+a baseline trained with capacity:
 
 ```toml
 [model]
-moe_capacity_factor = 1.25   # only meaningful with distributed.ep > 1
+moe_capacity_factor = 1.25
 ```
 
-Start at 1.25; raise to 1.5 if you see ~5%+ token drop in metrics,
-lower to 1.0 if throughput is buffer-bound. See
+See
 [Capacity and dispatch § When to use capacity](../moe/capacity-and-dispatch.md#when-to-use-capacity).
 
 ## Packed experts: on if `num_experts ≥ 16`
@@ -221,8 +246,9 @@ expert dispatch breaks `Shard(1)` DTensors).
 
 ### MoE + FP8: experts stay bf16
 
-FP8 conversion is applied to dense `Linear`s only. Three classes are
-excluded: routed experts, shared expert, router gate. See
+FP8 conversion is applied to dense `Linear`s only. Four classes are
+excluded: routed experts, shared expert, router gate, and any other
+Linear with a dimension not divisible by 16. See
 [MoE + FP8](../moe/moe-fp8.md) for the rationale. Practical consequence:
 FP8 throughput lift on an MoE model is smaller than on a dense model
 of the same active-parameter count, because expert-weight GEMMs run
@@ -231,7 +257,7 @@ at bf16 regardless.
 FP8 + EP composes fine — they're orthogonal (EP moves experts across
 ranks, FP8 wouldn't touch them anyway).
 
-FP8 + TP does **not** compose — `JobConfig.__post_init__` rejects it
+FP8 + TP does **not** compose: `JobConfig.validate` rejects it
 because `Float8Linear`'s DTensor strategy is incomplete. See
 [FP8 § TP incompatibility](../distributed/fp8.md#tp-incompatibility).
 
@@ -239,27 +265,37 @@ because `Float8Linear`'s DTensor strategy is incomplete. See
 
 ```
 MoE + Pipeline Parallelism is not supported. MoE layers use
-all-to-all communication which conflicts with the pipeline schedule.
+data-dependent routing that is incompatible with pipeline stage
+splitting. Use FSDP, TP, or EP instead.
 ```
 
-Raised in `JobConfig.__post_init__` when `num_experts > 0` and
-`pp > 1`. For very large MoE runs that need PP, you'd need a
+Raised in `JobConfig.validate` when `num_experts > 0` and
+`pp > 1`; with `vlm.arch = "mot"` it offers FSDP alone, since MoT
+runs neither TP nor EP. For very large MoE runs that need PP, you'd need a
 schedule that interleaves all-to-all with pipeline microbatches —
 not in KempnerForge today.
 
 ## Minimal production recipe
 
-A reasonable starting point for a 4B-total / 1.8B-active MoE on
+A reasonable starting point for a 9.2B-total / 2.9B-active MoE on
 32 H200 GPUs:
 
 ```toml
 [model]
+dim                     = 2048
+n_layers                = 24
+n_heads                 = 16
+n_kv_heads              = 4
+vocab_size              = 128256
+ffn_dim_multiplier      = 1.3
+max_seq_len             = 4096
+rope_theta              = 500000.0
 num_experts             = 8
 moe_top_k               = 2
 moe_router              = "softmax_topk"    # or "sigmoid_topk" for DeepSeek-V3
 moe_frequency           = 1
 moe_aux_loss_weight     = 0.01
-moe_capacity_factor     = 1.25              # because EP is on
+moe_capacity_factor     = 0.0               # no cap, as benchmarked
 moe_packed_experts      = false             # 8 experts: not worth it
 moe_gradient_scale      = false             # baseline only
 

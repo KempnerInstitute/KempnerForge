@@ -15,7 +15,9 @@ config.validate(world_size=1)
 
 `validate(world_size)` enforces cross-section rules that a single
 dataclass can't check on its own (e.g. parallelism factors × world size,
-`tie_embeddings` vs PP, FP8 vs TP, MoE vs PP).
+`tie_embeddings` vs PP, FP8 vs TP, MoE vs PP). `JobConfig.__post_init__`
+checks others when the config loads (e.g. `[video]` needs `[vlm]`, and the
+limits of VLM packing).
 
 ## Layering
 
@@ -29,6 +31,13 @@ dataclass can't check on its own (e.g. parallelism factors × world size,
    layered dict. `ast.literal_eval` parses ints, floats, lists, tuples,
    and booleans; anything unparseable stays as a string.
 
+The config is built once, from the dataclass defaults and the merged
+layers, so every `__post_init__` check reads the TOML and the overrides
+together. A default that `__post_init__` derives from other fields
+follows them whichever layer sets them: an unset `model.n_kv_heads` takes
+the merged `model.n_heads`, and a `[vlm]` run without `[adapter]` gets
+the default adapter.
+
 ## Pages
 
 ```{toctree}
@@ -40,13 +49,13 @@ validation-rules
 registry
 ```
 
-- **[Config sections](config-sections.md)** — `JobConfig` and its 10
-  sub-configs, field by field.
+- **[Config sections](config-sections.md)** — `JobConfig` and its
+  sub-configs, the VLM and video sections included, field by field.
 - **[CLI overrides](cli-overrides.md)** — dotted-path syntax, booleans,
   lists, nested dataclasses.
 - **[Validation rules](validation-rules.md)** — per-dataclass
-  `__post_init__` checks plus `JobConfig.validate(world_size)`
-  cross-section rules.
+  `__post_init__` checks plus the cross-section rules of
+  `JobConfig.__post_init__` and `JobConfig.validate(world_size)`.
 - **[Registry](registry.md)** — the seven component categories
   (`model`, `optimizer`, `scheduler`, `loss`, `norm`, `router`,
   `mlp`) and how to plug a new builder in.

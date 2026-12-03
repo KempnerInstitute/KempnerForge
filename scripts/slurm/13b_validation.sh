@@ -11,7 +11,7 @@
 #SBATCH --time=4:00:00
 #SBATCH --output=logs/%j_%x.out
 #SBATCH --error=logs/%j_%x.err
-#SBATCH --signal=B:SIGTERM@120
+#SBATCH --signal=SIGTERM@120
 
 set -euo pipefail
 
@@ -32,6 +32,7 @@ export NCCL_IB_DISABLE=0
 export NCCL_NET_GDR_LEVEL=2
 export NCCL_IB_GID_INDEX=3
 export GLOO_SOCKET_IFNAME="${IB_IFNAME}"
+export KEMPNERFORGE_SHUTDOWN_LEAD_SEC="${KEMPNERFORGE_SHUTDOWN_LEAD_SEC:-120}"
 
 mkdir -p logs
 
