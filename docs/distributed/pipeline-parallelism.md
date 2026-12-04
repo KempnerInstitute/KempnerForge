@@ -183,7 +183,9 @@ activations arrive, so ids that only the forward refused would fail the
 first stage at once and leave the others waiting in their receive until
 the process-group timeout (`distributed.nccl_timeout_sec`, 1800 s by
 default). The stages of one pipeline load the same batch, so each of
-them refuses it at once.
+them refuses it at once. The ranks do not agree on a verdict across
+data-parallel replicas, so ids malformed in only some replicas' batches
+still leave the other replicas waiting until the timeout.
 
 The clip passes `pp_group`, so the squared stage norms are summed over
 the stages and every stage scales by the whole model's coefficient.

@@ -1382,7 +1382,7 @@
         "compute_layer_assignment(n_layers, pp_size) -> list[tuple]",
         "check_stage_ids(batch, seq_len, doc_ids=None, attention_group_ids=None) (refuses ids a stage cannot build its mask from: group ids not int64, or ids not shaped (batch, seq_len); the stage's forward and, before the schedule starts on every rank, pipeline_step call it)",
         "build_stage_module(config, pp_rank, pp_size) -> PipelineStageModule",
-        "build_pipeline_stage(stage_module, device_mesh, device, batch_size, seq_len, param_dtype) -> PipelineStage",
+        "build_pipeline_stage(stage_module, device_mesh, device, batch_size, seq_len, param_dtype, reduce_every_microbatch=False) -> PipelineStage",
         "build_pipeline_schedule(stage, n_microbatches, loss_fn, schedule)"
       ],
       "tested_by": [
