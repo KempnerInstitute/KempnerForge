@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import weakref
+from concurrent.futures import CancelledError, Future
 from functools import partial
 from typing import Any
 
@@ -36,6 +37,20 @@ logger = logging.getLogger(__name__)
 def _reuses_stager() -> bool:
     """Whether this torch's DefaultStager can serve more than one save (2.13 and later)."""
     return torch.__version__ >= "2.13"
+
+
+def _ended_with(future: Future, error: BaseException) -> bool:
+    """Whether ``error``, raised by ``future.result()``, is how the write ended.
+
+    It is when the write raised it, or when the write was cancelled and it is that
+    ``CancelledError``. Anything else, such as a ``KeyboardInterrupt`` that lands in
+    ``result()``, is not, even once the write has ended.
+    """
+    if not future.done():
+        return False
+    if future.cancelled():
+        return isinstance(error, CancelledError)
+    return future.exception() is error
 
 
 class AsyncCheckpointer:
@@ -166,7 +181,7 @@ class AsyncCheckpointer:
         try:
             future.result()
         except BaseException as error:
-            if future.done() and (future.cancelled() or future.exception() is error):
+            if _ended_with(future, error):
                 self._pending_future = None
             raise
         self._pending_future = None

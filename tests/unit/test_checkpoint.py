@@ -521,6 +521,24 @@ class TestAsyncCheckpointer:
         assert not ckpt.is_pending
         ckpt.wait()
 
+    def test_a_wait_interrupted_on_a_cancelled_write_keeps_the_save(self, monkeypatch):
+        """An interrupt that lands in ``result()`` on a cancelled write keeps the save pending,
+        so the next ``wait()`` raises the ``CancelledError``, once."""
+        from concurrent.futures import CancelledError
+
+        cancelled: Future[None] = Future()
+        assert cancelled.cancel()
+        _interrupt_first_result(monkeypatch, cancelled)
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt._pending_future = cancelled
+        with pytest.raises(KeyboardInterrupt):
+            ckpt.wait()
+        assert ckpt.is_pending and not ckpt.is_flushing
+        with pytest.raises(CancelledError):
+            ckpt.wait()
+        assert not ckpt.is_pending
+        ckpt.wait()
+
     def test_save_waits_for_previous(self, monkeypatch, tmp_path):
         from unittest.mock import MagicMock
 
@@ -651,8 +669,8 @@ class TestAsyncCheckpointer:
         )
         monkeypatch.setattr("kempnerforge.checkpoint.async_save._reuses_stager", lambda: True)
         made = self._recording_stager(monkeypatch)
-        failed = MagicMock()
-        failed.result.side_effect = OSError("disk full")
+        failed: Future[None] = Future()
+        failed.set_exception(OSError("disk full"))
         mock_async = MagicMock(side_effect=[failed, MagicMock()])
         monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", mock_async)
         ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_pinned)
