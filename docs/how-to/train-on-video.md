@@ -59,7 +59,7 @@ seq_len = 576                # at most model.max_seq_len
 tokenizer_path = "<tokenizer>"
 
 [vision_encoder]
-type = "siglip2"              # a registered encoder ("random" needs no weights)
+type = "siglip2"              # a registered encoder ("random" needs no weights and takes no path)
 path = "<pretrained-weights>" # the weights a pretrained encoder loads
 
 [adapter]
