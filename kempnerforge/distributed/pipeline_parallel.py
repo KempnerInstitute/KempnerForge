@@ -45,7 +45,7 @@ from kempnerforge.model.init import init_weights
 from kempnerforge.model.masking import build_attention_mask
 from kempnerforge.model.norm import build_norm
 from kempnerforge.model.position import precompute_rope_frequencies
-from kempnerforge.model.transformer import TransformerBlock
+from kempnerforge.model.transformer import TransformerBlock, check_core_model_type
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +151,9 @@ class PipelineStageModule(nn.Module):
       - Last stage: assigned transformer layers + final norm + output head
 
     Layer keys in self.layers match the full Transformer (e.g. "4", "5", "6")
-    to maintain DCP checkpoint compatibility.
+    to maintain DCP checkpoint compatibility. The blocks are core's, so a ``config``
+    whose ``model_type`` names another model is refused with a ``ValueError`` (see
+    ``check_core_model_type``).
     """
 
     def __init__(
@@ -161,6 +163,7 @@ class PipelineStageModule(nn.Module):
         num_stages: int,
         layer_range: tuple[int, int],
     ) -> None:
+        check_core_model_type(config, "PipelineStageModule")
         super().__init__()
         self.config = config
         self.stage_id = stage_id
@@ -279,6 +282,10 @@ def build_stage_module(
 
     Returns:
         A PipelineStageModule containing only the parameters for this stage.
+
+    Raises:
+        ValueError: ``config.model_type`` names a model other than core's ``Transformer``
+            (see ``PipelineStageModule``).
     """
     assignments = compute_layer_assignment(config.n_layers, pp_size)
     layer_range = assignments[pp_rank]

@@ -88,6 +88,18 @@ standard MLP from the expert weights rather than calling the expert
 module. MoMa's experts call each expert module, so a plugin's MLP runs
 there as written.
 
+`model.model_type` is a plain string, which `JobConfig` checks against
+the `model` category when it is built: `transformer` (core's
+`Transformer`) passes whatever was imported, and any other name must be
+registered by then, as the modules in `plugins` are, or the config fails
+to load with a `ValueError` listing the registered names. Only a text run
+without pipeline parallelism builds the model it names
+(`build_parallel_model`'s text branch). A VLM run builds core's
+`Transformer` inside the VLM wrapper and a pipeline-parallel run builds
+each stage from its blocks, so `JobConfig` refuses any other
+`model_type` on those runs, and `validate` checks both again (see
+[Validation rules](validation-rules.md#model-type)).
+
 ## Consumers
 
 Where each category is looked up in the codebase:
@@ -265,10 +277,11 @@ dataset_type = "my_corpus"   # registered by the module above
 
 That ordering is the point: the `__post_init__` validators that resolve
 a name against the registry (`video.dataset_type`, `adapter.type`,
-`vision_encoder.type`, …) and the loader's check of `scheduler.name`,
-`model.norm_type` and `model.activation` run during the overlay, so a
-later import would be too late. It keeps experiments standalone: a run
-registers its own components without any core module importing them.
+`vision_encoder.type`, `model.model_type`, …) and the loader's check of
+`scheduler.name`, `model.norm_type` and `model.activation` run during the
+overlay, so a later import would be too late. It keeps experiments
+standalone: a run registers its own components without any core module
+importing them.
 
 Modules have to be on `sys.path`. The launch directory is *not* — a
 module that sits next to the run needs `PYTHONPATH=<its dir>`. A module

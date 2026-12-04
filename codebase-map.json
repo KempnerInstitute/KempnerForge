@@ -185,6 +185,7 @@
           "purpose": "Top-level config aggregating all sub-configs, cross-section validation",
           "methods": [
             "validate(world_size)",
+            "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
             "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask; the training setup calls it on CUDA)"
           ]
@@ -201,6 +202,10 @@
         "tests/unit/test_config.py::TestMetricsConfig",
         "tests/unit/test_config.py::TestProfilingConfig",
         "tests/unit/test_config.py::TestJobConfig",
+        "tests/unit/test_model_type.py::TestRegisteredModelType",
+        "tests/unit/test_model_type.py::TestUnregisteredModelType",
+        "tests/unit/test_model_type.py::TestBuiltInModelType",
+        "tests/unit/test_model_type.py::TestPluginModelType",
         "tests/unit/test_config.py::TestEvalConfig",
         "tests/unit/test_mixing.py::TestDatasetSource",
         "tests/unit/test_mixing.py::TestDataConfigMixing",
@@ -337,10 +342,14 @@
           ]
         }
       },
+      "functions": [
+        "check_core_model_type(model_config, builder) (refuses a model_type other than CORE_MODEL_TYPE in a builder of core's model: build_parallel_model with a VLM config, build_vlm_wrapper, PipelineStageModule)"
+      ],
       "registry": [
         "@registry.register_model('transformer') _build_transformer(model_config)"
       ],
       "tested_by": [
+        "tests/unit/test_model_type.py::TestBuildersRefuseOtherModelTypes",
         "tests/unit/test_model.py::TestTransformerBlock",
         "tests/unit/test_model.py::TestTransformer",
         "tests/unit/test_model.py::TestInputsEmbeds",
@@ -1852,6 +1861,7 @@
         "_kf_to_hf_key()",
         "_hf_to_kf_key()",
         "_build_hf_config()",
+        "_architecture_problems() (each setting the exported Llama or Mixtral cannot hold, a model_type other than the built-in Transformer's included; refused unless --no-architecture-check)",
         "_load_stages() (a pipeline-parallel checkpoint, each stage from its own DCP index, the indexes checked together; refuses a tied config)",
         "_stage_model_keys() (each stage's model entries; refuses a stage without an index or a tensor two stages hold)"
       ],

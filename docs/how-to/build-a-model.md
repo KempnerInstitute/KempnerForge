@@ -24,7 +24,12 @@ model   = build_parallel_model(config.model, device="cuda", device_mesh=mesh)
 looks up `config.model.model_type` (default `"transformer"`) in the
 `model` registry, constructs a `Transformer`, and applies parallelism
 in the canonical
-[5-step order](../architecture/parallelism-order.md). The
+[5-step order](../architecture/parallelism-order.md). Only a text run
+without pipeline parallelism reads `model_type`: a VLM run builds core's
+`Transformer` inside its wrapper and a pipeline-parallel run builds each
+stage from its blocks, so `JobConfig` refuses another `model_type`
+there (see
+[Validation rules](../configuration/validation-rules.md#model-type)). The
 `Transformer` itself is composition:
 
 ```

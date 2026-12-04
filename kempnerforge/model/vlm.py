@@ -49,7 +49,7 @@ from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import FreezeSpec, VLMConfig
 from kempnerforge.model.adapter import VisionAdapter, build_adapter
 from kempnerforge.model.modality import ModalityContext
-from kempnerforge.model.transformer import Transformer
+from kempnerforge.model.transformer import Transformer, check_core_model_type
 from kempnerforge.model.vision import VisionEncoder
 
 
@@ -640,7 +640,12 @@ def build_vlm_wrapper(
     All four configs are required: the schema flip lifted the vision /
     adapter / VLM sections out of ``ModelConfig`` and made them parallel
     siblings.
+
+    Raises:
+        ValueError: ``model_config.model_type`` names a model other than core's
+            ``Transformer`` (see ``check_core_model_type``), before the encoder loads.
     """
+    check_core_model_type(model_config, "build_vlm_wrapper")
     encoder_builder = registry.get_vision_encoder(vision_config.type)
     encoder = encoder_builder(
         vision_config.path,
