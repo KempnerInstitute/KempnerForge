@@ -293,6 +293,10 @@ File:
   (`--vision_encoder.type=random --vision_encoder.path=`).
 - `feature_dim >= 0` and `num_tokens >= 0`.
 - `mixed_precision` is `"bf16"`, `"fp32"` or unset.
+- `grad_reduce_dtype` is `"fp32"` or `"bf16"`.
+- `drop_pooling_head = true` needs a `type` whose builder declares a
+  `drop_pooling_head` parameter that can be passed by keyword (`"siglip2"`
+  among the built-in ones); `**kwargs` alone does not count.
 
 ## Cross-section rules in `JobConfig.__post_init__`
 
