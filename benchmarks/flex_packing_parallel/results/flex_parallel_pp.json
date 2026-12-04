@@ -1,0 +1,112 @@
+{
+  "mode": "pp",
+  "world": 4,
+  "mesh": {
+    "dp_shard": 1,
+    "tp": 1,
+    "pp": 4
+  },
+  "batch_per_rank": 2,
+  "docs": 8,
+  "model": {
+    "dim": 768,
+    "n_layers": 12,
+    "n_heads": 12,
+    "vocab_size": 32000,
+    "max_seq_len": 16384
+  },
+  "gpu": "NVIDIA H200",
+  "torch": "2.14.1+cu130",
+  "rows": [
+    {
+      "mode": "pp",
+      "seq_len": 512,
+      "tok_s": {
+        "unpacked": 198503.0168528727,
+        "sdpa+pack": 200972.74807502204,
+        "flex+pack": 170513.45688950276
+      },
+      "peak_gb": {
+        "unpacked": 0.695981568,
+        "sdpa+pack": 0.708597248,
+        "flex+pack": 0.696038912
+      },
+      "ratio": 0.8484406892115095
+    },
+    {
+      "mode": "pp",
+      "seq_len": 1024,
+      "tok_s": {
+        "unpacked": 328260.2506826833,
+        "sdpa+pack": 302415.9732052479,
+        "flex+pack": 326165.65589982725
+      },
+      "peak_gb": {
+        "unpacked": 1.200051712,
+        "sdpa+pack": 1.250448896,
+        "flex+pack": 1.198065152
+      },
+      "ratio": 1.0785331622627639
+    },
+    {
+      "mode": "pp",
+      "seq_len": 2048,
+      "tok_s": {
+        "unpacked": 406482.69558283867,
+        "sdpa+pack": 354215.8686288698,
+        "flex+pack": 420268.80342934123
+      },
+      "peak_gb": {
+        "unpacked": 2.198754816,
+        "sdpa+pack": 2.40021248,
+        "flex+pack": 2.200045056
+      },
+      "ratio": 1.1864764982329983
+    },
+    {
+      "mode": "pp",
+      "seq_len": 4096,
+      "tok_s": {
+        "unpacked": 436877.73524926277,
+        "sdpa+pack": 322714.98737382086,
+        "flex+pack": 476721.36805756035
+      },
+      "peak_gb": {
+        "unpacked": 4.229715456,
+        "sdpa+pack": 5.035283968,
+        "flex+pack": 4.230268416
+      },
+      "ratio": 1.4772210362369824
+    },
+    {
+      "mode": "pp",
+      "seq_len": 8192,
+      "tok_s": {
+        "unpacked": 415676.2025158909,
+        "sdpa+pack": 245349.9010995301,
+        "flex+pack": 498053.8985393284
+      },
+      "peak_gb": {
+        "unpacked": 8.29058816,
+        "sdpa+pack": 11.584689664,
+        "flex+pack": 8.29196032
+      },
+      "ratio": 2.029973911981668
+    },
+    {
+      "mode": "pp",
+      "seq_len": 16384,
+      "tok_s": {
+        "unpacked": 360791.6758720347,
+        "sdpa+pack": 158612.70972028185,
+        "flex+pack": 500848.1594068979
+      },
+      "peak_gb": {
+        "unpacked": 16.415479296,
+        "sdpa+pack": 29.717190144,
+        "flex+pack": 16.41928448
+      },
+      "ratio": 3.1576798624155544
+    }
+  ]
+}
