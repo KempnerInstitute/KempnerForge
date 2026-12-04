@@ -10,10 +10,12 @@ from typing import Any
 import pytest
 import torch
 from image_text.packing import PackedStreamLoader
+from image_text.render import ChatRenderer
 from mixture import (
     check_mixture,
     check_run,
     finevision_subsets,
+    load_mixture,
     mixture_data_fn,
     mixture_sources,
     stream_source,
@@ -23,6 +25,8 @@ from test_finevision import _row, _run, _write_parquet
 
 from kempnerforge.config.loader import load_config
 from kempnerforge.training.runtime import RuntimeContext
+
+MIXTURES = Path(__file__).resolve().parents[2] / "mixtures"
 
 CONFIG = """
 [vision_encoder]
@@ -95,8 +99,6 @@ class TestMixture:
     def test_sources_keep_their_repeats(
         self, tmp_path: Path, finevision: Path, captions: dict[str, str]
     ) -> None:
-        from mixture import load_mixture
-
         sources = mixture_sources(load_mixture(_mixture(tmp_path, finevision, captions)))
         assert [(name, len(reader), repeat) for name, reader, repeat in sources] == [
             ("coco_captions", 1, 3),
@@ -124,7 +126,10 @@ class TestMixture:
             ({"render": {"answer_onlyy": True}}, r"\[render\]: unknown option"),
             ({"render": {"max_images": 1}}, "set from the run config"),
             ({"packing": {"view_group": True}}, r"\[packing\]: unknown option"),
-            ({"source": [{"reader": "vqav2", "annotation_file": "a"}]}, "missing option"),
+            (
+                {"source": [{"reader": "vqav2", "annotation_file": "a"}]},
+                r"missing option\(s\) \['image_root'\]",
+            ),
             (
                 {"source": [{"reader": "vqav2", "annotation_file": "a", "image_rot": "b"}]},
                 r"unknown option\(s\) \['image_rot'\]",
@@ -153,6 +158,37 @@ class TestMixture:
         path.write_text('[packng]\nview_groups = true\n[[source]]\nreader = "vqav2"\n')
         with pytest.raises(ValueError, match="unknown mixture table"):
             mixture_data_fn(path)
+
+    @pytest.mark.parametrize(
+        "render",
+        ["[render]\ntrain_reply_prefix = true\nlead_space = true\n", ""],
+        ids=["render-without-answer_only", "no-render-table"],
+    )
+    def test_a_mixture_without_answer_only_is_refused(self, tmp_path: Path, render: str) -> None:
+        path = tmp_path / "mixture.toml"
+        path.write_text(
+            render + '[[source]]\nreader = "vqav2"\nannotation_file = "a"\nimage_root = "b"\n'
+        )
+        with pytest.raises(ValueError, match=r"\[render\]: missing option\(s\) \['answer_only'\]"):
+            mixture_data_fn(path)
+
+    def test_every_shipped_mixture_passes_the_check_and_builds_its_renderer(
+        self, tokenizer: Any
+    ) -> None:
+        paths = sorted(MIXTURES.glob("*.toml"))
+        assert paths
+        for path in paths:
+            render = load_mixture(path)["render"]
+            renderer = ChatRenderer(
+                tokenizer,
+                max_text_len=None,
+                image_size=8,
+                max_images=None,
+                tile_grid=0,
+                tile_global=True,
+                **render,
+            )
+            assert renderer.answer_only == render["answer_only"]
 
     @pytest.mark.parametrize(
         ("override", "message"),
@@ -243,9 +279,10 @@ class TestDataCompMixture:
         with pytest.raises(ValueError, match="set from the run|unknown option"):
             mixture_data_fn(_datacomp_mixture(tmp_path, shards, "num_workers = 2\n"))
         stream = {"reader": "datacomp", "shard_dir": str(shards), "prompt": "Caption it."}
-        assert stream_source({"source": [stream]}) == {
+        mixture = {"render": {"answer_only": False}, "source": [stream]}
+        assert stream_source(mixture) == {
             "shard_dir": str(shards),
             "prompt": "Caption it.",
         }
         with pytest.raises(ValueError, match="streams alone"):
-            mixture_sources({"source": [stream]})
+            mixture_sources(mixture)
