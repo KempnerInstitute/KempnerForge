@@ -3,15 +3,20 @@
 The part of the repository's ``tests/gloo_ranks.py`` that the evaluator tests use, copied so
 the example's tests stay self-contained. The test process holds the store on a port the kernel
 picked until the ranks are done, so no other process can take the port while they start, and a
-rank leaves the group only once every rank has finished its block.
+rank leaves the group only once every rank has finished its block. A rank whose work returns
+ends with ``exit_rank``, without the interpreter's shutdown, where gloo's worker threads can
+abort it; a rank that raises still reports its error to the test.
 """
 
 from __future__ import annotations
 
 import contextlib
 import itertools
+import os
+import sys
 from collections.abc import Iterator
 from datetime import timedelta
+from typing import NoReturn
 
 import torch.distributed as dist
 
@@ -63,3 +68,25 @@ def _wait_to_leave(store: dist.Store, rank: int, world: int, limit: timedelta) -
             f"rank {rank} waited {limit.total_seconds():g}s to leave the group, but ranks "
             f"{inside} had not finished their block"
         ) from None
+
+
+def exit_rank() -> NoReturn:
+    """End this spawned rank as finished: exit code 0, without the interpreter's shutdown.
+
+    Gloo's worker threads outlive ``destroy_process_group``, and on Python 3.12 one that releases
+    a finished collective while the interpreter shuts down aborts the process with SIGABRT
+    (pytorch/pytorch#179238). This saves what a running ``coverage`` measured in the process,
+    flushes ``sys.stdout`` and ``sys.stderr``, and leaves with ``os._exit(0)``, so exit handlers
+    and finalizers never run, and no thread or child process is joined. Call it only once the
+    rank's work has succeeded, its process groups are destroyed and every output the test reads
+    is written and closed. A rank that raises must instead let its error reach
+    ``mp.start_processes``, which reports it to the test.
+    """
+    coverage = sys.modules.get("coverage")
+    measuring = coverage.Coverage.current() if coverage is not None else None
+    if measuring is not None:
+        measuring.stop()
+        measuring.save()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
