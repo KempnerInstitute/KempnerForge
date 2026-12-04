@@ -86,6 +86,15 @@ class TestRandomVisionEncoderBatchInvariance:
                 rows = torch.cat([others[:position], image, others[position:]])
                 assert torch.equal(enc(rows)[position], alone), f"position {position}"
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    def test_a_half_precision_image_gets_the_tokens_of_its_float32_values(self, dtype: torch.dtype):
+        enc = RandomVisionEncoder(num_tokens=4, feature_dim=8)
+        images = torch.randn(3, 3, 16, 16, generator=torch.Generator().manual_seed(0)).to(dtype)
+        expected = enc(images.float())
+        assert torch.equal(enc(images), expected)
+        for i in range(images.shape[0]):
+            assert torch.equal(enc(images[i : i + 1])[0], expected[i]), f"image {i}"
+
     def test_tokens_do_not_depend_on_the_cpu_thread_count(self):
         enc = RandomVisionEncoder(num_tokens=4, feature_dim=8)
         images = torch.randn(3, 3, 224, 224, generator=torch.Generator().manual_seed(0))

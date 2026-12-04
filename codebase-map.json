@@ -2381,12 +2381,12 @@
       "tests/unit/test_vision.py": {
         "classes": [
           "TestRandomVisionEncoder(6)",
-          "TestRandomVisionEncoderBatchInvariance(4)",
+          "TestRandomVisionEncoderBatchInvariance(5)",
           "TestHFEncoders(1)",
           "TestVisionEncoderRegistry(3)",
           "TestHFVisionEncoderMocked(11)"
         ],
-        "count": 25
+        "count": 26
       },
       "tests/unit/test_cross_attention.py": {
         "classes": [
