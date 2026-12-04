@@ -51,8 +51,9 @@ The layer keys in `PipelineStageModule.layers` match the full
 and the checkpoint records the degree, so a stage checkpoint resumes
 only at the `pp` it was saved with; any other `pp` is refused with an
 error that names both. The full model's names also let each stage
-load its own layers from a checkpoint saved without PP, but not its
-optimizer state (see
+load its own layers and their optimizer state from a checkpoint saved
+without PP, so a run can move onto PP and keep its optimizer moments
+(see
 [Resharding § PP](../checkpointing/resharding.md#pp-the-one-special-case),
 which also shows how to move weights to another `pp`).
 
@@ -229,7 +230,8 @@ and [JobConfig](../configuration/validation-rules.md)):
 - `pp > 1` with MoE (`num_experts > 0`) is rejected by
   `JobConfig.validate`: MoE routing is data-dependent and incompatible
   with pipeline stage splitting, so use FSDP, TP, or EP for MoE models
-  (FSDP alone for MoT, which runs neither TP nor EP).
+  (FSDP alone for a VLM arch that runs neither TP nor EP, such as MoT or a
+  plugin's arch that has turned neither on).
   See [Validation rules](../configuration/validation-rules.md) (the
   **MoE + PP** section).
 
