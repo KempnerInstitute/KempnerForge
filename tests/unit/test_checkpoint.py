@@ -3291,10 +3291,12 @@ class TestAFailedSaveCommitsNothing:
         self, tmp_path, monkeypatch
     ):
         """Step 1's flush and step 2's directory both fail on this rank: ``save(2)`` raises
-        the directory's error and logs the flush's, so neither is lost. Step 1 is dropped,
-        and the flush's error is not raised again: step 3 is written and committed."""
+        the directory's error and logs the flush's, without the userinfo of its URI, so
+        neither is lost. Step 1 is dropped, and the flush's error is not raised again: step 3
+        is written and committed."""
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
-        dispatched = self._flushes(monkeypatch, OSError(5, "Input/output error"))
+        flush_error = OSError(5, "Input/output error writing s3://ckpt:secret@bucket/step_1")
+        dispatched = self._flushes(monkeypatch, flush_error)
         mgr.save(step=1)
         self._no_space_for(monkeypatch, "step_2")
 
@@ -3305,7 +3307,7 @@ class TestAFailedSaveCommitsNothing:
         _, warned = _manager_warnings(save_step_2)
         assert warned == [
             "The previous async checkpoint write also failed on this rank: "
-            "OSError(5, 'Input/output error')"
+            "OSError: [Errno 5] Input/output error writing s3://bucket/step_1"
         ]
         assert dispatched == [str(tmp_path / "step_1")]
         assert _listing(tmp_path) == ["step_1"]

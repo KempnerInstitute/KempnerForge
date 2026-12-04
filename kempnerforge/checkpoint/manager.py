@@ -1746,7 +1746,8 @@ class CheckpointManager:
         own = error if error is not None else flush_error
         if error is not None and flush_error is not None:
             logger.warning(
-                f"The previous async checkpoint write also failed on this rank: {flush_error!r}"
+                f"The previous async checkpoint write also failed on this rank: "
+                f"{type(flush_error).__name__}: {_error_text(flush_error)}"
             )
         failed: list[int] = []
         flush_failed = flush_error is not None
