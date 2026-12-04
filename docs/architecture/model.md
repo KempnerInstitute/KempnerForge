@@ -123,7 +123,9 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
 A further, slower path fires only when `capture_attention_weights=True`:
 `_attention_with_weights` computes `softmax(Q·Kᵀ / √d)` manually so
 attention weights can be extracted for interpretability. Don't enable it
-for training runs.
+for training runs. It needs the dense mask: a forward given a `BlockMask`
+raises, since the flex kernel fuses the mask and never forms an
+attention-weight matrix.
 
 ### KV cache placement
 
@@ -157,6 +159,64 @@ affected.
 Under `attention_backend = "flex"`, only a forward given a `BlockMask` runs
 FlexAttention, which `sdpa_backend` does not select. Every other forward runs
 exactly as under `"sdpa"`, and `sdpa_backend` applies to it as it does there.
+
+### Attention backend
+
+`attention_backend` (default `"sdpa"`) chooses the form of path 1's mask.
+Under `"sdpa"` it is a dense `(B, 1, S, S)` bool mask, which is not a
+FlashAttention-2 shape, so SDPA runs the mem-efficient kernel. Under
+`"flex"` it is a FlexAttention `BlockMask`, unless a key padding mask
+applies: the mask predicate compiles into
+the attention kernel, fully-masked blocks are skipped rather than computed,
+and GQA goes through `enable_gqa`, so repeated K/V heads are never
+materialized. The setting only matters for a masked forward; an unpacked
+batch takes the `is_causal` fast path either way.
+
+Measured on one H200 with torch 2.14.1, 134M params (`dim=768`, 12 layers,
+12 heads), forward+backward, 8 documents per sequence, median of 3 runs
+([`benchmarks/micro/bench_forward.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/benchmarks/micro/bench_forward.py)):
+
+| seq_len | `sdpa` packed | `flex` packed | speedup | peak memory |
+|---|---|---|---|---|
+| 512 | 281k tok/s | 299k tok/s | 1.06x | 4.97 → 4.87 GB |
+| 2048 | 244k tok/s | 316k tok/s | **1.29x** | 10.16 → 9.36 GB |
+| 8192 | 128k tok/s | 301k tok/s | **2.35x** | 12.66 → 9.38 GB |
+
+Three things worth reading off that table:
+
+- **The win shrinks toward short sequences, and on one GPU it does not
+  reverse.** At 512 the two are near parity (1.06x): the mask block size is
+  128, so a short sequence has little block sparsity to exploit and mask
+  construction is a larger share of the step. On 4 GPUs it does reverse: flex
+  runs at 0.88-0.95x of the dense mask from 512 to 2048 under FSDP, and at
+  0.85x at 512 under PP
+  ([`benchmarks/flex_packing_parallel/`](https://github.com/KempnerInstitute/KempnerForge/tree/main/benchmarks/flex_packing_parallel)).
+  Separately, `seq_len < 128` is rejected outright, because an
+  Inductor-compiled model leaks attention across document boundaries there.
+  That is a correctness bound, not a performance one — the kernel is exact at
+  those lengths in isolation, so the fault sits in Inductor codegen rather than
+  in FlexAttention; the cause is unestablished and the bound is empirical.
+- **The gap widens with sequence length**, because the dense path's cost is
+  quadratic in `seq_len` while the block-diagonal one is closer to
+  quadratic in *document* length. At 8192 the dense-mask path is slower
+  than not packing at all (128k vs 237k tok/s unpacked). Flex at 8192 (301k)
+  is *faster* than unpacked causal: causal SDPA skips the key blocks above
+  the diagonal, and flex also skips the blocks between documents.
+- **Memory falls by one mask-sized tensor per layer.** The dense mask is
+  built once per forward, but the difference is 12 × B·S² × 2 bytes at every
+  length, one bf16 `(B, 1, S, S)` tensor per layer: at `S=8192`, `B=2`,
+  12 × 268 MB = 3.2 GB of the 3.3 GB. That fits each layer's SDPA call
+  turning the shared bool mask into an additive bias in the compute dtype and
+  keeping it for backward. Flex keeps none.
+
+`create_block_mask` is itself compiled: 0.22 ms at `S=2048` and 0.30 ms at
+`S=8192, B=8`, against a 52-54 ms step. It does not show up in the table.
+
+More documents per sequence makes the mask sparser, so flex improves while
+the dense path does not move at all (at `S=2048`: 302k / 319k / 319k tok/s
+for 2 / 16 / 64 documents, against a flat 244k for `sdpa`). GQA widens the
+gap further (1.36x at `S=2048`, `n_heads=12`, `n_kv_heads=4`), since flex
+passes `enable_gqa` instead of materializing repeated K/V heads.
 
 ## MLP
 

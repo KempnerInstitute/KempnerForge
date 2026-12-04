@@ -40,6 +40,8 @@ TPID=$!
 if [ -x "$CAMPAIGN_DIR/pulse_capture.sh" ]; then
     ( sleep 120; bash "$CAMPAIGN_DIR/pulse_capture.sh" "$NAME" "$RESULTS_DIR/pulse" ) &
     PULSE_PID=$!
+else
+    echo "[pulse] no executable $CAMPAIGN_DIR/pulse_capture.sh: no telemetry for $NAME" >&2
 fi
 
 wait "$TPID"; rc=$?

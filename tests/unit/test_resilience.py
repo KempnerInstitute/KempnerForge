@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+from torch.distributed.constants import default_pg_timeout
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 
@@ -31,7 +37,26 @@ from kempnerforge.resilience.signal_handler import (
     ShutdownHandler,
     ignore_shutdown_signals_in_worker,
 )
-from tests.gloo_ranks import gloo_group, spawn
+from tests.gloo_ranks import HOST, gloo_group, mark, run_to_outcomes, spawn, write_outcome
+
+VOTE_TIMEOUT_S = 10
+SAVE_ROUNDS = 10
+CHECKS_PER_SAVE = 100
+DEADLINE_S = 45
+
+
+class _FakeGroup:
+    """A stand-in for a process group, which like one takes a weak reference."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __repr__(self) -> str:
+        return self.name
+
+
+OWN_GROUP = _FakeGroup("own group")
+DEFAULT_GROUP = _FakeGroup("default group")
 
 
 def _check_ranks_agree(rank: int, world: int, port: int, nan_rank: int | None) -> None:
@@ -79,6 +104,88 @@ def _check_gradients_across_ranks(rank: int, world: int, port: int) -> None:
         grad[2] = float("nan")
         sharded.weight.grad = distribute_tensor(grad, mesh, [Shard(0)])
         assert det.check_gradients(sharded, step=4) is False
+
+
+def _check_loss_beside_async_saves(
+    rank: int, world: int, port: int, root: str, out_dir: str
+) -> None:
+    """Make NaN checks while each of a run of async saves is in flight; write how many were wrong.
+
+    ``dcp.async_save`` runs gloo collectives on the default group from a background thread,
+    so a check that voted on that group too could pair with one of them on another rank and
+    deadlock. The default group times out a collective after ``VOTE_TIMEOUT_S``, so such a
+    check fails fast. Rank 1's loss is NaN in the last check of each round, which must fail on
+    every rank; every other check must pass.
+    """
+    import torch.distributed.checkpoint as dcp
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=VOTE_TIMEOUT_S)):
+        try:
+            det = NaNDetector(action="warn")
+            state = {f"w{k}": torch.full((256, 256), float(k)) for k in range(64)}
+            mark(out_dir, rank)
+            wrong = 0
+            for i in range(SAVE_ROUNDS):
+                future = dcp.async_save(state, checkpoint_id=f"{root}/save_{i}")
+                for j in range(CHECKS_PER_SAVE):
+                    bad = j == CHECKS_PER_SAVE - 1
+                    loss = float("nan") if bad and rank == 1 else 1.0
+                    wrong += det.check_loss(loss, step=i * CHECKS_PER_SAVE + j) is bad
+                future.result()
+            outcome = f"rounds={SAVE_ROUNDS} wrong={wrong} nans={det.state.total_nans}"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
+def _check_again_in_a_new_world(rank: int, world: int, port: int, first: str) -> None:
+    """Check, destroy the process group, start a new one and check again with one detector.
+
+    The first world holds both ranks, or each rank alone. In the new one rank 1's loss is NaN,
+    which must fail the check on both ranks, voted over a group of the new world that the next
+    check reuses.
+    """
+    voted: list = []
+    reduce = dist.all_reduce
+
+    def recording_reduce(flag, group=None):
+        voted.append(group)
+        return reduce(flag, group=group)
+
+    dist.all_reduce = recording_reduce
+    if first == "both ranks":
+        with gloo_group(rank, world, port):
+            det = NaNDetector(action="warn")
+            assert det.check_loss(1.0, step=1) is True
+    else:
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        det = NaNDetector(action="warn")
+        assert det.check_loss(1.0, step=1) is True
+        dist.destroy_process_group()
+    with gloo_group(rank, world, port):
+        assert det.check_loss(float("nan") if rank == 1 else 1.0, step=2) is False
+        assert det.check_loss(1.0, step=3) is True
+        assert voted[-1] is voted[-2]
+        assert voted[-1] in dist.distributed_c10d._world.pg_map
+
+
+def _outlive_a_world_whose_store_this_rank_hosts(rank: int, world: int, port: int) -> None:
+    """Check in a one-rank world whose store this rank hosts, then destroy the world.
+
+    The detector outlives the world and must not keep the store's server listening: a new
+    world started through ``env://`` on the same port would reuse that server, with the old
+    world's keys still in it.
+    """
+    store = dist.TCPStore(HOST, 0, is_master=True, wait_for_workers=False)
+    store_port = store.port
+    dist.init_process_group("gloo", store=store, rank=0, world_size=1)
+    del store
+    det = NaNDetector(action="warn")
+    assert det.check_loss(1.0, step=1) is True
+    dist.destroy_process_group()
+    gc.collect()
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection((HOST, store_port), timeout=10).close()
 
 
 _TRITON_COMPILE_CHILD = """
@@ -455,7 +562,8 @@ class TestNaNDetector:
         """Run check_loss as one rank of a world whose other rank is bad or not.
 
         all_reduce adds the other rank's flag; returns the local flag seen by each
-        all_reduce call.
+        all_reduce call. The default group, and the gloo group a detector makes without
+        CUDA, are stand-ins.
         """
         import kempnerforge.resilience.health as health
 
@@ -467,6 +575,8 @@ class TestNaNDetector:
 
         monkeypatch.setattr(health.dist, "is_initialized", lambda: True)
         monkeypatch.setattr(health.dist, "all_reduce", all_reduce)
+        monkeypatch.setattr(health.dist, "group", SimpleNamespace(WORLD=DEFAULT_GROUP))
+        monkeypatch.setattr(health.dist, "new_group", lambda **kwargs: OWN_GROUP)
         return seen
 
     def test_a_bad_grad_norm_on_another_rank_fails_the_check_here(self, monkeypatch):
@@ -492,12 +602,20 @@ class TestNaNDetector:
             det.check_loss(1.0, step=1, grad_norm=float("inf"))
         assert seen == [1.0]
 
-    @pytest.mark.parametrize(("cuda", "device"), [(True, "cuda"), (False, "cpu")])
-    def test_the_flag_goes_on_cuda_only_when_cuda_is_available(self, monkeypatch, cuda, device):
-        """The flag is asked for on the device NCCL or gloo reduces, then made on the CPU."""
+    @pytest.mark.parametrize(
+        ("cuda", "device", "group"), [(True, "cuda", None), (False, "cpu", OWN_GROUP)]
+    )
+    def test_the_flag_goes_on_cuda_only_when_cuda_is_available(
+        self, monkeypatch, cuda, device, group
+    ):
+        """The flag is asked for on the device NCCL or gloo reduces, then made on the CPU.
+
+        On CUDA it is reduced over the default group, and on the CPU over the detector's own.
+        """
         import kempnerforge.resilience.health as health
 
         devices: list[str] = []
+        groups: list = []
 
         class _RecordingTorch:
             def __getattr__(self, name):
@@ -509,10 +627,72 @@ class TestNaNDetector:
                 return torch.tensor(data, **kwargs)
 
         self._fake_world(monkeypatch, remote_bad=False)
+        monkeypatch.setattr(
+            health.dist, "all_reduce", lambda flag, group=None: groups.append(group)
+        )
         monkeypatch.setattr(health, "torch", _RecordingTorch())
         monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
         assert NaNDetector(action="warn").check_loss(1.0, step=1) is True
         assert devices == [device]
+        assert groups == [group]
+
+    @pytest.mark.parametrize("started", ["before", "after"])
+    def test_without_cuda_every_check_votes_over_one_group_of_its_own(self, monkeypatch, started):
+        """The detector makes one gloo group, when it is constructed or, if the process group
+        starts after that, at its first check, and both checks vote over it."""
+        import kempnerforge.resilience.health as health
+
+        made: list[dict] = []
+        groups: list = []
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(health.dist, "is_initialized", lambda: started == "before")
+        monkeypatch.setattr(health.dist, "group", SimpleNamespace(WORLD=DEFAULT_GROUP))
+        monkeypatch.setattr(health.dist, "new_group", lambda **kw: made.append(kw) or OWN_GROUP)
+        monkeypatch.setattr(
+            health.dist, "all_reduce", lambda flag, group=None: groups.append(group)
+        )
+        det = NaNDetector(action="warn")
+        assert len(made) == (1 if started == "before" else 0)
+        monkeypatch.setattr(health.dist, "is_initialized", lambda: True)
+        assert det.check_loss(1.0, step=1) is True
+        assert det.check_gradients(torch.nn.Linear(2, 2), step=1) is True
+        assert det.check_loss(1.0, step=2) is True
+        assert made == [{"backend": "gloo", "timeout": default_pg_timeout}]
+        assert groups == [OWN_GROUP] * 3
+
+    def test_without_cuda_a_new_default_group_gets_a_new_group_of_its_own(self, monkeypatch):
+        """A detector that outlives its process group makes a group under the next one.
+
+        Its first check under the new default group makes the group, and every later check
+        votes over it. With no process group in between, a check reduces nothing.
+        """
+        import kempnerforge.resilience.health as health
+
+        worlds = [_FakeGroup("first world"), _FakeGroup("second world")]
+        made: list[tuple[_FakeGroup, _FakeGroup]] = []
+        groups: list = []
+        default = SimpleNamespace(WORLD=worlds[0])
+
+        def new_group(**kwargs):
+            made.append((default.WORLD, _FakeGroup(f"group {len(made) + 1}")))
+            return made[-1][1]
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(health.dist, "group", default)
+        monkeypatch.setattr(health.dist, "is_initialized", lambda: default.WORLD is not None)
+        monkeypatch.setattr(health.dist, "new_group", new_group)
+        monkeypatch.setattr(
+            health.dist, "all_reduce", lambda flag, group=None: groups.append(group)
+        )
+        det = NaNDetector(action="warn")
+        assert det.check_loss(1.0, step=1) is True
+        default.WORLD = None
+        assert det.check_loss(float("nan"), step=2) is False
+        default.WORLD = worlds[1]
+        assert det.check_loss(1.0, step=3) is True
+        assert det.check_gradients(torch.nn.Linear(2, 2), step=3) is True
+        assert [world for world, _ in made] == worlds
+        assert groups == [made[0][1], made[1][1], made[1][1]]
 
     def test_last_good_loss_tracked(self):
         det = NaNDetector(action="warn")
@@ -578,6 +758,41 @@ class TestNaNDetectorAcrossRanks:
     def test_check_gradients_gives_every_rank_the_same_verdict(self):
         """Rank 0's own gradients are finite, so only the all-reduce can fail its check."""
         spawn(_check_gradients_across_ranks, 2)
+
+    @pytest.mark.timeout(360)
+    def test_checks_stay_right_while_async_saves_run(self, tmp_path):
+        """The checks do not vote on the default group that ``dcp.async_save`` also uses.
+
+        The ranks get 240 s to start, ``DEADLINE_S`` for the checks and 60 s to exit, so a
+        deadlock fails the test rather than hanging it; the 360 s timeout covers all three.
+        """
+        outcomes = run_to_outcomes(
+            _check_loss_beside_async_saves,
+            2,
+            (str(tmp_path / "ckpt"),),
+            tmp_path / "outcomes",
+            part="the NaN checks beside async saves",
+            part_s=DEADLINE_S,
+        )
+        expected = f"rounds={SAVE_ROUNDS} wrong=0 nans={SAVE_ROUNDS}"
+        assert outcomes == {rank: expected for rank in range(2)}
+
+    @pytest.mark.parametrize("first", ["both ranks", "each rank alone"])
+    def test_a_detector_that_outlives_its_process_group_votes_over_the_next(self, first):
+        """A NaN in the next world reaches every rank, over a group of that world.
+
+        A destroyed world's gloo group still reduces between the same two processes, so with
+        both ranks in the first world only the group shows which world the vote spanned.
+        """
+        spawn(_check_again_in_a_new_world, 2, first)
+
+    def test_a_detector_does_not_keep_its_destroyed_world_listening(self):
+        """A destroyed world's store closes even while a detector that voted in it lives on.
+
+        Otherwise a new world started through ``env://`` on the same port reuses the old
+        server, and its ranks can pick up the old world's addresses and fail to connect.
+        """
+        spawn(_outlive_a_world_whose_store_this_rank_hosts, 1)
 
 
 class TestParamsAreFinite:
