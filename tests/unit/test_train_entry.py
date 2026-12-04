@@ -4539,7 +4539,9 @@ class TestPipelineStepPacked:
     GROUPS = ((0, 0, -1, -1, 1, 1, -1, -1),) * 2
     """Each document's first two tokens see each other."""
 
-    def _packed_session(self, monkeypatch, rank, size, sched, *, packed=True, groups=False):
+    def _packed_session(
+        self, monkeypatch, rank, size, sched, *, packed=True, groups=False, **replaced
+    ):
         import kempnerforge.training.loop as loop
         from kempnerforge.training.runtime import PipelineBundle
 
@@ -4555,6 +4557,7 @@ class TestPipelineStepPacked:
             batch["doc_ids"] = torch.tensor([[0] * 4 + [1] * 4] * 2)
         if groups:
             batch["attention_group_ids"] = torch.tensor(self.GROUPS)
+        batch.update(replaced)
 
         config = make_config()
         config.distributed.pp = size
@@ -4591,6 +4594,36 @@ class TestPipelineStepPacked:
         assert set(call["kwargs"]) == {"doc_ids", "attention_group_ids"}, f"{label} stage"
         assert torch.equal(call["kwargs"]["attention_group_ids"], torch.tensor(self.GROUPS))
         assert len(call["args"]) == int(rank == 0), f"{label} stage passed ids positionally"
+
+    @pytest.mark.parametrize(
+        ("replaced", "match"),
+        [
+            (
+                {"attention_group_ids": torch.tensor(GROUPS, dtype=torch.int32)},
+                r"attention_group_ids.dtype must be torch.long, got torch.int32",
+            ),
+            (
+                {"doc_ids": torch.tensor([[0] * 4 + [1] * 3] * 2)},
+                r"doc_ids must have shape \(batch, seq_len\) = \(2, 8\), got \(2, 7\)",
+            ),
+        ],
+        ids=["int32-group-ids", "short-doc-ids"],
+    )
+    @pytest.mark.parametrize("rank,size,label", [(0, 2, "first"), (1, 2, "last"), (1, 3, "middle")])
+    def test_malformed_ids_are_refused_before_the_schedule(
+        self, monkeypatch, rank, size, label, replaced, match
+    ):
+        """Every stage refuses ids a stage's forward would refuse, before the schedule runs.
+
+        A stage after the first reaches its forward only once the previous stage's activations
+        arrive, so ids refused there alone fail the first stage and leave the others waiting
+        in their receive. ``TestPipelineStepRefusesMalformedIds`` runs the real stages.
+        """
+        sched = FakeSchedule()
+        session = self._packed_session(monkeypatch, rank, size, sched, groups=True, **replaced)
+        with pytest.raises(ValueError, match=match):
+            session.step_fn(session, 0)
+        assert sched.calls == [], f"{label} stage reached the schedule"
 
     def test_unpacked_batch_sends_no_doc_ids(self, monkeypatch):
         """An unpacked run must not grow a kwarg it never had."""

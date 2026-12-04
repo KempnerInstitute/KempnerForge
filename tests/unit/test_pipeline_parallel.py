@@ -1,5 +1,6 @@
 """Unit tests for pipeline parallelism (no GPU required)."""
 
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +16,13 @@ from kempnerforge.distributed.pipeline_parallel import (
     compute_layer_assignment,
 )
 from kempnerforge.model.transformer import Transformer
-from tests.gloo_ranks import gloo_group, spawn
+from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, spawn, write_outcome
+
+PG_TIMEOUT_S = 60
+"""Collective timeout of the ranks' gloo group, which bounds a stage's wait in its receive."""
+
+STEP_DEADLINE_S = 20
+"""Seconds each rank may stay in ``pipeline_step`` once every rank has entered it."""
 
 
 class TestComputeLayerAssignment:
@@ -337,6 +344,114 @@ class TestStageModuleGroupIds:
         _, groups = self._ids(2, 16)
         with pytest.raises(ValueError, match="attention_group_ids.dtype must be torch.long"):
             module(torch.randint(0, 256, (2, 16)), attention_group_ids=groups.int())
+
+
+def _pipeline_step_with_ids(rank: int, world: int, port: int, case: str, out_dir: str) -> None:
+    """One ``pipeline_step`` of ``build_model``'s pp=2 stages on a packed batch; write its end.
+
+    ``case`` names the batch's ids: ``"well-formed"``, or ids a stage refuses,
+    ``"int32-group-ids"`` or ``"short-doc-ids"``.
+    """
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=PG_TIMEOUT_S)):
+        try:
+            import torch.nn.functional as F
+
+            from kempnerforge.config.schema import DistributedConfig, JobConfig, TrainConfig
+            from kempnerforge.training.data_pipeline import DataPipeline
+            from kempnerforge.training.entry import build_model
+            from kempnerforge.training.loop import pipeline_step
+            from kempnerforge.training.runtime import RuntimeContext
+            from tests.unit.test_train_entry import make_session
+
+            def loss_fn(out: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+                return F.cross_entropy(out.flatten(0, 1).float(), target.flatten())
+
+            micro, seq = 2, 16
+            config = JobConfig(
+                model=ModelConfig(dim=32, n_layers=2, n_heads=2, vocab_size=64, max_seq_len=seq),
+                train=TrainConfig(
+                    batch_size=micro,
+                    seq_len=seq,
+                    grad_accum_steps=2,
+                    compile_model=False,
+                    mixed_precision="fp32",
+                ),
+                distributed=DistributedConfig(pp=2),
+            )
+            runtime = RuntimeContext(
+                rank=rank,
+                local_rank=rank,
+                world_size=world,
+                device=torch.device("cpu"),
+                device_mesh=init_device_mesh("cpu", (2,), mesh_dim_names=("pp",)),
+            )
+            model, pipeline = build_model(config, runtime, loss_fn)
+            doc_ids, groups = TestStageModuleGroupIds._ids(micro, seq)
+            if case == "int32-group-ids":
+                groups = groups.int()
+            if case == "short-doc-ids":
+                doc_ids = doc_ids[:, :-1]
+            tokens = torch.randint(0, 64, (micro, seq), generator=torch.Generator().manual_seed(0))
+            batch = {
+                "input_ids": tokens,
+                "labels": tokens,
+                "doc_ids": doc_ids,
+                "attention_group_ids": groups,
+            }
+            session = make_session(
+                config,
+                runtime=runtime,
+                model=model,
+                loss_fn=loss_fn,
+                pipeline=pipeline,
+                data=DataPipeline(dataloader=[batch] * 2),
+            )
+            mark(out_dir, rank)
+            try:
+                pipeline_step(session, 0)
+                outcome = "returned"
+            except Exception as e:
+                outcome = f"{type(e).__name__}: {e}"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
+class TestPipelineStepRefusesMalformedIds:
+    """``pipeline_step`` on ``build_model``'s pp=2 stages over gloo, given a packed batch's ids.
+
+    A stage checks its ids in its forward, which the last stage reaches only once the first
+    stage's activations arrive. Ids refused there alone failed the first stage and left the
+    last waiting in its receive until the process-group timeout; every stage now refuses them
+    before the schedule starts.
+    """
+
+    @pytest.mark.timeout(360)
+    @pytest.mark.parametrize(
+        ("case", "outcome"),
+        [
+            ("well-formed", "returned"),
+            (
+                "int32-group-ids",
+                "ValueError: attention_group_ids.dtype must be torch.long, got torch.int32",
+            ),
+            (
+                "short-doc-ids",
+                "ValueError: doc_ids must have shape (batch, seq_len) = (4, 16), got (4, 15)",
+            ),
+        ],
+    )
+    def test_every_stage_ends_the_step_alike_and_at_once(self, tmp_path, case, outcome):
+        """Each rank leaves the step within the deadline, the same way as the other."""
+        outcomes = run_to_outcomes(
+            _pipeline_step_with_ids,
+            2,
+            (case,),
+            tmp_path / "outcomes",
+            part="pipeline_step()",
+            part_s=STEP_DEADLINE_S,
+        )
+        assert outcomes == {0: outcome, 1: outcome}
 
 
 def _check_stage_group_with_pp_second(rank: int, world: int, port: int) -> None:

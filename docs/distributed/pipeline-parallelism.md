@@ -17,6 +17,9 @@ Entry points, all in
   stage, which checkpointing uses (see [Checkpointing](#checkpointing)).
 - `build_pipeline_stage(stage_module, ...)` — wraps it in
   `torch.distributed.pipelining.PipelineStage`.
+- `check_stage_ids(batch, seq_len, doc_ids, attention_group_ids)`:
+  refuses ids a stage cannot build its attention mask from (see
+  [Training step under PP](#training-step-under-pp)).
 - `build_pipeline_schedule(stage, n_microbatches, loss_fn, schedule)`
   — creates `Schedule1F1B`, `ScheduleGPipe`, or
   `ScheduleInterleaved1F1B`.
@@ -171,6 +174,16 @@ and hands each stage its rows, and each stage builds its own attention
 mask from them, as `Transformer.forward` does. They never travel between
 stages as activations: `PipelineStage` makes every tensor it receives
 require grad, which an integer tensor cannot.
+
+Before the schedule starts, every stage checks the step's ids with
+`check_stage_ids`, the check a stage's forward makes: group ids must be
+int64, and each tensor must be shaped like the tokens. A stage after
+the first reaches its forward only once the previous stage's
+activations arrive, so ids that only the forward refused would fail the
+first stage at once and leave the others waiting in their receive until
+the process-group timeout (`distributed.nccl_timeout_sec`, 1800 s by
+default). The stages of one pipeline load the same batch, so each of
+them refuses it at once.
 
 The clip passes `pp_group`, so the squared stage norms are summed over
 the stages and every stage scales by the whole model's coefficient.

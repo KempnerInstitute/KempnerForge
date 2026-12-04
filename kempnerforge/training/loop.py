@@ -27,6 +27,7 @@ from kempnerforge.config.vlm import FreezeSpec
 from kempnerforge.data.dataloader import shutdown_workers
 from kempnerforge.distributed.expert_parallel import average_non_expert_grads_
 from kempnerforge.distributed.parallel import refresh_fsdp_dtypes
+from kempnerforge.distributed.pipeline_parallel import check_stage_ids
 from kempnerforge.distributed.utils import (
     any_rank,
     any_rank_each,
@@ -313,7 +314,10 @@ def pipeline_step(session: TrainingSession, step: int) -> StepResult:
 
     A batch's ``doc_ids`` and ``attention_group_ids``, when it carries them, go to
     every stage as schedule kwargs, which the schedule splits into microbatches
-    with the tokens.
+    with the tokens. Every rank checks them with ``check_stage_ids`` before the
+    schedule starts: a stage after the first reaches its own check only once the
+    previous stage's activations arrive, so ids only the first stage refused would
+    leave the others waiting in their receive until the process-group timeout.
 
     ``step`` is unused — MoE (the only step-dependent branch) is rejected
     with PP in ``JobConfig.validate``.
@@ -348,6 +352,7 @@ def pipeline_step(session: TrainingSession, step: int) -> StepResult:
     full_input = torch.cat(input_ids_list, dim=0)
     full_labels = torch.cat(labels_list, dim=0)
     pp_kwargs = {key: torch.cat(parts, dim=0) for key, parts in stage_kwargs.items() if parts}
+    check_stage_ids(full_input.shape[0], full_input.shape[1], **pp_kwargs)
 
     is_first = pipeline.rank == 0
     is_last = pipeline.rank == pipeline.size - 1

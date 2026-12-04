@@ -72,7 +72,9 @@ to the schedule (`1f1b` / `gpipe`, built by
 The schedule splits along dim 0 internally; the Python loop only sees
 one `step()` call. A batch's `doc_ids` and `attention_group_ids`, when
 it has them, go to that call as keyword arguments on every stage and
-are split the same way (see
+are split the same way. Every rank checks them first
+(`check_stage_ids`), so ids a stage would refuse fail every stage at
+once, not only the first while the others wait for its activations (see
 [Pipeline parallelism § Training step under PP](../distributed/pipeline-parallelism.md#training-step-under-pp)).
 Loss is meaningful only on the last stage and is
 broadcast across the PP dimension for logging. The gradient norm is not
