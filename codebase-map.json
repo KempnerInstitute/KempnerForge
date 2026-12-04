@@ -2102,9 +2102,9 @@
       "tests/unit/test_pipeline_grad_clip.py": {
         "classes": [
           "TestClipAcrossPipelineStages(11)",
-          "TestCompiledStageSync(1)"
+          "TestCompiledStageSync(2)"
         ],
-        "count": 12
+        "count": 13
       },
       "tests/unit/test_loss.py": {
         "classes": [

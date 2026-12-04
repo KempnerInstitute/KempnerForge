@@ -239,13 +239,15 @@ def _check_pipeline_step(rank: int, world: int, port: int, with_ids: bool = Fals
             )
 
 
-def _check_compiled_stage_sync(rank: int, world: int, port: int) -> None:
-    """``build_model``'s pp=2 x dp_shard=2 stage syncs once per step, compiled or not.
+def _check_compiled_stage_sync(rank: int, world: int, port: int, grad_reduce: str = "fp32") -> None:
+    """``build_model``'s pp=2 x dp_shard=2 stage syncs as often compiled as eager.
 
     Each build runs three steps of four microbatches and counts its stage's FSDP2
     all-gathers and reduce-scatters in the two after the first, which also infers the
-    stage's shapes. The schedule holds off FSDP2's reduce-scatter and reshard after each
-    microbatch's backward only for a stage it sees as an ``FSDPModule``. A backend that
+    stage's shapes. The schedule holds off FSDP2's reshard after each microbatch's
+    backward only for a stage it sees as an ``FSDPModule``, and its reduce-scatter too
+    unless ``grad_reduce``, the ``train.grad_reduce_dtype``, is ``"bf16"``, which builds
+    a stage that reduce-scatters after every microbatch's backward. A backend that
     records each graph it is given and runs it as captured stands in for Inductor: what
     the schedule does depends on the stage's type, not on the code a backend generates,
     and the recorded graphs show the compiled build ran compiled code.
@@ -310,6 +312,7 @@ def _check_compiled_stage_sync(rank: int, world: int, port: int) -> None:
                     grad_accum_steps=n_micro,
                     compile_model=compiled,
                     mixed_precision="fp32",
+                    grad_reduce_dtype=grad_reduce,
                 ),
                 distributed=DistributedConfig(pp=2, dp_shard=2),
             )
@@ -332,9 +335,11 @@ def _check_compiled_stage_sync(rank: int, world: int, port: int) -> None:
             per_step[compiled] = counts[1:]
             captured[compiled] = len(graphs)
         units = sum(isinstance(m, FSDPModule) for m in model.modules())
-        assert per_step[True] == per_step[False] == [(units, units)] * 2, per_step
+        reduces = units * (n_micro if grad_reduce == "bf16" else 1)
+        assert per_step[True] == per_step[False] == [(units, reduces)] * 2, per_step
         assert captured[False] == 0 < captured[True], captured
         assert stages[-1].submod is model and isinstance(model, FSDPModule)
+        assert isinstance(stages[-1], pp._ReduceEachMicrobatchStage) == (grad_reduce == "bf16")
 
 
 class TestClipAcrossPipelineStages:
@@ -395,3 +400,9 @@ class TestCompiledStageSync:
         """With ``train.compile_model`` the schedule still holds the FSDP2 stage, so each unit
         is all-gathered and reduce-scattered once per step, not once per microbatch."""
         spawn(_check_compiled_stage_sync, 4)
+
+    def test_a_compiled_bf16_reduce_stage_reduces_each_microbatch_as_an_eager_one(self):
+        """With ``train.grad_reduce_dtype = "bf16"`` a compiled stage is built as the stage
+        that reduces every microbatch, as an eager one is: each unit is all-gathered once
+        per step and reduce-scattered once per microbatch."""
+        spawn(_check_compiled_stage_sync, 4, "bf16")

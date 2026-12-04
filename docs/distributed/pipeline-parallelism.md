@@ -202,22 +202,36 @@ FSDP2's default, `True`, a unit reshards after every microbatch's
 forward, so the backward or forward that follows all-gathers its
 parameters again. With `False` it stays gathered after each forward, so
 the next forward or backward through it does not all-gather again. The
-stage is then all-gathered once per step: the schedule, which treats a
-stage that is an `FSDPModule` as FSDP, turns off gradient sync and
-resharding for each microbatch's backward, then reduce-scatters the
-stage's gradients and reshards it once, after the last one. A compiled
-stage (`train.compile_model`) is no different: `build_model` compiles it
-in place with `Module.compile`, so the schedule still holds the FSDP2
-module. Wrapped by `torch.compile` instead, the stage would reach the
-schedule as an `OptimizedModule`, which it does not treat as FSDP, and
-FSDP2 would reduce-scatter and reshard it after every microbatch's
-backward. The cost is memory. A unit holds its unsharded parameters, in
-the param dtype, from its first forward until it reshards, and its
-unsharded gradients, accumulated in the reduce dtype (fp32 by default),
-from its first backward until the reduce-scatter after the last one.
-That is about 4 bytes per stage parameter on each rank, where a stage
-that reduce-scatters after every backward holds only its 1/`dp_shard`
-share of the gradients.
+`PipelineStage` the schedule runs, which treats a stage module that is
+an `FSDPModule` as FSDP, also turns resharding off for each
+microbatch's backward and reshards the module once, after the last
+one, so the stage is all-gathered once per step. The cost is memory: a
+unit holds its unsharded parameters, in the param dtype, from its first
+forward until that reshard.
+
+When the stage reduce-scatters its gradients depends on
+`train.grad_reduce_dtype` (see
+[FSDP2 § Gradient reduce dtype](fsdp2.md#gradient-reduce-dtype)):
+
+- `"fp32"`, the default: the stage is a `PipelineStage`, which also
+  turns FSDP2's gradient sync off for each microbatch's backward and
+  reduce-scatters once, after the last one. Until then a unit holds its
+  unsharded gradients, accumulated in fp32 from its first backward:
+  about 4 bytes per stage parameter on each rank.
+- `"bf16"`: `build_pipeline_stage` builds a `_ReduceEachMicrobatchStage`
+  instead, which leaves the sync on for each microbatch's backward.
+  FSDP2 reduce-scatters that microbatch's gradients in bf16 and adds
+  them into the sharded gradient, in `master_dtype`, so the stage
+  reduce-scatters once per microbatch and keeps no unsharded gradient
+  from one backward to the next, only its 1/`dp_shard` share.
+
+A compiled stage (`train.compile_model`) takes the same path as an
+eager one, with either dtype: `build_model` compiles it in place with
+`Module.compile`, so the schedule still holds the FSDP2 module. Wrapped
+by `torch.compile` instead, the stage would reach the schedule as an
+`OptimizedModule`, which it does not treat as FSDP, and FSDP2 would
+reduce-scatter and reshard it after every microbatch's backward, with
+either dtype.
 
 The training loop evaluates inside `evaluation_point(optimizer, model)`,
 which reshards every unit around the schedule-free swap, so a unit left

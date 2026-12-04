@@ -85,8 +85,10 @@ def build_model(
     gathered after each forward, so the next forward or backward through it
     does not all-gather them again. With ``train.compile_model`` the stage is
     compiled in place (``Module.compile``) rather than wrapped, so the schedule
-    still holds the FSDP2 module and reduce-scatters and reshards it once per
-    step, after the last microbatch's backward, as it does an eager stage.
+    still holds the FSDP2 module and runs it as it does an eager stage: it
+    reshards the stage once per step, after the last microbatch's backward, and
+    reduce-scatters its gradients then, or after every microbatch's backward
+    with ``train.grad_reduce_dtype = "bf16"``.
     """
     tc = config.train
     device = runtime.device
