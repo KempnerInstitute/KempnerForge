@@ -8,7 +8,12 @@ Two classes, one selector flag:
   that pulls documents from the Hub on the fly, tokenizes per
   iteration, and yields packed sequences as they fill.
 
-Config flag: `data.hf_streaming` (default `false`).
+Config flag: `data.hf_streaming` (default `false`), read only by a text run
+on `data.hf_dataset_name` alone. A `[[data.datasets]]` mixture loads each
+`hf_name` source whole, and a run on `data.dataset_path` or an image VLM run
+never streams, so `JobConfig.validate` refuses `hf_streaming = true` there
+(see
+[Validation rules](../configuration/validation-rules.md#hf_streaming-on-a-text-run-that-does-not-stream)).
 
 Both classes live in
 [`kempnerforge/data/dataset.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/dataset.py).

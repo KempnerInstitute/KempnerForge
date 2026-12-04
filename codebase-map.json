@@ -210,6 +210,11 @@
         "tests/unit/test_annealing.py::TestMixtureWeightsNameSources",
         "tests/unit/test_annealing.py::TestMixtureSourcesHaveDistinctNames",
         "tests/unit/test_annealing.py::TestVlmRunsBuildNoMixture",
+        "tests/unit/test_annealing.py::TestAnnealingShortcutNeedsBothFields",
+        "tests/unit/test_annealing.py::TestMixTemperatureNeedsAMixture",
+        "tests/unit/test_annealing.py::TestVlmRunsNeverReadTokenShards",
+        "tests/unit/test_annealing.py::TestHfStreamingNeedsAHubSourceAlone",
+        "tests/unit/test_annealing.py::TestShardFieldsNeedTokenShards",
         "tests/unit/test_fp8.py::TestFP8Config",
         "tests/unit/test_vision_config.py::TestHFEncoderPath",
         "tests/unit/test_video_config.py::TestJobConfigVideoWiring",
@@ -2276,9 +2281,14 @@
           "TestMixtureWeightsNeedAMixture(8)",
           "TestMixtureWeightsNameSources(6)",
           "TestMixtureSourcesHaveDistinctNames(4)",
-          "TestVlmRunsBuildNoMixture(4)"
+          "TestVlmRunsBuildNoMixture(4)",
+          "TestAnnealingShortcutNeedsBothFields(5)",
+          "TestMixTemperatureNeedsAMixture(4)",
+          "TestVlmRunsNeverReadTokenShards(5)",
+          "TestHfStreamingNeedsAHubSourceAlone(4)",
+          "TestShardFieldsNeedTokenShards(4)"
         ],
-        "count": 54
+        "count": 76
       },
       "tests/unit/test_hooks.py": {
         "classes": [
