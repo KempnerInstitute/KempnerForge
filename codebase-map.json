@@ -1131,7 +1131,7 @@
         "StatefulDataLoader": {
           "purpose": "DataLoader wrapper with checkpoint/resume state tracking; with a DistributedSampler the position is global, so it resumes on another data-parallel size or batch size",
           "methods": [
-            "__iter__()",
+            "__iter__() (starts the pass at the position and returns a _SizedLoaderIterator over it)",
             "__next__()",
             "close() (shuts the workers down through the sentinel path and keeps the position; rank-local, no collective; a process also calls it at exit while the workers are alive)",
             "restart() (records for BatchStream.reset that the next iter() starts again at the position; the live iterator runs on until then; without persistent workers the saved base seed state is None meanwhile)",
@@ -1147,7 +1147,7 @@
         "StreamingDataLoader": {
           "purpose": "DataLoader over a StreamingHuggingFaceDataset that resumes by replaying the saved batch count, logging progress; refuses a stream whose source files, shard count or settings changed, and starts fresh workers when a pass restarts midway; each rank saves its own count with its data-parallel rank; a replay that runs off the end of the rank's part of the pass, and a later pass on another rank's count or one with no recorded rank, warn in every rank's log",
           "methods": [
-            "__iter__()",
+            "__iter__() (starts the pass, replayed to the position, and returns a _LoaderIterator over it)",
             "_restart_workers()",
             "close() (as StatefulDataLoader.close; the next pass replays to the position)",
             "restart() (as StatefulDataLoader.restart; the next iter() restarts a live pass's workers through _restart_workers, so the saved base seed state is None meanwhile)",
@@ -1157,6 +1157,19 @@
             "state_dict() (with base_seed_rng_state, as StatefulDataLoader)",
             "check_state(state) (raises the DataPositionError load_state_dict would, changing nothing; compares the stream as this rank sees it)",
             "load_state_dict(state) (closes first; the next iterator draws its base seed from the saved state)"
+          ]
+        },
+        "_LoaderIterator": {
+          "purpose": "The iterator iter() of a loader returns: its own iter() returns it, as a DataLoader iterator's does, so list, zip and a for loop over it go on with the pass rather than start another; next() is the loader's, so every iterator of one loader and next(loader) take the pass's next batch",
+          "methods": [
+            "__iter__()",
+            "__next__()"
+          ]
+        },
+        "_SizedLoaderIterator": {
+          "purpose": "A StatefulDataLoader's _LoaderIterator, with the loader's len()",
+          "methods": [
+            "__len__()"
           ]
         },
         "_BaseSeed": {
@@ -1184,6 +1197,7 @@
         "tests/unit/test_streaming_resume.py",
         "tests/unit/test_dataloader_shutdown.py",
         "tests/unit/test_dataloader_seed.py",
+        "tests/unit/test_dataloader_iter.py",
         "tests/integration/test_dataloader_pin_memory_shutdown.py"
       ]
     },
@@ -2506,6 +2520,10 @@
       "tests/unit/test_dataloader_seed.py": {
         "note": "Module-level pytest functions (no Test* classes): a resumed StatefulDataLoader continues the CPU RNG and gives its workers the uninterrupted run's seeds (0 and 2 workers) mid-pass, in a later pass, after a pass's last batch, from a state saved after close(), and after a BatchStream.reset, mid-pass and after a pass's last batch, also then closed; a reset before the first pass after a load; a loaded end-of-pass reset saved again before its first pass; a reset saved and loaded through CheckpointManager.load(dataloader=...); restart() leaving the live iterator to the next iter(); a load into a loader with running workers starting new ones from the loaded state; a fresh loader drawing its base seeds from the CPU RNG exactly as a plain DataLoader does; close() keeping the saved state while the next pass draws anew; a pass's end dropping the state only without persistent workers; a state saved without it resuming as before, warning where that matters",
         "count": 14
+      },
+      "tests/unit/test_dataloader_iter.py": {
+        "note": "Module-level pytest functions (no Test* classes): list(iter(loader)), for batch in iter(loader) and zip(iter(loader), ...) each start one pass of a StatefulDataLoader and a StreamingDataLoader (0 and 2 workers), drawing the CPU RNG as list(loader) does, keeping the workers their iter() started, starting one torch iterator and leaving the same state; zip(range(3), iter(loader)) saving what 3 next() calls save; next(loader) and every iterator a loader returned going on with its one pass; the iterator's len() and iter(); a resume through the idioms; a process that holds only the iterator exiting",
+        "count": 6
       }
     },
     "integration": {
