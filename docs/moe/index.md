@@ -59,8 +59,9 @@ this section.
 - **MoE + PP**: not supported — the config validator raises in
   `JobConfig.validate`.
 - **MoE + EP**: supported. `num_experts` must be divisible by
-  `ep_world_size`, and VLMs with `vlm.arch = "mot"` or `"moma"` are
-  rejected (see
+  `ep_world_size`, and VLMs whose config class keeps
+  `supports_expert_parallel` off (`mot`, `moma`, and a plugin's arch until
+  it turns it on) are rejected (see
   [Validation rules § Expert parallel](../configuration/validation-rules.md#expert-parallel)).
   See [Expert parallelism](../distributed/expert-parallelism.md).
 - **MoE + FP8**: supported with exclusions. Experts, shared expert, and
