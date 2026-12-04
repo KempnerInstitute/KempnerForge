@@ -1227,7 +1227,7 @@ class TestVLMParallelismSupport:
             pytest.param("mot", "MoTBlock renames the attention modules", id="mot"),
             pytest.param("joint_decoder", "mixed torch.Tensor and DTensor", id="joint_decoder"),
             pytest.param("moma", "mixed torch.Tensor and DTensor", id="moma"),
-            pytest.param("cross_attention", "mixed torch.Tensor and DTensor", id="cross_attention"),
+            pytest.param("cross_attention", "have no sequence-parallel plan", id="cross_attention"),
         ],
     )
     def test_tensor_parallel_rejected(self, arch, reason):
@@ -1285,7 +1285,7 @@ class TestVLMParallelismSupport:
         self, arch, num_experts, tie_embeddings
     ):
         """With sequence parallelism off these train and match an unsharded copy: the plan
-        shards the transformer blocks, and the cross-attention blocks and MoMa's expert
+        shards the transformer blocks and the cross-attention blocks, and MoMa's expert
         groups stay whole on every rank, as MoE experts do in text models."""
         job = _vlm_job(arch, tp=2, num_experts=num_experts, tie_embeddings=tie_embeddings)
         job.validate(world_size=2)
@@ -1353,6 +1353,90 @@ class TestVLMParallelismSupport:
         parallelism with sequence parallelism on, joint_decoder and cross-attention MoE under
         expert parallelism, and MoT MoE and MoMa without either."""
         _vlm_job(arch, tp=tp, ep=ep, num_experts=num_experts).validate(world_size=tp * ep)
+
+
+class TestCrossAttentionUnderTensorParallelism:
+    """Tensor parallelism splits each cross-attention block's heads and its MLP's hidden dim
+    across the ``tp`` ranks, so ``JobConfig.validate`` asks both head counts, as
+    ``resolved_heads`` gives them, and ``model.computed_ffn_hidden_dim`` to divide by ``tp``. A
+    head count left at 0 takes ``model.n_heads`` (heads) or the resolved heads (key/value
+    heads), never ``model.n_kv_heads``."""
+
+    @staticmethod
+    def _job(
+        ca_heads: int = 0, ca_kv_heads: int = 0, tp: int = 4, **model: int | bool
+    ) -> JobConfig:
+        """A cross-attention job on ``tp`` ranks with these cross-attention head counts; the
+        model has 8 heads, 4 KV heads and tied embeddings unless ``model`` overrides them."""
+        settings = {"dim": 128, "n_heads": 8, "n_kv_heads": 4, "tie_embeddings": True, **model}
+        return JobConfig(
+            model=ModelConfig(n_layers=2, vocab_size=256, max_seq_len=128, **settings),
+            train=TrainConfig(seq_len=64),
+            distributed=DistributedConfig(dp_shard=1, tp=tp),
+            vision_encoder=VisionEncoderConfig(type="random", num_tokens=8),
+            adapter=AdapterConfig(),
+            vlm=VLMConfig.for_arch(
+                "cross_attention",
+                max_text_len=32,
+                cross_attention_every_n_layers=1,
+                cross_attention_n_heads=ca_heads,
+                cross_attention_n_kv_heads=ca_kv_heads,
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        ("n_heads", "n_kv_heads", "message"),
+        [
+            pytest.param(0, 2, r"vlm.cross_attention_n_kv_heads \(2\)", id="kv-heads"),
+            pytest.param(6, 0, r"vlm.cross_attention_n_heads \(6\)", id="heads"),
+            pytest.param(6, 2, r"vlm.cross_attention_n_heads \(6\)", id="heads-first"),
+        ],
+    )
+    def test_heads_that_do_not_split_over_tp_are_refused(self, n_heads, n_kv_heads, message):
+        with pytest.raises(ValueError, match=rf"^{message} must be divisible by tp \(4\)$"):
+            self._job(n_heads, n_kv_heads).validate(world_size=4)
+
+    @pytest.mark.parametrize(
+        ("n_heads", "n_kv_heads"),
+        [
+            pytest.param(0, 0, id="defaults"),
+            pytest.param(0, 4, id="kv-heads"),
+            pytest.param(4, 0, id="heads"),
+            pytest.param(8, 4, id="both"),
+        ],
+    )
+    def test_heads_that_split_over_tp_validate(self, n_heads, n_kv_heads):
+        self._job(n_heads, n_kv_heads).validate(world_size=4)
+
+    @pytest.mark.parametrize(
+        ("tp", "model", "width"),
+        [
+            pytest.param(
+                4,
+                {"ffn_hidden_dim": 198, "num_experts": 4, "tie_embeddings": False},
+                "198",
+                id="set-moe",
+            ),
+            pytest.param(
+                3,
+                {"dim": 96, "n_heads": 6, "n_kv_heads": 6},
+                "256, derived from model.dim",
+                id="derived",
+            ),
+        ],
+    )
+    def test_an_mlp_hidden_dim_that_does_not_split_over_tp_is_refused(self, tp, model, width):
+        """With MoE the cross-attention blocks hold the model's only dense MLPs; without this
+        check such a split fails in the first forward."""
+        message = (
+            rf"^model.ffn_hidden_dim \({width}\) must be divisible by tp \({tp}\): tensor "
+            r"parallelism splits the hidden dim of each cross-attention block's MLP"
+        )
+        with pytest.raises(ValueError, match=message):
+            self._job(tp=tp, **model).validate(world_size=tp)
+
+    def test_an_mlp_hidden_dim_that_splits_over_tp_validates(self):
+        self._job(ffn_hidden_dim=200, num_experts=4, tie_embeddings=False).validate(world_size=4)
 
 
 class TestFlexSdpaBackendWarning:

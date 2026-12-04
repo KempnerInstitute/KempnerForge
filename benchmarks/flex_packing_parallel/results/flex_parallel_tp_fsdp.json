@@ -1,0 +1,112 @@
+{
+  "mode": "tp_fsdp",
+  "world": 4,
+  "mesh": {
+    "dp_shard": 2,
+    "tp": 2,
+    "pp": 1
+  },
+  "batch_per_rank": 2,
+  "docs": 8,
+  "model": {
+    "dim": 768,
+    "n_layers": 12,
+    "n_heads": 12,
+    "vocab_size": 32000,
+    "max_seq_len": 16384
+  },
+  "gpu": "NVIDIA H200",
+  "torch": "2.14.1+cu130",
+  "rows": [
+    {
+      "mode": "tp_fsdp",
+      "seq_len": 512,
+      "tok_s": {
+        "unpacked": 14395.34124464858,
+        "sdpa+pack": 14083.696685637273,
+        "flex+pack": 13565.345705881913
+      },
+      "peak_gb": {
+        "unpacked": 0.723161088,
+        "sdpa+pack": 0.73627648,
+        "flex+pack": 0.723165184
+      },
+      "ratio": 0.9631949628477884
+    },
+    {
+      "mode": "tp_fsdp",
+      "seq_len": 1024,
+      "tok_s": {
+        "unpacked": 28120.208698975217,
+        "sdpa+pack": 28910.33379916908,
+        "flex+pack": 28474.925326840264
+      },
+      "peak_gb": {
+        "unpacked": 1.224210432,
+        "sdpa+pack": 1.281964032,
+        "flex+pack": 1.224235008
+      },
+      "ratio": 0.9849393481461176
+    },
+    {
+      "mode": "tp_fsdp",
+      "seq_len": 2048,
+      "tok_s": {
+        "unpacked": 59667.996349263296,
+        "sdpa+pack": 56425.32178574747,
+        "flex+pack": 53602.89177759575
+      },
+      "peak_gb": {
+        "unpacked": 2.191017984,
+        "sdpa+pack": 2.415904768,
+        "flex+pack": 2.191081472
+      },
+      "ratio": 0.9499793724018312
+    },
+    {
+      "mode": "tp_fsdp",
+      "seq_len": 4096,
+      "tok_s": {
+        "unpacked": 113421.45123099258,
+        "sdpa+pack": 112530.89962209242,
+        "flex+pack": 110330.77124236734
+      },
+      "peak_gb": {
+        "unpacked": 4.13770752,
+        "sdpa+pack": 4.976633856,
+        "flex+pack": 4.13786112
+      },
+      "ratio": 0.9804486733233834
+    },
+    {
+      "mode": "tp_fsdp",
+      "seq_len": 8192,
+      "tok_s": {
+        "unpacked": 224375.83839885017,
+        "sdpa+pack": 225799.77343093985,
+        "flex+pack": 222609.41561551375
+      },
+      "peak_gb": {
+        "unpacked": 8.043341824,
+        "sdpa+pack": 11.398916096,
+        "flex+pack": 8.0437248
+      },
+      "ratio": 0.9858708546649545
+    },
+    {
+      "mode": "tp_fsdp",
+      "seq_len": 16384,
+      "tok_s": {
+        "unpacked": 402975.12334463454,
+        "sdpa+pack": 220741.2922165154,
+        "flex+pack": 434733.22167504235
+      },
+      "peak_gb": {
+        "unpacked": 15.854610432,
+        "sdpa+pack": 29.276645376,
+        "flex+pack": 15.855650816
+      },
+      "ratio": 1.9694241041618608
+    }
+  ]
+}
