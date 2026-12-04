@@ -172,12 +172,12 @@ def build_data(
     - ``apply_dataloader_state`` after the restore and right after the loader is built,
       before the loop draws a batch from it. The restore ran before the loader existed, so
       the load kept the saved data position rather than applying it, and this call applies
-      it; called before the restore, it would find nothing to apply. Leave it out and the
-      model, optimizer and scheduler still resume, the run still logs that it resumed from
-      the saved step and still exits 0, but the loader starts again at its first sample and
-      the run trains on batches it has already seen. Nothing reports it: the log only lacks
-      the line ``Applied stashed dataloader state``. Every rank calls it, since the ranks
-      check the position together before any of them applies it.
+      it; called before the restore, it would find nothing to apply. Left out, the model,
+      optimizer and scheduler would resume while the loader started again at its first
+      sample, so the run would train on batches it has already seen: ``run_training_loop``
+      raises a ``RuntimeError`` that names this call before its first step instead. Every
+      rank calls it, since the ranks check the position together before any of them
+      applies it.
     - ``build_phase_state`` after the restore and the data: it applies each data phase whose
       ``start_step`` is at or before the restored ``step``, so the run starts in the phase
       it stopped in, at that phase's ``lr_scale`` and, on a mixture, with that phase's

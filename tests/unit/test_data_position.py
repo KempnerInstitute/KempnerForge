@@ -4,9 +4,11 @@ Ranks are simulated with explicit ``num_replicas`` and ``rank``; the gloo tests 
 real process group through ``CheckpointManager``. The resize tests compare the samples
 consumed before and after a resume against the epoch's global order: together they
 must be one prefix of it, with no sample skipped and none read twice. The mixture,
-legacy, state and warm-start tests check refusals and what a resume restores. The
-changed-topology tests auto-resume each rank's per-rank state, as the training entry
-does, with and without ``checkpoint.ignore_rank_state_mismatch``.
+legacy, state and warm-start tests check refusals and what a resume restores. The loop
+tests resume through ``run_training_loop``, which refuses to start while the position a
+restore kept is still waiting for ``apply_dataloader_state``. The changed-topology tests
+auto-resume each rank's per-rank state, as the training entry does, with and without
+``checkpoint.ignore_rank_state_mismatch``.
 """
 
 from __future__ import annotations
@@ -413,6 +415,96 @@ def test_auto_resume_refuses_a_position_that_cannot_carry_over(tmp_path):
     manager = _restore(tmp_path, warm_start=False)
     with pytest.raises(DataPositionError, match="predates the saved batch size"):
         manager.apply_dataloader_state(_loader(_Indices(4_096), 2, 0, 4))
+
+
+class _Rows(torch.utils.data.Dataset):
+    """Row ``i`` holds the tokens ``i, i + 1, ...`` of a 16-token vocabulary, so no two
+    rows are alike."""
+
+    def __len__(self) -> int:
+        return 16
+
+    def __getitem__(self, i: int) -> dict[str, torch.Tensor]:
+        tokens = (torch.arange(5) + i) % 16
+        return {"input_ids": tokens[:-1], "labels": tokens[1:]}
+
+
+def _session(run_dir: Path, max_steps: int, *, with_loader: bool = True):
+    """A loop session that trains ``test_train_entry``'s tiny text model to ``max_steps``
+    on ``_Rows``, or on random tokens without ``with_loader``, saving every 2 steps
+    through a real ``CheckpointManager`` in ``run_dir``.
+
+    Returns the session and the list that collects the input ids of every batch the
+    model reads.
+    """
+    from kempnerforge.checkpoint.manager import CheckpointManager
+    from kempnerforge.training.data_pipeline import DataPipeline
+    from tests.unit.test_train_entry import make_config, make_session
+
+    config = make_config(max_steps=max_steps)
+    config.checkpoint.dir = str(run_dir)
+    loader = _loader(_Rows(), 1, 0, 2) if with_loader else None
+    session = make_session(config, data=DataPipeline(dataloader=loader))
+    session.checkpointer = CheckpointManager(config.checkpoint, session.model, session.optimizer)
+    read: list[list[list[int]]] = []
+    session.model.register_forward_pre_hook(lambda _module, inputs: read.append(inputs[0].tolist()))
+    return session, read
+
+
+def _resume(session) -> tuple[int, int]:
+    """Restore the checkpoint in the session's ``checkpoint.dir`` as the training entry does,
+    which leaves the saved data position pending."""
+    from kempnerforge.training.entry import restore_checkpoint
+
+    return restore_checkpoint(
+        session.config, session.model, session.scheduler, session.checkpointer
+    )
+
+
+def test_a_resume_that_never_applies_the_saved_position_stops_before_its_first_step(tmp_path):
+    """Its loader would start at the first sample and train on batches the saved run read,
+    so the loop raises on its start, naming the call left out, and reads no batch."""
+    from kempnerforge.training.loop import run_training_loop
+
+    run_training_loop(_session(tmp_path, max_steps=2)[0])
+    resumed, read = _session(tmp_path, max_steps=4)
+    step, tokens_seen = _resume(resumed)
+    with pytest.raises(RuntimeError, match=r"Call apply_dataloader_state\(loader\)"):
+        run_training_loop(resumed, step=step, tokens_seen=tokens_seen)
+
+    assert resumed.checkpointer.has_pending_dataloader_state
+    assert (step, read) == (2, [])
+    assert sorted(p.name for p in tmp_path.glob("step_*")) == ["step_2"]
+
+
+def test_a_resume_that_applies_the_saved_position_continues_the_data(tmp_path):
+    from kempnerforge.training.loop import run_training_loop
+
+    full, full_read = _session(tmp_path / "full", max_steps=4)
+    run_training_loop(full)
+    stopped, stopped_read = _session(tmp_path / "split", max_steps=2)
+    run_training_loop(stopped)
+    resumed, resumed_read = _session(tmp_path / "split", max_steps=4)
+    step, tokens_seen = _resume(resumed)
+    resumed.checkpointer.apply_dataloader_state(resumed.data.dataloader)
+
+    assert run_training_loop(resumed, step=step, tokens_seen=tokens_seen)[0] == 4
+    assert stopped_read + resumed_read == full_read
+    assert resumed_read != full_read[:2]
+
+
+def test_a_run_without_a_loader_starts_with_a_saved_position_pending(tmp_path):
+    """A run on random tokens reads no data position, so the one its restore kept does not
+    stop it."""
+    from kempnerforge.training.loop import run_training_loop
+
+    run_training_loop(_session(tmp_path, max_steps=2)[0])
+    resumed, read = _session(tmp_path, max_steps=4, with_loader=False)
+    step, tokens_seen = _resume(resumed)
+
+    assert run_training_loop(resumed, step=step, tokens_seen=tokens_seen)[0] == 4
+    assert len(read) == 2
+    assert resumed.checkpointer.has_pending_dataloader_state
 
 
 def _save_or_resume(

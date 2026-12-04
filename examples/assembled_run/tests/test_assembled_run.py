@@ -171,20 +171,19 @@ def test_a_resumed_run_continues_the_data_and_the_losses_of_an_uninterrupted_run
     assert resumed.end == full.end
 
 
-def test_without_the_loader_state_a_resume_silently_trains_on_the_first_batches_again(
+def test_without_the_loader_state_a_resume_stops_before_its_first_step(
     example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
 ) -> None:
-    """The failure of leaving ``apply_dataloader_state`` out: the run still resumes at the
-    saved step and finishes, but its loader starts over at the first batch."""
-    full = _train(example, monkeypatch, tokens, tmp_path / "full")
-    _train(example, monkeypatch, tokens, tmp_path / "split", stop_at=STOP_AT)
+    """Leaving ``apply_dataloader_state`` out would start the loader again at its first
+    batch, so the training loop refuses to start, naming the call, and the resumed run
+    trains no step and saves no checkpoint."""
+    split = tmp_path / "split"
+    _train(example, monkeypatch, tokens, split, stop_at=STOP_AT)
     monkeypatch.setattr(CheckpointManager, "apply_dataloader_state", lambda self, loader: None)
-    resumed = _train(example, monkeypatch, tokens, tmp_path / "split")
+    with pytest.raises(RuntimeError, match=r"Call apply_dataloader_state\(loader\)"):
+        _train(example, monkeypatch, tokens, split)
 
-    assert resumed.end[0] == MAX_STEPS
-    assert len(resumed.batches) == MAX_STEPS - STOP_AT
-    assert _same(resumed.batches, full.batches[: MAX_STEPS - STOP_AT])
-    assert resumed.losses != full.losses[STOP_AT:]
+    assert sorted(path.name for path in split.glob("step_*")) == [f"step_{STOP_AT}"]
 
 
 def _mixture_config(tmp_path: Path) -> Path:
