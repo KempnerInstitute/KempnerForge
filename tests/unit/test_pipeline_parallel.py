@@ -144,6 +144,38 @@ class TestPipelineStageModule:
         stage_params = sum(p.numel() for p in stage.parameters())
         assert stage_params < full_params
 
+    @pytest.mark.parametrize("stage_id,layers", [(0, (0, 4)), (1, (4, 8))], ids=["first", "last"])
+    def test_a_meta_built_stage_gets_an_eager_stage_s_weights_and_tables(
+        self, small_config, stage_id, layers
+    ):
+        """``init_weights_and_freqs`` gives a stage built on the meta device what ``__init__``
+        gives one built on a real device, as the PP build with TP needs after ``to_empty``.
+
+        With the RNG at the same state, its weights match an eager stage's reinitialized by
+        ``init_weights``, and its RoPE tables, absent until then, match the eager stage's.
+        """
+        from kempnerforge.model.init import init_weights
+
+        eager = PipelineStageModule(
+            small_config, stage_id=stage_id, num_stages=2, layer_range=layers
+        )
+        torch.manual_seed(5)
+        init_weights(eager, small_config)
+        with torch.device("meta"):
+            stage = PipelineStageModule(
+                small_config, stage_id=stage_id, num_stages=2, layer_range=layers
+            )
+        stage.to_empty(device="cpu")
+        assert stage._rope_cos is None
+        torch.manual_seed(5)
+        stage.init_weights_and_freqs()
+        torch.testing.assert_close(stage._rope_cos, eager._rope_cos, rtol=0, atol=0)
+        torch.testing.assert_close(stage._rope_sin, eager._rope_sin, rtol=0, atol=0)
+        params, expected = dict(stage.named_parameters()), dict(eager.named_parameters())
+        assert params.keys() == expected.keys()
+        for name, param in params.items():
+            torch.testing.assert_close(param, expected[name], rtol=0, atol=0, msg=name)
+
 
 class TestBuildStageModule:
     def test_first_stage(self, small_config):

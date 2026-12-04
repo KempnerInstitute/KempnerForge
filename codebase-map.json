@@ -2089,7 +2089,7 @@
       "tests/unit/test_pipeline_parallel.py": {
         "classes": [
           "TestComputeLayerAssignment(7)",
-          "TestPipelineStageModule(10)",
+          "TestPipelineStageModule(11)",
           "TestBuildStageModule(4)",
           "TestPipelineScheduleConfig(2)",
           "TestStageModuleDocIds(3)",
@@ -2097,7 +2097,7 @@
           "TestPipelineStepRefusesMalformedIds(1)",
           "TestBuildStageGroup(2)"
         ],
-        "count": 31
+        "count": 32
       },
       "tests/unit/test_pipeline_grad_clip.py": {
         "classes": [
