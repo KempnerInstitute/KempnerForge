@@ -83,6 +83,7 @@ def test_a_mixture_supplies_the_data_pipeline(
         (
             "[vlm]\narch = 'joint_decoder'\n[data]\npack_sequences = true\n"
             "[train]\nbatch_size = 2\n",
+            "[render]\nanswer_only = true\n"
             "[[source]]\nreader = 'vqav2'\nannotation_file = 'a'\nimage_root = 'b'\n",
             "batch_size = 1",
         ),
@@ -91,6 +92,13 @@ def test_a_mixture_supplies_the_data_pipeline(
             "[train]\nbatch_size = 1\n",
             "[packng]\nview_groups = true\n[[source]]\nreader = 'vqav2'\n",
             "unknown mixture table",
+        ),
+        (
+            "[vlm]\narch = 'joint_decoder'\n[data]\npack_sequences = true\n"
+            "[train]\nbatch_size = 1\n",
+            "[render]\nlead_space = true\n"
+            "[[source]]\nreader = 'vqav2'\nannotation_file = 'a'\nimage_root = 'b'\n",
+            r"\[render\]: missing option\(s\) \['answer_only'\]",
         ),
     ],
 )

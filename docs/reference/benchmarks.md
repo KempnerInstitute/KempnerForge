@@ -120,7 +120,14 @@ uv run python benchmarks/weak_scaling_160gpu/parse_results.py \
 ```
 
 `parse_results.py` regenerates every table in the report from the committed
-logs, so the numbers can be re-derived rather than trusted.
+logs, so the numbers can be re-derived rather than trusted. A new run fills
+the GPU telemetry table only when
+[KempnerPulse](https://github.com/KempnerInstitute/kempnerpulse) is
+available on the GPU nodes. The committed CSVs came from a source build of
+the code later released as 0.5.0, which still reported version 0.4.1 (the
+0.4.1 release writes the same columns). The report's
+[Telemetry capture](https://github.com/KempnerInstitute/KempnerForge/tree/main/benchmarks/weak_scaling_160gpu#telemetry-capture)
+section has the command and what it covers.
 
 ## 175B dense on 360 GPUs
 

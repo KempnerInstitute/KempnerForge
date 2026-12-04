@@ -26,7 +26,11 @@ Architecture is a discriminated union on the ``arch`` field:
 Each arch gets its own ``VLMConfig`` subclass, registered via
 ``registry.register_vlm_config``. The TOML loader dispatches on
 ``arch`` to instantiate the right subclass; programmatic callers use
-``VLMConfig.for_arch(arch_name, **fields)``.
+``VLMConfig.for_arch(arch_name, **fields)``. A config class declares the
+parallelism its arch runs under with ``supports_tensor_parallel`` and
+``supports_expert_parallel``, which ``JobConfig.validate`` reads. They stay
+off for a class derived directly from ``VLMConfig`` until it turns them on,
+and a subclass of an in-tree config class inherits that class's answers.
 
 ``FreezeSpec`` / ``FreezeStage`` are consumed by
 ``kempnerforge/training/freeze.py``.
@@ -211,6 +215,57 @@ class VLMConfig:
         """
         return True
 
+    @property
+    def supports_tensor_parallel(self) -> bool:
+        """Whether this arch runs under tensor parallelism (``distributed.tp > 1``).
+
+        ``False`` for a class derived directly from ``VLMConfig``, so ``JobConfig.validate``
+        refuses tensor parallelism for its arch until the class overrides this to return
+        ``True``, once the arch has been checked under it. A subclass of an in-tree config
+        class inherits that class's answer, and ``VLMConfig`` itself builds the joint decoder
+        and answers as ``JointDecoderConfig`` does. An arch that opts in still runs without
+        sequence parallelism, which ``JobConfig.validate`` refuses for every VLM.
+        """
+        return type(self) is VLMConfig
+
+    @property
+    def supports_expert_parallel(self) -> bool:
+        """Whether this arch runs under expert parallelism (``distributed.ep > 1``).
+
+        ``False`` for a class derived directly from ``VLMConfig``, so ``JobConfig.validate``
+        refuses expert parallelism for its arch until the class overrides this to return
+        ``True``, once the arch has been checked under it. A subclass of an in-tree config
+        class inherits that class's answer, and ``VLMConfig`` itself builds the joint decoder
+        and answers as ``JointDecoderConfig`` does.
+        """
+        return type(self) is VLMConfig
+
+    @property
+    def tensor_parallel_refusal(self) -> str:
+        """Why this arch does not run tensor parallelism, for ``JobConfig.validate``'s error.
+
+        Read only when ``supports_tensor_parallel`` is ``False``. The default names that
+        property; an arch known not to run under tensor parallelism says why instead.
+        """
+        return (
+            f"{type(self).__name__}.supports_tensor_parallel is False, the default for an arch "
+            "that has not been checked under tensor parallelism; once it has, override the "
+            "property to return True."
+        )
+
+    @property
+    def expert_parallel_refusal(self) -> str:
+        """Why this arch does not run expert parallelism, for ``JobConfig.validate``'s error.
+
+        Read only when ``supports_expert_parallel`` is ``False``. The default names that
+        property; an arch known not to run under expert parallelism says why instead.
+        """
+        return (
+            f"{type(self).__name__}.supports_expert_parallel is False, the default for an arch "
+            "that has not been checked under expert parallelism; once it has, override the "
+            "property to return True."
+        )
+
     @classmethod
     def declared_arch(cls) -> str:
         """The ``arch`` default this class declares, which its configs must carry.
@@ -267,6 +322,16 @@ class JointDecoderConfig(VLMConfig):
 
     arch: str = "joint_decoder"
 
+    @property
+    def supports_tensor_parallel(self) -> bool:
+        """The tensor-parallel plan shards the transformer blocks."""
+        return True
+
+    @property
+    def supports_expert_parallel(self) -> bool:
+        """Expert parallelism partitions the experts of the transformer blocks' MoE layers."""
+        return True
+
 
 @registry.register_vlm_config("cross_attention")
 @dataclass
@@ -303,6 +368,21 @@ class CrossAttentionConfig(VLMConfig):
             raise ValueError(
                 "vlm.cross_attention_n_heads and cross_attention_n_kv_heads must be non-negative"
             )
+
+    @property
+    def supports_tensor_parallel(self) -> bool:
+        """The tensor-parallel plan shards the transformer and the cross-attention blocks.
+
+        ``JobConfig.validate`` also asks the resolved cross-attention head counts to divide
+        by ``distributed.tp``.
+        """
+        return True
+
+    @property
+    def supports_expert_parallel(self) -> bool:
+        """Expert parallelism partitions the transformer blocks' experts; the
+        cross-attention blocks stay dense."""
+        return True
 
     def residual_stream_image_tokens(self, num_tokens: int) -> int:  # noqa: ARG002
         """Cross-Attention does not extend the residual stream.
@@ -393,6 +473,25 @@ class MoTConfig(VLMConfig):
                 "vlm.mot_warm_start_from_text=True requires vlm.mot_warm_start_path to be a "
                 "non-empty filesystem path to a torch-saved JD or text-only state dict"
             )
+
+    @property
+    def tensor_parallel_refusal(self) -> str:
+        """MoT keeps ``supports_tensor_parallel`` off: the plan does not cover ``MoTBlock``."""
+        return (
+            "the tensor-parallel plan is keyed on TransformerBlock's module names, and MoTBlock "
+            "renames the attention modules (attn_norm, attn) and holds mlp_norm and mlp as "
+            "per-modality ModuleDicts, so the build fails or no parameter is sharded."
+        )
+
+    @property
+    def expert_parallel_refusal(self) -> str:
+        """MoT keeps ``supports_expert_parallel`` off: the expert-parallel FSDP2 wrap does not
+        cover ``MoTBlock``."""
+        return (
+            "the FSDP2 wrap for expert-parallel blocks expects layer.attention and layer.mlp, "
+            "and MoTBlock names its attention attn and keeps its FFNs per modality, so a MoT "
+            "model with experts fails to build."
+        )
 
     def residual_stream_image_tokens(self, num_tokens: int) -> int:
         """MoT prepends ``num_tokens`` image tokens to the text sequence
@@ -535,6 +634,22 @@ class MoMaConfig(VLMConfig):
     @property
     def is_generative(self) -> bool:
         return False
+
+    @property
+    def supports_tensor_parallel(self) -> bool:
+        """The tensor-parallel plan shards the shared attention; each modality's expert
+        group stays whole on every tensor-parallel rank."""
+        return True
+
+    @property
+    def expert_parallel_refusal(self) -> str:
+        """MoMa keeps ``supports_expert_parallel`` off: its expert groups are not ``MoEMLP``
+        modules."""
+        return (
+            "apply_expert_parallel partitions MoEMLP experts only, and MoMa's per-modality "
+            "expert groups need an EP-aware dispatch that is not wired yet, so every rank would "
+            "keep every expert."
+        )
 
     def effective_capacity_factor(self, modality: str) -> float:
         """Resolve the per-expert capacity factor for ``modality``.

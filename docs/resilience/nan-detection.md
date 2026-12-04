@@ -162,14 +162,14 @@ on the next step.
 bad_loss = not _is_finite(loss)
 bad_grad_norm = grad_norm is not None and not _is_finite(grad_norm)
 local_nan = bad_loss or bad_grad_norm
-any_nan = _any_rank_flagged(local_nan)
+any_nan = _any_rank_flagged(local_nan, self._vote_group())
 
-# _any_rank_flagged(flag)
+# _any_rank_flagged(flag, group)
 if not dist.is_initialized():
     return flag
 device = "cuda" if torch.cuda.is_available() else "cpu"
 reduced = torch.tensor([1.0 if flag else 0.0], device=device)
-dist.all_reduce(reduced)
+dist.all_reduce(reduced, group=group)
 return reduced.item() > 0
 ```
 
@@ -178,6 +178,29 @@ Four bytes per step — dwarfed by the gradient all-reduce. The
 flag above zero on every rank. The flag goes on the current CUDA device
 when CUDA is available, so NCCL reduces it, and on the CPU otherwise,
 so a gloo process group without CUDA (a CPU-only test) reduces it too.
+
+With CUDA, `group` is `None`, the default process group. Under the
+default `cpu:gloo,cuda:nccl` backend its NCCL side reduces the flag,
+while DCP's async save runs its collectives on its gloo side, or on the
+stage group under pipeline parallelism, from a background thread, so the
+two do not meet. Without CUDA both would be gloo collectives on the
+default group, and a check made while a save is in flight could pair
+with one of the save's on another rank and deadlock. So without CUDA the
+detector votes over a gloo group of its own, with PyTorch's default
+timeout, made for the current default process group: when the detector
+is constructed, or at its first check under a default group it has made
+none for, as when the process group starts after the detector, or is
+destroyed and started again. Every later check under that default group
+reuses it. Making a group is collective, so without CUDA every rank must
+construct the detector, or make that first check, in the same order
+relative to the other groups the ranks create. The group is left to
+process-group teardown, as the checkpoint manager's is. The detector
+refers to it, and to the default group it was made under, only weakly,
+so a detector that outlives its process group does not keep that
+process group alive. A live group would keep its store's server
+listening, and a new process group started through `env://` on the
+same port would reuse that server, with the old group's keys still in
+it.
 
 If `any_nan` is true but `local_nan` is false, the log line mentions
 "detected on another rank" so you can correlate which rank blew up from
