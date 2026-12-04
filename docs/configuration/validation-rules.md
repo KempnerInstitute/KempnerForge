@@ -287,6 +287,27 @@ File:
   too (for example `--adapter.hidden_dim=0 --adapter.pre_norm=`); see
   [Config sections](config-sections.md#adapter-adapterconfig).
 
+### `VisionEncoderConfig`
+
+File:
+[`kempnerforge/config/vision.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/vision.py).
+
+- `type` must name a registered vision encoder; the error lists them.
+- `path` stays empty with `type = "random"`, the default. The random test
+  encoder never reads a path, so a config that names a pretrained encoder's
+  path and no type would otherwise train on random features. The error offers
+  both fixes: set `type` to the encoder the path names (it lists the others
+  registered), or clear `path`. The check reads the TOML with the CLI
+  overrides laid over it, so a command line that swaps in the random encoder
+  over a config with a path clears the path too
+  (`--vision_encoder.type=random --vision_encoder.path=`).
+- `feature_dim >= 0` and `num_tokens >= 0`.
+- `mixed_precision` is `"bf16"`, `"fp32"` or unset.
+- `grad_reduce_dtype` is `"fp32"` or `"bf16"`.
+- `drop_pooling_head = true` needs a `type` whose builder declares a
+  `drop_pooling_head` parameter that can be passed by keyword (`"siglip2"`
+  among the built-in ones); `**kwargs` alone does not count.
+
 ## Cross-section rules in `JobConfig.__post_init__`
 
 File:
@@ -740,7 +761,9 @@ on the config after the CLI overrides, so a TOML can leave the path to
 built: with `vision_encoder.feature_dim = 0`, a model whose config has no
 `hidden_size` fails there, with an error that names `vision_encoder.path` and
 asks for `vision_encoder.feature_dim`, the width of the features its vision
-tower returns.
+tower returns. The reverse, a path with the random encoder, which never reads
+one, is refused when the config loads (see
+[`VisionEncoderConfig`](#visionencoderconfig)).
 
 ### `[video]` and the `[data]` Hugging Face fields
 

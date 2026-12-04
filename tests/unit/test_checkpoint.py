@@ -380,6 +380,44 @@ class TestCheckpointRetention:
         assert slept == []
         assert len(warnings) == 1 and "step_10" in warnings[0], warnings
 
+    @pytest.mark.parametrize("stray", ["step_best_directory", "step_best_link", "step_3_old"])
+    def test_an_entry_not_named_step_n_is_neither_counted_nor_removed(
+        self, tmp_path, monkeypatch, pruned_dirs, stray
+    ):
+        """Five saves with ``keep_last_n=3`` prune step_1 and step_2, as with no stray entry.
+
+        Nothing warns, and the entry is left as it was: ``step_best`` is not read as a step,
+        and ``step_3_old``, a copy holding a file, does not take step_3's place (#426). Each
+        pruned directory counts once: one that NFS kept is tried again at the next save.
+        """
+        from kempnerforge.checkpoint import manager as mgr_mod
+
+        if stray == "step_best_directory":
+            (tmp_path / "step_best").mkdir()
+        elif stray == "step_best_link":
+            (tmp_path / "step_2").mkdir()
+            (tmp_path / "step_best").symlink_to("step_2")
+        else:
+            (tmp_path / "step_3_old").mkdir()
+            (tmp_path / "step_3_old" / "keep.txt").write_text("backup")
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.config.keep_last_n = 3
+        warnings: list[str] = []
+        monkeypatch.setattr(mgr_mod.logger, "warning", lambda msg, *args: warnings.append(msg))
+        for step in range(1, 6):
+            mgr.save(step=step)
+
+        assert warnings == []
+        assert list(dict.fromkeys(pruned_dirs)) == [tmp_path / "step_1", tmp_path / "step_2"]
+        assert pruned_dirs.still_present() == []
+        assert os.readlink(tmp_path / "latest") == "step_5"
+        if stray == "step_best_directory":
+            assert (tmp_path / "step_best").is_dir()
+        elif stray == "step_best_link":
+            assert os.readlink(tmp_path / "step_best") == "step_2"
+        else:
+            assert (tmp_path / "step_3_old" / "keep.txt").read_text() == "backup"
+
 
 _PINNED_WITHOUT_GPU_CHILD = """
 import sys
@@ -2079,7 +2117,8 @@ class TestSaveCheckpointRegistration:
         replace, rmtree = os.replace, mgr_mod.shutil.rmtree
 
         def replaced(src, dst):
-            held.append((Path(dst).parent.name, lock.held))
+            if Path(dst).name == "metadata.json":
+                held.append((Path(dst).parent.name, lock.held))
             return replace(src, dst)
 
         def removed(path, *args, **kwargs):
@@ -3415,6 +3454,181 @@ class TestAFailedSaveCommitsNothing:
         mgr.wait()
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
         assert any("No space left" in message for message in warned), warned
+
+
+class TestDurableTrainState:
+    """``train_state.pt`` is replaced through a synced temp file, and the directories are synced.
+
+    A kill while ``train_state.pt`` is written leaves the file it replaces whole, and a crash
+    after a save keeps the names it renamed into place (#319).
+    """
+
+    def test_a_resave_killed_inside_torch_save_leaves_a_checkpoint_that_loads(
+        self, tmp_path, monkeypatch
+    ):
+        """A save of step 10 again is killed while it writes ``train_state.pt``.
+
+        The kill leaves the first half of the file it was writing. Written in place, that half
+        is what ``latest`` names, and every resume fails to unpickle it.
+        """
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        config = CheckpointConfig(dir=str(tmp_path))
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        model(torch.randn(2, 4)).sum().backward()
+        optimizer.step()
+        mgr = CheckpointManager(config, model, optimizer)
+        mgr.save(step=10, tokens_seen=40)
+        step_dir = tmp_path / "step_10"
+        saved = (step_dir / "train_state.pt").read_bytes()
+        save = torch.save
+
+        def killed_mid_write(obj, f, *args, **kwargs):
+            if not (isinstance(obj, dict) and "tokens_seen" in obj):
+                return save(obj, f, *args, **kwargs)
+            if isinstance(f, (str, os.PathLike)):
+                Path(f).write_bytes(saved[: len(saved) // 2])
+            else:
+                f.write(saved[: len(saved) // 2])
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as m:
+            m.setattr(torch, "save", killed_mid_write)
+            with pytest.raises(KeyboardInterrupt):
+                mgr.save(step=10, tokens_seen=40)
+
+        assert (step_dir / "train_state.pt").read_bytes() == saved
+        assert [name for name in _listing(step_dir) if name.endswith(".tmp")] == []
+        restored = torch.nn.Linear(4, 4)
+        loader = CheckpointManager(config, restored, torch.optim.AdamW(restored.parameters()))
+        step, tokens_seen, _ = loader.load()
+        assert (step, tokens_seen) == (10, 40)
+        assert torch.equal(restored.weight, model.weight)
+
+    @staticmethod
+    def _syncs_and_renames(monkeypatch) -> list[tuple[str, object]]:
+        """Record each fsync by the inode it syncs, and each replace and rename by the target."""
+        events: list[tuple[str, object]] = []
+        fsync, replace, rename = os.fsync, os.replace, os.rename
+
+        def synced(fd):
+            events.append(("fsync", os.fstat(fd).st_ino))
+            fsync(fd)
+
+        def replaced(src, dst):
+            replace(src, dst)
+            events.append(("replace", Path(dst).name))
+
+        def renamed(src, dst):
+            rename(src, dst)
+            events.append(("rename", Path(dst).name))
+
+        monkeypatch.setattr(os, "fsync", synced)
+        monkeypatch.setattr(os, "replace", replaced)
+        monkeypatch.setattr(os, "rename", renamed)
+        return events
+
+    def test_a_save_syncs_each_file_before_its_rename_and_the_step_before_latest_moves(
+        self, tmp_path, monkeypatch
+    ):
+        """The fsyncs, replaces and renames of a synchronous save, in order.
+
+        Each file is synced before it replaces the old one. The step directory is synced once
+        both are in place, before ``latest`` moves to it, and the checkpoint directory that holds
+        ``latest`` after.
+        """
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        events = self._syncs_and_renames(monkeypatch)
+        mgr.save(step=1)
+
+        step_dir = tmp_path / "step_1"
+        names = {
+            (step_dir / "train_state.pt").stat().st_ino: "train_state.pt",
+            (step_dir / "metadata.json").stat().st_ino: "metadata.json",
+            step_dir.stat().st_ino: "step_1",
+            tmp_path.stat().st_ino: "checkpoint.dir",
+        }
+        assert [(kind, names.get(what, what)) for kind, what in events] == [
+            ("fsync", "train_state.pt"),
+            ("replace", "train_state.pt"),
+            ("fsync", "metadata.json"),
+            ("replace", "metadata.json"),
+            ("fsync", "step_1"),
+            ("rename", "latest"),
+            ("fsync", "checkpoint.dir"),
+        ]
+
+    def test_a_save_syncs_each_stage_directory_before_latest_moves(self, tmp_path, monkeypatch):
+        """Under pipeline parallelism each stage's shards and ``.metadata`` are in a ``pp{k}``
+        of the step, and both stage directories are synced before ``latest`` names the step."""
+        for k in (0, 1):
+            (tmp_path / "step_1" / f"pp{k}").mkdir(parents=True)
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        events = self._syncs_and_renames(monkeypatch)
+        mgr.save(step=1)
+
+        stages = {(tmp_path / "step_1" / f"pp{k}").stat().st_ino for k in (0, 1)}
+        before = events[: events.index(("rename", "latest"))]
+        assert stages <= {what for kind, what in before if kind == "fsync"}
+
+    def test_an_amend_syncs_the_step_directory_after_its_rename(self, tmp_path, monkeypatch):
+        """A registrar's amend of a committed ``metadata.json`` survives a crash as well."""
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        registrar = _Registrar()
+        mgr.set_tracking_source(lambda: [dict(TestSaveTrackingSidecar.MLFLOW)])
+        mgr.set_checkpoint_registrar(registrar)
+        mgr.save(step=1)
+        events = self._syncs_and_renames(monkeypatch)
+        registrar.records[0]("mlflow", {"model_id": "m-1"})
+
+        step_dir = tmp_path / "step_1"
+        names = {
+            (step_dir / "metadata.json").stat().st_ino: "metadata.json",
+            step_dir.stat().st_ino: "step_1",
+        }
+        assert [(kind, names.get(what, what)) for kind, what in events] == [
+            ("fsync", "metadata.json"),
+            ("replace", "metadata.json"),
+            ("fsync", "step_1"),
+        ]
+        sidecar = json.loads((step_dir / "metadata.json").read_text())
+        assert sidecar["tracking"][0]["model_id"] == "m-1"
+
+    @pytest.mark.parametrize(("code", "level"), [("EINVAL", "debug"), ("EIO", "warning")])
+    def test_a_directory_that_cannot_be_synced_fails_no_save(
+        self, tmp_path, monkeypatch, code, level
+    ):
+        """A directory sync is best effort: a filesystem that refuses one, as some answer with
+        ``EINVAL``, is logged at debug level, any other error as a warning, and the save
+        commits either way. A save without pipeline parallelism syncs two directories: the
+        step's before ``latest`` moves, and the one that holds ``latest`` after."""
+        import errno
+
+        from kempnerforge.checkpoint import manager as mgr_mod
+
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        fsync = os.fsync
+        refused: list[str] = []
+
+        def no_directories(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                refused.append(code)
+                raise OSError(getattr(errno, code), os.strerror(getattr(errno, code)))
+            fsync(fd)
+
+        logged: dict[str, list[str]] = {"debug": [], "warning": []}
+        for name, seen in logged.items():
+            monkeypatch.setattr(mgr_mod.logger, name, lambda msg, *a, seen=seen: seen.append(msg))
+        monkeypatch.setattr(os, "fsync", no_directories)
+        mgr.save(step=1)
+
+        assert os.readlink(tmp_path / "latest") == "step_1"
+        assert len(refused) == 2
+        synced = [m for m in logged[level] if m.startswith("Could not fsync directory")]
+        assert len(synced) == 2, logged
+        other = "warning" if level == "debug" else "debug"
+        assert [m for m in logged[other] if "fsync" in m] == []
 
 
 class TestSyncBarrierGroup:

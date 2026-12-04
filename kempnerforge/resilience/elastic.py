@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,12 +146,8 @@ def resolve_resume_path(
         )
 
     step_dirs = sorted(
-        (
-            d
-            for d in base.iterdir()
-            if d.is_dir() and d.name.startswith("step_") and d.name.split("_")[1].isdigit()
-        ),
-        key=lambda d: int(d.name.split("_")[1]),
+        (d for d in base.iterdir() if d.is_dir() and re.fullmatch(r"step_[0-9]+", d.name)),
+        key=lambda d: int(d.name.removeprefix("step_")),
         reverse=True,
     )
 
