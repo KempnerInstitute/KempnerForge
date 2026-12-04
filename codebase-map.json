@@ -2465,10 +2465,10 @@
           "TestOneProcess(2)",
           "TestClaimersInProcesses(1)",
           "TestRelease(6)",
-          "TestManager(8)",
+          "TestManager(11)",
           "TestLatestLink(2)"
         ],
-        "count": 63
+        "count": 66
       },
       "tests/unit/test_collective_timeouts.py": {
         "classes": [
