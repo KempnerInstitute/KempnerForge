@@ -457,7 +457,10 @@ committed and the save still succeeds on every rank.
   only that a save completed (DCP's `.metadata`, and `train_state.pt`
   and `metadata.json` when the shards hold optimizer state), not the
   contents. If DCP can't load from the resolved path, `ckpt_mgr.load`
-  raises and training aborts.
+  raises on every rank and training aborts. Under pipeline parallelism,
+  where each stage reads its own shards, the stages whose read succeeded
+  raise too, naming the ranks whose read failed, instead of waiting for
+  them.
 - **Checkpoint without `train_state.pt`**: when `load_path` names a
   checkpoint whose shards hold optimizer state but that has no
   `train_state.pt`, or `latest` does and no checkpoint in `dir` is

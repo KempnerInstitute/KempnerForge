@@ -919,12 +919,13 @@ class TestResume:
         assert scheduler.last_epoch == 0
 
     @pytest.mark.parametrize("rank", [0, 1])
-    def test_a_weights_only_warm_start_issues_only_the_path_broadcast_and_the_model_check(
+    def test_a_weights_only_warm_start_issues_only_the_collectives_of_the_model_load(
         self, tmp_path, monkeypatch, rank
     ):
         """Every rank skips the same checks, so besides the model load, which every rank enters,
-        the only collectives are rank 0's broadcast of the checkpoint it resolved and the model
-        check, which gathers every rank's model on rank 0 and broadcasts its verdict."""
+        the only collectives are rank 0's broadcast of the checkpoint it resolved, the model
+        check, which gathers every rank's model on rank 0 and broadcasts its verdict, and the
+        agreement on the outcome of the read."""
         import kempnerforge.checkpoint.manager as mgr_mod
 
         self._save(tmp_path, {"head": 2.0})
@@ -938,6 +939,7 @@ class TestResume:
         assert self._past_the_path(calls) == [
             ("gather", "GLOO_GROUP", step_dir),
             ("broadcast", 0, [None]),
+            ("all_reduce", "GLOO_GROUP", [0, 0]),
         ]
         assert loaded == [["model"]]
 
