@@ -401,6 +401,20 @@ print(f"cuda={torch.cuda.is_available()} equal={equal}")
 """
 
 
+def _interrupt_first_result(monkeypatch, future: Future) -> None:
+    """Make the first ``future.result()`` raise ``KeyboardInterrupt``, as an interrupt that
+    lands in a wait does; every later call returns or raises how the write ended."""
+    result = future.result
+    interrupts = [KeyboardInterrupt()]
+
+    def interrupted(timeout: float | None = None) -> object:
+        if interrupts:
+            raise interrupts.pop()
+        return result(timeout)
+
+    monkeypatch.setattr(future, "result", interrupted)
+
+
 class TestAsyncCheckpointer:
     def test_default_mode_is_disabled(self):
         ckpt = AsyncCheckpointer()
@@ -490,6 +504,22 @@ class TestAsyncCheckpointer:
         with pytest.raises(KeyboardInterrupt):
             ckpt.wait()
         assert ckpt.is_pending
+
+    def test_a_wait_interrupted_after_the_write_failed_keeps_its_error(self, monkeypatch):
+        """An interrupt that lands in ``result()`` once the write has failed keeps the save
+        pending, so the next ``wait()`` raises the write's error, once."""
+        failed: Future[None] = Future()
+        failed.set_exception(OSError(28, "No space left on device"))
+        _interrupt_first_result(monkeypatch, failed)
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt._pending_future = failed
+        with pytest.raises(KeyboardInterrupt):
+            ckpt.wait()
+        assert ckpt.is_pending and not ckpt.is_flushing
+        with pytest.raises(OSError, match="No space left"):
+            ckpt.wait()
+        assert not ckpt.is_pending
+        ckpt.wait()
 
     def test_save_waits_for_previous(self, monkeypatch, tmp_path):
         from unittest.mock import MagicMock
@@ -3165,6 +3195,26 @@ class TestAFailedSaveCommitsNothing:
         assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_3")]
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_3").resolve()
         assert not mgr.has_pending_save
+
+    def test_a_wait_interrupted_after_a_failed_flush_commits_nothing(self, tmp_path, monkeypatch):
+        """An interrupt lands in ``wait()`` once step 1's flush has failed: the save stays
+        pending, the next ``wait()`` raises the flush's error, and ``latest`` never names
+        step 1. Step 2 is then written and committed."""
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch, OSError(28, "No space left on device"))
+        mgr.save(step=1)
+        _interrupt_first_result(monkeypatch, mgr._async_ckpt._pending_future)
+        with pytest.raises(KeyboardInterrupt):
+            mgr.wait()
+        assert mgr.has_pending_save
+        with pytest.raises(OSError, match="No space left"):
+            mgr.wait()
+        assert not (tmp_path / "latest").exists()
+        assert not mgr.has_pending_save
+        mgr.save(step=2)
+        mgr.wait()
+        assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_2")]
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_2").resolve()
 
     @pytest.mark.parametrize("failing", ["mkdir", "state"])
     def test_a_save_that_fails_before_its_write_still_commits_the_one_before(

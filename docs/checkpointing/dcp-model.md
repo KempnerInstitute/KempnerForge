@@ -220,12 +220,14 @@ wraps DCP's `save` / `async_save` behind a mode flag:
 Every `save()` call first does `self.wait()` — the previous async
 save must fully complete before starting a new one. This avoids
 holding two CPU snapshots at once and avoids racing on the same
-directory. `wait()` lets go of a save only once its write has ended,
-whether it succeeded or failed, so a save whose write failed raises its
-error once, from the first `wait()` or `save()` that finds it, and the
-next `save()` writes again. A wait interrupted before the write ends,
-as by `KeyboardInterrupt`, keeps the save pending, so a write that is
-still running is not dropped and still reads as flushing (see below).
+directory. `wait()` lets go of a save only once it returns or raises
+the write's own error, so a save whose write failed raises its error
+once, from the first `wait()` or `save()` that finds it, and the next
+`save()` writes again. A wait interrupted, as by `KeyboardInterrupt`,
+keeps the save pending, also when the write has already ended: a write
+that is still running is not dropped and still reads as flushing (see
+below), and the next `wait()` raises the error of a write that failed,
+so `latest` never names its step.
 
 With `"async_with_pinned_mem"`, the first save allocates and pins a CPU
 copy of the rank's state. Later saves refill the copy of every tensor whose

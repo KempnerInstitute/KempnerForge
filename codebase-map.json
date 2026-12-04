@@ -1560,7 +1560,7 @@
           ],
           "methods": [
             "save(state_dict, checkpoint_id, process_group, planner)",
-            "wait() (raises a failed save's error once: the save stops being pending only once its write has ended, so the next save writes; an interrupted wait keeps a running write pending and flushing)"
+            "wait() (raises a failed save's error once: the save stops being pending only once a wait returns or raises the write's own error, so the next save writes; an interrupted wait keeps the save pending, a running write flushing and a failed write's error for the next wait)"
           ]
         }
       },
@@ -1970,7 +1970,7 @@
           "TestBuildTrainState(4)",
           "TestRestoreTrainState(5)",
           "TestCheckpointRetention(9)",
-          "TestAsyncCheckpointer(20)",
+          "TestAsyncCheckpointer(21)",
           "TestDataloaderStatePersistence(9)",
           "TestIntersectFreezeMetaByModule(4)",
           "TestPeekSavedStep(5)",
@@ -1982,7 +1982,7 @@
           "TestWeightsOnlyWarmStart(8)",
           "TestLoadVLMFreezeCompare(9)",
           "TestAsyncLatestSymlinkSafety(32)",
-          "TestAFailedSaveCommitsNothing(19)",
+          "TestAFailedSaveCommitsNothing(20)",
           "TestSyncBarrierGroup(6)",
           "TestCheckpointManagerLoad(3)",
           "TestResumeWithUnsteppedParameters(18)",
@@ -2000,7 +2000,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 361
+        "count": 363
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [

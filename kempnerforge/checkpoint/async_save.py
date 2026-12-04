@@ -153,19 +153,23 @@ class AsyncCheckpointer:
     def wait(self) -> None:
         """Block until any pending async save completes, and raise its error if it failed.
 
-        The save stops being pending once its write has ended, so a failed save's error is
-        raised once, by the first ``wait`` or ``save`` that finds it, and the next ``save``
-        writes again. A wait interrupted before the write ends, as by ``KeyboardInterrupt``,
-        leaves the save pending, so a write that is still running is not lost.
+        The save stops being pending once a wait returns or raises the write's own error
+        (``CancelledError`` for a cancelled write), so a failed save's error is raised once,
+        by the first ``wait`` or ``save`` that finds it, and the next ``save`` writes again.
+        A wait interrupted, as by ``KeyboardInterrupt``, leaves the save pending, also when
+        the write has already ended, so neither a write that is still running nor the error
+        of one that failed is lost: the next wait waits for the write, or raises its error.
         """
         future = self._pending_future
         if future is None:
             return
         try:
             future.result()
-        finally:
-            if future.done():
+        except BaseException as error:
+            if future.done() and (future.cancelled() or future.exception() is error):
                 self._pending_future = None
+            raise
+        self._pending_future = None
         logger.info("Async checkpoint completed")
 
     @property
