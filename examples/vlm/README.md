@@ -106,7 +106,7 @@ uv run torchrun --nproc_per_node=4 examples/vlm/train.py \
 # Quick smoke: random encoder (no weight download), a few clips, few steps
 uv run torchrun --nproc_per_node=2 examples/vlm/train.py \
     examples/vlm/configs/vlm_video_webvid.toml \
-    --vision_encoder.type=random --vision_encoder.num_tokens=196 \
+    --vision_encoder.type=random --vision_encoder.path= --vision_encoder.num_tokens=196 \
     --vision_encoder.feature_dim=768 --video.max_samples=256 --train.max_steps=20
 ```
 

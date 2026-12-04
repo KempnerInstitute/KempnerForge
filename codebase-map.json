@@ -435,7 +435,7 @@
           "purpose": "Base class for vision encoders. Subclasses provide `forward(pixel_values) -> features` of shape (B, num_tokens, feature_dim)"
         },
         "RandomVisionEncoder(VisionEncoder)": {
-          "purpose": "Test-stub vision encoder: deterministic random features by image_id hash. No download; used for VLM smokes"
+          "purpose": "Test-stub vision encoder: deterministic random features seeded per image from seed plus a hash of that image's float32 bytes, so an image gets the same tokens at any batch size, position or CPU thread count and on any device. No download; used for VLM smokes"
         },
         "_HFVisionEncoder(VisionEncoder)": {
           "purpose": "Wraps a HuggingFace vision model (SigLIP2 or CLIP). Optionally strips the [CLS] token. Stays in HF's loaded dtype; the adapter casts at the boundary. feature_dim is the builder's, else the tower config's hidden_size; a config without one raises asking for vision_encoder.feature_dim"
@@ -448,6 +448,7 @@
       ],
       "tested_by": [
         "tests/unit/test_vision.py::TestRandomVisionEncoder",
+        "tests/unit/test_vision.py::TestRandomVisionEncoderBatchInvariance",
         "tests/unit/test_vision.py::TestHFEncoders",
         "tests/unit/test_vision.py::TestVisionEncoderRegistry",
         "tests/unit/test_vision.py::TestHFVisionEncoderMocked"
@@ -2417,11 +2418,12 @@
       "tests/unit/test_vision.py": {
         "classes": [
           "TestRandomVisionEncoder(6)",
+          "TestRandomVisionEncoderBatchInvariance(5)",
           "TestHFEncoders(1)",
           "TestVisionEncoderRegistry(3)",
           "TestHFVisionEncoderMocked(11)"
         ],
-        "count": 21
+        "count": 26
       },
       "tests/unit/test_cross_attention.py": {
         "classes": [

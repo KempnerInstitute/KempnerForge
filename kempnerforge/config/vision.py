@@ -11,9 +11,10 @@ Field summary:
   (see ``registry.register_vision_encoder``). Defaults to ``"random"``
   for tests; production configs set ``"siglip2"`` / ``"clip"`` etc.
 - ``path`` is the HF Hub id or local path passed to the encoder
-  builder. Empty string is accepted for stub encoders (``"random"``);
-  ``JobConfig.validate`` refuses it for the HF-backed ``"siglip2"`` and
-  ``"clip"``.
+  builder. The ``"random"`` stub never reads it, so a non-empty path with
+  that type, the default, is refused here: it would otherwise train on random
+  features in place of the encoder the path names. ``JobConfig.validate``
+  refuses an empty path for the HF-backed ``"siglip2"`` and ``"clip"``.
 - ``feature_dim`` is the output feature dim of the encoder. ``0`` means
   "infer from the encoder at build time"; an HF-backed encoder reads its
   model config's ``hidden_size``, and its build raises when that is
@@ -87,6 +88,14 @@ class VisionEncoderConfig:
         if self.type not in registered:
             raise ValueError(
                 f"Unknown vision_encoder.type: {self.type!r}. Registered: {sorted(registered)}."
+            )
+        if self.type == "random" and self.path:
+            others = sorted(name for name in registered if name != "random")
+            raise ValueError(
+                f"vision_encoder.path = {self.path!r} is set, but vision_encoder.type is "
+                "'random' (the default when type is not set), the test encoder, which never "
+                "reads a path. Set vision_encoder.type to the encoder the path names (one of "
+                f"{others}), or clear vision_encoder.path to use the random encoder."
             )
         if self.feature_dim < 0:
             raise ValueError(
