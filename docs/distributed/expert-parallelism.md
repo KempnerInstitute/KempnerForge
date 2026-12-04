@@ -135,9 +135,10 @@ which places each rank's experts among all `num_experts`:
 
 Packed weights that FSDP shards need torch 2.10 or newer for this:
 joining the EP mesh to FSDP's uses `DeviceMesh._get_root_mesh`, which
-arrived in 2.10. `pyproject.toml` allows torch 2.6 and newer, and with
-torch 2.6 to 2.9 a save or load of such a layer raises and names the
-version it needs. Unpacked experts need no particular torch version.
+arrived in 2.10. The torch floor in `pyproject.toml` is 2.12, so every
+supported install has it; on an older torch a save or load of such a
+layer raises and names the version it needs. Unpacked experts need no
+particular torch version.
 
 The presented tensors are views of each rank's own, so a save copies,
 gathers and sends nothing more than DCP writes, and each expert is
@@ -200,7 +201,12 @@ EP runs after TP and before FSDP2 — see
   (`torch._grouped_mm`) doesn't go through `Float8Linear.forward`, so
   FP8 applied there is ineffective and adds surprise failures.
   See [FP8 § Exclusion rules](fp8.md#exclusion-rules).
-- **EP + VLM**: `JobConfig.validate` rejects `ep > 1` for
+- **EP + VLM**: `JobConfig.validate` rejects `ep > 1` for a VLM arch
+  whose config class does not turn on `supports_expert_parallel`, which
+  is off for a class derived directly from `VLMConfig` until it overrides
+  it, so an arch a plugin registers that way runs EP only once its author
+  turns it on; a subclass of an in-tree config class inherits that class's
+  answer. `joint_decoder` and `cross_attention` turn it on. It stays off for
   `vlm.arch = "mot"`, whose blocks the per-sub-module wrap above cannot
   take (it expects `layer.attention` and `layer.mlp`, and `MoTBlock` has
   `attn` and per-modality experts), and for `vlm.arch = "moma"`, whose

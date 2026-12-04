@@ -131,6 +131,7 @@ export DATA=/path/to/tokenized/fineweb-edu     # tokenized_*.bin shards
 export PARTITION=<gpu-partition>               # 4 GPUs per node
 export ACCOUNT=<slurm-account>
 export QOS=<qos>                               # only if your site requires one
+uv tool install kempnerpulse==0.5.0            # telemetry only, see "Telemetry capture" below
 
 # 1. Validate the path on 2 nodes first. Do not debug at 160 GPUs.
 bash weak_scaling_160gpu_bench.sh preflight
@@ -148,3 +149,30 @@ uv run python parse_results.py results
 `parse_results.py results` reproduces the Results, weak-scaling and telemetry tables above
 exactly, so the numbers here can be re-derived rather than trusted. `results/` holds the 13 logs
 behind them plus the telemetry CSVs, and the driver's config list covers exactly those 13.
+
+### Telemetry capture
+
+The telemetry table needs [KempnerPulse](https://github.com/KempnerInstitute/kempnerpulse), which
+reads NVIDIA DCGM counters through `dcgmi`, so the GPU nodes must run the DCGM host engine. The
+committed CSVs came from a source build of the code later released as KempnerPulse 0.5.0, which
+still reported version 0.4.1; the 0.4.1 release writes the same columns. `run_one.sbatch` starts
+[`pulse_capture.sh`](pulse_capture.sh) 120 s into each job. The script finds `kempnerpulse`
+through `$KEMPNERPULSE` when set, otherwise `PATH`, then `~/.local/bin` (where `uv tool install`
+puts it), and takes three snapshots 20 s apart:
+
+```bash
+kempnerpulse --once --export --show-all --backend dcgm > results/pulse/<config>_<host>_s<k>.csv
+```
+
+When the script or `kempnerpulse` is missing, the job's `<config>.slurm-<jobid>.err` file in the
+results directory says that no telemetry was captured, and the config gets no telemetry row. A
+snapshot that fails or comes back empty is dropped, and the same file says so.
+
+- **Batch node only.** The snapshots come from the node that runs the batch script, normally
+  the job's first node, so a row covers 4 of the config's GPUs: at most 12 samples (`n`) per
+  run, 3 snapshots of 4 GPUs. `parse_results.py` averages only the GPUs above 20% utilization.
+  The `70b_096gpu_tp4_fsdp24` row above has `n=16` because it mixes two attempts (see Reruns).
+- **Reruns.** A rerun into the same results directory replaces the config's log, but replaces
+  its snapshots only when the batch script lands on the same node. Otherwise `parse_results.py`
+  averages the old and new runs' snapshots into one row. Delete `results/pulse/<config>_*.csv`
+  before rerunning a config, or point `RESULTS_DIR` at a fresh directory.

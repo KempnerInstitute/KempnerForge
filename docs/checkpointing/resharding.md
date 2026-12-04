@@ -43,10 +43,23 @@ checkpoint on every rank, naming the tensors it lacks (see
 | `tp` | yes | Heads must still divide evenly |
 | `ep` | yes | `num_experts` must still divide evenly; see [EP](#ep-every-expert-under-its-global-index) |
 | World size | yes | Pure rebalance across fewer/more ranks |
-| **`pp` stage count** | **no** | Per-stage `pp{N}/` subdirs; changing `pp` reassigns layers and moves the embedding/output to different stages. The weights move by conversion, and a PP run loads a checkpoint saved without PP; see [PP](#pp-the-one-special-case) |
+| **`pp` stage count** | **no** | Per-stage `pp{N}/` subdirs; changing `pp` reassigns layers and moves the embedding/output to different stages. The weights move by conversion, and a PP run loads a checkpoint saved without PP, optimizer state included; see [PP](#pp-the-one-special-case) |
 | Precision (bf16 → fp32) | yes | DCP upcasts on load |
 | Add a new parameter | no | Not in `.metadata` → `... lacks N model tensors this run loads`; see Missing tensors below |
 | Rename a parameter | no | Old name not in `.metadata` → error (or you patch the state dict keys before `load_state_dict`) |
+| MoE expert packing (`moe_packed_experts`) | no | Packed experts are saved as `up_w` and `down_w`, with `gate_w` for SwiGLU experts, and unpacked ones as `experts.{i}.*`, so neither checkpoint holds the other's names. The load refuses the other layout before it reads a tensor, naming the setting it was saved with. `dcp-to-hf` under that setting, then `hf-to-dcp` under the new one, carries the weights over with a fresh optimizer |
+
+`tests/unit/test_checkpoint_resharding.py` checks the `dp_shard`,
+`dp_replicate`, `tp` and world size rows on CPU gloo ranks. A run trains
+two steps and saves, and a run on another mesh resumes the checkpoint as
+auto-resume does: `dp_shard` 4 to 2 and 2 to 4, `dp_shard=2` with `tp=2`
+to `dp_shard=2`, `dp_shard=2` to HSDP (`dp_replicate=2`, `dp_shard=2`),
+and HSDP to `dp_shard=2` with `tp=2`. Every weight, every optimizer state
+tensor and every param group setting (the saving run gives each group a
+learning rate of its own) loads exactly as saved, and the next training
+step gives the loss and weights the saving run's did, up to the order of
+its sums. The `ep` row is checked by `tests/unit/test_ep_checkpoint.py`,
+and the packing row by the same resharding tests.
 
 The table is about model and optimizer state, which is all DCP reshards. The
 dataloader position and the RNG streams live outside DCP and are saved per
@@ -74,16 +87,41 @@ its layout, and before reading any shard, every rank refuses with a
   `scripts/eval.py`.
 
 A PP run loads a checkpoint saved without PP, such as the output of
-`hf-to-dcp`: each stage loads its own layers from the one DCP index,
-through `checkpoint.load_path` or auto-resume. Of its DCP state a
-stage loads the model weights alone: the saved optimizer param groups
-are the whole model's, not one stage's, so a load that would restore
-the optimizer state such a checkpoint holds is refused, also on
-auto-resume. To continue from its
-weights with a fresh optimizer, set `checkpoint.load_path` to it with
-`checkpoint.exclude_from_loading = ["optimizer"]` (add
+`hf-to-dcp` or the run's own checkpoint from before it moved onto PP:
+each stage loads its own layers from the one DCP index, through
+`checkpoint.load_path` or auto-resume, and the optimizer state the
+checkpoint holds for them, so a run that moves onto PP keeps its
+optimizer moments. The saved optimizer param groups are the whole
+model's, and a stage's groups need not stand at their positions: Muon
+keeps no empty group, so a middle stage, which holds neither the
+token embedding nor the output head, has one AdamW group fewer. Each
+group of a stage instead takes, from the saved group that lists its
+parameters, the settings its own group has, as a load without PP
+reads them. Before any tensor is read, every rank refuses the
+optimizer state with a `RuntimeError` when a stage's groups do not
+split the saved ones: no saved group lists some of the parameters of
+one of its groups (as when the stage trains parameters the saved run
+did not), or several do, or two of its groups hold parameters of the
+same saved group, or a group holding none of the saved run's
+parameters has no empty saved group in its place. Every rank also
+refuses it when a saved group lacks a setting of the stage's group
+that takes it, other than the ones an optimizer fills in for an older
+checkpoint, as a load without PP does, and when the checkpoint holds
+neither state nor a never-stepped record for one of a stage's
+parameters, as one saved before that record was kept does for a
+parameter that never stepped, whose read would otherwise fail on that
+stage alone while the others wait. To continue from the weights with
+a fresh optimizer instead, set `checkpoint.load_path` to the
+checkpoint with `checkpoint.exclude_from_loading = ["optimizer"]` (add
 `"train_state"` to also restart the step, schedule and data
-position), in a `checkpoint.dir` that holds no checkpoint yet.
+position), in a `checkpoint.dir` that holds no checkpoint yet. An
+auto-resume onto PP usually changes the world size or the
+data-parallel layout, and then it also needs
+`checkpoint.ignore_rank_state_mismatch` (see
+[Scaling a run to a different world size](#scaling-a-run-to-a-different-world-size));
+it does not when neither changes, as when a run without data
+parallelism moves from TP to PP on the same ranks. A
+`checkpoint.load_path` warm start does not check the topology.
 
 To change `pp`, or to load a PP checkpoint without PP, carry the
 weights over: `dcp-to-hf` exports the stages as one model (see

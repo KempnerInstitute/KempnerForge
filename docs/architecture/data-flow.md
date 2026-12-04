@@ -304,14 +304,19 @@ In order:
 - **Profiler** — `prof.step()` advances the `torch.profiler` schedule.
 - **Checkpoint** (`checkpoint.should_save(step)`: `dyn_ckpt_window`
   milestones inside the window, every `checkpoint.interval` steps outside
-  it) — `ckpt_mgr.save` writes a DCP checkpoint asynchronously and
-  updates the `latest` symlink.
+  it) — `ckpt_mgr.save` writes a DCP checkpoint. A synchronous save
+  moves the `latest` symlink to it at once; an async one, written in the
+  background, moves it at the first step at which no rank is still
+  writing it (the shutdown vote below carries that flag).
 - **Graceful shutdown** — if SIGTERM/SIGUSR1 fired,
   whichever rank it reached (the ranks vote over a gloo group of their
   own, and a rank the vote stops arms its own forced-exit timer), every
   rank writes `ckpt_mgr.save(step)` as the emergency checkpoint, then
   exits; a step the checkpoint above already saved is not saved again,
-  and the loop waits for that save. A NaN-skipped
+  and the loop waits for that save. With no shutdown pending, the same
+  vote tells whether any rank is still writing a pending async save; once
+  none is, every rank drains it with `ckpt_mgr.wait()`, which moves
+  `latest` to it. A NaN-skipped
   step (section 7) runs this check too; the checkpoint above never
   saves such a step, so it writes its own emergency checkpoint, but
   only if an all-reduced check finds every rank's parameters finite.

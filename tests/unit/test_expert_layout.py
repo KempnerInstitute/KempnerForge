@@ -265,7 +265,20 @@ class TestCheckSavedExperts:
     def test_layers_the_checkpoint_does_not_hold_are_left_to_the_load(self):
         """A checkpoint without the layer's experts, such as a dense one, is not refused here."""
         check_saved_experts(_model(), _index(experts=0), "ckpt")
-        check_saved_experts(_model(packed=True), _index(), "ckpt")
+        check_saved_experts(_model(packed=True), _index(experts=0), "ckpt")
+
+    @pytest.mark.parametrize("packed", [False, True], ids=["unpacked_model", "packed_model"])
+    def test_a_checkpoint_of_the_other_expert_layout_is_refused(self, packed):
+        """Packed and unpacked experts have other names, so DCP would find none of the model's;
+        the refusal names the setting the checkpoint was saved with."""
+        index = _index() if packed else _index(packed_rows=4)
+        with pytest.raises(ValueError) as error:
+            check_saved_experts(_model(packed), index, "ckpt/step_4")
+        message = str(error.value)
+        assert message.startswith(f"ckpt/step_4 holds the experts of {LAYER} ")
+        assert f"saved with model.moe_packed_experts = {str(not packed).lower()}" in message
+        assert f"built with model.moe_packed_experts = {str(packed).lower()}" in message
+        assert "dcp-to-hf" in message and "hf-to-dcp" in message
 
 
 class TestRootLayer:

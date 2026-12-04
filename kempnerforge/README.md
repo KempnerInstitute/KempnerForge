@@ -7,7 +7,7 @@
   <a href="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/docs.yml"><img src="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/docs.yml/badge.svg" alt="Docs"/></a>
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"/></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.12+-blue.svg" alt="Python 3.12+"/></a>
-  <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/pytorch-2.4+-ee4c2c.svg" alt="PyTorch 2.4+"/></a>
+  <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/pytorch-2.12+-ee4c2c.svg" alt="PyTorch 2.12+"/></a>
   <a href="../docs/claude-ready.md"><img src="https://img.shields.io/badge/agent--ready-v0.1-4c8eda.svg" alt="Agent-ready v0.1"/></a>
 </p>
 
@@ -117,7 +117,7 @@ Full 14-configuration sweep: [`benchmarks/mfu_scaling/`](../benchmarks/mfu_scali
 
 ## Quick start
 
-Prerequisites: Python ≥ 3.12 (auto-fetched by uv via `.python-version` if not present), PyTorch ≥ 2.4 (CUDA), [uv](https://docs.astral.sh/uv/).
+Prerequisites: Python ≥ 3.12 (auto-fetched by uv via `.python-version` if not present), PyTorch ≥ 2.12 (CUDA), [uv](https://docs.astral.sh/uv/).
 
 ```bash
 # Install
@@ -178,7 +178,7 @@ Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, and FSDP2 compatibility
 | Feature | Status | Impact |
 |---------|:------:|--------|
 | Router improvements (sequence aux loss, gradient scaling, adaptive bias) | **Done** | Training quality |
-| FP8 mixed precision (FSDP, no TP) | **Done** | 2x compute throughput |
+| FP8 mixed precision (FSDP, no TP) | **Done** | FP8 GEMM peak is 2x bf16 on H100/H200; end-to-end speedup not yet measured |
 | Pipeline parallelism for MoE (PP+EP+TP composition) | Blocked | Required for 100B+ |
 | Communication-computation overlap (async EP dispatch) | Planned | 15-30% throughput |
 | Node-limited expert routing (bounded cross-node traffic) | Planned | Scale to 64+ GPUs |

@@ -88,7 +88,7 @@ def main() -> None:
     rank, local_rank, world_size = get_world_info()
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
 
-    config.validate(world_size)
+    config.validate(world_size, training=False)
     device_mesh = init_distributed(config.distributed, seed=config.train.seed)
     apply_matmul_precision(config.train)
 

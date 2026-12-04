@@ -14,7 +14,7 @@ from kempnerforge.resilience.health import (
     check_gpu_health,
     check_nccl_health,
 )
-from kempnerforge.resilience.signal_handler import ShutdownHandler
+from kempnerforge.resilience.signal_handler import ShutdownHandler, resolve_shutdown_timeouts
 
 __all__ = [
     "NaNDetector",
@@ -28,4 +28,5 @@ __all__ = [
     "is_slurm_requeue",
     "log_job_info",
     "resolve_resume_path",
+    "resolve_shutdown_timeouts",
 ]

@@ -120,7 +120,14 @@ uv run python benchmarks/weak_scaling_160gpu/parse_results.py \
 ```
 
 `parse_results.py` regenerates every table in the report from the committed
-logs, so the numbers can be re-derived rather than trusted.
+logs, so the numbers can be re-derived rather than trusted. A new run fills
+the GPU telemetry table only when
+[KempnerPulse](https://github.com/KempnerInstitute/kempnerpulse) is
+available on the GPU nodes. The committed CSVs came from a source build of
+the code later released as 0.5.0, which still reported version 0.4.1 (the
+0.4.1 release writes the same columns). The report's
+[Telemetry capture](https://github.com/KempnerInstitute/KempnerForge/tree/main/benchmarks/weak_scaling_160gpu#telemetry-capture)
+section has the command and what it covers.
 
 ## 175B dense on 360 GPUs
 
@@ -157,7 +164,8 @@ healthy but unconverged.
   full activation checkpointing are.
 - **`grad_accum > 1` OOMs at 175B.** With gradient accumulation FSDP2 keeps
   the unsharded fp32 gradient across microbatches, roughly the model size
-  in fp32 divided by TP, about 87 GB. The failure is sequence-independent.
+  in fp32 divided by TP, about 175 GB per GPU at TP 4, more than an H200
+  holds. The failure is sequence-independent.
   Scale the batch instead: `batch_size=1` reaches only 8.1% MFU because one
   microbatch cannot amortize the FSDP collectives, while `batch_size=8`
   reaches the same global batch in one forward/backward at 47.7%.

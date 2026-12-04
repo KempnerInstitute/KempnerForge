@@ -170,8 +170,10 @@ checkpoints/step_1000/
 `metadata.json` records the degree as `pp`, and a load compares it
 with the run's before it reads any shard: a stage checkpoint loads
 only at the `pp` it was saved with, and a PP run loads each stage's
-own layers from a checkpoint saved without PP, but not its optimizer
-state. The
+own layers from a checkpoint saved without PP, with their optimizer
+state: each of the stage's param groups takes the settings of the
+saved group that lists its parameters, since the saved groups are the
+whole model's. The
 module `kempnerforge/checkpoint/layout.py` reads a checkpoint's
 layout; see
 [Resharding § PP](resharding.md#pp-the-one-special-case) for what each
@@ -228,8 +230,16 @@ the slowest rank stalled for 0.67 s on the first pinned save and 0.13 to
 0.18 s on later ones, against about 0.6 s for `"async"`.
 
 `dcp.async_save()` returns a future, and `wait()` calls its `.result()`,
-which blocks until the background writer has flushed to disk. Training calls `ckpt_mgr.wait()` once before shutdown
-(`training/loop.py::run_training_loop`) to flush any pending save.
+which blocks until the background writer has flushed to disk, then moves
+`latest` to the save. The training loop does not leave that to the next
+save: at the end of every step its shutdown vote also all-reduces each
+rank's `CheckpointManager.flushing`, which reads the future's `done()`
+without blocking, and at the first step at which no rank is still
+writing, every rank calls `ckpt_mgr.wait()`, which no longer blocks on
+the write (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)). The
+loop calls `ckpt_mgr.wait()` once more before shutdown
+(`training/loop.py::run_training_loop`) to flush a save still pending.
 
 ## Process groups
 

@@ -34,8 +34,7 @@ else:
 if self.drop_last:
     indices = indices[: self.total_size]   # total = num_samples * num_replicas
 else:
-    padding = self.total_size - len(indices)
-    indices += indices[:padding]
+    indices = _pad_to_multiple(indices, self.num_replicas)
 
 # Stride partition
 indices = indices[self.rank : self.total_size : self.num_replicas]
@@ -65,6 +64,13 @@ else:
     self.num_samples = math.ceil(total / num_replicas)
     self.total_size  = self.num_samples * num_replicas      # padded by wrap-around
 ```
+
+Without `drop_last`, the padding repeats the shuffled list from its
+start, as many times as it takes to reach `total_size`, so even a
+dataset with fewer samples than half the ranks gives every rank
+`num_samples` indices (torch's `DistributedSampler` pads the same way).
+`MixtureSampler` pads each sub-dataset this way before it takes the
+rank's stride slice.
 
 KempnerForge defaults to `drop_last=True` in every call site. Losing
 a handful of samples per epoch at world sizes of 16-64 is a
@@ -116,6 +122,28 @@ In `__init__` (and re-run by `update_weights`):
    a rounding-fix pass that adds or subtracts 1 from datasets in
    probability order until the total matches exactly.
 
+With `drop_last=True`, the training pipeline's setting, a rank's share of
+a sub-dataset is `size // num_replicas` samples, so a sub-dataset with
+fewer samples than ranks gives no rank anything to draw. `__init__` and
+`update_weights` refuse a positive weight on one with a `ValueError` that
+names it (the pipeline passes each `[[data.datasets]]` source's name as
+`names`) and lists the fixes: as many samples as ranks, no more ranks
+than samples, leaving it out of the mixture, or weight 0, and, for a
+caller that builds the sampler directly, `drop_last=False`, which repeats
+it to give every rank a share. Without `drop_last` only an empty
+sub-dataset gives no rank a sample, and a positive weight on one is
+refused the same way. `check_weights` refuses the same weights
+without changing the sampler. A zero-weight sub-dataset of any size is
+allowed, and a sub-dataset that gives a rank no sample takes no draws:
+its share of the epoch goes to the others, so every rank yields `len()`
+samples, also when a temperature gives a zero weight a small probability.
+
+The training pipeline builds the sampler with the weights a data phase at
+step 0 sets, so such a phase can give a small source weight 0, and checks
+the weights of every later phase with `check_weights` before training
+starts, so a phase that would weight a small source stops the run then,
+not when it begins.
+
 Each `__iter__()` then does:
 
 4. **Shuffled indexes** — per sub-dataset, `torch.randperm(size)`
@@ -126,20 +154,33 @@ Each `__iter__()` then does:
    offset so the final list indexes into the parent `MixtureDataset`.
 7. **Final shuffle** — the assembled index list is shuffled once more
    so samples from different sources are interleaved, not grouped.
+8. **Weights changed inside the epoch**: when the weights changed after
+   the epoch began and the pass starts at a skip inside the epoch, the
+   list keeps its first `skip` entries and draws the rest under the new
+   weights, from the samples not drawn in the epoch first. A second
+   generator, seeded from the seed and the epoch alone, splits the datasets the
+   epoch's start did not draw from across ranks and shuffles the rest, so
+   every rank splits them the same way. Every earlier change of the epoch
+   is replayed the same way, in order (see
+   [Mixing and annealing § Phase changes inside an epoch](mixing-and-annealing.md#phase-changes-inside-an-epoch)).
 
 ### `update_weights(weights, temperature)`
 
 Called by the training loop at phase boundaries. Recomputes
 probabilities and `_target_counts`; takes effect on the next
-`__iter__()` call. The sampler's internal `seed + epoch` behavior is
+`__iter__()` call, which draws a new epoch with them, or the rest of
+the current one when it starts inside it (step 8). The sampler's
+internal `seed + epoch` behavior is
 unchanged — weight changes don't re-seed.
 
 ### Skip-ahead behavior
 
 Same as `DistributedSampler`: `set_skip(k)` drops the first `k`
-entries of the assembled (final, shuffled) index list. Resumes are
-robust if the weights and `num_replicas` match between save and load;
-a phase change between save and load would shift the index list. Each
+entries of the assembled (final, shuffled) index list. The state dict
+records the weights the epoch drew with from its start and from each
+position where they changed, so a resume rebuilds the same list, phase
+changes before the saved position included, and weights that differ at
+the resume apply from the saved position as a change of their own. Each
 rank's list depends on `num_replicas`, so there is no global position to
 carry over: `StatefulDataLoader` refuses to resume a mixture position on
 another data-parallel size.
@@ -157,11 +198,21 @@ Both samplers return the same keys:
 }
 ```
 
-`load_state_dict` restores **only** `epoch`. `num_replicas` and `rank`
-are local to this process and are re-derived from the current world
-size, not transplanted from the save; `StatefulDataLoader` compares the
-saved `num_replicas` with the current one to decide whether a per-rank
-position still applies. `seed` comes from `TrainConfig`;
+`MixtureSampler` adds `epoch_weights` from its epoch's first pass on:
+the sampling probabilities the epoch drew with, as
+`[position, probabilities]` pairs from position 0, such as
+`[[0, [0.5, 0.5]]]` for an epoch without a change and
+`[[0, [0.5, 0.5]], [1000, [0.6, 0.4]]]` after one. Its `load_state_dict`
+restores that record with `epoch`, and drops it with a warning when it
+covers another number of datasets. A state without it draws the epoch
+with the current weights from its start.
+
+Apart from that record, `load_state_dict` restores **only** `epoch`.
+`num_replicas` and `rank` are local to this process and are re-derived
+from the current world size, not transplanted from the save;
+`StatefulDataLoader` compares the saved `num_replicas` with the current
+one to decide whether a per-rank position still applies. `seed` comes
+from `TrainConfig`;
 `StatefulDataLoader` logs a warning when the saved seed or the dataset
 length differs from the run's, since its position counts samples of the
 saved order.
