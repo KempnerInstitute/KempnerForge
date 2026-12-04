@@ -453,10 +453,18 @@ again once the encoder has reported its token count.
   `[video]` and builds no mixture. A phase's `lr_scale` still applies (see
   [Validation rules](validation-rules.md#a-mixture-on-a-vlm-run)).
 - `distributed.pp > 1` is refused for every arch.
-- `distributed.tp > 1` is refused for `mot`, and for the other arches while
-  sequence parallelism is on (see
+- `distributed.tp > 1` is refused for an arch whose config class keeps
+  `supports_tensor_parallel` off (`mot`, and an arch a plugin registers
+  with a class derived directly from `VLMConfig`, until that class turns
+  it on), and for every arch while sequence parallelism is on (see
   [Validation rules](validation-rules.md#vlm-architectures-under-tensor-parallelism)).
-- `distributed.ep > 1` is refused for `mot` and `moma`.
+  Under `cross_attention`, both resolved cross-attention head counts and
+  the FFN width (`model.ffn_hidden_dim`, or the width derived from
+  `model.dim` when it is unset) must also divide by `tp`.
+- `distributed.ep > 1` is refused for an arch whose config class keeps
+  `supports_expert_parallel` off (`mot`, `moma`, and an arch a plugin
+  registers with a class derived directly from `VLMConfig`, until that
+  class turns it on).
 - `optimizer.lr_multipliers` may name only keys of `module_patterns`.
 
 A minimal VLM run sets `[vlm]` and `[vision_encoder]`:
@@ -486,8 +494,8 @@ the `cross_attention` alias to `module_patterns`.
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
 | `cross_attention_every_n_layers` | `int` | `4` | a cross-attention block after every `n`-th transformer block, `model.n_layers // n` blocks in all, so none when `n > model.n_layers`; must be positive |
-| `cross_attention_n_heads` | `int` | `0` | attention heads of each cross-attention block; `0` → `model.n_heads`; must be non-negative |
-| `cross_attention_n_kv_heads` | `int` | `0` | key/value heads of each cross-attention block; `0` → the resolved `cross_attention_n_heads`; must be non-negative |
+| `cross_attention_n_heads` | `int` | `0` | attention heads of each cross-attention block; `0` → `model.n_heads`; must be non-negative, and with `distributed.tp > 1` the resolved count must divide by `tp` |
+| `cross_attention_n_kv_heads` | `int` | `0` | key/value heads of each cross-attention block; `0` → the resolved `cross_attention_n_heads`; must be non-negative, and with `distributed.tp > 1` the resolved count must divide by `tp` |
 
 ### `arch = "mot"`: `MoTConfig`
 
@@ -594,6 +602,7 @@ patch features for the adapter. `[vlm]` requires this section; a run without
 | `feature_dim` | `int` | `0` | width of the features the encoder returns; `0` → read at build time (the Hugging Face tower config's `hidden_size`, or `768` for `"random"`); must be non-negative |
 | `num_tokens` | `int` | `0` | tokens the encoder returns per image; `0` → read at build time (`(image_size // patch_size)²` from the Hugging Face tower config, without CLIP's class token, or `16` for `"random"`); a positive value lets the config check the sequence length (see [`[vlm]`](#vlm-vlmconfig)); must be non-negative |
 | `mixed_precision` | `"bf16" \| "fp32" \| None` | `None` | dtype the encoder computes in, independent of `train.mixed_precision`, while its parameters keep the dtype they were loaded in; `None` (left out of the TOML) keeps the default: an encoder FSDP2 wraps computes in the language model's compute dtype, and one it does not wrap in its loaded dtype, except on one GPU with `train.fp32_master_weights`, where the forward runs under `torch.autocast` and the encoder's matmuls run in bf16 (see [FSDP2](../distributed/fsdp2.md#what-it-shards) and [fp32 master weights](../distributed/fsdp2.md#fp32-master-weights)) |
+| `grad_reduce_dtype` | `"fp32" \| "bf16"` | `"fp32"` | dtype FSDP2 reduce-scatters (and with replicas all-reduces) the encoder's gradients in, apart from `train.grad_reduce_dtype` and from `mixed_precision`; with `"bf16"` and `train.grad_accum_steps > 1` the encoder's unit reduces on every micro-step, so its gradients still accumulate in its parameter dtype; `"bf16"` is refused where FSDP2 does not wrap the encoder: by `JobConfig.validate` without a data-parallel mesh (one GPU), and by the build when no step of the run trains the encoder (see [FSDP2 § Gradient reduce dtype](../distributed/fsdp2.md#gradient-reduce-dtype)) |
 | `drop_pooling_head` | `bool` | `False` | remove a SigLIP tower's attention-pooling head, whose pooled output the encoder never returns; only a `type` whose builder declares a `drop_pooling_head` parameter takes it (`"siglip2"` among the built-in ones), and any other is refused when the config loads; the build refuses a tower without a pooling head |
 
 On a VLM run, a Hugging Face encoder with `feature_dim` or `num_tokens` above

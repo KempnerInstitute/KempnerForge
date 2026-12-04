@@ -8,9 +8,11 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from torch.distributed.tensor.parallel import SequenceParallel
+from torch.distributed.tensor import Replicate
+from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, SequenceParallel
 
 from kempnerforge.config.schema import ModelConfig
+from kempnerforge.config.vlm import CrossAttentionConfig
 from kempnerforge.distributed import tensor_parallel
 from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
 from kempnerforge.distributed.setup import _detect_ib_interface, _set_nccl_env, get_world_info
@@ -200,6 +202,88 @@ class TestApplyTensorParallelSequenceParallel:
         blocks, final = self._sequence_parallel_norms(monkeypatch, model)
         assert blocks == [expected, expected]
         assert final is expected
+
+
+def _cross_attention_model(
+    *, tie_embeddings: bool = True, activation: str = "silu", num_experts: int = 0
+) -> Transformer:
+    """A small cross-attention Transformer with a cross-attention block after each layer."""
+    config = ModelConfig(
+        dim=64,
+        n_layers=2,
+        n_heads=4,
+        vocab_size=128,
+        activation=activation,
+        num_experts=num_experts,
+        moe_top_k=1,
+        tie_embeddings=tie_embeddings,
+    )
+    return Transformer(config, vlm_config=CrossAttentionConfig(cross_attention_every_n_layers=1))
+
+
+class TestBuildCrossAttentionTPPlan:
+    """``apply_tensor_parallel`` gives each cross-attention block a plan of its own: the heads
+    and the MLP's hidden dim split across TP ranks, with replicated activations, since the
+    blocks run without sequence parallelism."""
+
+    @staticmethod
+    def _record(monkeypatch) -> list[tuple[torch.nn.Module, dict]]:
+        """The ``(module, plan)`` of every ``parallelize_module`` call, which then does nothing."""
+        calls = []
+        monkeypatch.setattr(tensor_parallel, "get_tp_mesh", lambda mesh: mesh)
+        monkeypatch.setattr(
+            tensor_parallel,
+            "parallelize_module",
+            lambda module, mesh, plan: calls.append((module, plan)),
+        )
+        return calls
+
+    @pytest.mark.parametrize(
+        ("activation", "column"),
+        [
+            pytest.param("silu", {"mlp.gate_proj", "mlp.up_proj"}, id="swiglu"),
+            pytest.param("gelu", {"mlp.up_proj"}, id="standard"),
+        ],
+    )
+    def test_plan_splits_the_heads_and_the_mlp_hidden_dim(self, activation, column):
+        block = _cross_attention_model(activation=activation).cross_attention_layers["0"]
+        plan = tensor_parallel._build_cross_attention_tp_plan(block)
+        column = column | {"attn.q_proj", "attn.k_proj", "attn.v_proj"}
+        row = {"attn.o_proj", "mlp.down_proj"}
+        assert set(plan) == column | row
+        for name in column:
+            assert type(plan[name]) is ColwiseParallel, name
+            assert plan[name].input_layouts == (Replicate(),), name
+        for name in row:
+            assert type(plan[name]) is RowwiseParallel, name
+            assert plan[name].output_layouts == (Replicate(),), name
+
+    @pytest.mark.parametrize(
+        ("tie_embeddings", "num_experts"),
+        [pytest.param(True, 0, id="tied"), pytest.param(False, 2, id="moe")],
+    )
+    def test_every_cross_attention_block_gets_its_plan(
+        self, monkeypatch, tie_embeddings, num_experts
+    ):
+        model = _cross_attention_model(tie_embeddings=tie_embeddings, num_experts=num_experts)
+        calls = self._record(monkeypatch)
+        tensor_parallel.apply_tensor_parallel(model, SimpleNamespace(size=lambda: 2))
+        planned = {id(module): set(plan) for module, plan in calls}
+        blocks = list(model.cross_attention_layers.values())
+        assert len(blocks) == 2
+        for block in blocks:
+            assert planned[id(block)] == set(tensor_parallel._build_cross_attention_tp_plan(block))
+
+    def test_sequence_parallelism_is_refused_before_the_model_is_touched(self, monkeypatch):
+        """A dense model with untied embeddings would run sequence parallelism, which the
+        cross-attention blocks have no plan for."""
+        model = _cross_attention_model(tie_embeddings=False)
+        calls = self._record(monkeypatch)
+        with pytest.raises(ValueError, match="cross-attention blocks, which have no sequence"):
+            tensor_parallel.apply_tensor_parallel(model, SimpleNamespace(size=lambda: 2))
+        assert calls == []
+        assert model.token_embedding is not None
+        assert not model.token_embedding._forward_hooks
 
 
 class TestDetectIBInterface:
