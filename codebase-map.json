@@ -2143,11 +2143,11 @@
       "tests/unit/test_optimizer.py": {
         "classes": [
           "TestNewtonSchulz(5)",
-          "TestMuon(33)",
+          "TestMuon(35)",
           "TestMuonRouting(6)",
           "TestAdamW(2)"
         ],
-        "count": 46
+        "count": 48
       },
       "tests/unit/test_eval.py": {
         "classes": [

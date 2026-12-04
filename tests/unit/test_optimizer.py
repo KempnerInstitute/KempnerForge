@@ -365,6 +365,50 @@ class TestMuon:
             assert group["weight_decay"] == rate
             torch.testing.assert_close(param.detach(), before[param] * (1 - group["lr"] * rate))
 
+    @pytest.mark.parametrize("cuda", [True, False])
+    @pytest.mark.parametrize("fused", [True, False])
+    def test_build_optimizer_fallback_follows_fused_as_adamw_does(self, monkeypatch, fused, cuda):
+        """``optimizer.fused`` reaches the AdamW fallback as it reaches the ``adamw`` optimizer:
+        the fallback runs the fused kernel only with ``fused`` set and CUDA available, and it
+        steps its parameters exactly as ``adamw`` does."""
+        torch.manual_seed(0)
+        muon_model, adamw_model = nn.Linear(8, 8), nn.Linear(8, 8)
+        adamw_model.load_state_dict(muon_model.state_dict())
+        with monkeypatch.context() as patch:
+            patch.setattr("kempnerforge.training.optimizer.torch.cuda.is_available", lambda: cuda)
+            muon = build_optimizer(muon_model, OptimizerConfig(name="muon", fused=fused))
+            adamw = build_optimizer(adamw_model, OptimizerConfig(name="adamw", fused=fused))
+        fallback = [group for inner in muon.inner_optimizers for group in inner.param_groups]
+        assert [group["fused"] for group in adamw.param_groups] == [fused and cuda] * 2
+        assert [group["fused"] for group in fallback] == [fused and cuda]
+        bias_grad = torch.randn(8)
+        for model in (muon_model, adamw_model):
+            model.weight.grad = torch.zeros_like(model.weight)
+            model.bias.grad = bias_grad.clone()
+        muon.step()
+        adamw.step()
+        assert torch.equal(muon_model.bias, adamw_model.bias)
+
+    @pytest.mark.parametrize("cuda", [True, False])
+    def test_fallback_is_fused_where_cuda_is_available_unless_adam_fused_says(
+        self, monkeypatch, cuda
+    ):
+        """A Muon built without ``adam_fused`` fuses its AdamW fallback exactly when CUDA is
+        available, and ``adam_fused`` decides it otherwise."""
+        monkeypatch.setattr("kempnerforge.training.optimizer.torch.cuda.is_available", lambda: cuda)
+
+        def fallback_fused(**kwargs: Any) -> list[bool]:
+            optimizer = Muon(
+                [{"params": [nn.Parameter(torch.zeros(4, 4))]}],
+                [{"params": [nn.Parameter(torch.zeros(4))]}],
+                **kwargs,
+            )
+            return [g["fused"] for inner in optimizer.inner_optimizers for g in inner.param_groups]
+
+        assert fallback_fused() == [cuda]
+        assert fallback_fused(adam_fused=False) == [False]
+        assert fallback_fused(adam_fused=True) == [True]
+
     def test_momentum_config(self):
         config = OptimizerConfig(name="muon", muon_momentum=0.9, muon_ns_steps=3)
         model = nn.Linear(16, 16)
