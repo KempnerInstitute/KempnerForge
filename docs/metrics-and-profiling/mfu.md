@@ -151,8 +151,9 @@ peak to the dominant matmul format.
 ## GPU telemetry fields
 
 `scripts/slurm/_dcgm_monitor.sh` samples these DCGM fields per node, one
-instance per node alongside training. Note the mixed units: `GPUTL` is a
-percentage while the `PROF` fields are fractions of 1.
+instance per node alongside training ([Running the monitor](#running-the-monitor)).
+Note the mixed units: `GPUTL` is a percentage while the `PROF` fields are
+fractions of 1.
 
 | ID | Name | Column | Unit | Meaning |
 |----|------|--------|------|---------|
@@ -167,6 +168,59 @@ percentage while the `PROF` fields are fractions of 1.
 
 The ids are DCGM's own; `dcgmi dmon -l` lists them, as does
 `/usr/include/dcgm_fields.h`.
+
+### Running the monitor
+
+Run the script as an extra job step, one task per node, beside the
+training step. In a batch script, start it before the training `srun`:
+
+```bash
+srun --overlap --nodes="$SLURM_NNODES" --ntasks="$SLURM_NNODES" --ntasks-per-node=1 \
+    bash scripts/slurm/_dcgm_monitor.sh &
+DCGM_PID=$!
+```
+
+To watch a job that is already running, start the same step from a login
+node with the job's id and node count:
+
+```bash
+JOBID=<jobid>
+NODES=$(squeue -h -j "$JOBID" -o %D)
+srun --jobid="$JOBID" --overlap --nodes="$NODES" --ntasks="$NODES" --ntasks-per-node=1 \
+    bash scripts/slurm/_dcgm_monitor.sh &
+DCGM_PID=$!
+```
+
+`--overlap` lets the step share the CPUs, memory and GPUs that training
+holds; without it the step waits until training ends. Give `--nodes` and
+`--ntasks` explicitly: inside a batch script, srun inherits `SLURM_NTASKS`,
+the job's task count, and that count overrides `--ntasks-per-node`. srun
+then warns that it is ignoring `--ntasks-per-node` and starts several
+monitors per node or refuses the step.
+
+Stop the monitor once training has finished:
+
+```bash
+kill "$DCGM_PID" 2>/dev/null || true; wait "$DCGM_PID" 2>/dev/null || true
+```
+
+srun answers the signal by ending the step, which kills `dcgmi` on every
+node, and then exits with status 137. The step may also have ended on its
+own, for example when `dcgmi` cannot reach the host engine or Slurm
+refused the step, and then `kill` itself fails. The `|| true` guards keep
+a script that runs under `set -e` going in both cases. Left running, the
+step ends with the job, but a batch script that ends in a bare `wait`
+waits for it until the time limit.
+
+Each node writes `dcgm_job<JOBID>_<host>.log` to `$KEMPNERFORGE_LOG_DIR`,
+by default `logs/distributed/` under `$SLURM_SUBMIT_DIR`, or under the
+current directory when that is unset.
+
+Slurm can still refuse the extra step inside a batch job. That happened
+in the campaign behind
+[`benchmarks/weak_scaling_160gpu/`](https://github.com/KempnerInstitute/KempnerForge/tree/main/benchmarks/weak_scaling_160gpu),
+which samples only the batch node instead, from the batch script, with
+KempnerPulse (its `pulse_capture.sh`).
 
 ## GPU detection
 

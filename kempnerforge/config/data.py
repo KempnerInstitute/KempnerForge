@@ -83,6 +83,14 @@ class DataConfig:
     source that does not set its own. Left empty, the ``metadata.yaml`` next to
     the shards decides, as ``MemoryMappedDataset`` describes. ``.npy`` shards
     carry their dtype in their header and ignore it.
+
+    ``JobConfig.validate`` refuses a field the run would never read: ``dataset_path``,
+    ``file_pattern``, ``token_dtype`` and ``mix_temperature`` on a VLM run, with
+    ``hf_streaming`` on one without ``[video]``; on a text run, ``mix_temperature`` without
+    ``datasets``, ``hf_streaming`` with ``datasets`` or ``dataset_path``, and ``file_pattern``
+    or ``token_dtype`` when it reads Hugging Face data and no token shards; and
+    ``anneal_start_step`` or ``anneal_weights`` without the other, or ``anneal_weights``
+    beside ``phases``.
     """
 
     dataset_path: str = ""

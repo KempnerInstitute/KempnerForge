@@ -76,7 +76,7 @@ Architecture hyperparameters and MoE knobs.
 | `tie_embeddings` | `bool` | `False` | share embedding and output-head weight |
 | `qk_norm` | `bool` | `False` | RMSNorm over Q/K per head before RoPE |
 | `init_std` | `float` | `0.02` | weight-init std (GPT-2 / Llama convention) |
-| `model_type` | `str` | `"transformer"` | `model` registry key |
+| `model_type` | `str` | `"transformer"` | `model` registry key: core's `Transformer` or a model a plugin registered; a name nothing registers fails to load. Only a text run without pipeline parallelism builds the model it names, so a VLM or pipeline-parallel run refuses any other name (see [Validation rules](validation-rules.md#model-type)) |
 | `sdpa_backend` | `str` | `"auto"` | one of `"auto"`, `"flash"`, `"efficient"`, `"cudnn"`, `"math"`; `"flash"` takes no attention mask on CUDA, so training runs that build one are refused (see [Validation rules](validation-rules.md#flash-attention-and-masked-runs)) |
 | `attention_backend` | `str` | `"sdpa"` | `"sdpa"` or `"flex"`; `"flex"` routes packed batches (`data.pack_sequences`) through FlexAttention's block-sparse mask. Requires `train.seq_len ≥ 128` and `head_dim ≥ 16` |
 
@@ -146,7 +146,7 @@ are shared (AdamW/Lion) or optimizer-specific.
 | `weight_decay` | `float` | `0.1` | decoupled weight decay, applied to the group `weight_decay_scope` selects |
 | `betas` | `tuple[float, float]` | `(0.9, 0.95)` | AdamW / Lion momenta |
 | `eps` | `float` | `1e-8` | numerical safety (AdamW) |
-| `fused` | `bool` | `True` | use fused AdamW when available |
+| `fused` | `bool` | `True` | run AdamW, and Muon's AdamW fallback, with the fused kernel when a GPU is available |
 | `muon_momentum` | `float` | `0.95` | Muon momentum coefficient |
 | `muon_ns_steps` | `int` | `5` | Newton–Schulz iterations for Muon |
 | `muon_adam_lr` | `float \| None` | `None` | LR for the parameters Muon leaves to its AdamW fallback; `None` → same as `lr` |
@@ -182,9 +182,9 @@ Single dataset, HuggingFace source, or mixture; optional phase schedule.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
-| `dataset_path` | `str` | `""` | directory of pre-tokenized shards |
-| `file_pattern` | `str` | `"*.npy"` | glob inside `dataset_path`; each match is read by its own suffix, `.bin` or `.npy` |
-| `token_dtype` | `str` | `""` | dtype of raw `.bin` shards, `"uint16"` or `"uint32"`; `""` takes `tokenized_info.dtype` from the `metadata.yaml` beside them (see [Memory-mapped dataset](../data/memory-mapped.md)) |
+| `dataset_path` | `str` | `""` | directory of pre-tokenized shards (text runs only) |
+| `file_pattern` | `str` | `"*.npy"` | glob inside `dataset_path`; each match is read by its own suffix, `.bin` or `.npy`; read only with token shards |
+| `token_dtype` | `str` | `""` | dtype of raw `.bin` shards, `"uint16"` or `"uint32"`; `""` takes `tokenized_info.dtype` from the `metadata.yaml` beside them (see [Memory-mapped dataset](../data/memory-mapped.md)); read only with token shards |
 | `tokenizer_path` | `str` | `""` | path or HF id for the tokenizer |
 | `num_workers` | `int` | `4` | DataLoader workers |
 | `pin_memory` | `bool` | `True` | DataLoader pin memory |
@@ -197,17 +197,26 @@ Single dataset, HuggingFace source, or mixture; optional phase schedule.
 | `hf_dataset_prompt_field` | `str` | `""` | VLM only: prompt column (`""` = no prompt mask) |
 | `hf_image_size` | `int` | `224` | VLM only: target square image size |
 | `hf_max_images` | `int` | `1` | VLM only: images a document may hold; rows holding more are skipped when the dataset is loaded, and one warning counts them. `n ≥ 2` places a document's images' tokens before its text and, without packing, lays each document out on its own row of `train.seq_len` (Joint-Decoder only, not with `train.mixed_precision = "fp8"` or, under `attention_backend = "sdpa"`, `model.sdpa_backend = "flash"`) |
-| `hf_streaming` | `bool` | `False` | use `IterableDataset` for large corpora |
+| `hf_streaming` | `bool` | `False` | stream `hf_dataset_name` as an `IterableDataset`, for large corpora; only a text run on `hf_dataset_name` alone streams |
 | `pack_sequences` | `bool` | `False` | document-aware packing with cross-doc isolation (feeds `doc_ids` to attention); on a Joint-Decoder VLM run, packs `train.batch_size` image-text documents per micro-batch into rows of `train.seq_len`, each document's image tokens before its text, positions restarting per document |
 | `datasets` | `list[DatasetSource]` | `[]` | multi-dataset mixture of a text run (overrides `dataset_path`/`hf_dataset_name` when non-empty); refused on a VLM run |
-| `mix_temperature` | `float` | `1.0` | weight scaling; `1.0` → as-is, larger → more uniform |
+| `mix_temperature` | `float` | `1.0` | scaling of a `datasets` mixture's weights; `1.0` → as-is, larger → more uniform; any other value needs a mixture |
 | `phases` | `list[TrainingPhase]` | `[]` | multi-phase schedule: LR scaling on any run, weight transitions on a `datasets` mixture |
-| `anneal_start_step` | `int` | `0` | syntactic sugar for a common 2-phase annealing pattern of a `datasets` mixture (`0` = disabled) |
-| `anneal_weights` | `dict[str, float]` | `{}` | per-dataset weights applied at `anneal_start_step`, keyed by source name |
+| `anneal_start_step` | `int` | `0` | syntactic sugar for a common 2-phase annealing pattern of a `datasets` mixture (`0` = disabled); needs `anneal_weights` |
+| `anneal_weights` | `dict[str, float]` | `{}` | per-dataset weights applied at `anneal_start_step`, keyed by source name; needs `anneal_start_step > 0` and no `phases` |
 
 A `[video]` run builds its dataset from `[video]`, so every `hf_*` field keeps
 its default there; see
 [Validation rules](validation-rules.md#video-and-the-data-hugging-face-fields).
+A VLM run reads no token shards and builds no mixture, so `dataset_path`,
+`file_pattern`, `token_dtype` and `mix_temperature` keep their defaults
+there, as does `hf_streaming` on an image VLM run, which loads its whole
+split; see
+[Validation rules](validation-rules.md#data-fields-a-vlm-run-never-reads).
+On a text run, `hf_streaming` needs `hf_dataset_name` alone, and
+`file_pattern` and `token_dtype` need token shards (`dataset_path` or a
+`datasets` source's `path`) unless the run has no data source; see
+[Validation rules](validation-rules.md#hf_streaming-on-a-text-run-that-does-not-stream).
 
 ### `DatasetSource`
 
@@ -233,8 +242,11 @@ by one name; see
 | `lr_scale` | `float` | `1.0` | multiplier applied to scheduler LR, with or without a mixture |
 
 `phases[*].start_step` must be strictly increasing; `phases` and
-`anneal_start_step` are mutually exclusive. A run without a `datasets`
-mixture, on one source or a VLM run, takes neither a phase's
+`anneal_start_step` are mutually exclusive, as are `phases` and
+`anneal_weights`, and `anneal_start_step > 0` and `anneal_weights` need each
+other (see
+[Validation rules](validation-rules.md#one-annealing-shortcut-field-without-the-other)).
+A run without a `datasets` mixture, on one source or a VLM run, takes neither a phase's
 `dataset_weights` nor the annealing shortcut, and a VLM run takes no
 `datasets` either; every key of the weights must name a source. See
 [Validation rules](validation-rules.md#a-mixture-on-a-vlm-run).
@@ -451,12 +463,27 @@ again once the encoder has reported its token count.
   shortcut (`data.anneal_start_step` with `data.anneal_weights`) are refused
   for every arch: a VLM run reads its data from the `data.hf_*` fields or
   `[video]` and builds no mixture. A phase's `lr_scale` still applies (see
-  [Validation rules](validation-rules.md#a-mixture-on-a-vlm-run)).
+  [Validation rules](validation-rules.md#a-mixture-on-a-vlm-run)). Either
+  shortcut field alone is refused too (see
+  [Validation rules](validation-rules.md#one-annealing-shortcut-field-without-the-other)),
+  and `data.dataset_path`, `data.file_pattern`, `data.token_dtype` and
+  `data.mix_temperature`, which describe token shards and a mixture, keep
+  their defaults, as does `data.hf_streaming` on an image VLM run, which
+  loads its whole split (see
+  [Validation rules](validation-rules.md#data-fields-a-vlm-run-never-reads)).
 - `distributed.pp > 1` is refused for every arch.
-- `distributed.tp > 1` is refused for `mot`, and for the other arches while
-  sequence parallelism is on (see
+- `distributed.tp > 1` is refused for an arch whose config class keeps
+  `supports_tensor_parallel` off (`mot`, and an arch a plugin registers
+  with a class derived directly from `VLMConfig`, until that class turns
+  it on), and for every arch while sequence parallelism is on (see
   [Validation rules](validation-rules.md#vlm-architectures-under-tensor-parallelism)).
-- `distributed.ep > 1` is refused for `mot` and `moma`.
+  Under `cross_attention`, both resolved cross-attention head counts and
+  the FFN width (`model.ffn_hidden_dim`, or the width derived from
+  `model.dim` when it is unset) must also divide by `tp`.
+- `distributed.ep > 1` is refused for an arch whose config class keeps
+  `supports_expert_parallel` off (`mot`, `moma`, and an arch a plugin
+  registers with a class derived directly from `VLMConfig`, until that
+  class turns it on).
 - `optimizer.lr_multipliers` may name only keys of `module_patterns`.
 
 A minimal VLM run sets `[vlm]` and `[vision_encoder]`:
@@ -486,8 +513,8 @@ the `cross_attention` alias to `module_patterns`.
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
 | `cross_attention_every_n_layers` | `int` | `4` | a cross-attention block after every `n`-th transformer block, `model.n_layers // n` blocks in all, so none when `n > model.n_layers`; must be positive |
-| `cross_attention_n_heads` | `int` | `0` | attention heads of each cross-attention block; `0` → `model.n_heads`; must be non-negative |
-| `cross_attention_n_kv_heads` | `int` | `0` | key/value heads of each cross-attention block; `0` → the resolved `cross_attention_n_heads`; must be non-negative |
+| `cross_attention_n_heads` | `int` | `0` | attention heads of each cross-attention block; `0` → `model.n_heads`; must be non-negative, and with `distributed.tp > 1` the resolved count must divide by `tp` |
+| `cross_attention_n_kv_heads` | `int` | `0` | key/value heads of each cross-attention block; `0` → the resolved `cross_attention_n_heads`; must be non-negative, and with `distributed.tp > 1` the resolved count must divide by `tp` |
 
 ### `arch = "mot"`: `MoTConfig`
 
@@ -594,6 +621,7 @@ patch features for the adapter. `[vlm]` requires this section; a run without
 | `feature_dim` | `int` | `0` | width of the features the encoder returns; `0` → read at build time (the Hugging Face tower config's `hidden_size`, or `768` for `"random"`); must be non-negative |
 | `num_tokens` | `int` | `0` | tokens the encoder returns per image; `0` → read at build time (`(image_size // patch_size)²` from the Hugging Face tower config, without CLIP's class token, or `16` for `"random"`); a positive value lets the config check the sequence length (see [`[vlm]`](#vlm-vlmconfig)); must be non-negative |
 | `mixed_precision` | `"bf16" \| "fp32" \| None` | `None` | dtype the encoder computes in, independent of `train.mixed_precision`, while its parameters keep the dtype they were loaded in; `None` (left out of the TOML) keeps the default: an encoder FSDP2 wraps computes in the language model's compute dtype, and one it does not wrap in its loaded dtype, except on one GPU with `train.fp32_master_weights`, where the forward runs under `torch.autocast` and the encoder's matmuls run in bf16 (see [FSDP2](../distributed/fsdp2.md#what-it-shards) and [fp32 master weights](../distributed/fsdp2.md#fp32-master-weights)) |
+| `grad_reduce_dtype` | `"fp32" \| "bf16"` | `"fp32"` | dtype FSDP2 reduce-scatters (and with replicas all-reduces) the encoder's gradients in, apart from `train.grad_reduce_dtype` and from `mixed_precision`; with `"bf16"` and `train.grad_accum_steps > 1` the encoder's unit reduces on every micro-step, so its gradients still accumulate in its parameter dtype; `"bf16"` is refused where FSDP2 does not wrap the encoder: by `JobConfig.validate` without a data-parallel mesh (one GPU), and by the build when no step of the run trains the encoder (see [FSDP2 § Gradient reduce dtype](../distributed/fsdp2.md#gradient-reduce-dtype)) |
 | `drop_pooling_head` | `bool` | `False` | remove a SigLIP tower's attention-pooling head, whose pooled output the encoder never returns; only a `type` whose builder declares a `drop_pooling_head` parameter takes it (`"siglip2"` among the built-in ones), and any other is refused when the config loads; the build refuses a tower without a pooling head |
 
 On a VLM run, a Hugging Face encoder with `feature_dim` or `num_tokens` above
@@ -702,6 +730,12 @@ and, as on every VLM run, `[[data.datasets]]`, a data phase's
 `dataset_weights` and the annealing shortcut, since the run builds no
 mixture; a phase's `lr_scale` still applies (see
 [Validation rules](validation-rules.md#a-mixture-on-a-vlm-run)).
+Either shortcut field alone is refused too (see
+[Validation rules](validation-rules.md#one-annealing-shortcut-field-without-the-other)),
+and `data.dataset_path`, `data.file_pattern`, `data.token_dtype` and
+`data.mix_temperature`, which describe token shards and a mixture, keep their
+defaults (see
+[Validation rules](validation-rules.md#data-fields-a-vlm-run-never-reads)).
 The residual stream holds `max_frames` times the adapter's tokens per frame,
 none under Cross-Attention, and with `vision_encoder.num_tokens > 0` the
 config checks that they fit with `vlm.max_text_len` (see

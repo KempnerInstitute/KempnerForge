@@ -18,6 +18,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from kempnerforge.config.model import CORE_MODEL_TYPE
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.config.vlm import CrossAttentionConfig, MoMaConfig, MoTConfig, VLMConfig
@@ -821,6 +822,30 @@ def _argument_or_context(
     return argument if argument is not None else from_context
 
 
-@registry.register_model("transformer")
+def check_core_model_type(model_config: ModelConfig, builder: str) -> None:
+    """Refuse a ``model_type`` other than ``CORE_MODEL_TYPE`` in a builder of core's model.
+
+    The VLM builders and the pipeline stage build core's ``Transformer`` or its blocks
+    whatever ``model_type`` names. ``JobConfig`` refuses such a config when it is built
+    and in ``validate``; this check refuses it for a caller that builds from a config
+    changed afterward, before anything is built.
+
+    Args:
+        model_config: The config the builder was given.
+        builder: The builder, as the error names it.
+
+    Raises:
+        ValueError: ``model_config.model_type`` is not ``CORE_MODEL_TYPE``.
+    """
+    if model_config.model_type != CORE_MODEL_TYPE:
+        raise ValueError(
+            f"model.model_type = {model_config.model_type!r} is not supported by {builder}, "
+            "which builds the built-in Transformer whatever model.model_type names. Only a text "
+            "run without pipeline parallelism builds the model that model.model_type names. "
+            f"Set model.model_type = {CORE_MODEL_TYPE!r}."
+        )
+
+
+@registry.register_model(CORE_MODEL_TYPE)
 def _build_transformer(model_config: ModelConfig) -> Transformer:
     return Transformer(model_config)

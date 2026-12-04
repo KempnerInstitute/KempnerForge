@@ -346,6 +346,274 @@ class _Counter(torch.nn.Module):
         self.counter = state["counter"]
 
 
+class _GivenExtraState(torch.nn.Module):
+    """A module whose extra state is the dict it is built with."""
+
+    def __init__(self, extra: dict) -> None:
+        super().__init__()
+        self.proj = torch.nn.Linear(2, 2)
+        self.extra = extra
+        self.loaded: dict | None = None
+
+    def get_extra_state(self) -> dict:
+        return self.extra
+
+    def set_extra_state(self, state: dict) -> None:
+        self.loaded = state
+
+
+DOTTED = r"such as \['model\._extra_state\.group\.kept'\]"
+
+
+class TestTheLayoutThePlannerReads:
+    """DCP's load planner reads a whole state in one key layout: the one torch flattens nested
+    entries to since 2.4, or, when the index holds a key that only the layout of torch 2.3 and
+    earlier gives the state, that layout, which keeps a nested entry holding no tensor whole. A
+    saved tensor whose key only the other layout gives is never read, so the load refuses it
+    like any other model tensor no rank loads."""
+
+    @staticmethod
+    def _save(tmp_path, monkeypatch, group, layout):
+        """Save a module whose extra state holds a tensor under ``"group.kept"`` beside
+        ``group``, keyed as torch ``layout`` keys it, None for this torch."""
+        from torch.distributed.checkpoint import _version
+
+        torch.manual_seed(0)
+        extra = {"anchor": torch.ones(2), "group": group, "group.kept": torch.full((3,), 5.0)}
+        model = _GivenExtraState(extra)
+        monkeypatch.setattr(_version, "_derived_version", layout)
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, _stepped(model)).save(
+            STEP, tokens_seen=TOKENS
+        )
+        monkeypatch.setattr(_version, "_derived_version", None)
+
+    @staticmethod
+    def _run(tmp_path, extra, **checkpoint):
+        model = _GivenExtraState(extra)
+        manager = CheckpointManager(
+            CheckpointConfig(dir=str(tmp_path), **checkpoint),
+            model,
+            torch.optim.AdamW(model.parameters()),
+        )
+        return model, manager
+
+    @pytest.mark.parametrize(
+        ("group", "layout", "exclude"),
+        [
+            (5, None, ["optimizer"]),
+            (5, None, ["optimizer", "train_state"]),
+            (5, None, None),
+            ({"counter": 7}, "2_3", ["optimizer"]),
+            ({"counter": 7}, "2_3", ["optimizer", "train_state"]),
+            ({"counter": 7}, "2_3", None),
+        ],
+        ids=[
+            "now-warm-start",
+            "now-weights-only",
+            "now-resume",
+            "pre-2.4-warm-start",
+            "pre-2.4-weights-only",
+            "pre-2.4-resume",
+        ],
+    )
+    def test_a_tensor_the_planner_leaves_unread_is_refused(
+        self, tmp_path, monkeypatch, group, layout, exclude
+    ):
+        """The run's ``{"group": {"kept": 0}}`` gives ``group.kept`` a key only the layout of
+        this torch has and ``group`` one only the older layout has, and the index holds
+        ``group``, so the planner reads the older layout, where nothing reads the saved
+        ``group.kept`` tensor. Each load used to return the saved step with that tensor unread
+        and the module's ``group`` replaced by the saved one, except a resume of a checkpoint
+        written now, which failed inside DCP on the param groups that layout keeps whole."""
+        self._save(tmp_path, monkeypatch, group, layout)
+        model, manager = self._run(tmp_path, {"anchor": torch.zeros(2), "group": {"kept": 0}})
+        before = model.proj.weight.detach().clone()
+        with pytest.raises(ValueError, match=rf"step_{STEP} holds 1 model tensors.*{DOTTED}"):
+            manager.load(exclude_keys=exclude)
+        assert model.loaded is None
+        assert torch.equal(model.proj.weight, before)
+
+    def test_the_refusal_offers_the_override_which_leaves_it_unread(self, tmp_path, monkeypatch):
+        self._save(tmp_path, monkeypatch, 5, None)
+        _, refused = self._run(tmp_path, {"anchor": torch.zeros(2), "group": {"kept": 0}})
+        with pytest.raises(ValueError, match=OVERRIDE):
+            refused.load(exclude_keys=["optimizer"])
+        model, manager = self._run(
+            tmp_path,
+            {"anchor": torch.zeros(2), "group": {"kept": 0}},
+            ignore_extra_model_tensors=True,
+        )
+        (step, _, _), warnings = _manager_warnings(lambda: manager.load(exclude_keys=["optimizer"]))
+        assert step == STEP
+        assert any("model._extra_state.group.kept" in w and "left unread" in w for w in warnings)
+        assert model.loaded is not None and model.loaded["group"] == 5
+
+    def test_the_module_it_was_saved_from_reads_every_tensor(self, tmp_path, monkeypatch):
+        self._save(tmp_path, monkeypatch, 5, None)
+        extra = {"anchor": torch.zeros(2), "group": 0, "group.kept": torch.zeros(3)}
+        model, manager = self._run(tmp_path, extra)
+        (step, _, _), warnings = _manager_warnings(manager.load)
+        assert step == STEP
+        assert not warnings
+        assert model.loaded is not None and model.loaded["group"] == 5
+        assert torch.equal(model.loaded["group.kept"], torch.full((3,), 5.0))
+
+
+class _OddStateAdamW(torch.optim.AdamW):
+    """AdamW that also keeps, for each parameter marked ``odd``, state under a dotted key
+    beside a nested one, two entries that DCP flattens to the same key."""
+
+    def step(self, closure=None):
+        loss = super().step(closure)
+        for group in self.param_groups:
+            for param in group["params"]:
+                if getattr(param, "odd", False) and param in self.state:
+                    self.state[param]["a.b"] = torch.zeros(())
+                    self.state[param]["a"] = {"b": torch.zeros(())}
+        return loss
+
+
+class TestTheStateThePlannerIsLeft:
+    """The load's planner leaves out of the read the optimizer state of the parameters the
+    save recorded as never stepped and of those the saved optimizer did not hold, and the
+    model check keys only the state the planner is left with."""
+
+    @staticmethod
+    def _state() -> dict:
+        names = ["stepped", "never", "left"]
+        return {
+            "model": {"w": torch.zeros(2)},
+            "optimizer": {
+                "state": {name: {"exp_avg": torch.zeros(2)} for name in names},
+                "param_groups": [{"lr": 0.1, "params": names}],
+            },
+        }
+
+    def test_read_state_gives_the_state_set_up_planner_leaves(self):
+        from torch.distributed.checkpoint.metadata import Metadata
+
+        saved_keys = [
+            "model.w",
+            "optimizer.state.stepped.exp_avg",
+            "optimizer_never_stepped.never",
+            "optimizer.param_groups.0.lr",
+            "optimizer.param_groups.0.params",
+        ]
+        planner = manager_module._NeverSteppedStatePlanner(["left"])
+        given = self._state()
+        view = planner.read_state(given, saved_keys)
+        assert set(view["optimizer"]["state"]) == {"stepped"}
+        assert set(given["optimizer"]["state"]) == {"stepped", "never", "left"}
+        planned = self._state()
+        planner.set_up_planner(planned, Metadata(dict.fromkeys(saved_keys)))
+        assert planned["optimizer"]["state"].keys() == view["optimizer"]["state"].keys()
+        assert planner.never_stepped == {"never"}
+        model_only = {"model": {"w": torch.zeros(2)}}
+        assert planner.read_state(model_only, saved_keys) is model_only
+
+    def test_state_the_planner_drops_unread_is_not_flattened(self, tmp_path):
+        """The run's template gives a parameter the save recorded as never stepped state that
+        flattens to one key twice. The planner drops that state unread, so the load goes on."""
+        torch.manual_seed(0)
+        model = torch.nn.ModuleDict(
+            {"used": torch.nn.Linear(2, 2), "unused": torch.nn.Linear(2, 2)}
+        )
+        optimizer = _OddStateAdamW(model.parameters(), lr=0.1)
+        for param in model["used"].parameters():
+            param.grad = torch.ones_like(param)
+        optimizer.step()
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, optimizer).save(STEP)
+        loaded = torch.nn.ModuleDict(
+            {"used": torch.nn.Linear(2, 2), "unused": torch.nn.Linear(2, 2)}
+        )
+        loaded["unused"].weight.odd = True
+        loaded_optimizer = _OddStateAdamW(loaded.parameters(), lr=0.1)
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), loaded, loaded_optimizer)
+        assert manager.load()[0] == STEP
+        assert torch.equal(loaded["used"].weight, model["used"].weight)
+        assert not loaded_optimizer.state.get(loaded["unused"].weight)
+
+
+def _optimizer_like(value: float) -> dict:
+    """An optimizer entry shaped as ``get_optimizer_state_dict`` gives one."""
+    return {
+        "state": {"w": {"exp_avg": torch.full((2,), value)}},
+        "param_groups": [{"lr": 0.1, "params": ["w"]}],
+    }
+
+
+LAYOUT_CASES = {
+    "nested-entry-saved-now": (
+        lambda: {"model": {"w": torch.ones(2), "extra": {"n": 1}}},
+        None,
+        lambda: {"model": {"w": torch.zeros(2), "extra": {"n": 0}}},
+        "model.extra",
+        False,
+    ),
+    "nested-entry-saved-before-2.4": (
+        lambda: {"model": {"w": torch.ones(2), "extra": {"n": 1}}},
+        "2_3",
+        lambda: {"model": {"w": torch.zeros(2), "extra": {"n": 0}}},
+        "model.extra",
+        True,
+    ),
+    "dotted-key-beside-a-value": (
+        lambda: {"model": {"w": torch.ones(2), "group": 5, "group.kept": torch.ones(3)}},
+        None,
+        lambda: {"model": {"w": torch.zeros(2), "group": {"kept": 0}}},
+        "model.group",
+        True,
+    ),
+    "param-groups-saved-before-2.4": (
+        lambda: {"model": {"w": torch.ones(2)}, "optimizer": _optimizer_like(1.0)},
+        "2_3",
+        lambda: {"model": {"w": torch.zeros(2)}, "optimizer": _optimizer_like(0.0)},
+        "optimizer.param_groups",
+        True,
+    ),
+    "model-only-load-of-an-index-with-an-optimizer": (
+        lambda: {"model": {"w": torch.ones(2), "extra": {"n": 1}}, "optimizer": _optimizer_like(1)},
+        None,
+        lambda: {"model": {"w": torch.zeros(2), "extra": {"n": 0}}},
+        "model.extra",
+        False,
+    ),
+}
+
+
+class TestTheLayoutRuleAgainstTheInstalledTorch:
+    """``_flat_as_planned`` restates a rule of torch's ``DefaultLoadPlanner``; these cases pin
+    it to the planner of the torch installed."""
+
+    @pytest.mark.parametrize(
+        ("saved", "layout", "run", "whole_key", "earlier"),
+        list(LAYOUT_CASES.values()),
+        ids=list(LAYOUT_CASES),
+    )
+    def test_it_keys_the_state_as_the_planner_reads_it(
+        self, tmp_path, monkeypatch, saved, layout, run, whole_key, earlier
+    ):
+        from torch.distributed.checkpoint import DefaultLoadPlanner, _version
+
+        monkeypatch.setattr(_version, "_derived_version", layout)
+        dcp.save(saved(), checkpoint_id=str(tmp_path))
+        monkeypatch.setattr(_version, "_derived_version", None)
+        index = dcp.FileSystemReader(str(tmp_path)).read_metadata()
+        planner = DefaultLoadPlanner(allow_partial_load=True)
+        planner.set_up_planner(run(), index)
+        read = {item.dest_index.fqn for item in planner.create_local_plan().items}
+        planned = manager_module._flat_as_planned(run(), lambda: index.state_dict_metadata)
+        assert read == planned.keys() & index.state_dict_metadata.keys()
+        assert (whole_key in planned) is earlier
+
+    def test_the_index_is_read_only_when_the_two_layouts_differ(self):
+        def unread() -> list[str]:
+            raise AssertionError("the index was read")
+
+        state = {"model": {"w": torch.ones(2), "b": torch.ones(1)}}
+        assert manager_module._flat_as_planned(state, unread).keys() == {"model.w", "model.b"}
+
+
 class TestFreezeWarningsOnRankZero:
     @pytest.mark.parametrize("ignore", [False, True], ids=["unread", "ignored-mismatch"])
     def test_only_rank_0_warns(self, tmp_path, ignore):

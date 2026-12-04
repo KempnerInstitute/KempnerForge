@@ -1291,3 +1291,68 @@ class TestModelFitAcrossRanks:
         assert "pp0 holds" not in messages[0]
         for b, p in zip(before, model.parameters(), strict=True):
             assert torch.equal(b, p)
+
+
+class TestStageReadFailure:
+    """Two stages save into pp0/ and pp1/ through their own groups, and pp1/'s shards are cut
+    short. DCP reports the failed read to stage 1's ranks alone; every rank raises at once."""
+
+    GROUP_TIMEOUT_S = 120
+
+    @pytest.mark.parametrize("exclude", [None, ["optimizer"]], ids=["resume", "no-optimizer"])
+    def test_every_rank_raises_when_one_stage_cannot_read(
+        self, distributed_env, shared_tmp_dir, exclude
+    ):
+        from torch.distributed.checkpoint.api import CheckpointException
+
+        world = dist.get_world_size()
+        if world % 2:
+            pytest.skip("needs an even number of ranks, two stages")
+        group, _ = dist.new_subgroups_by_enumeration(
+            [list(range(0, world, 2)), list(range(1, world, 2))]
+        )
+        stage = dist.get_rank() % 2
+
+        def stage_run():
+            torch.manual_seed(stage)
+            model = Transformer(SMALL_CONFIG).cuda()
+            opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+            manager = CheckpointManager(
+                CheckpointConfig(dir=shared_tmp_dir),
+                model,
+                opt,
+                process_group=group,
+                pp_rank=stage,
+                pp_size=2,
+                group_timeout_sec=self.GROUP_TIMEOUT_S,
+            )
+            return model, opt, manager
+
+        model, opt, saver = stage_run()
+        model(torch.randint(0, 512, (2, 32), device="cuda")).sum().backward()
+        opt.step()
+        saver.save(step=1)
+        dist.barrier()
+        if dist.get_rank() == 0:
+            for shard in Path(shared_tmp_dir, "step_1", "pp1").glob("*.distcp"):
+                shard.write_bytes(shard.read_bytes()[:64])
+        dist.barrier()
+
+        _, _, loader = stage_run()
+        start = time.monotonic()
+        raised = None
+        try:
+            loader.load(exclude_keys=exclude)
+        except (Exception, CheckpointException) as error:
+            raised = (type(error).__name__, str(error))
+        outcomes: list = [None] * world
+        dist.all_gather_object(outcomes, (raised, time.monotonic() - start))
+        stage_1 = list(range(1, world, 2))
+        for rank, (error, seconds) in enumerate(outcomes):
+            assert error is not None, f"rank {rank} loaded"
+            assert seconds < self.GROUP_TIMEOUT_S / 2, f"rank {rank} waited {seconds:.0f} s"
+            if rank % 2:
+                assert error[0] == "CheckpointException", f"rank {rank}: {error}"
+            else:
+                expected = ("RuntimeError", f"Checkpoint load failed on ranks {stage_1}")
+                assert error == expected, f"rank {rank}: {error}"

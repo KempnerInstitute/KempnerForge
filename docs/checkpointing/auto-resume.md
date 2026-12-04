@@ -95,8 +95,14 @@ private function behind it that also says why not. Two fallbacks:
    the load applies the layout checks it applies to any checkpoint
    (see [Resharding § PP](resharding.md#pp-the-one-special-case)): a
    stage checkpoint of another `pp`, or one resumed without PP, is
-   refused, naming both layouts, and so is a checkpoint saved without
-   PP that holds optimizer state, since a resume restores it.
+   refused, naming both layouts, while each stage resumes its own
+   layers and their optimizer state from a checkpoint saved without
+   PP. Moving onto PP usually changes the world size or the
+   data-parallel layout, and then that resume also needs
+   `checkpoint.ignore_rank_state_mismatch` (see
+   [Resharding § Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size));
+   it does not when neither changes, as when a run without data
+   parallelism moves from TP to PP on the same ranks.
 
    A checkpoint saved before the degree was recorded takes `n` from
    `distributed.pp`. When no step has every stage, the newest one that
@@ -463,7 +469,10 @@ committed and the save still succeeds on every rank.
   only that a save completed (DCP's `.metadata`, and `train_state.pt`
   and `metadata.json` when the shards hold optimizer state), not the
   contents. If DCP can't load from the resolved path, `ckpt_mgr.load`
-  raises and training aborts.
+  raises on every rank and training aborts. Under pipeline parallelism,
+  where each stage reads its own shards, the stages whose read succeeded
+  raise too, naming the ranks whose read failed, instead of waiting for
+  them.
 - **Checkpoint without `train_state.pt`**: when `load_path` names a
   checkpoint whose shards hold optimizer state but that has no
   `train_state.pt`, or `latest` does and no checkpoint in `dir` is

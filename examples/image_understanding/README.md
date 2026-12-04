@@ -56,6 +56,13 @@ with `vlm.arch = "joint_decoder"`, `vision_encoder.type = "siglip2"` and
 32 × 32 = 1024 patch tokens, pooled 2 × 2 to 256 visual tokens, plus
 `max_text_len = 256` text tokens, so `max_seq_len = 512`.
 
+A mixture file lists its sources as `[[source]]` tables, each a reader and its
+options, and puts the `ChatRenderer` options the run does not set in
+`[render]`, which must set `answer_only` (`true` trains only the assistant
+replies, `false` every text token); `[packing]` may set `view_groups`. The file
+is checked before training starts, so an unknown option, or a missing one such
+as `answer_only`, stops the run before the model is built.
+
 ## Image-text datasets
 
 `image_text/` reads the recipe's image-text sources and renders them into the
@@ -622,12 +629,14 @@ time. That is safe: an evaluation removes the files of the last one when it star
 and writes each file whole, so two evaluations of a checkpoint that overlap leave
 whole files from one or the other.
 
-When training begins, the hook reads the step the run resumed from in the checkpoint
-directory's `latest` link, which is where a run resumes whenever the link names a
-directory; without one, every step directory on disk counts as above it. The run may
-save a step above it again, over that step's directory: with
-asynchronous checkpointing, a crash after a save completed but before `latest` moved
-to it leaves such a step, and on a fresh start every step directory on disk is one.
+When training begins, the hook finds the step the run resumed from as the run found
+it, with `resolve_resume_path`: the checkpoint the `latest` link names while it is a
+complete save, otherwise the newest complete step directory; when there is none,
+every step directory on disk counts as above it. The run may save a step above it
+again, over that step's directory: with asynchronous checkpointing, a crash after a
+save completed but before `latest` moved to it leaves such a step; so does a resume
+that falls back below a checkpoint that lost files after its save; and on a fresh
+start every step directory on disk is one.
 Each such step is deferred: it is evaluated once a later step has been saved, or at
 the end of training, never while it may be half rewritten. If the run does save it
 again, it holds new weights, so its earlier `results.json` and `launched.json` are

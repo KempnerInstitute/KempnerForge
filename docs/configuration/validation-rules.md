@@ -149,8 +149,18 @@ the run does not build
 ([Mixture weights without a mixture](#mixture-weights-without-a-mixture)),
 sources that go by one name
 ([Mixture sources that share a name](#mixture-sources-that-share-a-name)),
-and a weight for a source the mixture does not have
-([Mixture weights for unknown sources](#mixture-weights-for-unknown-sources)).
+a weight for a source the mixture does not have
+([Mixture weights for unknown sources](#mixture-weights-for-unknown-sources)),
+the fields a VLM run never reads
+([`[data]` fields a VLM run never reads](#data-fields-a-vlm-run-never-reads)),
+`mix_temperature` on a text run without a mixture
+([Mixture temperature without a mixture](#mixture-temperature-without-a-mixture)),
+`hf_streaming` on a text run that does not read `hf_dataset_name` alone
+([`hf_streaming` on a text run that does not stream](#hf_streaming-on-a-text-run-that-does-not-stream)),
+`file_pattern` and `token_dtype` on a text run that reads no token shards
+([Token-shard fields without token shards](#token-shard-fields-without-token-shards)),
+and one field of the annealing shortcut without the other
+([One annealing shortcut field without the other](#one-annealing-shortcut-field-without-the-other)).
 
 `DatasetSource`:
 
@@ -310,6 +320,34 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   [`OptimizerConfig`](#optimizerconfig)).
 - `attention_backend = "flex"` needs `train.seq_len ≥ 128` (see
   [`ModelConfig`](#modelconfig)).
+- `model.model_type` must name a registered model, and the built-in one
+  on a VLM or pipeline-parallel run (see [Model type](#model-type)).
+
+### Model type
+
+```
+model.model_type not registered under "model"                          →  ValueError
+model.model_type != "transformer" && (vlm set || distributed.pp > 1)  →  ValueError
+```
+
+Both checks run when `JobConfig` is built, which `load_config` does after it
+imports the modules in `plugins`, and `validate` runs them again for a
+config changed after it was built. `"transformer"` is core's `Transformer`
+and passes whatever was imported; any other name must be registered, and
+the error lists the registered names. A text run would otherwise fail on
+the name only when it builds the model, and the other runs not at all.
+
+Only a text run without pipeline parallelism looks `model.model_type` up
+in the `model` registry. A VLM run builds core's `Transformer` inside the
+VLM wrapper, and a pipeline-parallel run builds each stage from the
+`Transformer`'s blocks, so either would train another model than the one
+named. The error names the setting, the run that ignores it and the run
+that honors it: set `model.model_type = "transformer"`, or train the named
+model on a text run with `distributed.pp = 1`. The builders those runs use
+refuse such a `model_type` too, for a caller that builds a model from a
+config changed in code: `build_parallel_model` with a VLM config,
+`build_vlm_wrapper` and `PipelineStageModule` (`build_stage_module`) raise
+a `ValueError` before they build anything.
 
 ## Cross-section rules — `JobConfig.validate(world_size)`
 
@@ -420,9 +458,103 @@ name, so a key that matches none would be ignored and the source would keep
 its declared weight. The error names each field with its unknown keys and
 lists the sources' names. `DataConfig.unknown_mixture_weight_keys` finds them.
 
-These four checks run here, on the config after the CLI overrides, so a
-TOML can leave the sources to `--data.datasets` or the weights to
-`--data.anneal_weights`.
+### `[data]` fields a VLM run never reads
+
+```
+vlm set && (data.dataset_path, data.file_pattern, data.token_dtype or
+            data.mix_temperature differs from its default
+            || video unset && data.hf_streaming)  →  ValueError
+```
+
+An image VLM run loads the whole `data.hf_dataset_name` split into a
+map-style dataset, and a `[video]` run reads its data from `[video]`. Neither
+reads the token shards that `dataset_path`, `file_pattern` and `token_dtype`
+describe or builds a mixture whose weights `mix_temperature` would scale, and
+an image VLM run never streams, so these fields would be dropped silently.
+One error lists each such field with its value, says where the run reads its
+data, and gives the defaults to put back. The fields are compared with their
+defaults, so `file_pattern = "*.npy"` or `mix_temperature = 1.0` passes.
+Under `[video]`, `data.hf_streaming` is refused with the other Hugging Face
+fields (see
+[`[video]` and the `[data]` Hugging Face fields](#video-and-the-data-hugging-face-fields)).
+
+### Mixture temperature without a mixture
+
+```
+vlm unset && data.datasets is empty && data.mix_temperature != 1.0  →  ValueError
+```
+
+`mix_temperature` scales the weights of a `[[data.datasets]]` mixture and
+nothing else. A run on `data.dataset_path` or `data.hf_dataset_name` builds
+none, so the temperature would be dropped silently. The error names what the
+run reads instead, `data.dataset_path`, else `data.hf_dataset_name`, else
+random tokens, and asks for the sources as `[[data.datasets]]` tables or the
+temperature back at 1.0. A mixture does not stream, so with
+`data.hf_streaming = true` it asks for the tables with `hf_streaming` back at
+false; a run on `data.dataset_path`, which never streams, is refused for
+`hf_streaming` first (see
+[`hf_streaming` on a text run that does not stream](#hf_streaming-on-a-text-run-that-does-not-stream)).
+A VLM run refuses it with the other fields it never reads.
+
+### `hf_streaming` on a text run that does not stream
+
+```
+vlm unset && data.hf_streaming && (data.datasets is nonempty || data.dataset_path)  →  ValueError
+```
+
+Only a text run on `data.hf_dataset_name` alone streams. A `[[data.datasets]]`
+mixture loads each `hf_name` source whole into a map-style dataset, and a run
+on `data.dataset_path` reads its token shards, so the setting would be dropped
+silently, and a mixture source meant to be streamed would be downloaded and
+tokenized in full. The error names what the run reads instead. A run with no
+data source, which trains on random tokens, is left alone. An image VLM run
+refuses the field with the other fields it never reads, and `[video]` with the
+other Hugging Face fields.
+
+### Token-shard fields without token shards
+
+```
+vlm unset && (data.file_pattern or data.token_dtype differs from its default)
+&& the run reads data.hf_dataset_name, or a mixture whose sources are all hf_name  →  ValueError
+```
+
+`file_pattern` and `token_dtype` describe the token shards of
+`data.dataset_path` and of a `[[data.datasets]]` source with a `path`. A run on
+`data.hf_dataset_name`, or a mixture of `hf_name` sources only, reads none, so
+the fields would be dropped silently. The error lists each such field with its
+value, says what the run reads, and gives the defaults to put back. A run with
+no data source is left alone, so a config can clear its `data.dataset_path` on
+the command line to train on random tokens and keep its shard settings. A VLM
+run refuses them with the other fields it never reads.
+
+### One annealing shortcut field without the other
+
+```
+data.anneal_weights is nonempty && data.phases is nonempty
+|| data.anneal_weights is nonempty && data.anneal_start_step == 0
+|| data.anneal_start_step > 0 && data.anneal_weights is empty  →  ValueError
+```
+
+The annealing shortcut makes its phase only from `anneal_start_step > 0`
+together with `anneal_weights`, and `data.phases` run instead of it, so either
+field alone, or the weights beside `data.phases`, would be dropped silently.
+On a `[[data.datasets]]` mixture, the error names both fields and asks for the
+missing one or the removal of the other; beside `data.phases`, it asks for the
+weights in a phase's `dataset_weights`. A VLM run, or a text run without
+`[[data.datasets]]`, builds no mixture for the shortcut to reweight, and
+refuses the whole shortcut and a phase's `dataset_weights` as mixture weights
+(see [Mixture weights without a mixture](#mixture-weights-without-a-mixture)
+and [A mixture on a VLM run](#a-mixture-on-a-vlm-run)), so there the error
+says that the shortcut reweights a `[[data.datasets]]` mixture, which the run
+does not build, and asks for the field's removal. `data.phases` with
+`anneal_start_step > 0` is refused when `DataConfig` is built (see
+[`DataConfig`](#dataconfig-and-nested-types)).
+
+These checks run here, on the config after the CLI overrides, so a TOML
+can leave the sources to `--data.datasets`, the weights to
+`--data.anneal_weights` or the step to `--data.anneal_start_step`, and the
+command line can put a field back at its default, as
+`--data.dataset_path=` does.
 
 ### VLM architectures under tensor parallelism
 
@@ -430,15 +562,25 @@ Checked first when `distributed.tp > 1`, ahead of head divisibility, so the
 error names the arch rather than a head count:
 
 ```
-isinstance(vlm, MoTConfig) && distributed.tp > 1             →  ValueError
-vlm set && distributed.tp > 1 && sequence parallelism on     →  ValueError
+vlm set && !vlm.supports_tensor_parallel && distributed.tp > 1   →  ValueError
+vlm set && distributed.tp > 1 && sequence parallelism on         →  ValueError
 ```
+
+Each `VLMConfig` class says whether its arch runs under tensor parallelism
+with the `supports_tensor_parallel` property, which is `False` for a class
+derived directly from `VLMConfig` until it overrides it, so an arch a plugin
+registers that way is refused until its author has checked it under tensor
+parallelism and turned the property on. `joint_decoder`, `cross_attention`
+and `moma` turn it on, and `mot` keeps it off; a subclass of one of these
+classes inherits its answer, and a bare `VLMConfig`, which builds the joint
+decoder, answers as `JointDecoderConfig`. The checks act on the class of the `[vlm]`
+config, and the errors name that class's arch, followed by the reason the
+class gives in `tensor_parallel_refusal`, which by default names the
+property to override.
 
 The tensor-parallel plan
 ([`apply_tensor_parallel`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/tensor_parallel.py))
-is written for `TransformerBlock` and walks `model.layers` only. The
-checks act on the class of the `[vlm]` config, and the errors name that
-class's arch.
+is written for `TransformerBlock` and `CrossAttentionBlock`.
 
 - `mot`: `MoTBlock` renames the attention modules (`attn_norm`, `attn`) and
   holds `mlp_norm` and `mlp` as per-modality `ModuleDict`s, so the build
@@ -446,18 +588,39 @@ class's arch.
   is sharded.
 - Every other arch, with sequence parallelism on: the plan shards the
   activations along the sequence for a dense model with untied embeddings
-  (`ModelConfig.tp_sequence_parallel`, without pipeline parallelism), and the
-  first forward fails on mixed `torch.Tensor` and `DTensor` operands, in
-  `joint_decoder` and `moma` where the image prefix joins the token
-  embeddings and in `cross_attention` in the first cross-attention block.
+  (`ModelConfig.tp_sequence_parallel`, without pipeline parallelism). The
+  first forward of `joint_decoder` and `moma` then fails on mixed
+  `torch.Tensor` and `DTensor` operands where the image prefix joins the
+  token embeddings, and the cross-attention blocks have no
+  sequence-parallel plan, so `apply_tensor_parallel` refuses them.
 
 With sequence parallelism off, which an MoE model or tied embeddings give
 (for `moma` only tied embeddings, since MoMa keeps `model.num_experts = 0`),
 `joint_decoder`, `cross_attention` and `moma` train under tensor parallelism
 and match an unsharded model with the same weights. The plan shards the
-transformer blocks, and the cross-attention blocks and MoMa's expert groups
+transformer blocks and the cross-attention blocks, and MoMa's expert groups
 stay whole on every tensor-parallel rank and compute the same result there,
 as MoE experts do in text models. Otherwise set `distributed.tp = 1`.
+
+A cross-attention block splits its heads and its MLP's hidden dim across the
+tensor-parallel ranks too, so after the head-divisibility checks below, both
+of its head counts, as `CrossAttentionConfig.resolved_heads` resolves them,
+and the MLP's hidden dim must divide by `distributed.tp`:
+
+```
+cross_attention && (cross-attention n_heads or n_kv_heads) % distributed.tp != 0  →  ValueError
+cross_attention && model.computed_ffn_hidden_dim % distributed.tp != 0           →  ValueError
+```
+
+`vlm.cross_attention_n_heads = 0` takes `model.n_heads`, and
+`vlm.cross_attention_n_kv_heads = 0` takes the resolved heads (not
+`model.n_kv_heads`), so the head check fires only for a count set explicitly.
+The error names the field and its value, such as
+`vlm.cross_attention_n_kv_heads (2) must be divisible by tp (4)`. The MLP is
+`model.ffn_hidden_dim` wide, or a multiple of 256 derived from `model.dim`
+when that is unset. Its row-parallel `down_proj` needs even shards, and with
+MoE the cross-attention blocks hold the model's only dense MLPs, so without
+the check a width such as 198 under `tp = 4` would fail in the first forward.
 
 ### Tensor-parallel head divisibility
 
@@ -465,6 +628,9 @@ When `distributed.tp > 1`:
 
 - `model.n_heads % distributed.tp == 0`
 - `model.n_kv_heads % distributed.tp == 0`
+- for `vlm.arch = "cross_attention"`, the resolved cross-attention head
+  counts too (see
+  [VLM architectures under tensor parallelism](#vlm-architectures-under-tensor-parallelism))
 
 ### FP8 + TP
 
@@ -516,15 +682,22 @@ model.is_moe && distributed.pp > 1  →  ValueError
 ```
 
 Rationale: routing is data-dependent and resists pipeline-stage
-splitting. Use FSDP, TP, or EP instead; for `vlm.arch = "mot"` the error
-offers FSDP alone, since MoT runs neither TP nor EP.
+splitting. Use FSDP, TP, or EP instead; for a VLM arch whose config class
+turns on neither `supports_tensor_parallel` nor `supports_expert_parallel`,
+such as `vlm.arch = "mot"`, the error offers FSDP alone, since the arch runs
+neither TP nor EP.
 
 ### Expert parallel
 
 When `distributed.ep > 1`:
 
-- `vlm.arch` must not be `"mot"` or `"moma"`. Checked first, so these jobs
-  get their own reason whatever `model.num_experts` is:
+- The `[vlm]` config class must turn on `supports_expert_parallel`, which
+  is `False` for a class derived directly from `VLMConfig` until it
+  overrides it, so an arch a plugin registers that way is refused until its
+  author has checked it under expert parallelism. `joint_decoder` and
+  `cross_attention` turn it on, and `mot` and `moma` keep it off; a subclass
+  of one of these classes inherits its answer. Checked first, so these jobs get their own reason
+  (the class's `expert_parallel_refusal`) whatever `model.num_experts` is:
   - `mot`: the FSDP2 wrap for expert-parallel blocks expects
     `layer.attention` and `layer.mlp`, and `MoTBlock` names its attention
     `attn` and keeps its experts per modality, so the model build fails. MoT

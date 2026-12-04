@@ -55,6 +55,13 @@ Only a text run builds the mixture. A VLM run reads its data from
 `[[data.datasets]]` there (see
 [Validation rules](../configuration/validation-rules.md#a-mixture-on-a-vlm-run)).
 
+A mixture loads each `hf_name` source whole into a map-style dataset, so
+`JobConfig.validate` refuses `data.hf_streaming = true` with
+`[[data.datasets]]`, and a mixture without a `path` source reads neither
+`data.file_pattern` nor `data.token_dtype`, which it refuses away from their
+defaults (see
+[Validation rules](../configuration/validation-rules.md#token-shard-fields-without-token-shards)).
+
 Every mmap source globs the same `data.file_pattern`, and each matched
 file is read by its own suffix, so one pattern can cover a `.bin` source
 and an `.npy` source. The `.bin` dtype is resolved per source: its own
@@ -137,6 +144,11 @@ This is standard practice for upsampling small curated sources
 alongside a large crawl; just know that the same physical sample
 will reappear within one epoch.
 
+The temperature acts on a mixture's weights and nothing else, so
+`JobConfig.validate` refuses a `mix_temperature` other than 1.0 on a run
+without `[[data.datasets]]` (see
+[Validation rules](../configuration/validation-rules.md#mixture-temperature-without-a-mixture)).
+
 ## Phase scheduling (annealing)
 
 Two equivalent ways to express step-triggered weight changes:
@@ -184,6 +196,12 @@ anneal_weights    = { books = 1.0 }    # everything else drops to its default
 This is just syntactic sugar that the training loop compiles into a
 single-phase list at startup. Using both `data.phases` and
 `data.anneal_start_step` is rejected.
+
+The phase needs both fields, so `JobConfig.validate` refuses
+`anneal_weights` without `anneal_start_step > 0`, `anneal_start_step > 0`
+without `anneal_weights`, and `anneal_weights` beside `data.phases`, which
+run instead of the shortcut (see
+[Validation rules](../configuration/validation-rules.md#one-annealing-shortcut-field-without-the-other)).
 
 ## How phases execute
 
@@ -315,6 +333,14 @@ Exposed names come from `DatasetSource.name` (auto-derived from
 - All sub-datasets share the same global `tokenizer_path` and
   `pack_sequences` setting. Multiple tokenizers in one run is not
   supported.
+- A source with fewer samples than data-parallel ranks can only have
+  weight 0. A rank's share of a source is `size // dp_size` samples, so
+  such a source would never be drawn. The run refuses it when it builds
+  the mixture, naming it, unless a data phase at step 0 gives it weight 0
+  (a `[[data.datasets]]` weight must be positive), and it refuses any
+  later phase that gives it a positive weight, including a phase that
+  leaves it out and so gives it back its base weight, before training
+  starts (see [Sampler § `MixtureSampler`](sampler.md#mixturesampler)).
 
 ## See also
 

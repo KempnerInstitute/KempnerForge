@@ -60,19 +60,35 @@ NON_GENERATIVE_ARCHES = tuple(a for a in _ALL_VLM_ARCHS if not VLMConfig.for_arc
 _ARCH_BUILD_KWARGS = {"cross_attention": {"cross_attention_every_n_layers": 2}}
 
 
-def _vlm_wrapper(arch: str) -> VLMWrapper:
+def _vlm_wrapper(arch: str, frames_per_clip: int = 1) -> VLMWrapper:
     """Build a tiny CPU ``VLMWrapper`` for a generative arch (no checkpoint).
 
     Uniform ``n_layers=4`` (so CA has at least one cross-attention block) and
     ``ffn_hidden_dim=128`` (so MoT's per-modality FFN stays tiny) are valid for every
-    arch; ``num_image_tokens`` (8) + ``max_text_len`` (32) fits ``max_seq_len`` (64).
+    arch; ``frames_per_clip`` x 8 image tokens + ``max_text_len`` (32) must fit
+    ``max_seq_len`` (64). Every call returns the same weights, drawn from a fixed seed
+    with the global RNG left as it was. The weights a fresh model leaves at zero, such as
+    the cross-attention and MoT residual projections, are drawn too, so every arch's
+    logits depend on its image, its frame mask and its whole prompt.
     """
     mc = ModelConfig(
         dim=64, n_layers=4, n_heads=4, vocab_size=256, max_seq_len=64, ffn_hidden_dim=128
     )
     vc = VisionEncoderConfig(type="random", feature_dim=96, num_tokens=8)
     lc = VLMConfig.for_arch(arch, max_text_len=32, **_ARCH_BUILD_KWARGS.get(arch, {}))
-    return build_vlm_wrapper(mc, vc, AdapterConfig(), lc).eval()
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(0)
+        model = build_vlm_wrapper(mc, vc, AdapterConfig(), lc, frames_per_clip).eval()
+        _fill_zero_parameters(model, std=mc.init_std)
+    return model
+
+
+def _fill_zero_parameters(model: torch.nn.Module, std: float) -> None:
+    """Redraw every all-zero parameter of ``model`` from ``N(0, std)``."""
+    with torch.no_grad():
+        for param in model.parameters():
+            if not param.any():
+                param.normal_(0.0, std)
 
 
 @pytest.fixture
@@ -132,8 +148,8 @@ def _chat(content: list[dict], role: str = "user") -> ChatMessages:
     return ChatMessages(messages=[{"role": role, "content": content}])
 
 
-def _img(size: int = 8) -> Image.Image:
-    return Image.new("RGB", (size, size), color=(120, 120, 120))
+def _img(size: int = 8, color: tuple[int, int, int] = (120, 120, 120)) -> Image.Image:
+    return Image.new("RGB", (size, size), color=color)
 
 
 class TestRenderRequest:
@@ -420,8 +436,48 @@ class TestResolveGenKwargs:
 
 
 def _pixels(batch: int = 1) -> torch.Tensor:
-    torch.manual_seed(0)
-    return torch.randn(batch, 3, 16, 16)
+    return torch.randn(batch, 3, 16, 16, generator=torch.Generator().manual_seed(0))
+
+
+@torch.no_grad()
+def _last_logits(
+    model: VLMWrapper,
+    pixel_values: torch.Tensor,
+    input_ids: torch.Tensor,
+    frame_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return model(pixel_values, input_ids, frame_mask=frame_mask)[0][:, -1]
+
+
+@pytest.mark.parametrize("arch", GENERATIVE_ARCHES)
+class TestVLMWrapperReadsItsInputs:
+    """The model the decode tests run on reads each row's image, frame mask and whole
+    prompt (every generative arch), so they catch a row decoded with another row's inputs."""
+
+    def _prompts(self) -> torch.Tensor:
+        return torch.tensor([[5, 9, 12, 3], [7, 2, 4, 6]])
+
+    def test_each_rows_logits_change_with_its_image(self, arch):
+        model, images, prompts = _vlm_wrapper(arch), _pixels(2), self._prompts()
+        logits = _last_logits(model, images, prompts)
+        swapped = _last_logits(model, images.flip(0), prompts)
+        assert (logits != swapped).any(dim=-1).all()
+
+    def test_a_masked_frame_changes_its_rows_logits(self, arch):
+        model = _vlm_wrapper(arch, frames_per_clip=2)
+        clips, prompts = _pixels(4).view(2, 2, 3, 16, 16), self._prompts()
+        frame_mask = torch.tensor([[True, True], [True, False]])
+        masked = _last_logits(model, clips, prompts, frame_mask)
+        unmasked = _last_logits(model, clips, prompts)
+        assert not torch.equal(masked[1], unmasked[1])
+
+    def test_each_rows_logits_change_with_its_first_prompt_token(self, arch):
+        model, images, prompts = _vlm_wrapper(arch), _pixels(2), self._prompts()
+        other_first_token = prompts.clone()
+        other_first_token[:, 0] = 1
+        logits = _last_logits(model, images, prompts)
+        changed = _last_logits(model, images, other_first_token)
+        assert (logits != changed).any(dim=-1).all()
 
 
 @pytest.mark.parametrize("arch", GENERATIVE_ARCHES)
@@ -525,6 +581,16 @@ class TestGenerateBatchMulti:
         ]
         batched = _generate_batch(arch_wrapper, _MockTokenizer(), pv, prompts, r, 64)
         assert batched == sequential
+
+    def test_rows_traded_images_change_the_continuations(self, arch_wrapper):
+        """Decoding each row with the previous row's image changes the batch's
+        continuations, so the parity test above catches a row given the wrong image."""
+        prompts = self._prompts()
+        pv = _pixels(len(prompts))
+        r = _resolve_gen_kwargs({"max_new_tokens": 5}, 128)
+        own = _generate_batch(arch_wrapper, _MockTokenizer(), pv, prompts, r, 64)
+        traded = _generate_batch(arch_wrapper, _MockTokenizer(), pv.roll(1, 0), prompts, r, 64)
+        assert traded != own
 
     def test_per_row_max_new_tokens(self, arch_wrapper):
         prompts = self._prompts()
@@ -859,86 +925,137 @@ class TestBuildModel:
         assert model.num_image_tokens == 40
 
 
-class TestGenerateUntil:
-    @pytest.mark.parametrize("arch", GENERATIVE_ARCHES)
-    def test_batches_and_restores_order(self, monkeypatch, tiny_vlm_configs, arch):
-        _patch_loaders(
-            monkeypatch, _vlm_job_config(tiny_vlm_configs, arch=arch), _vlm_wrapper(arch)
+def _generate_until_requests(
+    vlm: KempnerForgeVLM, docs: dict[str, dict], media: str
+) -> list[Instance]:
+    """Install ``docs`` as task ``t`` and return one ``generate_until`` request per doc.
+
+    Each doc's ``q`` is its prompt and ``doc[media]`` its image or video. The contexts
+    differ in length, so the adapter decodes the requests in another order than given.
+    """
+    attach = {"image": _image, "video": _video}[media]
+
+    def doc_to_messages(doc):
+        return [{"role": "user", "content": [_text(doc["q"]), attach(doc[media])]}]
+
+    vlm.task_dict = {"t": {"test": docs}}
+    return [
+        Instance(
+            request_type="generate_until",
+            arguments=(ctx, doc_to_messages, {"max_new_tokens": 8}, doc_id, "t", "test"),
+            idx=i,
+            metadata={"task": "t", "doc_id": doc_id, "repeats": 1},
         )
-        vlm = KempnerForgeVLM(
+        for i, (doc_id, ctx) in enumerate(zip(docs, ("c", "cc"), strict=True))
+    ]
+
+
+@pytest.mark.parametrize("arch", GENERATIVE_ARCHES)
+class TestGenerateUntil:
+    """A batched ``generate_until`` returns what each image request returns alone, in
+    request order (every generative arch). Each request carries its own 16 px image, so
+    the parity check catches a batch that hands a request another request's image."""
+
+    def _vlm(self, monkeypatch, tiny_vlm_configs, arch) -> KempnerForgeVLM:
+        job = _vlm_job_config(tiny_vlm_configs, arch=arch)
+        job.data.hf_image_size = 16
+        _patch_loaders(monkeypatch, job, _vlm_wrapper(arch))
+        return KempnerForgeVLM(
             config="x", checkpoint="y", device="cpu", dtype="float32", batch_size=2
         )
 
-        img = _img()
+    def _images(self) -> dict[str, Image.Image]:
+        return {"d0": _img(color=(230, 60, 20)), "d1": _img(color=(20, 90, 160))}
 
-        def doc_to_messages(doc):
-            return [{"role": "user", "content": [_text(doc["q"]), _image(img)]}]
-
-        vlm.task_dict = {
-            "t": {"test": {"d0": {"q": "hi?"}, "d1": {"q": "describe the picture please"}}}
+    def _requests(self, vlm: KempnerForgeVLM, images: dict[str, Image.Image]) -> list[Instance]:
+        docs = {
+            "d0": {"q": "hi?", "image": images["d0"]},
+            "d1": {"q": "describe the picture please", "image": images["d1"]},
         }
-        specs = [("d0", "c"), ("d1", "cc")]
-        instances = [
-            Instance(
-                request_type="generate_until",
-                arguments=(ctx, doc_to_messages, {"max_new_tokens": 3}, doc_id, "t", "test"),
-                idx=i,
-                metadata={"task": "t", "doc_id": doc_id, "repeats": 1},
-            )
-            for i, (doc_id, ctx) in enumerate(specs)
-        ]
+        return _generate_until_requests(vlm, docs, "image")
+
+    def test_batches_and_restores_order(self, monkeypatch, tiny_vlm_configs, arch):
+        vlm = self._vlm(monkeypatch, tiny_vlm_configs, arch)
+        instances = self._requests(vlm, self._images())
 
         singles = [vlm.generate_until([inst])[0] for inst in instances]
         batched = vlm.generate_until(instances)
 
         assert batched == singles
         assert all(isinstance(o, str) for o in batched)
-        assert all(len(o.split()) == 3 for o in batched)
+        assert all(len(o.split()) == 8 for o in batched)
+
+    def test_each_request_decodes_its_own_image(self, monkeypatch, tiny_vlm_configs, arch):
+        """Trading the two requests' images changes what they decode."""
+        vlm = self._vlm(monkeypatch, tiny_vlm_configs, arch)
+        images = self._images()
+        own = vlm.generate_until(self._requests(vlm, images))
+        traded = vlm.generate_until(self._requests(vlm, {"d0": images["d1"], "d1": images["d0"]}))
+        assert traded != own
 
 
 class TestGenerateUntilVideo:
-    """End-to-end video decode: stack -> (B, F, 3, H, W) -> forward -> strings."""
+    """End-to-end video decode: stack -> (B, F, 3, H, W) -> forward -> strings. The two
+    requests' clips differ, so the parity check catches a batch that hands a request
+    another request's clip, and one clip is a single frame, so the batch carries a frame
+    mask with a padded slot."""
 
-    def test_video_batches_and_restores_order(
-        self, monkeypatch, tiny_video_configs, tiny_video_vlm_wrapper
-    ):
+    def _clips(self) -> dict[str, list[Image.Image]]:
+        return {
+            "a.mp4": [_img(color=(230, 60, 20)), _img(color=(20, 90, 160))],
+            "b.mp4": [_img(color=(90, 200, 60))],
+        }
+
+    def _vlm(self, monkeypatch, tiny_video_configs) -> KempnerForgeVLM:
         job = _video_job_config(tiny_video_configs)
-        _patch_loaders(monkeypatch, job, tiny_video_vlm_wrapper)
-        monkeypatch.setattr(
-            "lmms_adapter.decode_video_frames",
-            lambda path, **kw: [_img(), _img()],
-        )
-        vlm = KempnerForgeVLM(
+        _patch_loaders(monkeypatch, job, _vlm_wrapper("joint_decoder", frames_per_clip=2))
+        clips = self._clips()
+        monkeypatch.setattr("lmms_adapter.decode_video_frames", lambda path, **kw: clips[path])
+        return KempnerForgeVLM(
             config="x", checkpoint="y", device="cpu", dtype="float32", batch_size=2
         )
+
+    def _requests(self, vlm: KempnerForgeVLM, videos: dict[str, str]) -> list[Instance]:
+        docs = {
+            "d0": {"q": "what?", "video": videos["d0"]},
+            "d1": {"q": "describe it", "video": videos["d1"]},
+        }
+        return _generate_until_requests(vlm, docs, "video")
+
+    def test_video_batches_and_restores_order(self, monkeypatch, tiny_video_configs):
+        vlm = self._vlm(monkeypatch, tiny_video_configs)
         assert vlm._is_video is True
         assert vlm._frames_per_clip == 2
 
-        def doc_to_messages(doc):
-            return [{"role": "user", "content": [_text(doc["q"]), _video(doc["v"])]}]
-
-        vlm.task_dict = {
-            "t": {
-                "test": {
-                    "d0": {"q": "what?", "v": "a.mp4"},
-                    "d1": {"q": "describe it", "v": "b.mp4"},
-                }
-            }
-        }
-        specs = [("d0", "c"), ("d1", "cc")]
-        instances = [
-            Instance(
-                request_type="generate_until",
-                arguments=(ctx, doc_to_messages, {"max_new_tokens": 3}, doc_id, "t", "test"),
-                idx=i,
-                metadata={"task": "t", "doc_id": doc_id, "repeats": 1},
-            )
-            for i, (doc_id, ctx) in enumerate(specs)
-        ]
+        instances = self._requests(vlm, {"d0": "a.mp4", "d1": "b.mp4"})
         singles = [vlm.generate_until([inst])[0] for inst in instances]
         batched = vlm.generate_until(instances)
         assert batched == singles
-        assert all(isinstance(o, str) and len(o.split()) == 3 for o in batched)
+        assert all(isinstance(o, str) and len(o.split()) == 8 for o in batched)
+
+    def test_each_request_decodes_its_own_clip(self, monkeypatch, tiny_video_configs):
+        """Trading the two requests' clips changes what they decode."""
+        vlm = self._vlm(monkeypatch, tiny_video_configs)
+        own = vlm.generate_until(self._requests(vlm, {"d0": "a.mp4", "d1": "b.mp4"}))
+        traded = vlm.generate_until(self._requests(vlm, {"d0": "b.mp4", "d1": "a.mp4"}))
+        assert traded != own
+
+    def test_the_batch_frame_mask_has_a_padded_slot(self, monkeypatch, tiny_video_configs):
+        """In every forward over the batch, the model's modality strategy gets a frame mask
+        that masks the one-frame clip's padded slot and keeps both frames of the other clip."""
+        vlm = self._vlm(monkeypatch, tiny_video_configs)
+        strategy = vlm._model.strategy
+        prepare = strategy.prepare
+        masks: list[torch.Tensor | None] = []
+
+        def recording_prepare(model, *args, frame_mask=None, **kwargs):
+            masks.append(frame_mask)
+            return prepare(model, *args, frame_mask=frame_mask, **kwargs)
+
+        monkeypatch.setattr(strategy, "prepare", recording_prepare)
+        vlm.generate_until(self._requests(vlm, {"d0": "a.mp4", "d1": "b.mp4"}))
+        assert masks
+        assert all(m is not None and sorted(m.sum(dim=1).tolist()) == [1, 2] for m in masks)
 
     def test_video_pixel_values_assembled_5d(self):
         """The video batch is (B, F, 3, H, W) via stack, not (B*F, 3, H, W)."""

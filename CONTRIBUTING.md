@@ -26,7 +26,7 @@ uv sync
 
 ### Verify Your Setup
 
-Run all three checks that CI will run on your PR:
+Run the checks CI runs on a PR that changes code:
 
 ```bash
 # Lint + format + type check
@@ -60,6 +60,12 @@ uv run torchrun --nproc_per_node=4 -m pytest tests/distributed/ -v
 # E2E tests (4 GPUs, opt-in)
 uv run pytest tests/e2e/ --e2e -v
 ```
+
+## Contribution Terms
+
+By submitting a contribution, you confirm that you have not knowingly introduced a bug or vulnerability into it without disclosing it, for any purpose, including research or the evaluation of human or automated reviewers. Known limitations are welcome when the pull request states them. If you want to study our review process, contact the maintainers before you submit anything. A contribution that breaks this is reverted, and its author may be blocked from the project and reported to their institution.
+
+Maintainers may take over a pull request: push changes to its branch or carry it into a new pull request, modify it further, and then merge or close it.
 
 ## Contribution Workflow
 
@@ -164,6 +170,9 @@ Open a PR on GitHub targeting `main`. Use this structure:
 - [ ] `uv run pytest tests/e2e/ --e2e -v` passes (if applicable)
 - [ ] Tested on N GPUs with config: `configs/train/debug.toml --scheduler.wsd_decay_type=sqrt`
 
+## Contribution terms
+- [ ] I have read the contribution terms and this PR follows them
+
 Closes #42
 ```
 
@@ -196,12 +205,12 @@ uv run pyright kempnerforge/
 
 ## CI Pipeline
 
-CI runs on every push to `main` and every PR. All jobs must pass before merge.
+CI runs on every push to `main` and every PR. Every job that runs must pass before merge.
 
 | Job | What it checks | Runs on |
 |-----|----------------|---------|
 | `lint` | `ruff check` + `ruff format --check` + `pyright` | Every push/PR |
-| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg) | Every push/PR |
+| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg) | Manual dispatch, and pushes/PRs that change a file outside `docs/`, `examples/`, `plugins/`, `benchmarks/` and the repository files the workflow's `changes` job lists (such as `README.md`, `CONTRIBUTING.md` and `codebase-map.json`). When every changed file is in that set and one of them is `README.md` or a `.md` page under `docs/`, `examples/` or `plugins/`, the `unit-tests (doc pages)` job runs just the test that reads those pages |
 | `gpu-tests` | `pytest tests/integration/` | Manual dispatch |
 | `<example>-tests` | `examples/<example>/tests` in one pytest session, manual-only tiers excluded | Pushes/PRs touching `examples/<example>/`, `kempnerforge/`, `pyproject.toml`, `uv.lock` or the workflow |
 
