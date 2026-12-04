@@ -19,7 +19,7 @@ from kempnerforge.config.schema import (
     TrainConfig,
     VisionEncoderConfig,
 )
-from kempnerforge.config.vlm import VLMConfig
+from kempnerforge.config.vlm import CrossAttentionConfig, MoTConfig, VLMConfig
 
 ARCHS = ("joint_decoder", "cross_attention", "mot", "moma")
 
@@ -225,3 +225,142 @@ class TestDeclaredArch:
             ValueError, match=r"vlm.arch='kf416_slots_job' does not support tensor parallelism"
         ):
             job.validate(world_size=2)
+
+
+def _plugin(reg: Registry, name: str, *, tensor: bool = False, expert: bool = False):
+    """Register a ``VLMConfig`` subclass under ``name``, the way a plugin adds an arch, that
+    turns on ``supports_tensor_parallel`` and ``supports_expert_parallel`` as given."""
+
+    @reg.register_vlm_config(name)
+    @dataclasses.dataclass
+    class PluginConfig(VLMConfig):
+        arch: str = name
+
+        @property
+        def supports_tensor_parallel(self) -> bool:
+            return tensor
+
+        @property
+        def supports_expert_parallel(self) -> bool:
+            return expert
+
+    return PluginConfig
+
+
+def _parallel_job(
+    vlm: VLMConfig,
+    *,
+    tp: int = 1,
+    ep: int = 1,
+    pp: int = 1,
+    num_experts: int = 0,
+    tie_embeddings: bool = False,
+) -> JobConfig:
+    """A job on ``tp * ep * pp`` ranks that is otherwise valid."""
+    return JobConfig(
+        model=ModelConfig(
+            dim=64,
+            n_layers=2,
+            n_heads=4,
+            vocab_size=256,
+            max_seq_len=128,
+            num_experts=num_experts,
+            moe_top_k=1,
+            tie_embeddings=tie_embeddings,
+        ),
+        train=TrainConfig(seq_len=64),
+        distributed=DistributedConfig(dp_shard=1, tp=tp, ep=ep, pp=pp),
+        vision_encoder=VisionEncoderConfig(type="random", num_tokens=8),
+        adapter=AdapterConfig(),
+        vlm=vlm,
+    )
+
+
+PARALLEL_RUNS = {
+    "tensor": {"tp": 2, "tie_embeddings": True},
+    "expert": {"ep": 2, "num_experts": 2},
+}
+"""Two-rank runs of each kind that pass every other check: tied embeddings turn sequence
+parallelism off, which tensor parallelism needs on a VLM, and expert parallelism needs MoE."""
+
+
+def _subclass(reg: Registry, parent: type[VLMConfig], name: str) -> type[VLMConfig]:
+    """Register a subclass of the in-tree config class ``parent`` under ``name``."""
+
+    @reg.register_vlm_config(name)
+    @dataclasses.dataclass
+    class SubConfig(parent):
+        arch: str = name
+
+    return SubConfig
+
+
+MOT_REASONS = {
+    "tensor": "MoTBlock renames the attention modules",
+    "expert": "MoTBlock names its attention attn",
+}
+"""The part of MoT's reason for each kind of parallelism that its errors carry."""
+
+
+class TestParallelismOptIn:
+    """An arch whose config class derives directly from ``VLMConfig`` runs tensor or expert
+    parallelism only once the class turns on ``supports_tensor_parallel`` or
+    ``supports_expert_parallel``; until then ``JobConfig.validate`` refuses it and names the
+    property to override. A subclass of an in-tree config class inherits that class's answers."""
+
+    @pytest.mark.parametrize(("kind", "field"), [("tensor", "tp"), ("expert", "ep")])
+    def test_parallelism_is_refused_until_the_arch_opts_in(self, isolated_registry, kind, field):
+        plain = _plugin(isolated_registry, "kf417_plain")
+        with pytest.raises(ValueError) as excinfo:
+            _parallel_job(plain(max_text_len=32), **PARALLEL_RUNS[kind]).validate(world_size=2)
+        assert str(excinfo.value) == (
+            f"vlm.arch='kf417_plain' does not support {kind} parallelism "
+            f"(distributed.{field}=2): PluginConfig.supports_{kind}_parallel is False, the "
+            f"default for an arch that has not been checked under {kind} parallelism; once it "
+            f"has, override the property to return True. Set distributed.{field} = 1."
+        )
+        opted_in = _plugin(isolated_registry, "kf417_opted_in", **{kind: True})
+        _parallel_job(opted_in(max_text_len=32), **PARALLEL_RUNS[kind]).validate(world_size=2)
+
+    @pytest.mark.parametrize(("kind", "other"), [("tensor", "expert"), ("expert", "tensor")])
+    def test_opting_in_to_one_leaves_the_other_refused(self, isolated_registry, kind, other):
+        cls = _plugin(isolated_registry, "kf417_one", **{kind: True})
+        with pytest.raises(ValueError, match=rf"supports_{other}_parallel is False"):
+            _parallel_job(cls(max_text_len=32), **PARALLEL_RUNS[other]).validate(world_size=2)
+
+    def test_an_opted_in_arch_still_needs_sequence_parallelism_off(self, isolated_registry):
+        """A dense model with untied embeddings would run sequence parallelism, which no VLM
+        arch runs under tensor parallelism."""
+        cls = _plugin(isolated_registry, "kf417_dense", tensor=True)
+        with pytest.raises(
+            ValueError, match=r"vlm.arch='kf417_dense' does not support tensor parallelism with"
+        ):
+            _parallel_job(cls(max_text_len=32), tp=2).validate(world_size=2)
+
+    def test_the_moe_pipeline_error_offers_fsdp_alone_to_an_arch_that_runs_neither(
+        self, isolated_registry
+    ):
+        """The hint names the arch as the other errors do; the in-tree MoT keeps its own name."""
+        plain = _plugin(isolated_registry, "kf417_neither")
+        with pytest.raises(
+            ValueError,
+            match=r"Use FSDP instead; vlm.arch='kf417_neither' runs neither TP nor EP\.$",
+        ):
+            _parallel_job(plain(max_text_len=32), pp=2, num_experts=2).validate(world_size=2)
+        tensor = _plugin(isolated_registry, "kf417_tensor", tensor=True)
+        with pytest.raises(ValueError, match=r"Use FSDP, TP, or EP instead\.$"):
+            _parallel_job(tensor(max_text_len=32), pp=2, num_experts=2).validate(world_size=2)
+
+    @pytest.mark.parametrize(("kind", "reason"), list(MOT_REASONS.items()))
+    def test_a_subclass_of_an_in_tree_config_inherits_its_answers(
+        self, isolated_registry, kind, reason
+    ):
+        """Only a class derived directly from ``VLMConfig`` starts with both off; a subclass of
+        an in-tree class builds that class's blocks and answers as it does, with its reasons."""
+        cross = _subclass(isolated_registry, CrossAttentionConfig, "kf417_cross_sub")
+        _parallel_job(cross(max_text_len=32), **PARALLEL_RUNS[kind]).validate(world_size=2)
+        mot = _subclass(isolated_registry, MoTConfig, "kf417_mot_sub")
+        with pytest.raises(
+            ValueError, match=rf"vlm.arch='kf417_mot_sub' does not support {kind} .*{reason}"
+        ):
+            _parallel_job(mot(max_text_len=32), **PARALLEL_RUNS[kind]).validate(world_size=2)
