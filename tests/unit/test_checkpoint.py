@@ -1211,6 +1211,28 @@ class TestHasPendingSave:
             assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
             assert not mgr.has_pending_save
 
+    def test_a_drain_interrupted_after_a_good_write_keeps_the_save(self, tmp_path, monkeypatch):
+        """An interrupt that lands in ``wait()`` after this rank's write ended well keeps the
+        save pending and ``latest`` where it was; a later ``wait()`` commits it."""
+        from concurrent.futures import Future
+        from unittest.mock import MagicMock
+
+        written: Future = Future()
+        written.set_result(None)
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=written)
+        )
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        mgr.save(step=1)
+        _interrupt_first_result(monkeypatch, written)
+        with pytest.raises(KeyboardInterrupt):
+            mgr.wait()
+        assert mgr.has_pending_save and mgr._async_ckpt.is_pending and not mgr.flushing
+        assert not (tmp_path / "latest").exists()
+        mgr.wait()
+        assert not mgr.has_pending_save
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
+
 
 class TestSaveVLMFreezeMetadata:
     def test_save_writes_vlm_freeze_to_metadata(self, tmp_path, monkeypatch):

@@ -2027,7 +2027,7 @@
           "TestIntersectFreezeMetaByModule(4)",
           "TestPeekSavedStep(5)",
           "TestFlushPendingSave(1)",
-          "TestHasPendingSave(3)",
+          "TestHasPendingSave(4)",
           "TestSaveVLMFreezeMetadata(3)",
           "TestSaveTrackingSidecar(24)",
           "TestSaveCheckpointRegistration(39)",
@@ -2052,7 +2052,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 364
+        "count": 365
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [
