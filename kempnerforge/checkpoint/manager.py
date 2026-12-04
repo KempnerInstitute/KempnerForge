@@ -56,7 +56,7 @@ from collections.abc import Callable, Collection, Container, Iterable, Iterator,
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, Protocol, TypeGuard, cast
+from typing import IO, Any, Protocol, TypeGuard, cast
 
 import torch
 import torch.distributed as dist
@@ -1376,8 +1376,15 @@ def _string_fields(fields: object) -> bool:
     )
 
 
-def _replace_file(path: Path, text: str) -> None:
-    """Replace ``path`` with ``text`` atomically: a temp file beside it, then a rename over it.
+def _replace_file(path: Path, content: str | Callable[[IO[bytes]], object]) -> None:
+    """Replace ``path`` atomically: a temp file beside it, synced, then a rename over it.
+
+    ``content`` is the text to write, or a function that writes the bytes into the open temp
+    file, as ``partial(torch.save, obj)`` does. The temp file, ``.<name>.<32 hex digits>.tmp``,
+    is flushed and fsynced before the rename, so a crash or a kill leaves the old file or the new
+    one, never a torn one. The rename survives a crash once the caller syncs the directory (see
+    ``_sync_dir``). A write that raises removes the temp file; one that a ``SIGKILL`` cuts short
+    leaves it, for ``_remove_stale_temp_files`` to remove.
 
     An existing file keeps its mode, and its replacement is never readable more widely while it is
     written; a new one gets the mode a plain write would give it.
@@ -1389,16 +1396,113 @@ def _replace_file(path: Path, text: str) -> None:
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "wb") as f:
             if mode is not None:
                 os.fchmod(f.fileno(), mode)
-            f.write(text)
+            if isinstance(content, str):
+                f.write(content.encode())
+            else:
+                content(f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+_DIR_SYNC_REFUSALS = frozenset(
+    {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EBADF}
+)
+
+
+def _sync_dir(directory: Path) -> None:
+    """fsync ``directory``, so the names renamed or created in it survive a crash; never raises.
+
+    Best effort: a filesystem that refuses to sync a directory, with ``EINVAL`` or ``ENOTSUP``
+    for example, is logged at debug level, and any other error as a warning, since what the
+    sync makes durable has happened either way.
+    """
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        log = logger.debug if e.errno in _DIR_SYNC_REFUSALS else logger.warning
+        log(f"Could not fsync directory {directory}: {e}")
+
+
+def _sync_checkpoint_dirs(ckpt_dir: Path) -> None:
+    """``_sync_dir`` each stage directory of ``ckpt_dir``, then ``ckpt_dir``; never raises.
+
+    DCP renames its ``.metadata`` into place and creates its shards without syncing their
+    directory, ``ckpt_dir`` or under pipeline parallelism each ``pp{k}`` in it, and rank 0
+    renames ``train_state.pt`` and ``metadata.json`` into ``ckpt_dir`` without syncing it.
+    """
+    with contextlib.suppress(OSError):
+        for stage in [d for d in ckpt_dir.iterdir() if d.name.startswith("pp") and d.is_dir()]:
+            _sync_dir(stage)
+    _sync_dir(ckpt_dir)
+
+
+_STEP_DIR_NAME = re.compile(r"step_([0-9]+)")
+
+
+def _step_dirs(base: Path) -> list[tuple[int, Path]]:
+    """The checkpoint directories in ``base``, as ``(step, path)`` pairs sorted by step.
+
+    Only a directory whose whole name is ``step_`` followed by ASCII digits counts, so an entry
+    such as ``step_best`` or ``step_3_old`` is never read as a step.
+    """
+    found: list[tuple[int, Path]] = []
+    for entry in base.iterdir():
+        match = _STEP_DIR_NAME.fullmatch(entry.name)
+        if match is not None and entry.is_dir():
+            found.append((int(match.group(1)), entry))
+    return sorted(found)
+
+
+_LATEST_TEMP_NAME = re.compile(r"latest\..+-[0-9]+-[0-9a-f]{32}\.tmp")
+_SIDECAR_TEMP_NAME = re.compile(
+    rf"\.(?:{re.escape(_TRAIN_STATE_FILE)}|{re.escape(_METADATA_FILE)})\.[0-9a-f]{{32}}\.tmp"
+)
+
+
+def _remove_stale_temp_files(base: Path) -> None:
+    """Remove the temp files that saves killed mid-write left in ``base``; never raises.
+
+    A ``SIGKILL``, or a node going down, stops ``_replace_file`` before it removes its temp file
+    and ``_commit_latest`` before it removes its temp link. Only those names are removed:
+    ``.train_state.pt.<hex>.tmp`` and ``.metadata.json.<hex>.tmp`` at the top of each ``step_N``
+    directory (see ``_step_dirs``), and ``latest.<host>-<pid>-<hex>.tmp`` in ``base``, each logged
+    at INFO. A ``step_N`` that is a link is skipped, since it can lead into another run's
+    directory. A directory that cannot be listed, or a file that cannot be removed, is logged as a
+    warning and the rest are swept. Only the run that owns ``base`` may call this, since a live
+    save of another run would lose its temp file.
+    """
+    try:
+        step_dirs = [d for _, d in _step_dirs(base) if not d.is_symlink()]
+    except OSError as e:
+        logger.warning(f"Could not list {base} for the temp files of killed saves: {e}")
+        return
+    listings = [(base, _LATEST_TEMP_NAME)] + [(d, _SIDECAR_TEMP_NAME) for d in step_dirs]
+    stale: list[Path] = []
+    for directory, name in listings:
+        try:
+            stale += [path for path in directory.iterdir() if name.fullmatch(path.name)]
+        except OSError as e:
+            logger.warning(f"Could not list {directory} for the temp files of killed saves: {e}")
+    for path in stale:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            logger.warning(f"Could not remove {path}, left by a killed save: {e}")
+            continue
+        logger.info(f"Removed {path}, a temp file left by a save that was killed")
 
 
 def _remove_tree(path: Path, lock: threading.Lock, delays: Iterator[float]) -> None:
@@ -1632,9 +1736,12 @@ class CheckpointManager:
         one the checkpoint is committed, so an error while pruning is logged and
         the next commit prunes again. The new link is made under a temporary name of
         this host, process and call, so no other writer shares it, and is removed if
-        the rename fails.
+        the rename fails. The checkpoint's directories are synced before the rename, so
+        what DCP and ``_write_train_state`` put there survives a crash once `latest` names
+        it, and the base directory after it, so the rename does (see ``_sync_dir``).
         """
         latest = self._latest_link()
+        _sync_checkpoint_dirs(ckpt_dir)
         tag = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex}"
         tmp_link = latest.with_name(f"{latest.name}.{tag}.tmp")
         tmp_link.symlink_to(ckpt_dir.name)
@@ -1643,6 +1750,7 @@ class CheckpointManager:
         except BaseException:
             tmp_link.unlink(missing_ok=True)
             raise
+        _sync_dir(latest.parent)
         logger.info(f"Checkpoint committed: {ckpt_dir} (step={step})")
         self._register_committed(step, ckpt_dir)
         try:
@@ -1655,12 +1763,15 @@ class CheckpointManager:
 
         Rank 0 records the run in ``<dir>/.owner`` (see ``claim_checkpoint_dir``), and
         every rank raises when that fails, so two live runs never share the directory.
-        Every rank must call this.
+        Once the directory is this run's, rank 0 removes the temp files that saves killed
+        mid-write left in it (see ``_remove_stale_temp_files``). Every rank must call this.
         """
         claims: list[str] = []
         error: BaseException | None = None
         if self._rank == 0:
             error = _attempt(lambda: claims.append(claim_checkpoint_dir(self.base_dir)))
+            if error is None:
+                error = _attempt(_remove_stale_temp_files, self.base_dir)
         self.agree(error, "Checkpoint directory claim")
         self._claim = claims[0] if claims else None
 
@@ -1999,9 +2110,9 @@ class CheckpointManager:
 
         The registrar's ``record``: callable from any thread, and it never raises. The file is read
         and replaced atomically under the sidecar lock, so a reader always sees a whole file and an
-        amend never overwrites a newer save of the step. Only an existing record in that step's own
-        sidecar is amended: a checkpoint removed since, or saved without that backend's record, is
-        skipped quietly.
+        amend never overwrites a newer save of the step, and its directory is synced after, so the
+        amend survives a crash. Only an existing record in that step's own sidecar is amended: a
+        checkpoint removed since, or saved without that backend's record, is skipped quietly.
         """
         path = ckpt_dir / _METADATA_FILE
         try:
@@ -2024,6 +2135,7 @@ class CheckpointManager:
                     for entry in tracking
                 ]
                 _replace_file(path, json.dumps(meta, indent=2))
+                _sync_dir(ckpt_dir)
         except Exception as e:
             logger.warning(
                 "Could not record the %s fields in %s: %s", backend, path, _error_text(e)
@@ -2330,6 +2442,11 @@ class CheckpointManager:
     ) -> None:
         """Write ``train_state.pt`` and ``metadata.json`` into ``ckpt_dir``: rank 0's save() part.
 
+        Each replaces its file atomically (see ``_replace_file``), so a save killed while it
+        writes them, a save of a step that is already saved included, leaves the files it found.
+        ``_commit_latest`` syncs ``ckpt_dir`` before `latest` names it, so both renames survive a
+        crash once the checkpoint is committed.
+
         ``extra["vlm_freeze"]``, when present, is recorded in ``metadata.json`` as given:
         ``canonical_freeze_meta`` has already sorted and deduplicated it, so the comparison
         on load does not depend on order. ``extra["plugins"]``, when present, is recorded
@@ -2346,7 +2463,7 @@ class CheckpointManager:
             extra=extra,
             per_rank=per_rank,
         )
-        torch.save(train_state, ckpt_dir / _TRAIN_STATE_FILE)
+        _replace_file(ckpt_dir / _TRAIN_STATE_FILE, partial(torch.save, train_state))
         meta: dict[str, Any] = {"step": step, "tokens_seen": tokens_seen}
         for key in ("vlm_freeze", "plugins"):
             if extra is not None and key in extra:
@@ -3489,15 +3606,16 @@ class CheckpointManager:
         0.2 and 0.4 s, waits that all the removals of one cleanup share, so a
         cleanup requests at most 0.75 s of retry sleep. One that still cannot be
         removed is logged and left for the next cleanup.
+
+        Only the directories named ``step_<N>`` are checkpoints here (see ``_step_dirs``):
+        another entry, such as ``step_best`` or ``step_3_old``, is neither counted toward
+        ``keep_last_n`` nor removed.
         """
         keep = self.config.keep_last_n
         if keep <= 0:
             return
 
-        ckpt_dirs = sorted(
-            (d for d in self.base_dir.iterdir() if d.is_dir() and d.name.startswith("step_")),
-            key=lambda d: int(d.name.split("_")[1]),
-        )
+        ckpt_dirs = _step_dirs(self.base_dir)
 
         protected: set[Path] = set()
         latest = self._latest_link()
@@ -3508,13 +3626,13 @@ class CheckpointManager:
         if self._inflight_dir is not None:
             protected.add(self._inflight_dir.resolve())
 
-        for d in ckpt_dirs:
-            if self.config.is_dynamic_milestone(int(d.name.split("_")[1])):
+        for step, d in ckpt_dirs:
+            if self.config.is_dynamic_milestone(step):
                 protected.add(d.resolve())
 
         to_remove = ckpt_dirs[:-keep] if len(ckpt_dirs) > keep else []
         delays = iter(_REMOVE_RETRY_DELAYS)
-        for d in to_remove:
+        for _, d in to_remove:
             if d.resolve() in protected:
                 continue
             try:

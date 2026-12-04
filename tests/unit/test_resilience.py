@@ -1593,3 +1593,18 @@ class TestWorkerSignalShielding:
             dataset, batch_size=2, config=DataConfig(num_workers=2, pin_memory=False)
         )
         assert loader._dataloader.worker_init_fn is ignore_shutdown_signals_in_worker
+
+
+class TestResumeStepNames:
+    """Auto-resume reads a step only from a whole ``step_<N>`` name (#426)."""
+
+    def test_a_complete_copy_named_step_9_old_is_not_step_9(self, tmp_path):
+        """With no ``latest``, the scan resumes step_5, not the copy beside it."""
+        for name, step in (("step_5", 5), ("step_9_old", 9)):
+            d = tmp_path / name
+            d.mkdir()
+            (d / ".metadata").write_text("")
+            torch.save({"step": step, "tokens_seen": 0}, d / "train_state.pt")
+            (d / "metadata.json").write_text(json.dumps({"step": step, "tokens_seen": 0}))
+
+        assert resolve_resume_path(str(tmp_path)) == tmp_path / "step_5"
