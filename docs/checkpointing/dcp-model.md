@@ -170,8 +170,10 @@ checkpoints/step_1000/
 `metadata.json` records the degree as `pp`, and a load compares it
 with the run's before it reads any shard: a stage checkpoint loads
 only at the `pp` it was saved with, and a PP run loads each stage's
-own layers from a checkpoint saved without PP, but not its optimizer
-state. The
+own layers from a checkpoint saved without PP, with their optimizer
+state: each of the stage's param groups takes the settings of the
+saved group that lists its parameters, since the saved groups are the
+whole model's. The
 module `kempnerforge/checkpoint/layout.py` reads a checkpoint's
 layout; see
 [Resharding § PP](resharding.md#pp-the-one-special-case) for what each
