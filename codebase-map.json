@@ -1288,7 +1288,7 @@
       "functions": [
         "get_world_info() -> (rank, local_rank, world_size)",
         "is_rank_zero() -> bool",
-        "init_distributed(config, seed) -> DeviceMesh | None",
+        "init_distributed(config, seed) -> DeviceMesh | None (one process starts no group or mesh, selects CUDA device 0 only when CUDA is available and otherwise runs on CPU; several processes without CUDA raise RuntimeError before any setup)",
         "destroy_distributed()",
         "_detect_ib_interface() -> str | None",
         "_set_nccl_env()",
@@ -2523,8 +2523,8 @@
         "count": 4
       },
       "tests/unit/test_distributed_seed.py": {
-        "note": "Module-level pytest functions: _set_seed seeds python/numpy/torch.cpu/torch.cuda; varies with pp_rank; consistent across dp ranks through init_distributed, with no rank argument; a single process seeded as stage 0; covers checkpoint surface",
-        "count": 5
+        "note": "Module-level pytest functions: _set_seed seeds python/numpy/torch.cpu/torch.cuda; varies with pp_rank; consistent across dp ranks through init_distributed, with no rank argument; a single process seeded as stage 0, also in a child that sees no GPU with set_device not stubbed; several processes without CUDA refused before any setup; covers checkpoint surface",
+        "count": 7
       },
       "tests/unit/test_data_position.py": {
         "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture restarting with a warning, and the saved layout restoring each rank's own state; check_state's verdicts",

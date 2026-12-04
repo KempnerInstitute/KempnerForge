@@ -45,8 +45,10 @@ initializes the collaborators:
 - **`init_distributed(config.distributed, seed=...)`** from
   [`kempnerforge.distributed.setup`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/setup.py)
   — reads `RANK` / `LOCAL_RANK` / `WORLD_SIZE` (torchrun) or
-  `SLURM_PROCID` / `SLURM_NTASKS` (multi-node srun), calls
-  `dist.init_process_group`, builds the `DeviceMesh`, seeds torch.
+  `SLURM_PROCID` / `SLURM_NTASKS` (multi-node srun); for several
+  processes, each on a GPU of its own, calls `dist.init_process_group`
+  and builds the `DeviceMesh`, which one process, on a GPU or on CPU,
+  does without; seeds torch.
 - **`ShutdownHandler`** from
   [`kempnerforge.resilience.signal_handler`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/signal_handler.py)
   — installs SIGTERM / SIGUSR1 handlers for cooperative SLURM
