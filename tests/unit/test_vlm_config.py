@@ -136,6 +136,28 @@ class TestIsGenerative:
         assert MoMaConfig().is_generative is False
 
 
+class TestParallelismCapabilities:
+    """Per-arch ``supports_tensor_parallel`` and ``supports_expert_parallel``, which
+    ``JobConfig.validate`` reads. Both are off for a class derived directly from
+    ``VLMConfig`` until it turns them on, and a subclass of an in-tree class inherits its
+    answers; ``VLMConfig`` itself builds the joint decoder and answers as
+    ``JointDecoderConfig``."""
+
+    @pytest.mark.parametrize(
+        ("config", "tensor", "expert"),
+        [
+            pytest.param(VLMConfig(), True, True, id="base"),
+            pytest.param(JointDecoderConfig(), True, True, id="joint_decoder"),
+            pytest.param(CrossAttentionConfig(), True, True, id="cross_attention"),
+            pytest.param(MoMaConfig(), True, False, id="moma"),
+            pytest.param(MoTConfig(), False, False, id="mot"),
+        ],
+    )
+    def test_each_arch_declares_the_parallelism_it_runs(self, config, tensor, expert):
+        assert config.supports_tensor_parallel is tensor
+        assert config.supports_expert_parallel is expert
+
+
 class TestCrossAttentionResolvedHeads:
     """`cross_attention_n_heads=0` and `cross_attention_n_kv_heads=0` both
     resolve against ModelConfig.n_heads at build time. The block

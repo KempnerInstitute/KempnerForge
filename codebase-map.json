@@ -212,7 +212,9 @@
         "tests/unit/test_annealing.py::TestVlmRunsBuildNoMixture",
         "tests/unit/test_fp8.py::TestFP8Config",
         "tests/unit/test_vision_config.py::TestHFEncoderPath",
-        "tests/unit/test_video_config.py::TestJobConfigVideoWiring"
+        "tests/unit/test_video_config.py::TestJobConfigVideoWiring",
+        "tests/unit/test_config.py::TestCrossAttentionUnderTensorParallelism",
+        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn"
       ]
     },
     "kempnerforge/config/vlm.py": {
@@ -230,18 +232,21 @@
             "__post_init__()",
             "residual_stream_image_tokens() -> int",
             "declared_arch() -> str",
-            "for_arch(arch, **kwargs) -> VLMConfig"
+            "for_arch(arch, **kwargs) -> VLMConfig",
+            "supports_tensor_parallel -> bool and supports_expert_parallel -> bool (properties JobConfig.validate reads; False for a class derived directly from VLMConfig until it overrides them, a subclass of an in-tree config class inherits its answers, VLMConfig itself answers as JointDecoderConfig)",
+            "tensor_parallel_refusal -> str and expert_parallel_refusal -> str (properties: the reason JobConfig.validate gives while the matching capability is off; the default names the property to override)"
           ]
         },
         "JointDecoderConfig(VLMConfig)": {
-          "purpose": "Joint-Decoder: image embeds prepended to text via prefix_embeds + output_slice. arch='joint_decoder'"
+          "purpose": "Joint-Decoder: image embeds prepended to text via prefix_embeds + output_slice. arch='joint_decoder'. Turns on supports_tensor_parallel and supports_expert_parallel"
         },
         "CrossAttentionConfig(VLMConfig)": {
           "purpose": "Cross-Attention (Llama-3-V style): image K/V flows into separate CrossAttentionBlocks at a configurable cadence. arch='cross_attention'",
           "methods": [
             "__post_init__()",
             "residual_stream_image_tokens() -> 0",
-            "resolved_heads(model_n_heads) -> (n_heads, n_kv_heads)"
+            "resolved_heads(model_n_heads) -> (n_heads, n_kv_heads)",
+            "supports_tensor_parallel -> True and supports_expert_parallel -> True (properties)"
           ]
         },
         "MoTConfig(VLMConfig)": {
@@ -249,7 +254,8 @@
           "methods": [
             "__post_init__()",
             "residual_stream_image_tokens() -> num_tokens",
-            "resolved_image_heads(model_n_heads, model_n_kv_heads) -> (n_heads, n_kv_heads)"
+            "resolved_image_heads(model_n_heads, model_n_kv_heads) -> (n_heads, n_kv_heads)",
+            "tensor_parallel_refusal and expert_parallel_refusal (properties: MoT keeps both capabilities off)"
           ]
         }
       },
@@ -271,6 +277,8 @@
         "tests/unit/test_vlm_config.py::TestMoTConfig",
         "tests/unit/test_vlm_config.py::TestModalityStrategyRegistry",
         "tests/unit/test_vlm_config.py::TestModelConfigWithVLM",
+        "tests/unit/test_vlm_config.py::TestParallelismCapabilities",
+        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn",
         "tests/unit/test_freeze.py::TestFreezeNames"
       ]
     },
@@ -1314,10 +1322,14 @@
       "functions": [
         "apply_tensor_parallel(model, device_mesh)",
         "get_tp_mesh(device_mesh) -> DeviceMesh | None",
-        "_build_block_tp_plan(block, *, sequence_parallel) -> dict"
+        "_build_block_tp_plan(block, *, sequence_parallel) -> dict",
+        "_build_mlp_tp_plan(mlp, *, sequence_parallel) -> dict",
+        "_build_cross_attention_tp_plan(block) -> dict"
       ],
       "tested_by": [
         "tests/unit/test_distributed.py::TestBuildBlockTPPlan",
+        "tests/unit/test_distributed.py::TestBuildCrossAttentionTPPlan",
+        "tests/unit/test_cross_attention.py::TestCrossAttentionTensorParallel",
         "tests/distributed/test_tp.py"
       ]
     },
@@ -1457,7 +1469,6 @@
             "_agreed_load_dir(path, fall_back) -> (Path | None, SavedLayout | None, rank 0's metadata read | None) (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest complete step_N beside it when that one is not complete, reads its metadata.json once for the whole load and its saved layout, and broadcasts the directory and the layout or its error)",
             "_newest_saved_beside(resolved, num_stages) -> Path (resolved, or the newest step_N beside it that is_complete_checkpoint accepts with num_stages and the train state when resolved is not, the rule resolve_resume_path applies)",
             "_shard_dir(ckpt_dir, layout) -> Path (where this rank reads the shards: the top of a flat checkpoint, also for a pipeline stage, or this rank's pp{k}/; refuses a stage checkpoint without PP or at another pp_size, naming both layouts and the dcp-to-hf, hf-to-dcp, load_path route)",
-            "_optimizer_across_layouts(ckpt_dir) -> str (why a stage refuses a flat checkpoint's optimizer state, with the weights-only route)",
             "_cleanup()"
           ]
         }
@@ -1478,6 +1489,12 @@
         "drop_derived_model_keys(model_state, model, saved_keys) -> dict (takes out of a load template the derived buffers its checkpoint lacks; put back before set_model_state_dict)",
         "derive_buffers(model, keys) (the owner of each derived buffer at keys recomputes it from its loaded state)",
         "_fit_saved_optimizer(optim_state, owners, fixed, left_out, saved_keys, where, groups_vary, saved_modules, layout) -> taken groups (checks the saved state kinds, each EP expert under its global name, takes the groups the save kept none of, drops legacy group keys, then checks the remaining groups; when none can be taken, the group check speaks before the generic mismatch error)",
+        "_saved_param_groups(dcp_dir, saved_keys) -> list[dict] (every saved optimizer param group, settings and parameter names, read on this rank alone with no collective)",
+        "_stage_group_sources(stage_groups, saved_groups, left_out, where) -> list[int] (the saved group each param group of a pipeline stage takes, by the names it lists; a group without parameters the save held takes the empty saved group in its place; refuses a group no saved group or several hold, and two groups of one saved group, naming the fresh-optimizer route)",
+        "_keys_for_stage(saved_keys, sources) -> dict (the index keys with the taken saved groups renumbered in the stage's order and no other group listed, so the _fit_saved_optimizer checks read the stage's groups)",
+        "_stage_view(dcp_dir, saved_keys, stage_groups, left_out, saved_modules) -> (groups, keys, modules) (how a pipeline stage loads a flat checkpoint's optimizer: the saved group each of its groups takes, listing the stage's parameters alone, which load() sets after DCP reads the per-parameter state; the renumbered keys; the recorded group modules in the stage's order)",
+        "_keep_stage_settings(template_groups, loaded, where) (each loaded stage group keeps its own group's settings alone, as a load without PP reads them through its keys; refuses a saved group that lacks one, the legacy keys _fit_saved_optimizer dropped excepted)",
+        "_check_stage_state_saved(names, saved_keys, left_out, where) (refuses a stage parameter outside left_out with neither saved optimizer state nor a never-stepped record, as a checkpoint written before that record holds for one that never stepped, before the read that would fail on that stage alone)",
         "_params_the_save_left_out(fqns, saved_keys, layout) -> set[str] (named parameters with neither saved optimizer state nor a never-stepped record, compared by global expert names under expert parallelism)",
         "_restore_left_out(optim_state, template_groups, left_out, where) (empty state for them, in the saved group of their group's other parameters, every EP rank's experts included, or an empty saved group in its place; refuses a name the saved groups list; load() agrees on its outcome across ranks)"
       ],
@@ -1710,9 +1727,9 @@
     "kempnerforge/resilience/health.py": {
       "classes": {
         "NaNDetector": {
-          "purpose": "Detect and track NaN/Inf in loss and gradients with configurable actions (train.nan_action, train.nan_max_consecutive)",
+          "purpose": "Detect and track NaN/Inf in loss and gradients with configurable actions (train.nan_action, train.nan_max_consecutive); without CUDA its checks vote over a gloo group of its own, made for the current default group when it is constructed or at its first check under a default group it has none for (the process group started later, or was destroyed and started again), not the default group that async saves use; it holds that group and the default group only by weak reference, so it never keeps a destroyed process group or its store alive",
           "methods": [
-            "check_loss(loss, step, grad_norm=None) -> bool (collective: one all-reduce of a flag, on CUDA or, without CUDA, on the CPU)",
+            "check_loss(loss, step, grad_norm=None) -> bool (collective: one all-reduce of a flag, on CUDA over the default group or, without CUDA, on the CPU over the detector's own gloo group)",
             "check_gradients(model, step) -> bool (collective: each rank checks the gradients it holds, one all-reduce gives every rank the verdict)",
             "rollback_recommended (property; should_rollback is its deprecated alias)",
             "reset()"
@@ -1881,6 +1898,7 @@
           "TestMetricsConfig(2)",
           "TestProfilingConfig(1)",
           "TestJobConfig(16)",
+          "TestCrossAttentionUnderTensorParallelism(4)",
           "TestTomlLoading(12)",
           "TestCliOverrides(11)",
           "TestScalarCoercion(13)",
@@ -1891,7 +1909,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 169
+        "count": 173
       },
       "tests/unit/test_training.py": {
         "classes": [
@@ -1923,6 +1941,7 @@
         "classes": [
           "TestClipGradNorm(4)",
           "TestBuildBlockTPPlan(7)",
+          "TestBuildCrossAttentionTPPlan(3)",
           "TestDetectIBInterface(5)",
           "TestSetNcclEnv(3)",
           "TestGetWorldInfo(5)",
@@ -1931,18 +1950,18 @@
           "TestBuildParallelModelVLM(6)",
           "TestFsdpWrapTransformerBlocksHelper(1)"
         ],
-        "count": 35
+        "count": 38
       },
       "tests/unit/test_resilience.py": {
         "classes": [
           "TestShutdownHandler(16)",
-          "TestNaNDetector(27)",
-          "TestNaNDetectorAcrossRanks(2)",
+          "TestNaNDetector(29)",
+          "TestNaNDetectorAcrossRanks(5)",
           "TestGPUHealth(2)",
           "TestSLURM(13)",
           "TestResumePathResolution(32)"
         ],
-        "count": 92
+        "count": 97
       },
       "tests/unit/test_shutdown_agreement.py": {
         "classes": [
@@ -2177,12 +2196,14 @@
           "TestManagerArguments(3)",
           "TestSavedDegree(2)",
           "TestStageLoadsAFlatCheckpoint(6)",
+          "TestStageResumesAFlatOptimizer(12)",
+          "TestStageRefusesAFlatOptimizer(6)",
           "TestStageCheckpointRefusals(4)",
           "TestStageCheckpointLoads(4)",
           "TestResumeFallback(2)",
-          "TestAcrossRanks(7)"
+          "TestAcrossRanks(11)"
         ],
-        "count": 28
+        "count": 50
       },
       "tests/unit/test_ep_checkpoint.py": {
         "classes": [
@@ -2340,12 +2361,13 @@
         "classes": [
           "TestVLMConfigValidation(9)",
           "TestVLMConfigSubclasses(9)",
+          "TestParallelismCapabilities(1)",
           "TestCrossAttentionResolvedHeads(5)",
           "TestMoTConfig(21)",
           "TestModalityStrategyRegistry(4)",
           "TestModelConfigWithVLM(5)"
         ],
-        "count": 53
+        "count": 54
       },
       "tests/unit/test_vlm_dataset.py": {
         "classes": [
@@ -2370,9 +2392,10 @@
         "classes": [
           "TestCrossAttention(4)",
           "TestCrossAttentionBlock(4)",
-          "TestCrossAttentionNumerical(7)"
+          "TestCrossAttentionNumerical(7)",
+          "TestCrossAttentionTensorParallel(2)"
         ],
-        "count": 15
+        "count": 17
       },
       "tests/unit/test_freeze.py": {
         "classes": [
@@ -2415,6 +2438,10 @@
           "TestMain(3)"
         ],
         "count": 52
+      },
+      "tests/unit/test_telemetry_scripts.py": {
+        "note": "Module-level pytest functions (no Test* classes): the weak-scaling benchmark's pulse_capture.sh, with a stub kempnerpulse found through KEMPNERPULSE, on PATH or in ~/.local/bin, writes <config>_<host>_s<k>.csv snapshots that parse_results.pulse_summary averages into one row; without kempnerpulse it names where it looked on one stderr line and exits 0; a failed or empty snapshot leaves no CSV; the host part is SLURMD_NODENAME or hostname -s with _ turned into -, or unknown; run_one.sbatch says it captured no telemetry when pulse_capture.sh is missing, and hands the real script the config name and pulse directory; scripts/slurm/_dcgm_monitor.sh logs its eight DCGM fields to dcgm_job<id>_<host>.log under KEMPNERFORGE_LOG_DIR, SLURM_SUBMIT_DIR/logs/distributed or ./logs/distributed, and execs dcgmi so a SIGTERM to its pid reaches dcgmi",
+        "count": 7
       },
       "tests/unit/test_checkpoint_security.py": {
         "classes": [

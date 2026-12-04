@@ -228,7 +228,8 @@ def test_an_arch_override_to_the_presets_own_arch_loads(path: Path) -> None:
 
 
 def test_cross_attention_moe_preset_keeps_expert_parallelism() -> None:
-    """The guards name arches, so the cross-attention MoE preset still validates with EP."""
+    """Cross-attention turns on ``supports_expert_parallel``, so the cross-attention MoE preset
+    still validates with EP."""
     config = load_config(str(CONFIG_DIR / "vlm_debug_moe.toml"), cli_args=["--distributed.ep=2"])
     config.validate(world_size=2)
 
