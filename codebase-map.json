@@ -1982,7 +1982,7 @@
           "TestWeightsOnlyWarmStart(8)",
           "TestLoadVLMFreezeCompare(9)",
           "TestAsyncLatestSymlinkSafety(32)",
-          "TestAFailedSaveCommitsNothing(16)",
+          "TestAFailedSaveCommitsNothing(19)",
           "TestSyncBarrierGroup(6)",
           "TestCheckpointManagerLoad(3)",
           "TestResumeWithUnsteppedParameters(18)",
@@ -2000,7 +2000,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 358
+        "count": 361
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [
