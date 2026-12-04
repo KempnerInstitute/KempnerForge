@@ -25,18 +25,16 @@ Usage:
 
 from __future__ import annotations
 
-import random
 import sys
 from typing import Any
 
-import numpy as np
 import torch
 
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import load_config
 from kempnerforge.distributed.parallel import autocast_dtype
-from kempnerforge.distributed.setup import destroy_distributed, get_world_info
+from kempnerforge.distributed.setup import destroy_distributed
 from kempnerforge.metrics.tracker import MetricsTracker
 from kempnerforge.profiling.profiler import build_profiler
 from kempnerforge.resilience.health import NaNDetector
@@ -57,45 +55,20 @@ from kempnerforge.training.hooks import HookRunner
 from kempnerforge.training.loop import LossFn, TrainingSession, run_training_loop, select_step_fn
 from kempnerforge.training.loss import build_loss_fn
 from kempnerforge.training.optimizer import build_optimizer
-from kempnerforge.training.runtime import (
-    PipelineBundle,
-    RuntimeContext,
-    apply_matmul_precision,
-    setup_distributed,
-)
+from kempnerforge.training.runtime import PipelineBundle, RuntimeContext, setup_distributed
 from kempnerforge.training.scheduler import build_scheduler
 
 
 def start_runtime(config: JobConfig) -> RuntimeContext:
     """Validate the config for the world size, start the process group and seed the RNGs.
 
-    Mirrors ``setup_distributed``, the first thing ``run_training`` builds: the config is
+    Calls ``setup_distributed``, the first thing ``run_training`` builds: the config is
     checked for this world size before any rank joins the process group, so a config error
     stops every rank alike, and every later phase builds on the device and mesh this returns,
-    the model's initial weights drawn from the RNGs seeded with ``train.seed``.
-
-    ``setup_distributed`` needs a GPU, since for one process it selects CUDA device 0.
-    Without one, one process is set up here the way it sets one up, minus that call: the
-    config validated for a world of one, the torch, Python and NumPy generators seeded with
-    ``train.seed`` as ``init_distributed`` seeds them, and no process group. Several
-    processes need GPUs, because ``init_distributed`` builds a CUDA device mesh.
+    the model's initial weights drawn from the RNGs seeded with ``train.seed``. One process
+    runs on CPU on a machine without a GPU; several processes need a GPU each.
     """
-    if torch.cuda.is_available():
-        return setup_distributed(config)
-    _, _, world_size = get_world_info()
-    if world_size > 1:
-        raise RuntimeError(
-            f"WORLD_SIZE={world_size} on a machine without a GPU: several processes need "
-            "GPUs, since init_distributed builds a CUDA device mesh; run one process on CPU"
-        )
-    config.validate(world_size)
-    torch.manual_seed(config.train.seed)
-    random.seed(config.train.seed)
-    np.random.seed(config.train.seed)
-    apply_matmul_precision(config.train)
-    return RuntimeContext(
-        rank=0, local_rank=0, world_size=1, device=torch.device("cpu"), device_mesh=None
-    )
+    return setup_distributed(config)
 
 
 def build_model_and_loss(

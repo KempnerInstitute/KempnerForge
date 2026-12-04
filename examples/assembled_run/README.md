@@ -150,11 +150,6 @@ code; the names after it are the core pieces it orders.
   `get_dp_info(runtime.device_mesh)`, which `run_training` checks of a
   `data_fn`.
 
-`setup_distributed` needs a GPU even for one process, since it selects CUDA
-device 0. On a machine without one, `start_runtime` sets the single process up
-itself, as its docstring describes; with a GPU it calls `setup_distributed`, as
-`run_training` does.
-
 ## Tests
 
 ```bash
