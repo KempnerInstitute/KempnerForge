@@ -3222,13 +3222,18 @@ class TestAFailedSaveCommitsNothing:
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
 
     def test_a_failed_flush_raises_once_and_the_next_save_commits(self, tmp_path, monkeypatch):
-        """Step 1's flush fails: ``save(2)`` raises it, and step 3 is then written and
-        committed. ``latest`` never names step 1."""
+        """Step 1's flush fails: ``save(2)`` raises it and logs nothing, and step 3 is then
+        written and committed. ``latest`` never names step 1."""
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
         dispatched = self._flushes(monkeypatch, OSError(28, "No space left on device"))
         mgr.save(step=1)
-        with pytest.raises(OSError, match="No space left"):
-            mgr.save(step=2)
+
+        def save_step_2() -> None:
+            with pytest.raises(OSError, match="No space left"):
+                mgr.save(step=2)
+
+        _, warned = _manager_warnings(save_step_2)
+        assert warned == []
         mgr.save(step=3)
         assert not (tmp_path / "latest").exists()
         mgr.wait()
@@ -3261,7 +3266,7 @@ class TestAFailedSaveCommitsNothing:
         self, tmp_path, monkeypatch, failing
     ):
         """Step 2's directory or state cannot be made after step 1's flush ended: step 2 is
-        never dispatched, and step 1 is committed before the save raises."""
+        never dispatched, and step 1 is committed, with no warning, before the save raises."""
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
         dispatched = self._flushes(monkeypatch)
         mgr.save(step=1)
@@ -3269,8 +3274,13 @@ class TestAFailedSaveCommitsNothing:
             self._no_space_for(monkeypatch, "step_2")
         else:
             monkeypatch.setattr("kempnerforge.checkpoint.manager.get_model_state_dict", _no_space)
-        with pytest.raises(OSError, match="No space left"):
-            mgr.save(step=2)
+
+        def save_step_2() -> None:
+            with pytest.raises(OSError, match="No space left"):
+                mgr.save(step=2)
+
+        _, warned = _manager_warnings(save_step_2)
+        assert warned == []
         assert dispatched == [str(tmp_path / "step_1")]
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
         assert not mgr.has_pending_save
