@@ -4,8 +4,10 @@ The component registry is a two-level map
 `category → name → builder`, lives in
 [`kempnerforge/config/registry.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/registry.py),
 and is the single indirection that lets configs pick components by
-string. Seven categories ship populated; you can add your own builder
-under any of them (or create a new category) without touching the core
+string. Sixteen categories ship populated: fourteen hold components
+that a config field selects, and two hold declarations that adapters
+register with. You can add your own builder under any component
+category (or create a new category) without touching the core
 training loop.
 
 ```python
@@ -26,17 +28,39 @@ removes an entry and returns it, raising the same `KeyError` when the name
 is missing (an adapter's `accepts` and `output_num_tokens` declarations go
 with it).
 
-## The seven categories
+## Categories
 
-| Category | Registered keys | Selected by config field |
-|----------|-----------------|--------------------------|
-| `model` | `transformer` | `model.model_type` |
-| `optimizer` | `adamw`, `lion`, `muon`, `schedule_free_adamw` | `optimizer.name` |
-| `scheduler` | `cosine`, `linear`, `wsd`, `constant`, `rex`, `none` | `scheduler.name` |
-| `loss` | `cross_entropy`, `chunked_cross_entropy` | `train.loss_fn` |
-| `norm` | `rmsnorm`, `layernorm` | `model.norm_type`, `adapter.pre_norm` |
-| `router` | `softmax_topk`, `sigmoid_topk` | `model.moe_router` |
-| `mlp` | `swiglu`, `standard_gelu`, `standard_relu` | `model.activation` (mapped) |
+| Category | Registered keys | Selected by config field | Decorator |
+|----------|-----------------|--------------------------|-----------|
+| `model` | `transformer` | `model.model_type` | `register_model` |
+| `optimizer` | `adamw`, `lion`, `muon`, `schedule_free_adamw` | `optimizer.name` | `register_optimizer` |
+| `scheduler` | `cosine`, `linear`, `wsd`, `constant`, `rex`, `none` | `scheduler.name` | `register_scheduler` |
+| `loss` | `cross_entropy`, `chunked_cross_entropy` | `train.loss_fn` | `register_loss` |
+| `norm` | `rmsnorm`, `layernorm` | `model.norm_type`, `adapter.pre_norm` | none |
+| `router` | `softmax_topk`, `sigmoid_topk` | `model.moe_router` | none |
+| `mlp` | `swiglu`, `standard_gelu`, `standard_relu` | `model.activation` (mapped) | none |
+| `adapter` | `mlp_2layer`, `linear`, `avgpool`, `attentional_pool` | `adapter.type` | `register_adapter` |
+| `vision_encoder` | `random`, `siglip2`, `clip` | `vision_encoder.type` | `register_vision_encoder` |
+| `vlm_config` | `joint_decoder`, `cross_attention`, `mot`, `moma` | `vlm.arch` | `register_vlm_config` |
+| `modality_strategy` | `joint_decoder`, `cross_attention`, `mot`, `moma` | `vlm.arch` | `register_modality_strategy` |
+| `video_dataset` | `webvid` | `video.dataset_type` | `register_video_dataset` |
+| `sampling_policy` | `uniform` | `video.sampling_policy` | `register_sampling_policy` |
+| `dyn_ckpt_strategy` | `power2` | `checkpoint.dyn_ckpt_window.strategy` | `register_dyn_ckpt_strategy` |
+| `adapter_accepts` | `avgpool` | `adapter.type` | none: the `accepts` argument of `register_adapter` |
+| `adapter_output_num_tokens` | `attentional_pool`, `avgpool` | `adapter.type` | none: the `output_num_tokens` argument of `register_adapter` |
+
+`vlm.arch` names an entry in two categories: the loader builds the
+`[vlm]` section as the `vlm_config` class registered under that name,
+and the VLM build prepares the model's inputs with the
+`modality_strategy` registered under it. A new arch registers both.
+
+The last two categories hold declarations, not components.
+`register_adapter` files an adapter's `accepts` and `output_num_tokens`
+arguments, when it passes them, under the adapter's name, and
+`AdapterConfig` reads the entries for `adapter.type`; see
+[Adapters declare the fields they use](#adapters-declare-the-fields-they-use)
+and
+[Adapters that pool declare their token count](#adapters-that-pool-declare-their-token-count).
 
 The `mlp` case is the only one that isn't a direct string match:
 `build_mlp` in
@@ -77,13 +101,24 @@ Where each category is looked up in the codebase:
 | `norm` | `registry.get("norm", norm_type)` in [`kempnerforge/model/norm.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/norm.py) |
 | `router` | `registry.get("router", router_type)` in [`kempnerforge/model/moe.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py) |
 | `mlp` | `registry.get("mlp", key)` in [`kempnerforge/model/mlp.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/mlp.py) |
+| `adapter` | `registry.get_adapter(adapter_config.type)` in [`kempnerforge/model/adapter.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/adapter.py) |
+| `vision_encoder` | `registry.get_vision_encoder(vision_config.type)` in [`kempnerforge/distributed/parallel.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/parallel.py) and [`kempnerforge/model/vlm.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/vlm.py) |
+| `vlm_config` | `registry.get_vlm_config(arch)` in [`kempnerforge/config/loader.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/loader.py) and in `VLMConfig.for_arch`, [`kempnerforge/config/vlm.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/vlm.py) |
+| `modality_strategy` | `registry.get_modality_strategy(vlm.arch)` in [`kempnerforge/model/vlm.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/vlm.py) |
+| `video_dataset` | `registry.get_video_dataset(video_config.dataset_type)` in [`kempnerforge/data/video_dataset.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/video_dataset.py) |
+| `sampling_policy` | `registry.get_sampling_policy(sampling_policy)` in [`kempnerforge/data/video_io.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/video_io.py) |
+| `dyn_ckpt_strategy` | `registry.get_dyn_ckpt_strategy(self.strategy)` in [`kempnerforge/config/checkpoint.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/checkpoint.py) |
+| `adapter_accepts` | `registry.get_adapter_accepts(self.type)` in [`kempnerforge/config/adapter.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/adapter.py) |
+| `adapter_output_num_tokens` | `registry.get_adapter_output_num_tokens(self.type)` in [`kempnerforge/config/adapter.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/adapter.py) |
 
 ## Registering a new builder
 
-Four of the seven categories provide a decorator (`register_model`,
-`register_optimizer`, `register_scheduler`, `register_loss`). The other
+Every component category but `norm`, `router` and `mlp` has a decorator,
+the `register_<category>` method in the Decorator column above. Those
 three are registered with `register("category", "name", fn)` at
-module-import time. Both routes land in the same `_stores` dict.
+module-import time, and the two declaration categories through the
+arguments of `register_adapter`. All routes land in the same `_stores`
+dict.
 
 ### With a decorator
 
@@ -279,7 +314,7 @@ Four rules for plugin authors, all from the distributed contract:
 
 ## Adding a new category
 
-There's nothing special about the seven — `register(category, name,
+There's nothing special about the built-in categories: `register(category, name,
 obj)` creates the store on first use:
 
 ```python
@@ -307,6 +342,14 @@ signature, and your builder has to match it." Existing examples:
 | `router` | `fn(dim, num_experts, top_k, **kwargs) → nn.Module` |
 | `mlp` | `fn(dim: int, hidden_dim: int) → nn.Module` |
 | `adapter` | `fn(in_dim: int, out_dim: int, norm_eps: float, **fields) → VisionAdapter`, where `fields` is `AdapterConfig.extra_kwargs()`, every field but `type` |
+| `vision_encoder` | `fn(path: str, num_tokens: int \| None, feature_dim: int \| None) → VisionEncoder`, where `num_tokens` and `feature_dim` are `None` when the config leaves them at 0 |
+| `vlm_config` | a `VLMConfig` dataclass subclass whose `arch` defaults to the name it is registered under, built from the `[vlm]` table's fields |
+| `modality_strategy` | a class built with no arguments that implements `ModalityStrategy` (`prepare` and `num_image_tokens`) |
+| `video_dataset` | `fn(video_config: VideoConfig, tokenizer_path: str, max_text_len: int) → VideoDataset` |
+| `sampling_policy` | `fn(duration_s: float, fps: float, min_frames: int, max_frames: int) → list[float]`, the sorted timestamps (seconds) to decode |
+| `dyn_ckpt_strategy` | `fn(window: DynamicCheckpointWindow, step: int) → bool`, `True` when `step` is saved |
+| `adapter_accepts` | a collection of `AdapterConfig` field names, or `fn(config: AdapterConfig) → Collection[str]` |
+| `adapter_output_num_tokens` | `fn(config: AdapterConfig, num_input_tokens: int) → int` |
 
 Check the closest existing builder (e.g.
 [`_build_swiglu`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/mlp.py))
