@@ -4606,8 +4606,12 @@ class TestPipelineStepPacked:
                 {"doc_ids": torch.tensor([[0] * 4 + [1] * 3] * 2)},
                 r"doc_ids must have shape \(batch, seq_len\) = \(2, 8\), got \(2, 7\)",
             ),
+            (
+                {"attention_group_ids": torch.tensor(((0, 0, -1, -1, 1, 1, -1),) * 2)},
+                r"attention_group_ids must have shape \(batch, seq_len\) = \(2, 8\), got \(2, 7\)",
+            ),
         ],
-        ids=["int32-group-ids", "short-doc-ids"],
+        ids=["int32-group-ids", "short-doc-ids", "short-group-ids"],
     )
     @pytest.mark.parametrize("rank,size,label", [(0, 2, "first"), (1, 2, "last"), (1, 3, "middle")])
     def test_malformed_ids_are_refused_before_the_schedule(

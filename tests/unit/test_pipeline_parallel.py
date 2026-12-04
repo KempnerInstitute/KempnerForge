@@ -440,6 +440,7 @@ class TestPipelineStepRefusesMalformedIds:
                 "ValueError: doc_ids must have shape (batch, seq_len) = (4, 16), got (4, 15)",
             ),
         ],
+        ids=["well-formed", "int32-group-ids", "short-doc-ids"],
     )
     def test_every_stage_ends_the_step_alike_and_at_once(self, tmp_path, case, outcome):
         """Each rank leaves the step within the deadline, the same way as the other."""
