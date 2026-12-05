@@ -6080,9 +6080,11 @@ class TestShutdownVoteTime:
     KEY = "distributed/shutdown_vote_ms"
 
     @staticmethod
-    def _session(monkeypatch, config, **overrides):
+    def _session(monkeypatch, config, stop_after=None, **overrides):
         """A session on a control group the loop keeps, whose ``k``-th vote takes ``k`` ms.
 
+        The handler's reinstall and check before each vote take 1 s each, which the vote's
+        time leaves out; with ``stop_after``, the handler asks to stop at that check.
         Returns the session, what its backend got as ``(step, metrics)`` and the flags of
         each vote.
         """
@@ -6099,8 +6101,19 @@ class TestShutdownVoteTime:
             clock[0] += len(votes) / 1000
             return [bool(flag) for flag in flags]
 
+        class SlowHandler(FakeShutdownHandler):
+            def reinstall(self):
+                clock[0] += 1.0
+                super().reinstall()
+
+            def should_shutdown(self):
+                clock[0] += 1.0
+                return super().should_shutdown()
+
         monkeypatch.setattr(loop, "any_rank_each", timed_vote)
-        session = make_session(config, control_group=object(), **overrides)
+        session = make_session(
+            config, control_group=object(), shutdown_handler=SlowHandler(stop_after), **overrides
+        )
         logged: list[tuple[int, dict]] = []
 
         class Recorder:
@@ -6146,8 +6159,17 @@ class TestShutdownVoteTime:
         assert len(votes) == 4
         assert self._vote_times(logged) == [(1, pytest.approx(1.0)), (1, pytest.approx(3.0))]
 
+    def test_a_stop_at_a_logged_step_logs_its_vote(self, monkeypatch):
+        """A shutdown asked at step 3, a logged step, logs (2 + 3) / 2 ms there."""
+        config = make_config(max_steps=7)
+        config.metrics.log_interval = 3
+        session, logged, votes = self._session(monkeypatch, config, stop_after=3)
+        run_training_loop(session)
+        assert len(votes) == 3
+        assert self._vote_times(logged) == [(1, pytest.approx(1.0)), (3, pytest.approx(2.5))]
+
     def test_a_run_without_a_control_group_logs_no_vote_time(self, monkeypatch):
-        """One process has no process group, so its vote reduces nothing and is not timed."""
+        """One process has no process group, so its vote reduces nothing and is not logged."""
         config = make_config(max_steps=3)
         config.metrics.log_interval = 1
         session = make_session(config)
