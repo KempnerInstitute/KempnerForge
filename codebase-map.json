@@ -869,7 +869,8 @@
         "tests/unit/test_orthogonalize.py::TestRowChunks",
         "tests/unit/test_orthogonalize.py::TestOrthogonalizeExact",
         "tests/unit/test_orthogonalize.py::TestMuonOnRowShards",
-        "tests/unit/test_orthogonalize.py::TestMuonOnPackedExperts"
+        "tests/unit/test_orthogonalize.py::TestMuonOnPackedExperts",
+        "tests/unit/test_ep_gradients.py::TestMuonPackedExpertsUnderExpertParallelism"
       ]
     },
     "kempnerforge/training/scheduler.py": {
