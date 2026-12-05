@@ -32,11 +32,18 @@ DTensors at PP stage boundaries.
 Cross-attention blocks (the VLM ``cross_attention`` arch) split their Q/K/V/O
 and MLP projections the same way, without SequenceParallel: their keys and
 values come from the image features, which are not sharded along the sequence.
+
+MoMa blocks (the VLM ``moma`` arch) split their attention the same way and
+every expert's projections with replicated layouts: the routers stay whole,
+each expert's output is all-reduced over the TP group, and in training the
+routers add the Gumbel noise of the group's first rank, so every rank picks
+the same tokens.
 """
 
 from __future__ import annotations
 
 import logging
+from typing import cast
 
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
@@ -50,31 +57,44 @@ from torch.distributed.tensor.parallel import (
 
 from kempnerforge.model.mlp import SwiGLUMLP
 from kempnerforge.model.moe import MoEMLP
-from kempnerforge.model.moma import MoMaFFN
+from kempnerforge.model.moma import ExpertChoiceMoE, ExpertChoiceSigmoidRouter, MoMaFFN
 
 logger = logging.getLogger(__name__)
 
 
-def _build_mlp_tp_plan(mlp: nn.Module, *, sequence_parallel: bool) -> dict:
-    """Build the TP plan entries for a block's ``mlp``.
+def _build_mlp_tp_plan(mlp: nn.Module, *, sequence_parallel: bool, prefix: str = "mlp") -> dict:
+    """Build the TP plan entries for a block's ``mlp``, keyed under ``prefix``.
 
     The input projections (``gate_proj`` for SwiGLU, ``up_proj``) are column-parallel
     and ``down_proj`` is row-parallel, with ``Shard(1)`` layouts under sequence
     parallelism. An ``MoEMLP`` gets no entries: its experts stay whole on every TP rank,
-    and expert parallelism partitions them instead. A ``MoMaFFN`` gets none either: it
-    keeps its experts in per-modality groups and has no ``up_proj`` or ``down_proj`` of
-    its own, so those entries would match nothing. Its expert groups stay whole on every
-    TP rank.
+    and expert parallelism partitions them instead. A ``MoMaFFN`` gets these entries for
+    every expert, under ``<prefix>.experts.<modality>.experts.<i>``, always with
+    replicated layouts: an expert runs on the tokens its router picked from the whole
+    sequence, and its output is all-reduced over the TP group. The routers stay whole.
     """
-    if isinstance(mlp, (MoEMLP, MoMaFFN)):
+    if isinstance(mlp, MoEMLP):
         return {}
+    if isinstance(mlp, MoMaFFN):
+        plan = {}
+        for modality in mlp.modalities:
+            group = cast(ExpertChoiceMoE, mlp.experts[modality])
+            for i, expert in enumerate(group.experts):
+                plan.update(
+                    _build_mlp_tp_plan(
+                        expert,
+                        sequence_parallel=False,
+                        prefix=f"{prefix}.experts.{modality}.experts.{i}",
+                    )
+                )
+        return plan
     col_kw = {"input_layouts": Shard(1)} if sequence_parallel else {}
     row_kw = {"output_layouts": Shard(1)} if sequence_parallel else {}
     plan = {}
     if isinstance(mlp, SwiGLUMLP):
-        plan["mlp.gate_proj"] = ColwiseParallel(**col_kw)
-    plan["mlp.up_proj"] = ColwiseParallel(**col_kw)
-    plan["mlp.down_proj"] = RowwiseParallel(**row_kw)
+        plan[f"{prefix}.gate_proj"] = ColwiseParallel(**col_kw)
+    plan[f"{prefix}.up_proj"] = ColwiseParallel(**col_kw)
+    plan[f"{prefix}.down_proj"] = RowwiseParallel(**row_kw)
     return plan
 
 
@@ -151,6 +171,10 @@ def apply_tensor_parallel(
     their own plan (``_build_cross_attention_tp_plan``), which runs without
     SequenceParallel.
 
+    A MoMa block's experts are split as ``_build_mlp_tp_plan`` says, and each
+    of its routers gets the TP mesh as its ``noise_mesh``, so in training
+    every TP rank adds the routing noise of the mesh's first rank.
+
     Args:
         model: Transformer or PipelineStageModule to parallelize.
         device_mesh: Full DeviceMesh with a 'tp' dimension.
@@ -208,6 +232,9 @@ def apply_tensor_parallel(
     for block in model.layers.values():  # type: ignore[reportCallIssue]
         plan = _build_block_tp_plan(block, sequence_parallel=seq_parallel)
         parallelize_module(block, tp_mesh, plan)  # type: ignore[reportArgumentType]
+        for module in block.modules():  # type: ignore[reportAttributeAccessIssue]
+            if isinstance(module, ExpertChoiceSigmoidRouter):
+                module.noise_mesh = tp_mesh
 
         if seq_parallel:
             from torch.distributed.tensor import DTensor
