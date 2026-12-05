@@ -1,5 +1,6 @@
 ## Summary
-<!-- Bullet points of what this PR does -->
+<!-- Bullet points of what this PR does
+Include every user-visible change and behavior note, and leave CHANGELOG.md alone: each release's notes are written from these summaries -->
 
 ## Testing
 - [ ] `uv run ruff check .` passes

@@ -42,6 +42,7 @@ jobs:
               - "!pyrightconfig.json"
               - "!.github/ISSUE_TEMPLATE/**"
               - "!.github/PULL_REQUEST_TEMPLATE.md"
+              - "!.github/release.yml"
               - "!.github/workflows/ci-example.yml"
               - "!.github/workflows/docs.yml"
               - "!docs/**"

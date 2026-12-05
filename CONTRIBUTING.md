@@ -182,6 +182,7 @@ Include `Closes #N` to auto-close the issue on merge.
 - Keep PRs focused. One feature or fix per PR.
 - If your change is large, break it into smaller PRs that each leave the codebase in a working state.
 - Respond to review comments. Push follow-up commits (don't force-push during review).
+- Leave `CHANGELOG.md` alone: open PRs that each add an entry there conflict with one another. Put every user-visible change and behavior note in the PR's Summary instead. Each release's section of `CHANGELOG.md` is written when the release is cut, from GitHub's generated release notes, which group the merged PRs by label (`.github/release.yml`), and from those Summaries.
 
 ## Code Style
 
