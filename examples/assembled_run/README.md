@@ -112,23 +112,34 @@ code; the names after it are the core pieces it orders.
    `CheckpointManager.set_tracking_source` and `set_checkpoint_registrar`). The
    backends continue the runs the restore named, and every checkpoint records
    them.
-10. **`apply_dataloader_state` after the restore and the loader, and before the
+10. **The ranks' agreement on the data build before `apply_dataloader_state`**
+    (`build_data`; `build_data_pipeline`, `check_phase_weights`,
+    `CheckpointManager.agree`). Every rank reports whether it built its data,
+    with a sampler that takes every data phase's weights, before any rank goes
+    on, so a build that fails on one rank fails the run on every rank, the
+    others with an error naming it. Leave the agreement out and the other ranks
+    go on into collectives that rank never joins, such as the training loop's
+    first, which holds them until the process-group timeout
+    (`distributed.nccl_timeout_sec`, 1800 s by default) or the launcher's kill.
+    On a resume, the check of the data position can fail on them first, with a
+    lost-connection error that does not say what failed.
+11. **`apply_dataloader_state` after the restore and the loader, and before the
     loader's first batch** (`build_data`;
     `CheckpointManager.apply_dataloader_state`). The case above: the data is
     built after the restore, as `run_training` builds it, so the load keeps the
     position and this call applies it. Called before the restore it finds
     nothing to apply. Every rank calls it, since the ranks check the position
     together before any of them applies it.
-11. **The phases after the restore and the data** (`build_data`;
+12. **The phases after the restore and the data** (`build_data`;
     `build_phase_state`). It applies each data phase that starts at or before
     the restored step, so the run starts in the phase it stopped in, at that
     phase's `lr_scale` and, on a mixture, with its weights on the sampler.
-12. **The NaN count and the documents seen after the restore** (`train`;
+13. **The NaN count and the documents seen after the restore** (`train`;
     `NaNDetector`, `TrainingSession`). The detector continues the count of NaN
     steps in a row that the checkpoint saved, so a resumed run stops at the step
     an uninterrupted one stops at, and the session continues the count of
     documents seen, for a step body that reports documents.
-13. **The teardown on the success path only** (`train`;
+14. **The teardown on the success path only** (`train`;
     `CheckpointManager.release_dir`, `destroy_distributed`,
     `ShutdownHandler.finish`). The tracker closes on every path, since its
     backends are rank-local. Releasing `checkpoint.dir`, destroying the process
@@ -180,6 +191,10 @@ it in the same `checkpoint.dir`:
 - The signal leaves the emergency checkpoint as `latest`, the claim on
   `checkpoint.dir` released and the `SIGTERM` and `SIGUSR1` handlers as they
   were. A run whose hook raises keeps its claim and its shutdown handler.
+- A data build that fails, on a token directory with no shards or on a data
+  phase whose weights the sampler refuses, goes through the ranks' agreement on
+  the build. When the agreement reports that another rank's build failed, a
+  resume stops there, before `apply_dataloader_state`.
 - A VLM config is refused before anything is built, and the entry point passes
   the config and its overrides through.
 
