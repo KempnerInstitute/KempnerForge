@@ -179,6 +179,13 @@ Grouped GEMM consumes these directly via
 `grouped_expert_forward_packed` — no per-step `torch.stack` over the
 `ModuleList`, and FSDP2 wraps three tensors instead of `3 × E`.
 
+`init_weights` then draws the packed tensors as it draws unpacked
+experts: one expert at a time, with `down_w` at the residual scale
+`init_std / sqrt(2 * n_layers)`, so from one seed a packed model starts
+with the weights of the unpacked one (see
+[Model § Weight initialization](../architecture/model.md#weight-initialization)
+for the one build where it does not).
+
 Measured impact (see
 [Benchmark § MoE Expert Packing](https://github.com/KempnerInstitute/KempnerForge/tree/main/benchmarks/moe_packed)):
 
