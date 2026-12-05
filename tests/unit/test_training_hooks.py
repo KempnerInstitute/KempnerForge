@@ -10,6 +10,7 @@ import pytest
 import torch
 
 import kempnerforge.training.entry as entry
+import kempnerforge.training.loop as loop
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.vlm import FreezeSpec, FreezeStage
 from kempnerforge.model.transformer import Transformer
@@ -326,6 +327,28 @@ class TestOnStepEndSeesTheStepsGradients:
         for step, seen in copier.seen.items():
             assert seen.keys() == names, f"step {step}"
         assert run.saved_cleared == {2: True, 3: True}
+
+    def test_eval_runs_after_the_clear(self, monkeypatch):
+        """Eval at steps 2 and 4 starts without gradients, after the hooks that saw them."""
+        config = make_config()
+        config.eval.enabled = True
+        config.eval.interval = 2
+        torch.manual_seed(0)
+        model = Transformer(config.model)
+        _stub_entry(monkeypatch, model)
+        monkeypatch.setattr(entry, "build_eval_dataloader", lambda *_a, **_k: [{}])
+        cleared: list[bool] = []
+
+        def fake_eval(evaluated, *_a, **_k):
+            cleared.append(not _grads(evaluated))
+            return {"eval/loss": 0.0}
+
+        monkeypatch.setattr(loop, "run_eval", fake_eval)
+        copier = GradientCopier()
+        entry.run_training(config, hooks=HookRunner([copier]))
+        for step, seen in copier.seen.items():
+            assert seen.keys() == _trainable(model), f"step {step}"
+        assert cleared == [True, True]
 
     def test_a_module_a_stage_freezes_shows_its_gradient_and_brings_none_to_its_unfreeze(
         self, monkeypatch

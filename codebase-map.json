@@ -2379,9 +2379,9 @@
           "TestStepContext(2)",
           "TestTrainingHook(2)",
           "TestAllEvents(1)",
-          "TestOnStepEndSeesTheStepsGradients(6)"
+          "TestOnStepEndSeesTheStepsGradients(7)"
         ],
-        "count": 15
+        "count": 16
       },
       "tests/unit/test_modality_context.py": {
         "classes": [
