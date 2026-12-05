@@ -1280,10 +1280,20 @@ def test_a_first_look_that_raises_leaves_the_resume_loggers_logging(
     assert core_log.loggers == set(periodic._RESUME_LOGGERS)
 
 
-def test_the_hook_says_the_run_saves_step_zero_again_when_it_resumes_from_a_dynamic_milestone(
+def test_the_hook_says_step_zero_is_not_saved_again_when_the_run_resumes_its_train_state(
     tmp_path: Path, run: Path, rank_zero: None
 ) -> None:
+    """The run resumed step 0 of a dynamic window, so the loop does not save it again."""
     save_step(run, 0)
+    (run / "latest").symlink_to("step_0")
+    assert first_look(tmp_path, dynamic_config(run)) == ("begin", (str(run), 0, False))
+
+
+def test_the_hook_says_the_run_saves_a_step_zero_without_train_state_again(
+    tmp_path: Path, run: Path, rank_zero: None
+) -> None:
+    """A step 0 without ``train_state.pt`` restores no train state, so the run saves it again."""
+    (save_step(run, 0) / TRAIN_STATE_FILE).unlink()
     (run / "latest").symlink_to("step_0")
     assert first_look(tmp_path, dynamic_config(run)) == ("begin", (str(run), 0, True))
 
