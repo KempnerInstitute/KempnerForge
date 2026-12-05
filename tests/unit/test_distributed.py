@@ -122,7 +122,7 @@ class TestBuildBlockTPPlan:
     def test_moma_block_plan_has_only_the_attention_projections(self):
         """A MoMa block's plan has no ``mlp.*`` entry, so its expert groups stay whole on
         every TP rank. MoMa runs tensor parallelism only without SequenceParallel, which
-        leaves the norms out too."""
+        leaves the norms out too; with it on, the plan still has no ``mlp.*`` entry."""
         block = MoMaBlock(
             ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=128),
             modalities=("image", "text"),
@@ -138,6 +138,8 @@ class TestBuildBlockTPPlan:
             "attention.v_proj",
             "attention.o_proj",
         }
+        with_sp = _build_block_tp_plan(block, sequence_parallel=True)
+        assert not [key for key in with_sp if key.startswith("mlp.")]
 
 
 class TestApplyTensorParallelSequenceParallel:

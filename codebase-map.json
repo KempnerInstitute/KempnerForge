@@ -1335,6 +1335,7 @@
         "tests/unit/test_distributed.py::TestApplyFsdpVLMGuards",
         "tests/unit/test_distributed.py::TestBuildParallelModelVLM",
         "tests/unit/test_distributed.py::TestFsdpWrapTransformerBlocksHelper",
+        "tests/unit/test_distributed.py::TestApplyFsdp2GuardedAttributes",
         "tests/unit/test_activation_checkpointing.py::TestWhatGetsWrapped",
         "tests/unit/test_activation_checkpointing.py::TestCheckpointingTakesEffect",
         "tests/unit/test_activation_checkpointing.py::TestLogging",
