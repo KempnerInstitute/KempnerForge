@@ -91,7 +91,9 @@ class CheckpointConfig:
     ``wait_timeout_sec`` bounds each wait for an async save's background write; a write
     still running when it runs out fails the save on every rank (see
     ``AsyncCheckpointer.wait``). ``None``, the default, waits as long as the write takes. It
-    needs an async ``async_mode``, since a synchronous save has no background write.
+    needs an async ``async_mode``, since a synchronous save has no background write. Keep
+    it below ``distributed.nccl_timeout_sec``, the timeout of the agreement that follows
+    each wait; above it the agreement times out first, with gloo errors instead.
     """
 
     dir: str = "checkpoints"

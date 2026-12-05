@@ -273,7 +273,12 @@ raises a `RuntimeError` naming those ranks on every other rank, so the
 ranks fail together. That agreement runs on the manager's gloo group,
 whose collectives time out after `distributed.nccl_timeout_sec`, so a
 rank that never reaches it cannot hold the others longer, and the
-timeout adds no collective.
+timeout adds no collective. Keep `checkpoint.wait_timeout_sec` below
+`distributed.nccl_timeout_sec`. A rank whose own wait has ended, such as
+one on a pipeline stage whose write did not hang, waits in that
+agreement for the ranks still waiting, so a longer timeout lets the
+agreement time out first, and the ranks fail with gloo timeout errors
+instead of `CheckpointWriteTimeout`.
 
 The write's thread cannot be stopped. It keeps running, and its save
 stays pending: the next wait or save waits for the same write again
