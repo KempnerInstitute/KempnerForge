@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import random
 import re
 import stat
 import threading
+import time
 from concurrent.futures import Future
 from pathlib import Path
 
@@ -3454,6 +3456,235 @@ class TestAFailedSaveCommitsNothing:
         mgr.wait()
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
         assert any("No space left" in message for message in warned), warned
+
+
+def _save_past_a_hung_write(rank: int, world: int, port: int, ckpt_dir: str) -> None:
+    """Save step 1 while rank 1's write hangs, then step 2: both ranks raise, at once."""
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    release = threading.Event()
+
+    def async_save(state_dict, checkpoint_id, process_group=None):
+        written: Future[None] = Future()
+        if rank == 1:
+
+            def write() -> None:
+                release.wait()
+                written.set_result(None)
+
+            threading.Thread(target=write, daemon=True).start()
+        else:
+            written.set_result(None)
+        return written
+
+    config = CheckpointConfig(
+        dir=ckpt_dir, async_mode=AsyncCheckpointMode.async_, wait_timeout_sec=1.0
+    )
+    latest = Path(ckpt_dir) / "latest"
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
+        model = torch.nn.Linear(4, 4)
+        manager = CheckpointManager(config, model, torch.optim.SGD(model.parameters(), lr=0.1))
+        with patch.object(dcp, "async_save", async_save):
+            manager.save(step=1)
+            if rank == 1:
+                raised, match = CheckpointWriteTimeout, "step_1"
+            else:
+                raised, match = RuntimeError, r"Checkpoint save failed on ranks \[1\]"
+            start = time.monotonic()
+            with pytest.raises(raised, match=match):
+                manager.save(step=2)
+            assert time.monotonic() - start < 20
+            assert not latest.exists()
+            assert manager.has_pending_save == (rank == 1)
+            release.set()
+            manager.wait()
+            assert not manager.has_pending_save
+            assert not latest.exists()
+            manager.save(step=3)
+            manager.wait()
+        assert latest.resolve() == (Path(ckpt_dir) / "step_3").resolve()
+
+
+class TestWaitTimeout:
+    """``checkpoint.wait_timeout_sec`` bounds each wait for an async write.
+
+    A write still running when the wait runs out raises ``CheckpointWriteTimeout``, naming
+    its checkpoint, instead of blocking the run with no error. The save stays pending, so
+    no second write starts while it runs, and nothing commits ``latest`` to its step.
+    """
+
+    @pytest.fixture
+    def held(self, monkeypatch):
+        """Make each ``dcp.async_save`` a write that runs on a thread until the event is set.
+
+        Yields the event and the checkpoint ids the saves were dispatched to.
+        """
+        release = threading.Event()
+        dispatched: list[str] = []
+
+        def async_save(state_dict, checkpoint_id, process_group=None):
+            dispatched.append(checkpoint_id)
+            written: Future[None] = Future()
+
+            def write() -> None:
+                release.wait()
+                written.set_result(None)
+
+            threading.Thread(target=write, daemon=True).start()
+            return written
+
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", async_save)
+        yield release, dispatched
+        release.set()
+
+    @staticmethod
+    def _mgr(tmp_path, wait_timeout_sec):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = torch.nn.Linear(4, 4)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        config = CheckpointConfig(
+            dir=str(tmp_path),
+            async_mode=AsyncCheckpointMode.async_,
+            wait_timeout_sec=wait_timeout_sec,
+        )
+        return CheckpointManager(config, model, opt)
+
+    def test_a_wait_that_runs_out_names_the_write_and_keeps_it_pending(self, held, tmp_path):
+        """The wait raises after about the timeout, naming the checkpoint, the timeout and
+        the writer thread still running; once the write ends, the next wait drains it."""
+        from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+
+        release, _ = held
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_, wait_timeout_sec=0.5)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_7"))
+        start = time.monotonic()
+        with pytest.raises(CheckpointWriteTimeout) as raised:
+            ckpt.wait()
+        assert 0.4 < time.monotonic() - start < 30
+        assert isinstance(raised.value, TimeoutError)
+        message = str(raised.value)
+        assert f"write of {tmp_path / 'step_7'} did not end" in message
+        assert "within checkpoint.wait_timeout_sec=0.5 s" in message
+        assert "writer thread is still running" in message
+        assert ckpt.is_pending and ckpt.is_flushing
+        release.set()
+        ckpt.wait()
+        assert not ckpt.is_pending
+
+    def test_a_save_behind_a_write_that_runs_out_dispatches_nothing(self, held, tmp_path):
+        """No second write starts while the first is still running."""
+        from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+
+        release, dispatched = held
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_, wait_timeout_sec=0.2)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        with pytest.raises(CheckpointWriteTimeout, match="step_1"):
+            ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        assert dispatched == [str(tmp_path / "step_1")]
+        assert ckpt.is_pending
+        release.set()
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        ckpt.wait()
+        assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_2")]
+        assert not ckpt.is_pending
+
+    def test_without_a_timeout_a_wait_lasts_as_long_as_the_write(self, monkeypatch, tmp_path):
+        """Unset, the wait passes no timeout and returns once the write ends, as before."""
+        from unittest.mock import MagicMock
+
+        written: Future[None] = Future()
+        result = written.result
+        timeouts: list[float | None] = []
+
+        def recorded(timeout: float | None = None) -> object:
+            timeouts.append(timeout)
+            return result(timeout)
+
+        monkeypatch.setattr(written, "result", recorded)
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=written)
+        )
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        threading.Timer(0.3, written.set_result, args=(None,)).start()
+        ckpt.wait()
+        assert written.done() and timeouts == [None]
+        assert not ckpt.is_pending
+
+    def test_a_timeout_error_the_write_raised_is_its_own_error(self, monkeypatch, tmp_path):
+        """A write that ends with a ``TimeoutError`` raises it as is, once, like any error."""
+        from unittest.mock import MagicMock
+
+        from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+
+        failed: Future[None] = Future()
+        failed.set_exception(TimeoutError("object store request timed out"))
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=failed)
+        )
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_, wait_timeout_sec=5.0)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        with pytest.raises(TimeoutError, match="object store request timed out") as raised:
+            ckpt.wait()
+        assert not isinstance(raised.value, CheckpointWriteTimeout)
+        assert not ckpt.is_pending
+        ckpt.wait()
+
+    @pytest.mark.parametrize("value", [0.0, -1.0, math.nan, math.inf])
+    def test_the_timeout_must_be_a_positive_finite_number(self, value):
+        with pytest.raises(ValueError, match="wait_timeout_sec must be a finite number"):
+            AsyncCheckpointer(mode=AsyncCheckpointMode.async_, wait_timeout_sec=value)
+
+    def test_a_save_behind_a_hung_write_raises_and_commits_nothing(self, held, tmp_path):
+        """``save()`` raises instead of blocking, writes nothing of its own step, and never
+        commits the hung step, even once its write ends; the next save commits as usual."""
+        from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+
+        release, dispatched = held
+        mgr = self._mgr(tmp_path, 0.5)
+        mgr.save(step=1)
+        start = time.monotonic()
+        with pytest.raises(CheckpointWriteTimeout, match="step_1"):
+            mgr.save(step=2)
+        assert time.monotonic() - start < 30
+        assert dispatched == [str(tmp_path / "step_1")]
+        assert not (tmp_path / "latest").exists()
+        assert not (tmp_path / "step_2" / "train_state.pt").exists()
+        assert mgr.has_pending_save and mgr.flushing
+        release.set()
+        mgr.wait()
+        assert not mgr.has_pending_save
+        assert not (tmp_path / "latest").exists()
+        mgr.save(step=3)
+        mgr.wait()
+        assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_3")]
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_3").resolve()
+
+    @pytest.mark.parametrize("drain", ["wait", "flush_pending_save"])
+    def test_a_drain_that_runs_out_raises_and_commits_nothing(self, held, tmp_path, drain):
+        from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+
+        release, _ = held
+        mgr = self._mgr(tmp_path, 0.5)
+        mgr.save(step=1)
+        with pytest.raises(CheckpointWriteTimeout, match="step_1"):
+            getattr(mgr, drain)()
+        assert not (tmp_path / "latest").exists()
+        assert mgr.has_pending_save and mgr.flushing
+        release.set()
+        mgr.wait()
+        assert not mgr.has_pending_save
+        assert not (tmp_path / "latest").exists()
+
+    def test_every_rank_raises_when_a_peers_write_runs_out(self, tmp_path):
+        """The agreement after the wait carries the timeout to the other rank, which raises
+        naming it rather than waiting; both stay in step for the next wait and save."""
+        spawn(_save_past_a_hung_write, 2, str(tmp_path))
 
 
 class TestDurableTrainState:

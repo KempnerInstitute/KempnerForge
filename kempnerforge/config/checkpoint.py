@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal
@@ -85,12 +86,19 @@ def validate_exclude_keys(keys: object, name: str) -> None:
 
 @dataclass
 class CheckpointConfig:
-    """Checkpointing settings."""
+    """Checkpointing settings.
+
+    ``wait_timeout_sec`` bounds each wait for an async save's background write; a write
+    still running when it runs out fails the save on every rank (see
+    ``AsyncCheckpointer.wait``). ``None``, the default, waits as long as the write takes. It
+    needs an async ``async_mode``, since a synchronous save has no background write.
+    """
 
     dir: str = "checkpoints"
     interval: int = 1000
     dyn_ckpt_window: DynamicCheckpointWindow | None = None
     async_mode: AsyncCheckpointMode = AsyncCheckpointMode.disabled
+    wait_timeout_sec: float | None = None
     keep_last_n: int = 3
     load_path: str | None = None
     export_dtype: Literal["float32", "bfloat16"] = "bfloat16"
@@ -103,6 +111,19 @@ class CheckpointConfig:
     def __post_init__(self) -> None:
         if self.interval <= 0:
             raise ValueError("interval must be positive")
+        if self.wait_timeout_sec is not None:
+            if not 0 < self.wait_timeout_sec < math.inf:
+                raise ValueError(
+                    "wait_timeout_sec must be a finite number of seconds > 0, or unset to wait "
+                    f"as long as the write takes (got {self.wait_timeout_sec!r})"
+                )
+            if self.async_mode == AsyncCheckpointMode.disabled:
+                raise ValueError(
+                    "wait_timeout_sec bounds the wait for an async save's background write, and "
+                    "async_mode='disabled' writes every save synchronously, so nothing would read "
+                    "it. Set async_mode to 'async' or 'async_with_pinned_mem', or leave "
+                    "wait_timeout_sec unset."
+                )
         validate_exclude_keys(self.exclude_from_loading, "exclude_from_loading")
 
     def should_save(self, step: int) -> bool:
