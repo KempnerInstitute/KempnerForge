@@ -118,9 +118,9 @@ code; the names after it are the core pieces it orders.
     `CheckpointManager.apply_dataloader_state`). The case above: the data is
     built after the restore, as `run_training` builds it, so the load keeps the
     position and this call applies it; left out, `run_training_loop` raises
-    before its first step. Called before the restore it finds nothing to apply.
-    Every rank calls it, since the ranks check the position together before any
-    of them applies it.
+    before its first step. Called before the restore it finds nothing to apply,
+    and the loop then raises as if it were left out. Every rank calls it, since
+    the ranks check the position together before any of them applies it.
 11. **The phases after the restore and the data** (`build_data`;
     `build_phase_state`). It applies each data phase that starts at or before
     the restored step, so the run starts in the phase it stopped in, at that
