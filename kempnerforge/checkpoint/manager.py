@@ -2587,9 +2587,12 @@ class CheckpointManager:
         With ``checkpoint.wait_timeout_sec``, a write still running when the
         wait for it runs out raises ``CheckpointWriteTimeout`` on that rank,
         and the agreement that follows on the manager's gloo group, whose
-        timeout is ``group_timeout_sec``, raises on every other rank. That
-        checkpoint is never committed, and its write stays pending, so the
-        next wait or save waits for it again.
+        timeout is ``group_timeout_sec``, raises on every other rank. Under PP
+        that checkpoint is not committed. Without PP rank 0 commits it before
+        the agreement when its own wait saw the write end, as for any flush,
+        which one DCP write over every rank allows only once every rank's
+        write has ended. The write stays pending on a rank that timed out, so
+        its next wait or save waits for it again.
         """
         error = _attempt(self._async_ckpt.wait)
         self.agree(self._drain_pending_finalize(error=error))
@@ -2607,9 +2610,9 @@ class CheckpointManager:
         Also commits the deferred `latest` symlink for that save, so a
         transition (or any caller draining the queue) leaves `latest`
         pointed at the now-durable checkpoint. A flush that failed on any
-        rank raises on every rank, and nothing is committed; so does one
-        still running when ``checkpoint.wait_timeout_sec`` runs out (see
-        ``wait``).
+        rank raises on every rank, and nothing is committed. One still
+        running when ``checkpoint.wait_timeout_sec`` runs out raises on every
+        rank too (see ``wait``).
         """
         error = _attempt(self._async_ckpt.wait)
         self.agree(self._drain_pending_finalize(error=error))

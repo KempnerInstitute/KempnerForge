@@ -62,8 +62,8 @@ class CheckpointWriteTimeout(TimeoutError):
     """An async checkpoint write was still running when the wait for it ran out.
 
     The write runs on a thread that cannot be stopped, so it goes on running and its save
-    stays pending: nothing moves ``latest`` to it, and the next wait or save waits for the
-    same write again. A process that gets this error should exit rather than save again.
+    stays pending: the next wait or save waits for the same write again. A process that
+    gets this error should exit rather than save again.
     """
 
 
@@ -209,8 +209,8 @@ class AsyncCheckpointer:
 
         With ``wait_timeout_sec``, a write still running when that many seconds have passed
         raises ``CheckpointWriteTimeout``, which names the checkpoint being written and the
-        seconds the wait took, and leaves the save pending like an interrupted wait: the
-        write's thread cannot be stopped, so the next wait waits for that write again. A
+        timeout, and leaves the save pending like an interrupted wait: the write's thread
+        cannot be stopped, so the next wait waits for that write again. A
         ``TimeoutError`` the write itself raised is the write's own error, as above.
         """
         future = self._pending_future
@@ -227,8 +227,8 @@ class AsyncCheckpointer:
                     f"The async checkpoint write of {self._pending_id or 'the pending save'} did "
                     f"not end within checkpoint.wait_timeout_sec={self.wait_timeout_sec:g} s. Its "
                     f"writer thread is still running and cannot be stopped, so the save stays "
-                    f"pending and `latest` does not move to it. Exit this process rather than "
-                    f"save again: the next save would wait for the same write."
+                    f"pending. Exit this process rather than save again: the next save would "
+                    f"wait for the same write."
                 ) from None
             raise
         self._pending_future = None
