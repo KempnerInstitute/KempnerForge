@@ -64,7 +64,7 @@ def _build_mlp_tp_plan(mlp: nn.Module, *, sequence_parallel: bool) -> dict:
     and expert parallelism partitions them instead. A ``MoMaFFN`` gets none either: it
     keeps its experts in per-modality groups and has no ``up_proj`` or ``down_proj`` of
     its own, so those entries would match nothing. Its expert groups stay whole on every
-    TP rank; sharding them is the rest of issue #769.
+    TP rank.
     """
     if isinstance(mlp, (MoEMLP, MoMaFFN)):
         return {}
