@@ -1012,7 +1012,7 @@
         }
       },
       "functions": [
-        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; inside a dyn_ckpt_window from 0, saves step 0 before the first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again)",
+        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again)",
         "select_step_fn(config) -> StepFn",
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",

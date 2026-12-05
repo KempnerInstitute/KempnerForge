@@ -675,9 +675,9 @@ class PeriodicEvaluationHook(TrainingHook):
 
     At train begin the hook looks once, on the training thread, for the step the run
     resumed from, found as the run found it, and whether the run saves that step again
-    (step 0 of a dynamic checkpoint window); the launcher defers the steps the run may save
-    again, so none is evaluated while it may be half rewritten. That look never raises and
-    logs nothing.
+    (step 0 of a dynamic checkpoint window whose checkpoint has no ``train_state.pt``);
+    the launcher defers the steps the run may save again, so none is evaluated while it
+    may be half rewritten. That look never raises and logs nothing.
     """
 
     def __init__(
