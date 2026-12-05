@@ -29,11 +29,19 @@ from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.entry import build_checkpoint_manager, restore_checkpoint
 from kempnerforge.training.runtime import PipelineBundle, RuntimeContext
-from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, spawn, write_outcome
+from tests.gloo_ranks import (
+    gloo_group,
+    mark,
+    run_to_outcomes,
+    spawn,
+    wait_for_outcome,
+    write_outcome,
+)
 
 MODEL = ModelConfig(dim=32, n_layers=4, n_heads=4, vocab_size=64, max_seq_len=16)
 STEP = 3
 TOKENS = 96
+AGREEMENT_TIMEOUT_S = 5
 
 
 def _stage_members(rank: int, shape: tuple[int, ...], names: tuple[str, ...]) -> list[int]:
@@ -319,6 +327,34 @@ def _outcomes(
     )
 
 
+def _check_a_save_whose_agreement_times_out(
+    rank: int, world: int, port: int, ckpt_dir: str, out_dir: str
+) -> None:
+    """The last rank cannot create the step directory, and rank 0 starts its save only once the
+    last rank has written its outcome, so the last rank's wait in the agreement before the write
+    runs past the manager group's ``AGREEMENT_TIMEOUT_S`` first. Writes how ``save`` ended on
+    this rank: a line for the error and one for each of its notes.
+    """
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        config, runtime, pipeline = _job(rank, world, mesh, ckpt_dir, AsyncCheckpointMode.disabled)
+        config.distributed.nccl_timeout_sec = AGREEMENT_TIMEOUT_S
+        stage = _stage(mesh, seed=0)
+        manager = build_checkpoint_manager(
+            config, runtime, stage, _stepped_optimizer(stage), pipeline
+        )
+        _fail_part(rank, world, "mkdir")
+        mark(out_dir, rank)
+        if rank == 0:
+            wait_for_outcome(out_dir, world - 1)
+        try:
+            manager.save(STEP, tokens_seen=TOKENS)
+            outcome = "returned"
+        except BaseException as e:
+            outcome = "\n".join([f"{type(e).__name__}: {e}", *getattr(e, "__notes__", ())])
+        write_outcome(out_dir, rank, outcome)
+
+
 def _assert_every_rank_raised(outcomes: dict[int, str], failed: list[int]) -> None:
     """The ranks in ``failed`` raised the failure itself, every other rank an error naming them."""
     for rank, outcome in outcomes.items():
@@ -491,6 +527,28 @@ class TestAFailedSaveFailsEveryRank:
         _assert_every_rank_raised(outcomes, failed)
         assert [p for p in (tmp_path / "ckpt").rglob("*") if p.is_file()] == []
         assert not (tmp_path / "ckpt" / "latest").is_symlink()
+
+    def test_the_failed_rank_raises_its_own_error_when_the_agreement_times_out(self, tmp_path):
+        """The last rank cannot create the step directory, and rank 0 enters the agreement
+        before the write only once the last rank's wait in it has timed out. The last rank
+        still raises its own error, with the agreement's failure in a note, and rank 0's error
+        notes the save that could not be agreed. No rank writes a file."""
+        outcomes = run_to_outcomes(
+            _check_a_save_whose_agreement_times_out,
+            2,
+            (str(tmp_path / "ckpt"),),
+            tmp_path / "outcomes",
+            part="save() with rank 0 late to the agreement before the write",
+            part_s=45,
+        )
+        assert outcomes[1].startswith(
+            "OSError: [Errno 28] No space left on device\n"
+            "Checkpoint save could not be agreed across ranks: "
+        ), outcomes[1]
+        assert outcomes[0].endswith(
+            "\nCheckpoint save succeeded on this rank but could not be agreed across ranks"
+        ), outcomes[0]
+        assert [p for p in (tmp_path / "ckpt").rglob("*") if p.is_file()] == []
 
     @pytest.mark.parametrize(
         ("shape", "names", "async_mode"),

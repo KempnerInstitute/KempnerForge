@@ -180,6 +180,13 @@ def write_outcome(out_dir: str | Path, rank: int, outcome: str) -> None:
     Path(out_dir, "outcome", f"rank{rank}").write_text(outcome)
 
 
+def wait_for_outcome(out_dir: str | Path, rank: int) -> None:
+    """Return once ``rank`` has written its outcome, so this rank acts only after that rank has
+    left the timed part."""
+    while not Path(out_dir, "outcome", f"rank{rank}").exists():
+        time.sleep(0.1)
+
+
 def _ranks(directory: Path) -> set[int]:
     """The ranks that left a ``rank{N}`` file in ``directory``."""
     return {int(p.name[4:]) for p in directory.iterdir() if p.name.startswith("rank")}

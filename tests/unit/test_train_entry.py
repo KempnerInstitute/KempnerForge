@@ -11,7 +11,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
-import time
 from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -49,7 +48,7 @@ from kempnerforge.training.loop import (
     vlm_step,
 )
 from kempnerforge.training.runtime import RuntimeContext
-from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, write_outcome
+from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, wait_for_outcome, write_outcome
 from tests.loader_workers import worker_sockets_fit
 
 VOCAB = 16
@@ -2035,12 +2034,6 @@ def _web_and_tiny(tiny_samples: int) -> DataPipeline:
     )
 
 
-def _wait_for_outcome(out_dir: str, rank: int) -> None:
-    """Return once ``rank`` has written its outcome."""
-    while not Path(out_dir, "outcome", f"rank{rank}").exists():
-        time.sleep(0.1)
-
-
 def _fail_the_data_on_the_last_rank(
     rank: int, world: int, port: int, case: str, ckpt_dir: str, out_dir: str
 ) -> None:
@@ -2076,7 +2069,7 @@ def _fail_the_data_on_the_last_rank(
                 if last:
                     raise RuntimeError(f"data_fn failed on rank {rank}")
                 if case == "agreement_times_out":
-                    _wait_for_outcome(out_dir, world - 1)
+                    wait_for_outcome(out_dir, world - 1)
                 return DataPipeline()
 
             with pytest.MonkeyPatch.context() as patch:

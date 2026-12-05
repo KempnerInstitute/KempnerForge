@@ -3125,6 +3125,9 @@ def _no_space(*args: object, **kwargs: object) -> None:
     raise OSError(28, "No space left on device")
 
 
+TIMED_OUT = "Timed out waiting 5000ms for recv operation to complete"
+
+
 class TestAFailedSaveCommitsNothing:
     """A part of a save that raises reaches the caller, and that save is never committed."""
 
@@ -3357,6 +3360,62 @@ class TestAFailedSaveCommitsNothing:
         else:
             assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
         assert not mgr.has_pending_save
+
+    def _save_step_2_as_its_agreement_fails(self, tmp_path, monkeypatch, flush_error=None):
+        """Save step 1 as rank 0 of two, then have the all-reduce of the agreement before step
+        2's write, the first collective of that save, raise as on a rank that waited in it past
+        the group's timeout. ``flush_error`` fails step 1's flush.
+
+        Returns the manager, the checkpoint ids the saves were dispatched to, and the failure.
+        """
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch, flush_error)
+        _fake_world_of_two(mgr, monkeypatch)
+        mgr.save(step=1)
+        failure = RuntimeError(TIMED_OUT)
+
+        def all_reduce(flags: torch.Tensor, group: object = None) -> None:
+            raise failure
+
+        monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.all_reduce", all_reduce)
+        return mgr, dispatched, failure
+
+    @pytest.mark.parametrize("failed", ["its_part", "its_flush"])
+    def test_a_rank_whose_part_failed_keeps_its_error_when_the_agreement_fails(
+        self, tmp_path, monkeypatch, failed
+    ):
+        """The agreement before step 2's write fails. The rank still raises what its part of
+        the save raised, the error creating its step directory or the one its flush of step 1
+        ended with, with the all-reduce's failure in a note. Step 2 is never dispatched, and
+        step 1 not committed."""
+        flush_error = OSError(5, "Input/output error") if failed == "its_flush" else None
+        mgr, dispatched, _ = self._save_step_2_as_its_agreement_fails(
+            tmp_path, monkeypatch, flush_error
+        )
+        if failed == "its_part":
+            self._no_space_for(monkeypatch, "step_2")
+        with pytest.raises(OSError) as raised:
+            mgr.save(step=2)
+        assert raised.value.errno == (5 if failed == "its_flush" else 28)
+        assert raised.value.__notes__ == [
+            f"Checkpoint save could not be agreed across ranks: RuntimeError: {TIMED_OUT}"
+        ]
+        assert dispatched == [str(tmp_path / "step_1")]
+        assert not (tmp_path / "latest").exists()
+
+    def test_a_rank_whose_part_succeeded_names_the_save_when_the_agreement_fails(
+        self, tmp_path, monkeypatch
+    ):
+        """The agreement before step 2's write fails on a rank whose part of the save
+        succeeded: it raises the all-reduce's failure, with a note naming the save."""
+        mgr, dispatched, failure = self._save_step_2_as_its_agreement_fails(tmp_path, monkeypatch)
+        with pytest.raises(RuntimeError) as raised:
+            mgr.save(step=2)
+        assert raised.value is failure
+        assert failure.__notes__ == [
+            "Checkpoint save succeeded on this rank but could not be agreed across ranks"
+        ]
+        assert dispatched == [str(tmp_path / "step_1")]
 
     def test_a_failed_part_after_a_failed_flush_raises_the_part_and_logs_the_flush(
         self, tmp_path, monkeypatch
@@ -6311,6 +6370,52 @@ class TestWeightDecayScopeOnResume:
         with pytest.raises(FileNotFoundError):
             manager.load(path=str(step_dir))
         assert self._past_the_path(calls) == [("all_reduce", "GLOO_GROUP", [[0, 1], [0, 0]])]
+
+    @staticmethod
+    def _all_reduce_fails(monkeypatch) -> RuntimeError:
+        """Make every all-reduce raise the returned error, as on a rank that waited in it past
+        the group's timeout."""
+        import kempnerforge.checkpoint.manager as mgr_mod
+
+        failure = RuntimeError(TIMED_OUT)
+
+        def all_reduce(flags, group=None):
+            raise failure
+
+        monkeypatch.setattr(mgr_mod.dist, "all_reduce", all_reduce)
+        return failure
+
+    def test_a_rank_that_cannot_read_its_index_keeps_its_error_when_the_all_reduce_fails(
+        self, tmp_path, monkeypatch
+    ):
+        """The all-reduce itself raises: the rank still raises its read's error, with the
+        all-reduce's failure in a note."""
+        step_dir = self._save(tmp_path, "adamw", DEFAULT_SCOPE)
+        (step_dir / ".metadata").unlink()
+        _, _, manager = self._resume(tmp_path, "adamw", DEFAULT_SCOPE)
+        self._as_rank(monkeypatch, manager, 1)
+        self._all_reduce_fails(monkeypatch)
+        with pytest.raises(FileNotFoundError) as raised:
+            manager.load(path=str(step_dir))
+        assert raised.value.__notes__ == [
+            f"Checkpoint load could not be agreed across ranks: RuntimeError: {TIMED_OUT}"
+        ]
+
+    def test_a_rank_that_read_its_index_names_the_load_when_the_all_reduce_fails(
+        self, tmp_path, monkeypatch
+    ):
+        """The all-reduce itself raises on a rank whose read succeeded: it raises that failure,
+        with a note naming the load."""
+        self._save(tmp_path, "adamw", DEFAULT_SCOPE)
+        _, _, manager = self._resume(tmp_path, "adamw", DEFAULT_SCOPE)
+        self._as_rank(monkeypatch, manager, 0)
+        failure = self._all_reduce_fails(monkeypatch)
+        with pytest.raises(RuntimeError) as raised:
+            manager.load()
+        assert raised.value is failure
+        assert failure.__notes__ == [
+            "Checkpoint load succeeded on this rank but could not be agreed across ranks"
+        ]
 
     def test_a_single_process_raises_its_own_read_failure(self, tmp_path):
         """Without a process group a failed read of the DCP index raises as it is."""

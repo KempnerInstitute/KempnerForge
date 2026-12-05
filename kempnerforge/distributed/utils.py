@@ -10,7 +10,7 @@ import logging
 import math
 import traceback
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import cast
 
@@ -283,6 +283,32 @@ def any_rank_each(flags: Sequence[bool], group: dist.ProcessGroup | None) -> lis
     return [bool(value) for value in t.tolist()]
 
 
+def run_keeping_own_error(
+    collective: Callable[[], object], error: BaseException | None, what: str
+) -> None:
+    """Run ``collective``, which every rank enters with the outcome of its own part of ``what``.
+
+    ``error`` is what this rank's part raised, or ``None``. If ``collective`` itself raises,
+    as on a rank that waited in it past the group's timeout or on an interrupt such as
+    ``KeyboardInterrupt``, a rank with an error still raises its own, with the collective's
+    failure in a note, not chained to it, and a rank without one raises the collective's
+    failure with a note naming ``what``.
+    """
+    try:
+        collective()
+    except BaseException as collective_error:
+        if error is None:
+            collective_error.add_note(
+                f"{what} succeeded on this rank but could not be agreed across ranks"
+            )
+            raise
+        failure = "".join(traceback.format_exception_only(collective_error)).strip()
+        error.add_note(f"{what} could not be agreed across ranks: {failure}")
+    else:
+        return
+    raise error
+
+
 def agree_across_ranks(
     error: BaseException | None, what: str, *, group: dist.ProcessGroup | None = None
 ) -> None:
@@ -296,25 +322,15 @@ def agree_across_ranks(
     an interrupt such as ``KeyboardInterrupt``, a rank with an error still
     re-raises its own, with the all-reduce's failure in a note, not chained to
     it, and a rank without one raises the all-reduce's failure with a note
-    naming ``what``. Without an initialized process group, ``error`` is raised
-    if set.
+    naming ``what`` (see ``run_keeping_own_error``). Without an initialized
+    process group, ``error`` is raised if set.
     """
     failed: list[int] = []
     if dist.is_initialized():
         flags = torch.zeros(dist.get_world_size(group), dtype=torch.int32)
         flags[dist.get_rank(group)] = int(error is not None)
-        try:
-            dist.all_reduce(flags, group=group)
-        except BaseException as collective_error:
-            if error is None:
-                collective_error.add_note(
-                    f"{what} succeeded on this rank but could not be agreed across ranks"
-                )
-                raise
-            failure = "".join(traceback.format_exception_only(collective_error)).strip()
-            error.add_note(f"{what} could not be agreed across ranks: {failure}")
-        else:
-            failed = flags.nonzero().flatten().tolist()
+        run_keeping_own_error(lambda: dist.all_reduce(flags, group=group), error, what)
+        failed = flags.nonzero().flatten().tolist()
     if error is not None:
         raise error
     if failed:
