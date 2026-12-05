@@ -13,6 +13,7 @@ collective, so every rank must run the same hooks.
 
 Usage::
 
+    import wandb
     from torch.distributed.tensor import DTensor
 
     from kempnerforge.training.hooks import HookRunner, StepContext, TrainingHook

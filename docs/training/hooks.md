@@ -73,7 +73,7 @@ gradient but no longer requires grad. A step skipped for a NaN / Inf
 loss fires no hook and clears its gradients itself, so the next
 `on_step_end` sees only the next step's gradients.
 
-### Gradients under FSDP2, TP and PP
+### Gradients under FSDP2, TP, PP and EP
 
 Under FSDP2 or tensor parallelism, `p.grad`, like `p`, is a DTensor
 that holds this rank's shard. A reduction of it, such as
@@ -86,7 +86,9 @@ logging on the rank, not the reduction. Reducing a statistic moves one
 number, while `p.grad.full_tensor()` gathers the whole gradient on every
 rank, on top of the step's gradients and optimizer state. Under
 pipeline parallelism `ctx.model` is this rank's stage, so a hook sees
-that stage's parameters only.
+that stage's parameters only. Under expert parallelism a routed expert
+parameter holds this rank's experts only, so its norm covers those
+experts, not every expert.
 
 ## Lifecycle events
 
@@ -148,7 +150,10 @@ fork or a new registry entry.
 ## Example: per-parameter gradient norms
 
 ```python
+import wandb
 from torch.distributed.tensor import DTensor
+
+from kempnerforge.training.hooks import StepContext, TrainingHook
 
 
 class GradNormHook(TrainingHook):
@@ -172,9 +177,12 @@ class GradNormHook(TrainingHook):
 ```
 
 Every rank computes the norms, and only rank 0, which holds the WandB
-run, logs them. They are norms of the clipped gradients: on a step
-whose `ctx.grad_norm` is above `train.grad_clip_norm`, divide each by
-the clipping factor above to get its norm before clipping.
+run, logs them. Under pipeline parallelism those are the first stage's
+parameters, and under expert parallelism the routed experts are rank
+0's own, which every EP rank names by local index. They are norms of
+the clipped gradients: on a step whose `ctx.grad_norm` is above
+`train.grad_clip_norm`, divide each by the clipping factor above to get
+its norm before clipping.
 [`examples/custom_hook.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/examples/custom_hook.py)
 has a hook like this one, one that tracks weight norms and gradient
 signal-to-noise ratios, and two more.
