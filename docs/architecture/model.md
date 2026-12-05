@@ -350,6 +350,19 @@ applies the GPT-2 / Llama convention:
   (of size 1 without data parallelism), so FSDP2 shards the meta-device
   model before init, and each packed weight is drawn whole, at the same
   scales but with other values.
+- Under expert parallelism, each rank draws every routed expert of a
+  layer, in order, and keeps its own; the others go to a spare tensor
+  shaped like the rank's own, so a rank draws as many values as it would
+  without EP. This matters under tensor parallelism, where the model is
+  initialized after `apply_expert_parallel` has sliced the experts: the
+  EP ranks start with different experts, and every weight drawn after
+  them gets the values of the same build without EP. Unpacked experts
+  get that build's values as well. Packed weights there are DTensors,
+  drawn whole once per EP rank, in rank order, each rank keeping the draw
+  in its own place: on a CPU that is the matching slice of the build
+  without EP, and on a GPU it holds other values, still different on
+  each EP rank. Without tensor parallelism the whole model is initialized
+  before the slicing, so the ranks hold slices of one draw.
 - Biases and norm weights are left at their defaults (zeros and ones).
 - Meta-device parameters are skipped — `init_weights_and_freqs()` runs
   after materialization.

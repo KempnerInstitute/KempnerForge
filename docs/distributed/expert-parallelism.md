@@ -110,6 +110,21 @@ before dispatch. The shared experts (`moe.shared_expert`, one MLP
 `moe_shared_experts` times the expert width) are also kept whole on
 every EP rank.
 
+## Initialization
+
+Without tensor parallelism, `build_parallel_model` initializes the
+whole model on the device before the apply step, so each EP rank keeps
+its slice of one draw. Under tensor parallelism the model is built on
+the meta device and initialized after the apply step, when each rank
+holds only its own experts. `init_weights` then draws every expert of
+the layer, in order, and keeps the rank's own, the others going to a
+spare tensor shaped like them. The EP ranks start with different
+experts, the routers, shared experts and every other weight start equal
+on every rank, and every weight drawn after the experts gets the values
+of the same build without EP. See
+[Model § Weight initialization](../architecture/model.md#weight-initialization)
+for what packed experts get on a CPU and on a GPU.
+
 ## Checkpoints
 
 After the apply step every EP rank numbers its unpacked experts from 0
@@ -190,7 +205,8 @@ EP runs after TP and before FSDP2 — see
   layers, along the `tp` mesh dim. EP shards the routed experts along
   `ep`. The TP plan leaves an MoE layer's whole `mlp` alone, so its
   router and shared expert stay replicated on every TP rank. Dense TP
-  layers are untouched by `apply_expert_parallel`.
+  layers are untouched by `apply_expert_parallel`. The model is
+  initialized after both (see [Initialization](#initialization)).
 - **EP + FSDP2**: FSDP2 wraps the MoE layer's `attention` and `mlp`
   **separately** (per-sub-module wrapping) rather than the whole
   block — see [FSDP2 § EP-MoE](fsdp2.md#ep-moe-per-sub-module-wrapping).
