@@ -64,8 +64,8 @@ class LearningDynamicsHook(TrainingHook):
 
     Reports per-layer weight norms and gradient SNR (mean/std of gradients),
     which helps identify layers that are undertrained or have noisy gradients.
-    The mean and std come from the gradient's sum and norm, so a sharded
-    gradient is never gathered whole.
+    The mean comes from the gradient's sum and the std from the norm of the
+    gradient minus that mean, so a sharded gradient is never gathered whole.
     """
 
     def __init__(self, interval: int = 100) -> None:
@@ -81,8 +81,7 @@ class LearningDynamicsHook(TrainingHook):
             if param.grad is not None:
                 n = param.grad.numel()
                 mean = _value(param.grad.sum()) / n
-                mean_sq = _value(param.grad.norm()) ** 2 / n
-                std = math.sqrt(max(mean_sq - mean * mean, 0.0) * n / max(n - 1, 1))
+                std = _value((param.grad - mean).norm()) / math.sqrt(max(n - 1, 1))
                 metrics[f"grad_snr/{name}"] = abs(mean) / (std + 1e-8)
 
         try:
