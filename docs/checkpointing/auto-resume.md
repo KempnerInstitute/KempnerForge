@@ -457,6 +457,10 @@ committed and the save still succeeds on every rank.
   paths in resume.
 - **Empty checkpoint directory** — `resolve_resume_path` returns
   `None`, training starts from step 0. No error.
+- **A resume from `step_0`**: a run that resumes from the step-0
+  checkpoint of a `dyn_ckpt_window` that starts at 0 does not save
+  step 0 again, and logs that at INFO, since that save would rewrite in
+  place the DCP shards of the checkpoint it just loaded.
 - **`latest` points at a removed or damaged checkpoint**: if the link's
   target is gone, the resolver goes straight to the `step_N` scan; if
   the target is there but is not a complete save, it warns, naming

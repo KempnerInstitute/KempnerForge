@@ -1012,7 +1012,7 @@
         }
       },
       "functions": [
-        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied)",
+        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; inside a dyn_ckpt_window from 0, saves step 0 before the first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again)",
         "select_step_fn(config) -> StepFn",
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",
@@ -1044,7 +1044,8 @@
         "tests/unit/test_schedule_state.py",
         "tests/unit/test_train_entry.py::TestDrainAFinishedSave",
         "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished",
-        "tests/unit/test_data_position.py"
+        "tests/unit/test_data_position.py",
+        "tests/unit/test_train_entry.py::TestResumeFromStepZero"
       ]
     },
     "kempnerforge/training/entry.py": {
@@ -1064,6 +1065,7 @@
         "tests/unit/test_train_entry.py::TestResumeACheckpointThatLeftTheModuleOut",
         "tests/unit/test_train_entry.py::TestStageChangeWarmStart",
         "tests/unit/test_train_entry.py::TestNanCountAcrossResume",
+        "tests/unit/test_train_entry.py::TestResumeFromStepZero",
         "tests/unit/test_schedule_state.py",
         "tests/e2e/test_training_e2e.py",
         "tests/smoke/test_smoke.py",
@@ -1495,6 +1497,7 @@
             "release_dir() (marks the <dir>/.owner record this rank's claim_dir wrote released, at a clean exit)",
             "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts any other optimizer on its schedule)",
             "restored_extra (property: the extra keys the last load restored)",
+            "resumed_step (property: the step of the train state the last load restored on an exact resume, None before a load and after any other; every load first drops it; run_training_loop does not save step 0 again when it is 0)",
             "has_pending_dataloader_state (property: whether the last load kept a data position that apply_dataloader_state has not taken, since each load first drops one an earlier load kept; run_training_loop raises while it is and the session has a loader)",
             "_resolve_load_path(path)",
             "_agreed_load_dir(path, fall_back) -> (Path | None, SavedLayout | None, rank 0's metadata read | None) (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest complete step_N beside it when that one is not complete, reads its metadata.json once for the whole load and its saved layout, and broadcasts the directory and the layout or its error)",
@@ -1569,7 +1572,8 @@
         "tests/unit/test_pipeline_checkpoint_layouts.py",
         "tests/unit/test_pipeline_checkpoint.py::TestAFailedReadFailsEveryRank",
         "tests/unit/test_checkpoint_resharding.py",
-        "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished"
+        "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished",
+        "tests/unit/test_checkpoint.py::TestResumedStep"
       ]
     },
     "kempnerforge/checkpoint/layout.py": {
@@ -2063,11 +2067,12 @@
           "TestComponentSwapOnResume(1)",
           "TestWeightDecayScopeOnResume(46)",
           "TestRestoredExtra(2)",
+          "TestResumedStep(6)",
           "TestUnreadableTrainStateAcrossRanks(1)",
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 360
+        "count": 366
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [
