@@ -1033,6 +1033,17 @@ def run_training_loop(
     than ending as if it completed. The NaN stop, once
     ``nan_detector.rollback_recommended``, saves nothing either and returns:
     nothing rolls back, and the rollback to an earlier checkpoint is manual.
+
+    Before anything else it raises ``RuntimeError`` when ``session.data`` has
+    a loader and ``session.checkpointer`` still holds a data position that
+    ``load()`` kept and ``apply_dataloader_state`` never applied: the loader
+    would start at its first sample and train again on batches the saved run
+    read. A run without a loader reads no position, so it starts. No
+    collective is needed: every rank reads the same broadcast train state, in
+    which every saving rank's entry holds a position or none does, and a
+    loader built from the config, as ``build_data_pipeline`` builds it,
+    exists on every rank or on none, pipeline stages included, so every rank
+    raises together.
     """
     config = session.config
     tc = config.train
@@ -1047,6 +1058,14 @@ def run_training_loop(
     data = session.data
     phases = session.phases
     prof = session.profiler
+
+    if data.dataloader is not None and ckpt_mgr.has_pending_dataloader_state:
+        raise RuntimeError(
+            "A data position the checkpoint load kept was never applied to the training "
+            "loader, so the loader would start again at its first sample and train on batches "
+            "the saved run already read. Call apply_dataloader_state(loader) on the checkpoint "
+            "manager after load() and before the loader's first batch, as run_training does."
+        )
 
     logger.info(
         f"Starting training: step={step}, max_steps={tc.max_steps}, "
