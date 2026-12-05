@@ -311,7 +311,7 @@ def agree_across_ranks(
                     f"{what} succeeded on this rank but could not be agreed across ranks"
                 )
                 raise
-            failure = traceback.format_exception_only(collective_error)[0].strip()
+            failure = "".join(traceback.format_exception_only(collective_error)).strip()
             error.add_note(f"{what} could not be agreed across ranks: {failure}")
         else:
             failed = flags.nonzero().flatten().tolist()

@@ -1992,7 +1992,7 @@
       "tests/unit/test_distributed.py": {
         "classes": [
           "TestClipGradNorm(4)",
-          "TestAgreeAcrossRanks(4)",
+          "TestAgreeAcrossRanks(5)",
           "TestBuildBlockTPPlan(7)",
           "TestBuildCrossAttentionTPPlan(3)",
           "TestDetectIBInterface(5)",
@@ -2003,7 +2003,7 @@
           "TestBuildParallelModelVLM(6)",
           "TestFsdpWrapTransformerBlocksHelper(1)"
         ],
-        "count": 42
+        "count": 43
       },
       "tests/unit/test_resilience.py": {
         "classes": [

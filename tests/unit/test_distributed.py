@@ -128,6 +128,18 @@ class TestAgreeAcrossRanks:
             "Data pipeline build could not be agreed across ranks: KeyboardInterrupt"
         ]
 
+    def test_a_failure_python_prints_on_several_lines_is_noted_whole(self, monkeypatch):
+        failure = SyntaxError("bad syntax", ("generated.py", 3, 1, "x =\n"))
+        self._all_reduce_raises(monkeypatch, failure)
+        error = OSError(28, "No space left on device")
+        with pytest.raises(OSError) as raised:
+            agree_across_ranks(error, "Checkpoint save")
+        assert raised.value is error
+        (note,) = error.__notes__
+        assert note.startswith("Checkpoint save could not be agreed across ranks: ")
+        assert 'File "generated.py", line 3' in note
+        assert note.endswith("\nSyntaxError: bad syntax")
+
 
 class TestBuildBlockTPPlan:
     def test_plan_with_sequence_parallel(self):
