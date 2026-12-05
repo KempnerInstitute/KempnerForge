@@ -36,6 +36,8 @@ VOCAB_SIZE = 256
 MAX_STEPS = 6
 STOP_AT = 3
 SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGUSR1)
+DATA_BUILD = "Data pipeline build"
+APPLIED = "apply_dataloader_state"
 
 
 @dataclass
@@ -187,8 +189,8 @@ def test_without_the_loader_state_a_resume_silently_trains_on_the_first_batches_
     assert resumed.losses != full.losses[STOP_AT:]
 
 
-def _mixture_config(tmp_path: Path) -> Path:
-    """The tiny config on a mixture of two token shards that a phase reweights at step 2.
+def _mixture_config(tmp_path: Path, weights: str = "{ a = 0.9, b = 0.1 }") -> Path:
+    """The tiny config on a mixture of two token shards that a phase sets to ``weights`` at step 2.
 
     Only a reweighting shows a resume that starts in the wrong phase: after a phase that
     changes only ``lr_scale``, the restored optimizer already holds the scaled rate, and the
@@ -201,9 +203,7 @@ def _mixture_config(tmp_path: Path) -> Path:
         f'[[data.datasets]]\npath = "{_write_tokens(tmp_path / name, seed)}"\nname = "{name}"\n'
         for name, seed in (("a", 1), ("b", 2))
     ]
-    phase = (
-        "[[data.phases]]\nstart_step = 2\ndataset_weights = { a = 0.9, b = 0.1 }\nlr_scale = 0.5\n"
-    )
+    phase = f"[[data.phases]]\nstart_step = 2\ndataset_weights = {weights}\nlr_scale = 0.5\n"
     path = tmp_path / "mixture.toml"
     path.write_text(text.replace(placeholder, "") + "\n" + "\n".join([*sources, phase]))
     return path
@@ -302,6 +302,89 @@ def test_a_run_that_raises_keeps_its_claim_and_its_shutdown_handler(
 
     assert json.loads((run_dir / ".owner").read_text()).get("released") is not True
     assert all(signal.getsignal(sig) != handler for sig, handler in handlers.items())
+
+
+@dataclass
+class Startup:
+    """The rank agreements on the data build and the data positions applied, in order.
+
+    Each event is the ``(what, error)`` an agreement on the data build got, or
+    ``("apply_dataloader_state", None)``. With ``failed_elsewhere``, an agreement on a build
+    that succeeded raises what ``agree_across_ranks`` raises there when rank 1's build failed.
+    """
+
+    events: list[tuple[str, BaseException | None]] = dataclasses.field(default_factory=list)
+    failed_elsewhere: bool = False
+
+
+@pytest.fixture
+def startup(monkeypatch: pytest.MonkeyPatch) -> Startup:
+    """Records every run's agreements on the data build and its ``apply_dataloader_state``."""
+    record = Startup()
+    agree = CheckpointManager.agree
+    apply = CheckpointManager.apply_dataloader_state
+
+    def recording_agree(
+        manager: CheckpointManager, error: BaseException | None, what: str = "Checkpoint save"
+    ) -> None:
+        if what == DATA_BUILD:
+            record.events.append((what, error))
+            if record.failed_elsewhere and error is None:
+                raise RuntimeError(f"{what} failed on ranks [1]")
+        agree(manager, error, what)
+
+    def recording_apply(manager: CheckpointManager, dataloader: Any) -> None:
+        record.events.append((APPLIED, None))
+        apply(manager, dataloader)
+
+    monkeypatch.setattr(CheckpointManager, "agree", recording_agree)
+    monkeypatch.setattr(CheckpointManager, "apply_dataloader_state", recording_apply)
+    return record
+
+
+def test_a_data_build_error_reaches_the_rank_agreement(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, startup: Startup
+) -> None:
+    """The rank whose build failed hands its error to the agreement, which raises it there and
+    on every other rank an error naming the rank, so no rank waits for it in a later
+    collective. With no process group the error comes through unchanged."""
+    empty = tmp_path / "tokens"
+    empty.mkdir()
+    with pytest.raises(FileNotFoundError, match="No files matching") as raised:
+        _train(example, monkeypatch, empty, tmp_path / "run")
+
+    assert startup.events == [(DATA_BUILD, raised.value)]
+
+
+def test_the_ranks_agree_on_the_data_build_before_a_resume_applies_its_position(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path, startup: Startup
+) -> None:
+    """Every rank joins ``apply_dataloader_state``'s check of a resumed position, so the ranks
+    agree on the build first: when another rank's build failed, this rank stops at the
+    agreement with an error naming that rank, and applies no position."""
+    run_dir = tmp_path / "run"
+    _train(example, monkeypatch, tokens, run_dir, stop_at=STOP_AT)
+    assert startup.events == [(DATA_BUILD, None), (APPLIED, None)]
+
+    startup.events.clear()
+    startup.failed_elsewhere = True
+    with pytest.raises(RuntimeError, match=r"Data pipeline build failed on ranks \[1\]"):
+        _train(example, monkeypatch, tokens, run_dir)
+
+    assert startup.events == [(DATA_BUILD, None)]
+
+
+def test_a_data_phase_the_sampler_refuses_fails_the_run_through_the_rank_agreement(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, startup: Startup
+) -> None:
+    """Every phase's weights are checked with the build, also a later phase's, so a refusal,
+    which on sources split per rank can come on some ranks only, reaches the agreement before
+    any position is applied."""
+    config = _mixture_config(tmp_path, weights="{ a = 0.0, b = 0.0 }")
+    with pytest.raises(ValueError, match="Data phase at step 2: ") as raised:
+        _train(example, monkeypatch, None, tmp_path / "run", config=config)
+
+    assert startup.events == [(DATA_BUILD, raised.value)]
 
 
 def test_a_vlm_config_is_refused_before_anything_is_built(

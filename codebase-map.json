@@ -990,6 +990,7 @@
         "build_data_pipeline(config, runtime, *, tokens_per_image=None) -> DataPipeline",
         "build_eval_dataloader(config, runtime) -> DataLoader | None",
         "build_phase_state(config, data, step) -> PhaseState",
+        "check_phase_weights(config, data) (every data phase's weights against the pipeline's mixture sampler; the refusal names the phase)",
         "advance_phases(state, data, step) -> bool"
       ],
       "tested_by": [
@@ -1057,7 +1058,8 @@
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
         "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int]",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
-        "_apply_effective_freeze(model, vlm_cfg, step) (vlm.freeze and every FreezeStage up to step, at a fresh start and on a resume)"
+        "_apply_effective_freeze(model, vlm_cfg, step) (vlm.freeze and every FreezeStage up to step, at a fresh start and on a resume)",
+        "_agreed_data_pipeline(config, runtime, data_fn, tokens_per_image, agree) -> DataPipeline (every rank reports its data build, partition check and check_phase_weights to the checkpoint manager's agreement before any rank goes on)"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py::TestRunTraining",
@@ -1071,7 +1073,8 @@
         "tests/e2e/test_training_e2e.py",
         "tests/smoke/test_smoke.py",
         "tests/unit/test_slurm_scripts.py",
-        "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts"
+        "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts",
+        "tests/unit/test_train_entry.py::TestADataPipelineErrorFailsEveryRank"
       ]
     },
     "kempnerforge/data/dataset.py": {
