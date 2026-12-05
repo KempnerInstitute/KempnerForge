@@ -933,7 +933,7 @@
           "purpose": "Per-step context dataclass passed to hooks (step, loss, grad_norm, lr, tokens_seen, model, optimizer)"
         },
         "TrainingHook": {
-          "purpose": "Base class for training loop hooks — override only the methods you need",
+          "purpose": "Base class for training loop hooks — override only the methods you need; on_step_end fires before the loop clears the step's gradients, so the model's parameters still hold them, clipped",
           "methods": [
             "on_train_begin(config)",
             "on_step_end(ctx)",
@@ -957,7 +957,8 @@
         "tests/unit/test_training_hooks.py::TestHookRunner",
         "tests/unit/test_training_hooks.py::TestStepContext",
         "tests/unit/test_training_hooks.py::TestTrainingHook",
-        "tests/unit/test_training_hooks.py::TestAllEvents"
+        "tests/unit/test_training_hooks.py::TestAllEvents",
+        "tests/unit/test_training_hooks.py::TestOnStepEndSeesTheStepsGradients"
       ]
     },
     "kempnerforge/training/runtime.py": {
@@ -1036,6 +1037,7 @@
         "tests/unit/test_train_entry.py::TestTokensCountTheBatch",
         "tests/unit/test_train_entry.py::TestVlmDataMetrics",
         "tests/unit/test_train_entry.py::TestCheckpointTiming",
+        "tests/unit/test_training_hooks.py::TestOnStepEndSeesTheStepsGradients",
         "tests/unit/test_train_entry.py::TestPerDatasetMetrics",
         "tests/unit/test_train_entry.py::TestModuleLearningRateMetrics",
         "tests/unit/test_dp_info.py::TestLoggedMetricsOverDataParallel",
@@ -2371,9 +2373,10 @@
           "TestHookRunner(4)",
           "TestStepContext(2)",
           "TestTrainingHook(2)",
-          "TestAllEvents(1)"
+          "TestAllEvents(1)",
+          "TestOnStepEndSeesTheStepsGradients(6)"
         ],
-        "count": 9
+        "count": 15
       },
       "tests/unit/test_modality_context.py": {
         "classes": [
