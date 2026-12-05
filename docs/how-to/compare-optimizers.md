@@ -102,9 +102,10 @@ uses `lr = 0.003` as a working reference.
 module that owns it, with
 [`_muon_matrices`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/optimizer.py):
 
-- **Muon group**: the weight of every `nn.Linear` except the output
-  head and, unless `muon_router = true`, the MoE router gates, whatever
-  its shape: the attention, MLP and unpacked expert projections.
+- **Muon group**: the weight of every `nn.Linear`, whatever its shape,
+  except in a module that sets `muon_exempt`: the output head, and the
+  MoE router gates unless `muon_router = true`. That leaves the
+  attention, MLP and unpacked expert projections.
 - **AdamW fallback group**: the token embedding and output head, any
   other `nn.Embedding` or conv kernel, MoE router gates (unless
   `muon_router = true`), packed expert weights, and 1D params (biases,

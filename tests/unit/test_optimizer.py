@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -11,7 +12,10 @@ import torch.nn as nn
 from torch.overrides import TorchFunctionMode
 
 from kempnerforge.config.schema import ModelConfig, OptimizerConfig
-from kempnerforge.model.moma import ExpertChoiceMoE
+from kempnerforge.model.mlp import build_mlp
+from kempnerforge.model.moe import MoEMLP
+from kempnerforge.model.moma import ExpertChoiceMoE, ExpertChoiceSigmoidRouter
+from kempnerforge.model.router import SigmoidTopKRouter, SoftmaxTopKRouter
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.optimizer import (
     Muon,
@@ -62,6 +66,18 @@ def _spectrum_matrix(rows: int, cols: int, decades: int | None) -> torch.Tensor:
     left, _ = torch.linalg.qr(torch.randn(rows, rank, generator=generator))
     right, _ = torch.linalg.qr(torch.randn(cols, rank, generator=generator))
     return (left * torch.logspace(0, -decades, rank)) @ right.T
+
+
+class _CustomMoEModel(nn.Module):
+    """A model of its own classes: an MoE block around an in-tree router, and a plain
+    ``nn.Linear`` head marked exempt."""
+
+    def __init__(self, router: nn.Module) -> None:
+        super().__init__()
+        self.router = router
+        self.experts = nn.ModuleList(nn.Linear(16, 16, bias=False) for _ in range(4))
+        self.head = nn.Linear(16, 32, bias=False)
+        self.head.muon_exempt = "always"
 
 
 def _first_update(*grads: torch.Tensor) -> torch.Tensor:
@@ -740,6 +756,68 @@ class TestMuonRouting:
         muon, adam = _split(build_optimizer(moe, config))
         assert (moe.router.gate.weight in muon) is muon_router
         assert (moe.router.gate.weight in adam) is not muon_router
+
+    @pytest.mark.parametrize("muon_router", [False, True])
+    def test_a_custom_models_plain_linear_head_marked_always_uses_adam(self, muon_router):
+        """A head that is a plain Linear, marked "always", goes to AdamW as OutputHead does."""
+        model = _CustomMoEModel(SoftmaxTopKRouter(16, 4, 2))
+        config = OptimizerConfig(name="muon", muon_router=muon_router)
+        muon, adam = _split(build_optimizer(model, config))
+        assert model.head.weight in adam
+        assert model.head.weight not in muon
+
+    @pytest.mark.parametrize(
+        "router",
+        [
+            lambda: SoftmaxTopKRouter(16, 4, 2),
+            lambda: SigmoidTopKRouter(16, 4, 2),
+            lambda: ExpertChoiceSigmoidRouter(16, 4, capacity_factor=0.5),
+        ],
+        ids=["softmax_topk", "sigmoid_topk", "expert_choice"],
+    )
+    @pytest.mark.parametrize("muon_router", [False, True])
+    def test_an_in_tree_router_in_a_custom_block_follows_muon_router(self, router, muon_router):
+        """Each in-tree router's gate follows muon_router in a model's own MoE block too."""
+        model = _CustomMoEModel(router())
+        config = OptimizerConfig(name="muon", muon_router=muon_router)
+        muon, adam = _split(build_optimizer(model, config))
+        assert (model.router.gate.weight in muon) is muon_router
+        assert (model.router.gate.weight in adam) is not muon_router
+        assert {expert.weight for expert in model.experts} <= muon
+
+    @pytest.mark.parametrize("muon_router", [False, True])
+    def test_moe_router_that_declares_nothing_follows_muon_router(self, muon_router):
+        """MoEMLP takes a router that sets no muon_exempt, as a registered one may not, for a
+        router, as Muon did before modules declared it."""
+        router = nn.Module()
+        router.gate = nn.Linear(16, 4, bias=False)
+        moe = MoEMLP(router, nn.ModuleList(build_mlp(16, 32) for _ in range(4)))
+        config = OptimizerConfig(name="muon", muon_router=muon_router)
+        muon, adam = _split(build_optimizer(moe, config))
+        assert (router.gate.weight in muon) is muon_router
+        assert (router.gate.weight in adam) is not muon_router
+
+    def test_an_unknown_muon_exempt_is_refused(self):
+        model = _CustomMoEModel(SoftmaxTopKRouter(16, 4, 2))
+        model.head.muon_exempt = True
+        with pytest.raises(ValueError, match=r"head sets muon_exempt = True; Muon takes 'always'"):
+            build_optimizer(model, OptimizerConfig(name="muon"))
+
+    def test_build_logs_the_orthogonalized_names(self, caplog, monkeypatch):
+        """At debug level, each orthogonalized name with its indices as *, and its count."""
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        model = self._model(n_layers=2, num_experts=4, moe_top_k=2)
+        with caplog.at_level(logging.DEBUG, logger="kempnerforge.training.optimizer"):
+            build_optimizer(model, OptimizerConfig(name="muon"))
+        [logged] = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "kempnerforge.training.optimizer" and r.levelno == logging.DEBUG
+        ]
+        assert logged.startswith("Muon orthogonalizes layers.*.attention.k_proj.weight (2), ")
+        assert "layers.*.mlp.experts.*.up_proj.weight (8)" in logged
+        assert "router" not in logged
+        assert "output_head" not in logged
 
     def test_packed_experts_use_adam(self):
         """Packed 3-D expert weights go to AdamW."""

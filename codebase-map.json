@@ -618,7 +618,7 @@
           ]
         },
         "OutputHead": {
-          "purpose": "Linear output projection (hidden -> vocab logits)",
+          "purpose": "Linear output projection (hidden -> vocab logits); muon_exempt = 'always' keeps its weight on Muon's AdamW fallback",
           "methods": [
             "forward(x)",
             "tie_weights(embedding)"
@@ -650,7 +650,7 @@
     "kempnerforge/model/moe.py": {
       "classes": {
         "MoEMLP": {
-          "purpose": "Mixture-of-Experts feed-forward layer with router dispatch",
+          "purpose": "Mixture-of-Experts feed-forward layer with router dispatch; gives a router that sets no muon_exempt 'router'",
           "properties": [
             "aux_loss",
             "expert_counts"
@@ -689,7 +689,7 @@
     "kempnerforge/model/router.py": {
       "classes": {
         "SoftmaxTopKRouter": {
-          "purpose": "Mixtral-style softmax top-k router with aux load-balancing loss",
+          "purpose": "Mixtral-style softmax top-k router with aux load-balancing loss; muon_exempt = 'router'",
           "properties": [
             "aux_loss",
             "expert_counts"
@@ -706,7 +706,7 @@
           ]
         },
         "SigmoidTopKRouter": {
-          "purpose": "DeepSeek-V3 style sigmoid router: expert_bias frozen to the optimizer (always_frozen), balanced once per optimizer step from pending_counts; adaptive scheduling, sequence aux loss",
+          "purpose": "DeepSeek-V3 style sigmoid router: expert_bias frozen to the optimizer (always_frozen), balanced once per optimizer step from pending_counts; adaptive scheduling, sequence aux loss; muon_exempt = 'router'",
           "properties": [
             "aux_loss",
             "expert_counts",
@@ -833,8 +833,12 @@
         "_split_by_module(model, param_groups, config, module_patterns) -> list[dict]",
         "_module_owners(model, modules, module_patterns) -> (owners, enclosing) (over every parameter name; a parameter several listed modules match goes to the one whose matches the others strictly contain; identical or partly overlapping matches are refused)",
         "_newton_schulz(G, steps) -> Tensor",
-        "_muon_matrices(model, *, routers) -> set[Tensor]",
+        "_muon_matrices(model, *, routers) -> set[Tensor] (the nn.Linear weights, less every parameter of a module whose muon_exempt is 'always', or 'router' unless routers; refuses other values)",
+        "_name_patterns(model, params) -> str (the names with each index as *, and each pattern's count; Muon's build logs them at debug level)",
         "_should_decay(name, param, scope) -> bool"
+      ],
+      "globals": [
+        "MUON_EXEMPT: the muon_exempt values Muon reads ('always', 'router')"
       ],
       "registry": [
         "@registry.register_optimizer('adamw')",
@@ -2189,11 +2193,11 @@
         "classes": [
           "TestNewtonSchulz(5)",
           "TestMuon(35)",
-          "TestMuonRouting(6)",
+          "TestMuonRouting(11)",
           "TestAdamW(2)",
           "TestWeightDecayScope(8)"
         ],
-        "count": 56
+        "count": 61
       },
       "tests/unit/test_muon_ns_dtype.py": {
         "note": "Module-level pytest functions (no Test* classes): optimizer.muon_ns_dtype defaults to fp32, takes bf16 and refuses other values; Muon refuses other ns_dtype values too; build_optimizer passes it to every Muon param group; _orthogonalize_matrix iterates Newton-Schulz in the dtype it is given (fp32 and bf16) and returns fp32; the bf16 path casts before normalizing and back to fp32 at the end; bf16 Newton-Schulz stays within accumulated bf16 rounding of fp32 and orthogonalizes alike; the default step is bitwise the fp32 formula and the fp32 setting's step; a bf16 step iterates in bf16, keeps the parameter and momentum buffer in fp32 and tracks the fp32 step; a resume keeps the saved dtype, and a state saved before the option resumes as fp32",

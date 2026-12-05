@@ -287,15 +287,29 @@ the module that owns it rather than by its shape:
 - Weight of an `nn.Linear` → Muon orthogonalized update, however
   rectangular: attention, MLP, expert, cross-attention and adapter
   projections.
-- The output head (`OutputHead`), `nn.Embedding` tables (the token
-  embedding, a vision tower's position embedding), conv kernels (a vision
-  tower's patch embedding), packed 3-D expert weights, norms and biases →
-  internal AdamW fallback.
-- MoE router gates (`MoEMLP`'s and MoMa's) → internal AdamW, or Muon with
-  `muon_router = true`. Practice is split:
+- `nn.Embedding` tables (the token embedding, a vision tower's position
+  embedding), conv kernels (a vision tower's patch embedding), packed 3-D
+  expert weights, norms and biases → internal AdamW fallback.
+- Every parameter of a module that sets `muon_exempt = "always"`, as the
+  output head (`OutputHead`) does → internal AdamW fallback.
+- Every parameter of a module that sets `muon_exempt = "router"`, as the
+  MoE routers do (`SoftmaxTopKRouter`, `SigmoidTopKRouter` and MoMa's
+  `ExpertChoiceSigmoidRouter`) → internal AdamW, or Muon with
+  `muon_router = true`. `MoEMLP` gives its router `"router"` when the
+  router sets nothing, as a registered router may not. Practice is split:
   [Moonlight](https://arxiv.org/abs/2502.16982) trained its MoE router
   with Muon, while [Qwen3.8-Next](https://arxiv.org/abs/2608.30320) keeps
   it on AdamW because Muon destabilized it early in training.
+
+A model built from its own classes marks its head and routers the same
+way (see [Build a model](../how-to/build-a-model.md#mark-what-muon-leaves-to-adamw)):
+the builder reads `muon_exempt` from each module, so a class attribute
+and an attribute set on one module both work, and it covers the module's
+submodules too. A value other than `"always"`, `"router"` or `None` fails
+the build. An unmarked `nn.Linear` head is orthogonalized like any hidden
+matrix. At debug level, which KempnerForge's logger prints on rank 0, the
+builder lists the names it orthogonalizes, each index as `*`, with a
+count per name.
 
 A resume needs the split its checkpoint was saved with. One saved before
 Muon routed by module, from a model whose embedding or head Muon then

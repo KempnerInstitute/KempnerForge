@@ -23,6 +23,7 @@ import contextlib
 import fnmatch
 import functools
 import logging
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar
 
@@ -36,9 +37,6 @@ from kempnerforge.config.optimizer import (
 )
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import OptimizerConfig
-from kempnerforge.model.embedding import OutputHead
-from kempnerforge.model.moe import MoEMLP
-from kempnerforge.model.moma import ExpertChoiceMoE
 from kempnerforge.training.orthogonalize import orthogonalize_exact
 
 logger = logging.getLogger(__name__)
@@ -653,22 +651,50 @@ class Muon(torch.optim.Optimizer):
         ]
 
 
+MUON_EXEMPT = ("always", "router")
+
+
 def _muon_matrices(model: torch.nn.Module, *, routers: bool) -> set[torch.Tensor]:
     """Return the ``nn.Linear`` weights Muon orthogonalizes.
 
-    The output head's go to AdamW, and so do the MoE routers' unless ``routers``.
+    A module that sets ``muon_exempt``, on its class or on itself, leaves every parameter it
+    holds, its submodules' included, to the AdamW fallback: ``"always"``, as ``OutputHead``
+    sets, does so always, and ``"router"``, as the MoE routers set, unless ``routers``.
+    ``None`` exempts nothing.
+
+    Raises:
+        ValueError: A module sets ``muon_exempt`` to another value.
     """
     adamw: set[torch.Tensor] = set()
-    for module in model.modules():
-        if isinstance(module, OutputHead):
+    for name, module in model.named_modules():
+        exempt = getattr(module, "muon_exempt", None)
+        if exempt is not None and exempt not in MUON_EXEMPT:
+            raise ValueError(
+                f"{name or type(module).__name__} sets muon_exempt = {exempt!r}; Muon takes "
+                f"{' or '.join(map(repr, MUON_EXEMPT))}, or None to exempt nothing"
+            )
+        if exempt == "always" or (exempt == "router" and not routers):
             adamw.update(module.parameters())
-        elif not routers and isinstance(module, MoEMLP | ExpertChoiceMoE):
-            adamw.update(module.router.parameters())
     return {
         module.weight
         for module in model.modules()
         if isinstance(module, torch.nn.Linear) and module.weight not in adamw
     }
+
+
+def _name_patterns(model: torch.nn.Module, params: Iterable[torch.Tensor]) -> str:
+    """The names of ``params`` in ``model`` with each index as ``*``, and each pattern's count.
+
+    ``layers.0.attention.q_proj.weight`` and ``layers.1.attention.q_proj.weight`` read
+    ``layers.*.attention.q_proj.weight (2)``.
+    """
+    wanted = set(params)
+    counts = Counter(
+        ".".join("*" if part.isdigit() else part for part in name.split("."))
+        for name, param in getattr(model, "_orig_mod", model).named_parameters()
+        if param in wanted
+    )
+    return ", ".join(f"{pattern} ({count})" for pattern, count in sorted(counts.items()))
 
 
 @registry.register_optimizer("muon")
@@ -705,6 +731,9 @@ def _build_muon(
     n_muon = sum(p.numel() for g in muon_groups for p in g["params"])
     n_adam = sum(p.numel() for g in adam_groups for p in g["params"])
     logger.info(f"Muon: {n_muon:,} params (NS-orthogonalized), {n_adam:,} params (AdamW fallback)")
+    if logger.isEnabledFor(logging.DEBUG):
+        orthogonalized = [p for g in muon_groups for p in g["params"]]
+        logger.debug(f"Muon orthogonalizes {_name_patterns(model, orthogonalized)}")
 
     return Muon(
         muon_groups,
