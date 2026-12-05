@@ -1030,6 +1030,9 @@
         "tests/unit/test_train_entry.py::TestBatchStream",
         "tests/unit/test_train_entry.py::TestMoEMetrics",
         "tests/unit/test_train_entry.py::TestSelectStepFn",
+        "tests/unit/test_train_entry.py::TestTextStep",
+        "tests/unit/test_train_entry.py::TestPipelineStepPacked",
+        "tests/unit/test_pipeline_parallel.py::TestPipelineStepRefusesMalformedIds",
         "tests/unit/test_train_entry.py::TestCheckpointExtra",
         "tests/unit/test_train_entry.py::TestUnfreezeAtAStage",
         "tests/integration/test_freeze_schedule_compile.py",
@@ -1052,7 +1055,7 @@
       "purpose": "Training job orchestration — build phases, run the loop, tear down",
       "functions": [
         "run_training(config, step_fn=None, hooks=None)",
-        "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None]",
+        "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
         "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int]",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
@@ -1061,6 +1064,7 @@
       "tested_by": [
         "tests/unit/test_train_entry.py::TestRunTraining",
         "tests/unit/test_train_entry.py::TestBuildPhaseHelpers",
+        "tests/unit/test_pipeline_grad_clip.py::TestCompiledStageSync",
         "tests/unit/test_train_entry.py::TestResumePastAnUnfreezeStage",
         "tests/unit/test_train_entry.py::TestResumeACheckpointThatLeftTheModuleOut",
         "tests/unit/test_train_entry.py::TestStageChangeWarmStart",
@@ -1397,7 +1401,7 @@
         "PipelineStageModule": {
           "purpose": "Model chunk for a single pipeline stage",
           "methods": [
-            "forward(x)",
+            "forward(x, doc_ids=None, attention_group_ids=None)",
             "init_weights_and_freqs()"
           ]
         }
@@ -1406,16 +1410,23 @@
         "get_pp_mesh(device_mesh) -> DeviceMesh | None",
         "get_pp_rank(device_mesh) -> int",
         "get_pp_size(device_mesh) -> int",
+        "build_stage_group(device_mesh, timeout_sec=None) -> ProcessGroup",
         "compute_layer_assignment(n_layers, pp_size) -> list[tuple]",
+        "check_stage_ids(batch, seq_len, doc_ids=None, attention_group_ids=None) (refuses ids a stage cannot build its mask from: group ids not int64, or ids not shaped (batch, seq_len); the stage's forward and, before the schedule starts on every rank, pipeline_step call it)",
         "build_stage_module(config, pp_rank, pp_size) -> PipelineStageModule",
-        "build_pipeline_stage(stage_module, device_mesh, device, batch_size, seq_len, param_dtype) -> PipelineStage",
+        "build_pipeline_stage(stage_module, device_mesh, device, batch_size, seq_len, param_dtype, reduce_every_microbatch=False) -> PipelineStage",
         "build_pipeline_schedule(stage, n_microbatches, loss_fn, schedule)"
       ],
       "tested_by": [
         "tests/unit/test_pipeline_parallel.py::TestComputeLayerAssignment",
         "tests/unit/test_pipeline_parallel.py::TestPipelineStageModule",
         "tests/unit/test_pipeline_parallel.py::TestBuildStageModule",
-        "tests/unit/test_pipeline_parallel.py::TestPipelineScheduleConfig"
+        "tests/unit/test_pipeline_parallel.py::TestPipelineScheduleConfig",
+        "tests/unit/test_pipeline_parallel.py::TestStageModuleDocIds",
+        "tests/unit/test_pipeline_parallel.py::TestStageModuleGroupIds",
+        "tests/unit/test_pipeline_parallel.py::TestPipelineStepRefusesMalformedIds",
+        "tests/unit/test_pipeline_parallel.py::TestBuildStageGroup",
+        "tests/unit/test_pipeline_grad_clip.py::TestClipAcrossPipelineStages"
       ]
     },
     "kempnerforge/distributed/utils.py": {
@@ -1433,7 +1444,8 @@
         "tests/unit/test_distributed.py::TestClipGradNorm",
         "tests/unit/test_dp_info.py::TestDataParallelReduction",
         "tests/unit/test_shutdown_agreement.py::TestAnyRank",
-        "tests/unit/test_ep_gradients.py::TestClipUnderExpertParallelism"
+        "tests/unit/test_ep_gradients.py::TestClipUnderExpertParallelism",
+        "tests/unit/test_pipeline_grad_clip.py::TestClipAcrossPipelineStages"
       ]
     },
     "kempnerforge/checkpoint/state.py": {
@@ -1488,7 +1500,9 @@
             "_broadcast_train_state(path) -> dict (rank 0 reads train_state.pt and broadcasts the state or why it could not; rank 0 re-raises its error, every other rank raises a RuntimeError naming it)",
             "_check_weight_decay_scope(metadata, ckpt_dir) (every rank refuses a mismatch, an unreadable record or a checkpoint without metadata.json, which is never taken for the legacy scope)",
             "_check_lr_multipliers(metadata, ckpt_dir) -> saved group modules | None (every rank refuses other multipliers or patterns; a run without multipliers loads past an unreadable record with a warning; runs once per load, before loading optimizer state on any rank or before restoring a scheduler from train_state.pt)",
-            "_present_experts(dcp_state, load_from, saved_keys) (EP experts placed among all of them before DCP; a load refuses a checkpoint of fewer experts than the model; the ranks agree before DCP)",
+            "_present_experts(dcp_state, load_from, saved_keys) (before a load: EP experts placed among all of them; refuses a checkpoint of fewer experts than the model; the ranks agree before DCP)",
+            "_prepare_save(ckpt_dir, dcp_dir) -> (dcp_state, layout) (this rank's part of a save before the write, with no collective: creates the step and stage directories, builds the model, optimizer and never-stepped state, and places EP experts among all of them)",
+            "_agree_to_write(error, flush_error) (one all-reduce on the gloo group before any rank dispatches a save's DCP write: a failure on any rank, of _prepare_save or of the wait for its previous async write, raises on every rank, naming the failed ranks; the pending async checkpoint is first committed when every rank's write of it ended well, else dropped)",
             "_check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys, planner) (before any tensor is read: every rank sends rank 0 its index and its model entries' global shapes, keyed as DCP's load planner reads the state the load's _NeverSteppedStatePlanner leaves it from that index, with every EP rank's expert names; rank 0 reads each index once and refuses, for every rank alike, model tensors no rank loads, of another size, or that a rank loads and the index lacks; a rank that cannot list its entries sends why, as rank 0 does when comparing fails, and every rank raises; checkpoint.ignore_extra_model_tensors leaves the extra ones unread with a warning, and a refusal names it only when the indexes hold every tensor the ranks load at its size)",
             "_model_misfit_error(gathered, known, lone_stage) -> Exception | None (rank 0's verdict for _check_model_fits)",
             "apply_dataloader_state(dataloader) (every rank checks the position and the ranks share their verdicts before any rank applies it; a position some rank cannot place raises DataPositionError on every rank on a resume and starts the data fresh on every rank, with a warning, on a warm start or a carried position; a carried position goes only to a StatefulDataLoader or StreamingDataLoader)",
@@ -1553,6 +1567,8 @@
         "tests/unit/test_checkpoint_ownership.py::TestManager",
         "tests/unit/test_checkpoint.py::TestFlushPendingSave",
         "tests/unit/test_checkpoint.py::TestHasPendingSave",
+        "tests/unit/test_checkpoint.py::TestAFailedSaveCommitsNothing",
+        "tests/unit/test_pipeline_checkpoint.py::TestAFailedSaveFailsEveryRank",
         "tests/unit/test_checkpoint.py::TestPeekSavedStep",
         "tests/unit/test_checkpoint.py::TestSaveVLMFreezeMetadata",
         "tests/unit/test_checkpoint.py::TestLoadVLMFreezeCompare",
@@ -1619,12 +1635,13 @@
           ],
           "methods": [
             "save(state_dict, checkpoint_id, process_group, planner)",
-            "wait()"
+            "wait() (raises a failed save's error once: the save stops being pending only once a wait returns or raises the write's own error, so the next save writes; an interrupted wait keeps the save pending, a running write flushing and a failed write's error for the next wait)"
           ]
         }
       },
       "tested_by": [
-        "tests/unit/test_checkpoint.py::TestAsyncCheckpointer"
+        "tests/unit/test_checkpoint.py::TestAsyncCheckpointer",
+        "tests/unit/test_checkpoint.py::TestAFailedSaveCommitsNothing"
       ]
     },
     "kempnerforge/checkpoint/expert_layout.py": {
@@ -2040,19 +2057,19 @@
           "TestBuildTrainState(4)",
           "TestRestoreTrainState(5)",
           "TestCheckpointRetention(12)",
-          "TestAsyncCheckpointer(18)",
+          "TestAsyncCheckpointer(22)",
           "TestDataloaderStatePersistence(9)",
           "TestIntersectFreezeMetaByModule(4)",
           "TestPeekSavedStep(5)",
           "TestFlushPendingSave(1)",
-          "TestHasPendingSave(3)",
+          "TestHasPendingSave(4)",
           "TestSaveVLMFreezeMetadata(3)",
           "TestSaveTrackingSidecar(24)",
           "TestSaveCheckpointRegistration(39)",
           "TestWeightsOnlyWarmStart(8)",
           "TestLoadVLMFreezeCompare(9)",
           "TestAsyncLatestSymlinkSafety(32)",
-          "TestAFailedSaveCommitsNothing(11)",
+          "TestAFailedSaveCommitsNothing(20)",
           "TestDurableTrainState(6)",
           "TestSyncBarrierGroup(6)",
           "TestCheckpointManagerLoad(3)",
@@ -2072,7 +2089,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 366
+        "count": 380
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [
@@ -2134,11 +2151,22 @@
       "tests/unit/test_pipeline_parallel.py": {
         "classes": [
           "TestComputeLayerAssignment(7)",
-          "TestPipelineStageModule(10)",
+          "TestPipelineStageModule(11)",
           "TestBuildStageModule(4)",
-          "TestPipelineScheduleConfig(2)"
+          "TestPipelineScheduleConfig(2)",
+          "TestStageModuleDocIds(3)",
+          "TestStageModuleGroupIds(2)",
+          "TestPipelineStepRefusesMalformedIds(1)",
+          "TestBuildStageGroup(2)"
         ],
-        "count": 23
+        "count": 32
+      },
+      "tests/unit/test_pipeline_grad_clip.py": {
+        "classes": [
+          "TestClipAcrossPipelineStages(11)",
+          "TestCompiledStageSync(2)"
+        ],
+        "count": 13
       },
       "tests/unit/test_loss.py": {
         "classes": [
@@ -2197,9 +2225,14 @@
           "TestNewtonSchulz(5)",
           "TestMuon(35)",
           "TestMuonRouting(6)",
-          "TestAdamW(2)"
+          "TestAdamW(2)",
+          "TestWeightDecayScope(8)"
         ],
-        "count": 48
+        "count": 56
+      },
+      "tests/unit/test_muon_ns_dtype.py": {
+        "note": "Module-level pytest functions (no Test* classes): optimizer.muon_ns_dtype defaults to fp32, takes bf16 and refuses other values; Muon refuses other ns_dtype values too; build_optimizer passes it to every Muon param group; _orthogonalize_matrix iterates Newton-Schulz in the dtype it is given (fp32 and bf16) and returns fp32; the bf16 path casts before normalizing and back to fp32 at the end; bf16 Newton-Schulz stays within accumulated bf16 rounding of fp32 and orthogonalizes alike; the default step is bitwise the fp32 formula and the fp32 setting's step; a bf16 step iterates in bf16, keeps the parameter and momentum buffer in fp32 and tracks the fp32 step; a resume keeps the saved dtype, and a state saved before the option resumes as fp32",
+        "count": 9
       },
       "tests/unit/test_eval.py": {
         "classes": [
@@ -2260,6 +2293,16 @@
           "TestAcrossRanks(11)"
         ],
         "count": 50
+      },
+      "tests/unit/test_pipeline_checkpoint.py": {
+        "classes": [
+          "TestPipelineCheckpointSaveAndResume(6)",
+          "TestResumeScanNeedsEveryStage(1)",
+          "TestLatestWaitsForEveryStage(2)",
+          "TestAFailedSaveFailsEveryRank(18)",
+          "TestAFailedReadFailsEveryRank(9)"
+        ],
+        "count": 36
       },
       "tests/unit/test_ep_checkpoint.py": {
         "classes": [
@@ -2445,9 +2488,10 @@
           "TestRandomVisionEncoderBatchInvariance(5)",
           "TestHFEncoders(1)",
           "TestVisionEncoderRegistry(3)",
+          "TestSigLIPPoolingHead(8)",
           "TestHFVisionEncoderMocked(11)"
         ],
-        "count": 26
+        "count": 34
       },
       "tests/unit/test_cross_attention.py": {
         "classes": [

@@ -332,6 +332,18 @@ for one that has already raised. Pruning runs only once `latest` has
 moved, so an error while pruning fails no rank (see
 [Retention cleanup](#retention-cleanup)).
 
+Before any rank writes a step, every rank creates its directory, builds
+the state DCP writes and waits for its own previous async write, and
+the ranks agree on the outcome in one more small all-reduce, like the
+barriers above. A failure there on one rank, such as a full disk at
+`mkdir`, then fails every rank at once, with the same errors, rather
+than leaving the others in DCP's collectives or the rank-state gather until
+`distributed.nccl_timeout_sec` runs out, and no rank writes the step.
+An async save still waiting for its `latest` is then committed if every
+rank's write of it ended well, and dropped if one failed. A write that
+failed raises once, from the first `save()`, `wait()` or
+`flush_pending_save()` that finds it, and the next save writes again.
+
 ## One run per checkpoint directory
 
 Two live runs pointed at one `checkpoint.dir`, such as one config

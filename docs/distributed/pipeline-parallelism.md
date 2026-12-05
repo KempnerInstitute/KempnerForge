@@ -17,6 +17,9 @@ Entry points, all in
   stage, which checkpointing uses (see [Checkpointing](#checkpointing)).
 - `build_pipeline_stage(stage_module, ...)` — wraps it in
   `torch.distributed.pipelining.PipelineStage`.
+- `check_stage_ids(batch, seq_len, doc_ids, attention_group_ids)`:
+  refuses ids a stage cannot build its attention mask from (see
+  [Training step under PP](#training-step-under-pp)).
 - `build_pipeline_schedule(stage, n_microbatches, loss_fn, schedule)`
   — creates `Schedule1F1B`, `ScheduleGPipe`, or
   `ScheduleInterleaved1F1B`.
@@ -84,6 +87,9 @@ apply_ac(model, tc.activation_checkpointing)
 apply_fsdp2(model, device_mesh, mp_policy=mp_policy)
 ```
 
+With `train.compile_model` (the default), `build_model` then compiles
+the stage in place with `model.compile()`, so it stays the FSDP2 module
+the schedule looks for (see [FSDP2 interaction](#fsdp2-interaction)).
 After that, `build_pipeline_stage` wraps the model in a
 `PipelineStage` (using a zero-filled example input for shape
 inference — token IDs on stage 0, hidden states elsewhere), and
@@ -161,6 +167,26 @@ across all microbatches internally. The training loop skips
 schedule owns all of that. See
 [Training loop § PP step](../training/training-loop.md).
 
+A packed batch's `doc_ids`, and its `attention_group_ids` when a
+collator emits them, go to `schedule.step()` on every stage as keyword
+arguments. The schedule splits them into microbatches with the tokens
+and hands each stage its rows, and each stage builds its own attention
+mask from them, as `Transformer.forward` does. They never travel between
+stages as activations: `PipelineStage` makes every tensor it receives
+require grad, which an integer tensor cannot.
+
+Before the schedule starts, every stage checks the step's ids with
+`check_stage_ids`, the check a stage's forward makes: group ids must be
+int64, and each tensor must be shaped like the tokens. A stage after
+the first reaches its forward only once the previous stage's
+activations arrive, so ids that only the forward refused would fail the
+first stage at once and leave the others waiting in their receive until
+the process-group timeout (`distributed.nccl_timeout_sec`, 1800 s by
+default). The stages of one pipeline load the same batch, so each of
+them refuses it at once. The ranks do not agree on a verdict across
+data-parallel replicas, so ids malformed in only some replicas' batches
+still leave the other replicas waiting until the timeout.
+
 The clip passes `pp_group`, so the squared stage norms are summed over
 the stages and every stage scales by the whole model's coefficient.
 Each stage then returns the same `grad_norm`, and only the loss needs
@@ -177,17 +203,37 @@ The schedule sends every microbatch of a step through each stage. With
 FSDP2's default, `True`, a unit reshards after every microbatch's
 forward, so the backward or forward that follows all-gathers its
 parameters again. With `False` it stays gathered after each forward, so
-the next forward or backward through it does not all-gather again. A
-stage that is not compiled is then all-gathered once per step: the
-schedule keeps it gathered through the step's backwards and reshards it
-after the last one. A compiled stage (`train.compile_model`) reaches the
-schedule as a wrapper the schedule does not treat as FSDP, so FSDP2
-reshards it after each microbatch's backward; `False` then saves only
-the all-gather of a forward or backward that directly follows a
-forward, about half of them, and a backward that follows another
-backward still all-gathers. The cost is memory: a unit holds its
-unsharded parameters, in the param dtype, from its first forward until
-it reshards.
+the next forward or backward through it does not all-gather again. The
+`PipelineStage` the schedule runs, which treats a stage module that is
+an `FSDPModule` as FSDP, also turns resharding off for each
+microbatch's backward and reshards the module once, after the last
+one, so the stage is all-gathered once per step. The cost is memory: a
+unit holds its unsharded parameters, in the param dtype, from its first
+forward until that reshard.
+
+When the stage reduce-scatters its gradients depends on
+`train.grad_reduce_dtype` (see
+[FSDP2 § Gradient reduce dtype](fsdp2.md#gradient-reduce-dtype)):
+
+- `"fp32"`, the default: the stage is a `PipelineStage`, which also
+  turns FSDP2's gradient sync off for each microbatch's backward and
+  reduce-scatters once, after the last one. Until then a unit holds its
+  unsharded gradients, accumulated in fp32 from its first backward:
+  about 4 bytes per stage parameter on each rank.
+- `"bf16"`: `build_pipeline_stage` builds a `_ReduceEachMicrobatchStage`
+  instead, which leaves the sync on for each microbatch's backward.
+  FSDP2 reduce-scatters that microbatch's gradients in bf16 and adds
+  them into the sharded gradient, in `master_dtype`, so the stage
+  reduce-scatters once per microbatch and keeps no unsharded gradient
+  from one backward to the next, only its 1/`dp_shard` share.
+
+A compiled stage (`train.compile_model`) takes the same path as an
+eager one, with either dtype: `build_model` compiles it in place with
+`Module.compile`, so the schedule still holds the FSDP2 module. Wrapped
+by `torch.compile` instead, the stage would reach the schedule as an
+`OptimizedModule`, which it does not treat as FSDP, and FSDP2 would
+reduce-scatter and reshard it after every microbatch's backward, with
+either dtype.
 
 The training loop evaluates inside `evaluation_point(optimizer, model)`,
 which reshards every unit around the schedule-free swap, so a unit left
