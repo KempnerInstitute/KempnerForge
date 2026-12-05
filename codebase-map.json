@@ -2084,12 +2084,12 @@
           "TestComponentSwapOnResume(1)",
           "TestWeightDecayScopeOnResume(46)",
           "TestRestoredExtra(2)",
-          "TestResumedStep(6)",
+          "TestResumedStep(7)",
           "TestUnreadableTrainStateAcrossRanks(1)",
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 380
+        "count": 381
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [

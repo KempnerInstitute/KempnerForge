@@ -6441,11 +6441,15 @@ class TestResumedStep:
         assert manager.load(path=str(tmp_path / f"step_{step}"), exact_resume=True)[0] == step
         assert manager.resumed_step == step
 
-    @pytest.mark.parametrize("second", ["warm_start", "weights_only", "no_train_state", "none"])
+    @pytest.mark.parametrize(
+        "second", ["warm_start", "weights_only", "no_train_state", "none", "raises"]
+    )
     def test_a_load_that_resumes_no_step_records_none(self, tmp_path, second):
         """Each load starts with no step recorded, so a load after an exact resume that
         resumes no step leaves none: a warm start, the weights alone, a step_0 that lost its
-        train_state.pt, or no checkpoint at all."""
+        train_state.pt, no checkpoint at all, or a load that raises. The step directories are
+        moved aside rather than removed, since NFS can refuse to remove a directory whose
+        files were written a moment before."""
         self._run(tmp_path)
         manager = self._manager(tmp_path)
         assert manager.load(exact_resume=True)[0] == 5
@@ -6459,11 +6463,12 @@ class TestResumedStep:
         elif second == "no_train_state":
             (step_0 / "train_state.pt").unlink()
             assert manager.load(path=str(step_0), exact_resume=True)[0] == 0
+        elif second == "raises":
+            with pytest.raises(FileNotFoundError):
+                manager.load(path=str(tmp_path / "step_9"), exact_resume=True)
         else:
-            import shutil
-
             (tmp_path / "latest").unlink()
-            shutil.rmtree(step_0)
-            shutil.rmtree(step_5)
+            step_0.rename(tmp_path / "moved_step_0")
+            step_5.rename(tmp_path / "moved_step_5")
             assert manager.load(exact_resume=True) == (0, 0, {})
         assert manager.resumed_step is None
