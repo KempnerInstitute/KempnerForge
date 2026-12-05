@@ -146,6 +146,18 @@ in a different order on different ranks. On a gloo group of its own,
 the vote also completes when NCCL is wedged. The NCCL liveness check
 votes the same way (see [NCCL liveness](nccl-liveness.md)).
 
+The vote is a blocking all-reduce at every step, after
+`tracker.end_step`, so `step_time`, `tok/s` and MFU leave it out. A
+distributed run logs its cost instead on each logged step, as
+`distributed/shutdown_vote_ms`: the mean time rank 0 spent in the votes
+since the last logged step, including any wait for a rank that reached
+the vote later (see
+[Metrics tracker § Eval path](../metrics-and-profiling/metrics-tracker.md#eval-path)).
+Its value from a multi-node run decides whether the shutdown flag should
+ride on the all-reduce that `NaNDetector.check_loss` already makes at
+every step instead, which would drop one collective per step
+([#564](https://github.com/KempnerInstitute/KempnerForge/issues/564)).
+
 ### Forced-exit timer
 
 Cooperative shutdown assumes the loop reaches the polling point. If a
