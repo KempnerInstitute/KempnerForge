@@ -115,6 +115,10 @@ jobs:
           uv pip install --resolution lowest-direct -e . --group video
           "pytest>=9.0.2" "pytest-timeout>=2.4.0" --constraint <(echo "rich<14.3.4")
       - run: uv pip list
+      # lowest-direct installs the lowest version the other requirements allow, not the declared
+      # bound, so a bound set below what they allow would pass here without ever being installed.
+      - name: Check that every declared dependency is at its lower bound
+        run: uv run --no-sync python scripts/check_dependency_floors.py --group video
       - run: uv run --no-sync pytest tests/unit/ -v --timeout=60
 
   unit-tests-doc-pages:

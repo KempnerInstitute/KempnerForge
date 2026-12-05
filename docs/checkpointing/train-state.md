@@ -54,7 +54,7 @@ if self._rank == 0 and error is None:
         scheduler=scheduler, dataloader=dataloader, extra=extra,
         per_rank=per_rank,
     )
-    torch.save(train_state, ckpt_dir / "train_state.pt")
+    _replace_file(ckpt_dir / "train_state.pt", partial(torch.save, train_state))
 ```
 
 Only global rank 0 writes; the file is not sharded. Before the
@@ -68,6 +68,17 @@ without a payload, so the save fails on every rank instead of leaving
 the others waiting: that rank raises its own error, every other rank
 raises a `RuntimeError` naming it, rank 0 writes no `train_state.pt`,
 and `latest` stays on the previous checkpoint.
+
+Rank 0 writes the file as it writes `metadata.json`: into a temp file
+beside it, `.train_state.pt.<hex>.tmp`, which it flushes, fsyncs and
+renames over `train_state.pt`. The directory is fsynced before
+`latest` moves to the checkpoint (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)). A save
+killed while it writes the file, a save of a step already saved
+included, leaves the file it found whole, so `latest` never names a
+torn one. A temp file that a `SIGKILL` leaves behind is removed when
+the next run claims the directory (see
+[Auto-resume § One run per checkpoint directory](auto-resume.md#one-run-per-checkpoint-directory)).
 
 On load, rank 0 reads the file and broadcasts it to every rank
 via `dist.broadcast_object_list`; all ranks agree on `step` and

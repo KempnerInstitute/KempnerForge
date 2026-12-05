@@ -349,15 +349,29 @@ applies the GPT-2 / Llama convention:
 Swap pieces without touching the transformer code by registering a new
 builder under the right category:
 
-| Category | Existing keys | Builder |
-|----------|---------------|---------|
-| `"model"` | `"transformer"` | `@registry.register_model(...)` |
-| `"mlp"` | `"swiglu"`, `"standard_gelu"`, `"standard_relu"` | `registry.register("mlp", ...)` |
-| `"norm"` | `"rmsnorm"`, `"layernorm"` | `registry.register("norm", ...)` |
-| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `registry.register("router", ...)` |
-| `"optimizer"` | `"adamw"`, `"lion"`, `"muon"`, `"schedule_free_adamw"` | `@registry.register_optimizer(...)` |
-| `"scheduler"` | `"cosine"`, `"linear"`, `"wsd"`, `"constant"`, `"rex"`, `"none"` | `@registry.register_scheduler(...)` |
-| `"loss"` | `"cross_entropy"`, `"chunked_cross_entropy"` | `@registry.register_loss(...)` |
+| Category | Existing keys | Selected by | Builder | Looked up in |
+|----------|---------------|-------------|---------|--------------|
+| `"model"` | `"transformer"` | `model.model_type` | `@registry.register_model(...)` | `build_parallel_model` |
+| `"mlp"` | `"swiglu"`, `"standard_gelu"`, `"standard_relu"` | `model.activation` (mapped) | `registry.register("mlp", ...)` | `build_mlp` |
+| `"norm"` | `"rmsnorm"`, `"layernorm"` | `model.norm_type`, `adapter.pre_norm` | `registry.register("norm", ...)` | `build_norm` |
+| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `model.moe_router` | `registry.register("router", ...)` | `build_moe` |
+| `"optimizer"` | `"adamw"`, `"lion"`, `"muon"`, `"schedule_free_adamw"` | `optimizer.name` | `@registry.register_optimizer(...)` | `build_optimizer` |
+| `"scheduler"` | `"cosine"`, `"linear"`, `"wsd"`, `"constant"`, `"rex"`, `"none"` | `scheduler.name` | `@registry.register_scheduler(...)` | `build_scheduler` |
+| `"loss"` | `"cross_entropy"`, `"chunked_cross_entropy"` | `train.loss_fn` | `@registry.register_loss(...)` | `build_loss_fn` |
+| `"adapter"` | `"mlp_2layer"`, `"linear"`, `"avgpool"`, `"attentional_pool"` | `adapter.type` | `@registry.register_adapter(...)` | `build_adapter` |
+| `"vision_encoder"` | `"random"`, `"siglip2"`, `"clip"` | `vision_encoder.type` | `@registry.register_vision_encoder(...)` | `build_vlm_wrapper`, and `_build_vlm` under `build_parallel_model` |
+| `"vlm_config"` | `"joint_decoder"`, `"cross_attention"`, `"mot"`, `"moma"` | `vlm.arch` | `@registry.register_vlm_config(...)` | the config loader (the `[vlm]` table), `VLMConfig.for_arch` |
+| `"modality_strategy"` | `"joint_decoder"`, `"cross_attention"`, `"mot"`, `"moma"` | `vlm.arch` | `@registry.register_modality_strategy(...)` | `build_modality_strategy` |
+| `"video_dataset"` | `"webvid"` | `video.dataset_type` | `@registry.register_video_dataset(...)` | `build_video_dataset` |
+| `"sampling_policy"` | `"uniform"` | `video.sampling_policy` | `@registry.register_sampling_policy(...)` | `decode_video_frames` |
+| `"dyn_ckpt_strategy"` | `"power2"` | `checkpoint.dyn_ckpt_window.strategy` | `@registry.register_dyn_ckpt_strategy(...)` | `DynamicCheckpointWindow.is_milestone` |
+| `"adapter_accepts"` | `"avgpool"` | `adapter.type` | `@registry.register_adapter(..., accepts=...)` | `AdapterConfig._fields_in_use` |
+| `"adapter_output_num_tokens"` | `"attentional_pool"`, `"avgpool"` | `adapter.type` | `@registry.register_adapter(..., output_num_tokens=...)` | `AdapterConfig.output_num_tokens` |
+
+The last two categories hold an adapter's declarations rather than a
+component: `register_adapter` files its `accepts` and
+`output_num_tokens` arguments, when given, under the adapter's name, and
+`AdapterConfig` reads them for `adapter.type`.
 
 See [Configuration](../configuration/index.md) for the step-by-step
 pattern for registering new components.

@@ -181,9 +181,13 @@ class FakeMixtureDataset:
 class FakeMixtureSampler:
     def __init__(self) -> None:
         self.calls: list[tuple[list[float], float]] = []
+        self.checked: list[list[float]] = []
 
     def update_weights(self, weights, temperature) -> None:
         self.calls.append((list(weights), temperature))
+
+    def check_weights(self, weights) -> None:
+        self.checked.append(list(weights))
 
 
 def make_config(**train_kwargs: Any) -> JobConfig:
@@ -683,6 +687,19 @@ class TestPhaseState:
         assert state.next_idx == 1
         assert state.lr_scale == 0.5
         assert data.mixture_sampler.calls[-1][0] == [9.0, 3.0]  # type: ignore[union-attr]
+
+    def test_every_phase_is_checked_against_the_sampler(self):
+        """A resume at step 10 checks the phase it re-enters and the one after it."""
+        config = make_config()
+        config.data = DataConfig(
+            phases=[
+                TrainingPhase(start_step=5, dataset_weights={"a": 9.0}),
+                TrainingPhase(start_step=50, dataset_weights={"b": 0.0}),
+            ]
+        )
+        data = _mixture_pipeline()
+        build_phase_state(config, data, step=10)
+        assert data.mixture_sampler.checked == [[9.0, 3.0], [1.0, 0.0]]  # type: ignore[union-attr]
 
     def test_without_a_mixture_a_resume_re_derives_the_active_lr_scale(self):
         config = make_config()
@@ -2225,7 +2242,8 @@ class TestBuildDataPipeline:
         """The 2-sample source has weight 0 from step 0; a phase at step 50 weights it again.
 
         A phase that does not list a source gives it its base weight, so either
-        phase is refused when the mixture is built, not when it starts.
+        phase is refused when the phase state is built, before training, not when
+        the phase starts.
         """
         import kempnerforge.training.data_pipeline as dp
 
@@ -2237,24 +2255,67 @@ class TestBuildDataPipeline:
             ],
         )
         monkeypatch.setattr(dp, "get_dp_info", lambda _mesh: (1, 3))
+        data = dp.build_data_pipeline(config, _runtime())
 
         with pytest.raises(
             ValueError,
             match=r"^Data phase at step 50: Sub-dataset 'tiny' has fewer samples \(2\) than "
             r"data-parallel ranks \(3\)",
         ):
-            dp.build_data_pipeline(config, _runtime())
+            dp.build_phase_state(config, data, 0)
+
+    def test_a_later_phase_is_checked_against_a_mixture_another_builder_made(self, tmp_path):
+        """A ``data_fn`` built the mixture itself, with the weights the step-0 phase sets.
+
+        A phase at step 50, after ``max_steps``, that weights the 2-sample source
+        again is refused when the phase state is built, on 3 data-parallel ranks.
+        """
+        from torch.utils.data import TensorDataset
+
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.data.dataset import MixtureDataset
+        from kempnerforge.data.sampler import MixtureSampler
+
+        config = self._small_source_mixture(
+            tmp_path,
+            phases=[
+                TrainingPhase(start_step=0, dataset_weights={"tiny": 0.0}),
+                TrainingPhase(start_step=50, dataset_weights={"tiny": 0.5}),
+            ],
+        )
+        assert config.train.max_steps < 50
+        mixture = MixtureDataset(
+            [TensorDataset(torch.arange(2)), TensorDataset(torch.arange(58))], ["tiny", "web"]
+        )
+        sampler = MixtureSampler(
+            mixture.cumulative_sizes, [0.0, 3.0], num_replicas=3, rank=1, names=["tiny", "web"]
+        )
+        data = DataPipeline(
+            dp_rank=1,
+            dp_size=3,
+            mixture_dataset=mixture,
+            mixture_sampler=sampler,
+            mixture_weights={"tiny": 1.0, "web": 3.0},
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=r"^Data phase at step 50: Sub-dataset 'tiny' has fewer samples \(2\) than "
+            r"data-parallel ranks \(3\)",
+        ):
+            dp.build_phase_state(config, data, 0)
 
     def test_the_anneal_weights_are_checked_before_training(self, tmp_path):
-        """``anneal_weights`` that zero every source fail when the mixture is built."""
+        """``anneal_weights`` that zero every source fail when the phase state is built."""
         import kempnerforge.training.data_pipeline as dp
 
         config = self._small_source_mixture(
             tmp_path, anneal_start_step=50, anneal_weights={"tiny": 0.0, "web": 0.0}
         )
+        data = dp.build_data_pipeline(config, _runtime())
 
         with pytest.raises(ValueError, match=r"^Data phase at step 50: .*must sum to > 0"):
-            dp.build_data_pipeline(config, _runtime())
+            dp.build_phase_state(config, data, 0)
 
 
 class TestTokenDtypeReachesTheDatasets:

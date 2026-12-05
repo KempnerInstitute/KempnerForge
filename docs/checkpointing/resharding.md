@@ -110,7 +110,7 @@ checkpoint, as a load without PP does, and when the checkpoint holds
 neither state nor a never-stepped record for one of a stage's
 parameters, as one saved before that record was kept does for a
 parameter that never stepped, whose read would otherwise fail on that
-stage alone while the others wait. To continue from the weights with
+stage alone. To continue from the weights with
 a fresh optimizer instead, set `checkpoint.load_path` to the
 checkpoint with `checkpoint.exclude_from_loading = ["optimizer"]` (add
 `"train_state"` to also restart the step, schedule and data

@@ -13,13 +13,14 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
 
+import kempnerforge.checkpoint.manager as manager_module
 import kempnerforge.checkpoint.ownership as ownership
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.checkpoint.ownership import (
@@ -958,6 +959,179 @@ class TestManager:
         [(error, what)] = agreed
         assert isinstance(error, CheckpointDirInUseError)
         assert what == "Checkpoint directory claim"
+
+    def test_the_owner_removes_the_temp_files_of_killed_saves(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the names a save's writes use, each logged; any other entry is left (#319).
+
+        A ``step_N`` that links into another run's directory is not swept, since that run's
+        save may still be writing there.
+        """
+        token = uuid.uuid4().hex
+        base = tmp_path / "ckpt"
+        step = base / "step_3"
+        (step / "pp0").mkdir(parents=True)
+        (base / "step_best").mkdir()
+        other_run = tmp_path / "other_run" / "step_9"
+        other_run.mkdir(parents=True)
+        (base / "step_9").symlink_to(other_run)
+        stale = [
+            step / f".train_state.pt.{token}.tmp",
+            step / f".metadata.json.{token}.tmp",
+            base / f"latest.{socket.gethostname()}-{os.getpid()}-{token}.tmp",
+        ]
+        kept = [
+            step / "train_state.pt",
+            step / ".train_state.pt.tmp",
+            step / f".notes.txt.{token}.tmp",
+            step / "pp0" / f".metadata.json.{token}.tmp",
+            base / "step_best" / f".train_state.pt.{token}.tmp",
+            base / f".train_state.pt.{token}.tmp",
+            base / f"{OWNER_FILE}.{token}.tmp",
+            base / "latest.tmp",
+            other_run / f".train_state.pt.{token}.tmp",
+        ]
+        for path in stale[:2] + kept:
+            path.write_bytes(b"\0" * 32)
+        stale[2].symlink_to("step_3")
+        infos: list[str] = []
+        monkeypatch.setattr(manager_module.logger, "info", lambda msg, *a: infos.append(msg))
+        _manager(base).claim_dir()
+        assert [p.name for p in stale if os.path.lexists(p)] == []
+        assert [str(p.relative_to(tmp_path)) for p in kept if not p.exists()] == []
+        assert len(infos) == 3
+        assert all(any(str(p) in message for message in infos) for p in stale)
+
+    def test_a_step_directory_it_cannot_list_does_not_stop_the_sweep(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unreadable ``step_1`` is logged as a warning, and ``step_2`` is still swept."""
+        token = uuid.uuid4().hex
+        for step in (1, 2):
+            (tmp_path / f"step_{step}").mkdir()
+            (tmp_path / f"step_{step}" / f".train_state.pt.{token}.tmp").write_bytes(b"\0" * 32)
+        iterdir = Path.iterdir
+
+        def unreadable_step_1(self: Path) -> Iterator[Path]:
+            if self.name == "step_1":
+                raise PermissionError(f"Permission denied: '{self}'")
+            return iterdir(self)
+
+        warnings: list[str] = []
+        monkeypatch.setattr(Path, "iterdir", unreadable_step_1)
+        monkeypatch.setattr(manager_module.logger, "warning", lambda msg, *a: warnings.append(msg))
+        _manager(tmp_path).claim_dir()
+        assert (tmp_path / "step_1" / f".train_state.pt.{token}.tmp").exists()
+        assert not (tmp_path / "step_2" / f".train_state.pt.{token}.tmp").exists()
+        assert len(warnings) == 1 and str(tmp_path / "step_1") in warnings[0], warnings
+
+    def test_a_checkpoint_directory_it_cannot_list_is_still_claimed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unreadable ``checkpoint.dir`` is logged as a warning and nothing in it is removed."""
+        token = uuid.uuid4().hex
+        (tmp_path / "step_3").mkdir()
+        stale = [
+            tmp_path / "step_3" / f".train_state.pt.{token}.tmp",
+            tmp_path / f"latest.{socket.gethostname()}-{os.getpid()}-{token}.tmp",
+        ]
+        stale[0].write_bytes(b"\0" * 32)
+        stale[1].symlink_to("step_3")
+        iterdir = Path.iterdir
+
+        def unreadable_base(self: Path) -> Iterator[Path]:
+            if self == tmp_path:
+                raise PermissionError(f"Permission denied: '{self}'")
+            return iterdir(self)
+
+        warnings: list[str] = []
+        infos: list[str] = []
+        manager = _manager(tmp_path)
+        monkeypatch.setattr(Path, "iterdir", unreadable_base)
+        monkeypatch.setattr(manager_module.logger, "warning", lambda msg, *a: warnings.append(msg))
+        monkeypatch.setattr(manager_module.logger, "info", lambda msg, *a: infos.append(msg))
+        manager.claim_dir()
+        assert _owner(tmp_path / OWNER_FILE)["claim"] == manager._claim
+        assert [p.name for p in stale if not os.path.lexists(p)] == []
+        assert infos == []
+        [warning] = warnings
+        assert warning.startswith(f"Could not list {tmp_path} ") and "Permission denied" in warning
+
+    def test_a_temp_file_already_gone_is_skipped_without_a_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A temp file removed after the sweep listed it is not logged, and ``step_2`` is swept."""
+        token = uuid.uuid4().hex
+        stale = [tmp_path / f"step_{step}" / f".train_state.pt.{token}.tmp" for step in (1, 2)]
+        for path in stale:
+            path.parent.mkdir()
+            path.write_bytes(b"\0" * 32)
+        unlink = Path.unlink
+
+        def gone_from_step_1(self: Path, missing_ok: bool = False) -> None:
+            if self == stale[0]:
+                os.remove(self)
+            unlink(self, missing_ok)
+
+        warnings: list[str] = []
+        infos: list[str] = []
+        manager = _manager(tmp_path)
+        monkeypatch.setattr(Path, "unlink", gone_from_step_1)
+        monkeypatch.setattr(manager_module.logger, "warning", lambda msg, *a: warnings.append(msg))
+        monkeypatch.setattr(manager_module.logger, "info", lambda msg, *a: infos.append(msg))
+        manager.claim_dir()
+        assert _owner(tmp_path / OWNER_FILE)["claim"] == manager._claim
+        assert [p.name for p in stale if os.path.lexists(p)] == []
+        assert warnings == []
+        assert len(infos) == 1 and str(stale[1]) in infos[0], infos
+
+    def test_a_temp_file_it_cannot_remove_does_not_stop_the_sweep(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A temp file in ``step_1`` it cannot remove is a warning, and ``step_2`` is swept."""
+        token = uuid.uuid4().hex
+        stale = [tmp_path / f"step_{step}" / f".train_state.pt.{token}.tmp" for step in (1, 2)]
+        for path in stale:
+            path.parent.mkdir()
+            path.write_bytes(b"\0" * 32)
+        unlink = Path.unlink
+
+        def refused_in_step_1(self: Path, missing_ok: bool = False) -> None:
+            if self == stale[0]:
+                raise PermissionError(f"Permission denied: '{self}'")
+            unlink(self, missing_ok)
+
+        warnings: list[str] = []
+        infos: list[str] = []
+        manager = _manager(tmp_path)
+        monkeypatch.setattr(Path, "unlink", refused_in_step_1)
+        monkeypatch.setattr(manager_module.logger, "warning", lambda msg, *a: warnings.append(msg))
+        monkeypatch.setattr(manager_module.logger, "info", lambda msg, *a: infos.append(msg))
+        manager.claim_dir()
+        assert _owner(tmp_path / OWNER_FILE)["claim"] == manager._claim
+        assert stale[0].exists() and not stale[1].exists()
+        assert len(warnings) == 1 and str(stale[0]) in warnings[0], warnings
+        assert len(infos) == 1 and str(stale[1]) in infos[0], infos
+
+    @pytest.mark.parametrize("case", ["refused", "other_rank"])
+    def test_only_rank_zero_of_the_owner_removes_them(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        """A run refused the directory, or another rank, may race a live save of its owner."""
+        (tmp_path / "step_3").mkdir(parents=True)
+        stale = tmp_path / "step_3" / f".train_state.pt.{uuid.uuid4().hex}.tmp"
+        stale.write_bytes(b"\0" * 32)
+        if case == "refused":
+            _write_owner(tmp_path, host=socket.gethostname(), pid=os.getppid())
+            with pytest.raises(CheckpointDirInUseError):
+                _manager(tmp_path).claim_dir()
+        else:
+            manager = _manager(tmp_path)
+            manager._rank = 1
+            monkeypatch.setattr(manager, "agree", lambda error, what: None)
+            manager.claim_dir()
+        assert stale.exists()
 
 
 class TestLatestLink:

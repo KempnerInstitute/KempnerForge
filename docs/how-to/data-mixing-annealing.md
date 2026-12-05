@@ -59,7 +59,8 @@ At least one of `path` / `hf_name` must be set per source, enforced by
 `DataConfig.__post_init__`. `JobConfig.validate` refuses two sources that
 go by one name, since a phase would give them one weight and their
 metrics would share one label; two configs of one `hf_name` need a `name`
-each.
+each. A mixture loads each `hf_name` source whole: `data.hf_streaming` does
+not apply to it, and `JobConfig.validate` refuses it.
 
 When any `[[data.datasets]]` is present, `build_data_pipeline` builds a
 [`MixtureDataset`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/dataset.py)
@@ -124,6 +125,10 @@ reflect corpus size but you want to undersample the largest corpus so
 a small, high-quality source isn't drowned out. A typical value is in
 the 1.3–2.0 range; the right number depends on the relative size of
 your corpora.
+
+The temperature needs a mixture: on a run without `[[data.datasets]]`,
+including every VLM run, `JobConfig.validate` refuses a value other than
+1.0.
 
 ## Phase transitions
 
@@ -236,6 +241,10 @@ TrainingPhase(
 Default `lr_scale` is **1.0** — the LR curve doesn't change unless you
 say so. If you want both weight annealing **and** an LR drop on
 transition, use `[[data.phases]]` explicitly.
+
+Set both fields: `JobConfig.validate` refuses either one alone, which
+would make no phase, and `anneal_weights` beside `[[data.phases]]`, which
+run instead of the shortcut.
 
 ## Sanity checks
 

@@ -60,10 +60,13 @@ If all four pass, your environment is ready.
 not go through the lock, `pyproject.toml` gives every runtime dependency a
 lower bound, the oldest release KempnerForge supports. CI tests those bounds:
 its `unit-tests (dependency floors)` job installs every runtime dependency at
-its lower bound on Python 3.12 and runs the unit tests. The commands are in
-`.github/workflows/ci.yml`. The floors are tested on Python 3.12 only: some of
-the oldest releases, such as Pillow 10.0.0 and PyYAML 6.0.1, publish no wheels
-for Python 3.13 or newer.
+its lower bound on Python 3.12 and runs the unit tests. Before the tests,
+`scripts/check_dependency_floors.py` fails the job if a dependency did not
+install at exactly its lower bound, which happens when the bound is lower than
+the other requirements allow. The commands are in `.github/workflows/ci.yml`.
+The floors are tested on Python 3.12 only: some of the oldest releases, such as
+Pillow 10.0.0, PyYAML 6.0.1 and NumPy 1.26.1, publish no wheels for Python 3.13
+or newer.
 
 ## Optional: docs dependencies
 

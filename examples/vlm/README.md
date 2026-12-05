@@ -106,7 +106,7 @@ uv run torchrun --nproc_per_node=4 examples/vlm/train.py \
 # Quick smoke: random encoder (no weight download), a few clips, few steps
 uv run torchrun --nproc_per_node=2 examples/vlm/train.py \
     examples/vlm/configs/vlm_video_webvid.toml \
-    --vision_encoder.type=random --vision_encoder.num_tokens=196 \
+    --vision_encoder.type=random --vision_encoder.path= --vision_encoder.num_tokens=196 \
     --vision_encoder.feature_dim=768 --video.max_samples=256 --train.max_steps=20
 ```
 
@@ -283,9 +283,9 @@ standard error and sample count) and `scores.json` are uploaded to the same run 
 `eval/step_<N>/<UTC timestamp>/`, one directory per evaluation, so repeated or concurrent
 evaluations never overwrite each other. No run is started, ended or edited.
 
-Publishing is on by default and `--no-publish` turns it off. It needs the `eval` dependency
-group (`uv sync --group eval`, plus `video` for video tasks; the MLflow client installs with
-KempnerForge) and credentials for the run's tracking server, by any of the routes in
+Publishing is on by default and `--no-publish` turns it off. It needs pandas and the MLflow
+client, which install with KempnerForge (`uv sync`, plus `--group video` for video tasks), and
+credentials for the run's tracking server, by any of the routes in
 [MLflow backend § Authentication](../../docs/metrics-and-profiling/mlflow.md#authentication).
 Publishing authenticates the way training does, so a route that trains also publishes, except
 `user:token@` credentials in the tracking URI, which checkpoints never record.

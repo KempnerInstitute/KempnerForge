@@ -444,6 +444,8 @@ class Muon(torch.optim.Optimizer):
             update is cast to bf16 before it is orthogonalized, so "exact" also gathers and
             scatters bf16 shards, and the result is cast back to the update's dtype before
             it is scaled and applied.
+        adam_fused: Whether the AdamW fallback runs PyTorch's fused kernel; False runs its
+            single-tensor loop. None fuses it when CUDA is available.
     """
 
     LEGACY_GROUP_DEFAULTS: ClassVar[dict[str, Any]] = {
@@ -468,6 +470,7 @@ class Muon(torch.optim.Optimizer):
         adjust_lr: str = "original",
         orthogonalize: str = "local",
         ns_dtype: str = "fp32",
+        adam_fused: bool | None = None,
     ):
         if adjust_lr not in MUON_ADJUST_LR_MODES:
             raise ValueError(f"adjust_lr must be one of {MUON_ADJUST_LR_MODES}, got {adjust_lr!r}")
@@ -491,7 +494,7 @@ class Muon(torch.optim.Optimizer):
                 betas=adam_betas,
                 eps=adam_eps,
                 weight_decay=weight_decay,
-                fused=torch.cuda.is_available(),
+                fused=torch.cuda.is_available() if adam_fused is None else adam_fused,
             )
             if any(len(g["params"]) > 0 for g in adam_params)
             else None
@@ -717,6 +720,7 @@ def _build_muon(
         adjust_lr=config.muon_adjust_lr,
         orthogonalize=config.muon_orthogonalize,
         ns_dtype=config.muon_ns_dtype,
+        adam_fused=config.fused and torch.cuda.is_available(),
     )
 
 

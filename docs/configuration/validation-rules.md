@@ -149,8 +149,18 @@ the run does not build
 ([Mixture weights without a mixture](#mixture-weights-without-a-mixture)),
 sources that go by one name
 ([Mixture sources that share a name](#mixture-sources-that-share-a-name)),
-and a weight for a source the mixture does not have
-([Mixture weights for unknown sources](#mixture-weights-for-unknown-sources)).
+a weight for a source the mixture does not have
+([Mixture weights for unknown sources](#mixture-weights-for-unknown-sources)),
+the fields a VLM run never reads
+([`[data]` fields a VLM run never reads](#data-fields-a-vlm-run-never-reads)),
+`mix_temperature` on a text run without a mixture
+([Mixture temperature without a mixture](#mixture-temperature-without-a-mixture)),
+`hf_streaming` on a text run that does not read `hf_dataset_name` alone
+([`hf_streaming` on a text run that does not stream](#hf_streaming-on-a-text-run-that-does-not-stream)),
+`file_pattern` and `token_dtype` on a text run that reads no token shards
+([Token-shard fields without token shards](#token-shard-fields-without-token-shards)),
+and one field of the annealing shortcut without the other
+([One annealing shortcut field without the other](#one-annealing-shortcut-field-without-the-other)).
 
 `DatasetSource`:
 
@@ -277,6 +287,27 @@ File:
   too (for example `--adapter.hidden_dim=0 --adapter.pre_norm=`); see
   [Config sections](config-sections.md#adapter-adapterconfig).
 
+### `VisionEncoderConfig`
+
+File:
+[`kempnerforge/config/vision.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/vision.py).
+
+- `type` must name a registered vision encoder; the error lists them.
+- `path` stays empty with `type = "random"`, the default. The random test
+  encoder never reads a path, so a config that names a pretrained encoder's
+  path and no type would otherwise train on random features. The error offers
+  both fixes: set `type` to the encoder the path names (it lists the others
+  registered), or clear `path`. The check reads the TOML with the CLI
+  overrides laid over it, so a command line that swaps in the random encoder
+  over a config with a path clears the path too
+  (`--vision_encoder.type=random --vision_encoder.path=`).
+- `feature_dim >= 0` and `num_tokens >= 0`.
+- `mixed_precision` is `"bf16"`, `"fp32"` or unset.
+- `grad_reduce_dtype` is `"fp32"` or `"bf16"`.
+- `drop_pooling_head = true` needs a `type` whose builder declares a
+  `drop_pooling_head` parameter that can be passed by keyword (`"siglip2"`
+  among the built-in ones); `**kwargs` alone does not count.
+
 ## Cross-section rules in `JobConfig.__post_init__`
 
 File:
@@ -310,6 +341,34 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   [`OptimizerConfig`](#optimizerconfig)).
 - `attention_backend = "flex"` needs `train.seq_len ≥ 128` (see
   [`ModelConfig`](#modelconfig)).
+- `model.model_type` must name a registered model, and the built-in one
+  on a VLM or pipeline-parallel run (see [Model type](#model-type)).
+
+### Model type
+
+```
+model.model_type not registered under "model"                          →  ValueError
+model.model_type != "transformer" && (vlm set || distributed.pp > 1)  →  ValueError
+```
+
+Both checks run when `JobConfig` is built, which `load_config` does after it
+imports the modules in `plugins`, and `validate` runs them again for a
+config changed after it was built. `"transformer"` is core's `Transformer`
+and passes whatever was imported; any other name must be registered, and
+the error lists the registered names. A text run would otherwise fail on
+the name only when it builds the model, and the other runs not at all.
+
+Only a text run without pipeline parallelism looks `model.model_type` up
+in the `model` registry. A VLM run builds core's `Transformer` inside the
+VLM wrapper, and a pipeline-parallel run builds each stage from the
+`Transformer`'s blocks, so either would train another model than the one
+named. The error names the setting, the run that ignores it and the run
+that honors it: set `model.model_type = "transformer"`, or train the named
+model on a text run with `distributed.pp = 1`. The builders those runs use
+refuse such a `model_type` too, for a caller that builds a model from a
+config changed in code: `build_parallel_model` with a VLM config,
+`build_vlm_wrapper` and `PipelineStageModule` (`build_stage_module`) raise
+a `ValueError` before they build anything.
 
 ## Cross-section rules — `JobConfig.validate(world_size)`
 
@@ -420,9 +479,103 @@ name, so a key that matches none would be ignored and the source would keep
 its declared weight. The error names each field with its unknown keys and
 lists the sources' names. `DataConfig.unknown_mixture_weight_keys` finds them.
 
-These four checks run here, on the config after the CLI overrides, so a
-TOML can leave the sources to `--data.datasets` or the weights to
-`--data.anneal_weights`.
+### `[data]` fields a VLM run never reads
+
+```
+vlm set && (data.dataset_path, data.file_pattern, data.token_dtype or
+            data.mix_temperature differs from its default
+            || video unset && data.hf_streaming)  →  ValueError
+```
+
+An image VLM run loads the whole `data.hf_dataset_name` split into a
+map-style dataset, and a `[video]` run reads its data from `[video]`. Neither
+reads the token shards that `dataset_path`, `file_pattern` and `token_dtype`
+describe or builds a mixture whose weights `mix_temperature` would scale, and
+an image VLM run never streams, so these fields would be dropped silently.
+One error lists each such field with its value, says where the run reads its
+data, and gives the defaults to put back. The fields are compared with their
+defaults, so `file_pattern = "*.npy"` or `mix_temperature = 1.0` passes.
+Under `[video]`, `data.hf_streaming` is refused with the other Hugging Face
+fields (see
+[`[video]` and the `[data]` Hugging Face fields](#video-and-the-data-hugging-face-fields)).
+
+### Mixture temperature without a mixture
+
+```
+vlm unset && data.datasets is empty && data.mix_temperature != 1.0  →  ValueError
+```
+
+`mix_temperature` scales the weights of a `[[data.datasets]]` mixture and
+nothing else. A run on `data.dataset_path` or `data.hf_dataset_name` builds
+none, so the temperature would be dropped silently. The error names what the
+run reads instead, `data.dataset_path`, else `data.hf_dataset_name`, else
+random tokens, and asks for the sources as `[[data.datasets]]` tables or the
+temperature back at 1.0. A mixture does not stream, so with
+`data.hf_streaming = true` it asks for the tables with `hf_streaming` back at
+false; a run on `data.dataset_path`, which never streams, is refused for
+`hf_streaming` first (see
+[`hf_streaming` on a text run that does not stream](#hf_streaming-on-a-text-run-that-does-not-stream)).
+A VLM run refuses it with the other fields it never reads.
+
+### `hf_streaming` on a text run that does not stream
+
+```
+vlm unset && data.hf_streaming && (data.datasets is nonempty || data.dataset_path)  →  ValueError
+```
+
+Only a text run on `data.hf_dataset_name` alone streams. A `[[data.datasets]]`
+mixture loads each `hf_name` source whole into a map-style dataset, and a run
+on `data.dataset_path` reads its token shards, so the setting would be dropped
+silently, and a mixture source meant to be streamed would be downloaded and
+tokenized in full. The error names what the run reads instead. A run with no
+data source, which trains on random tokens, is left alone. An image VLM run
+refuses the field with the other fields it never reads, and `[video]` with the
+other Hugging Face fields.
+
+### Token-shard fields without token shards
+
+```
+vlm unset && (data.file_pattern or data.token_dtype differs from its default)
+&& the run reads data.hf_dataset_name, or a mixture whose sources are all hf_name  →  ValueError
+```
+
+`file_pattern` and `token_dtype` describe the token shards of
+`data.dataset_path` and of a `[[data.datasets]]` source with a `path`. A run on
+`data.hf_dataset_name`, or a mixture of `hf_name` sources only, reads none, so
+the fields would be dropped silently. The error lists each such field with its
+value, says what the run reads, and gives the defaults to put back. A run with
+no data source is left alone, so a config can clear its `data.dataset_path` on
+the command line to train on random tokens and keep its shard settings. A VLM
+run refuses them with the other fields it never reads.
+
+### One annealing shortcut field without the other
+
+```
+data.anneal_weights is nonempty && data.phases is nonempty
+|| data.anneal_weights is nonempty && data.anneal_start_step == 0
+|| data.anneal_start_step > 0 && data.anneal_weights is empty  →  ValueError
+```
+
+The annealing shortcut makes its phase only from `anneal_start_step > 0`
+together with `anneal_weights`, and `data.phases` run instead of it, so either
+field alone, or the weights beside `data.phases`, would be dropped silently.
+On a `[[data.datasets]]` mixture, the error names both fields and asks for the
+missing one or the removal of the other; beside `data.phases`, it asks for the
+weights in a phase's `dataset_weights`. A VLM run, or a text run without
+`[[data.datasets]]`, builds no mixture for the shortcut to reweight, and
+refuses the whole shortcut and a phase's `dataset_weights` as mixture weights
+(see [Mixture weights without a mixture](#mixture-weights-without-a-mixture)
+and [A mixture on a VLM run](#a-mixture-on-a-vlm-run)), so there the error
+says that the shortcut reweights a `[[data.datasets]]` mixture, which the run
+does not build, and asks for the field's removal. `data.phases` with
+`anneal_start_step > 0` is refused when `DataConfig` is built (see
+[`DataConfig`](#dataconfig-and-nested-types)).
+
+These checks run here, on the config after the CLI overrides, so a TOML
+can leave the sources to `--data.datasets`, the weights to
+`--data.anneal_weights` or the step to `--data.anneal_start_step`, and the
+command line can put a field back at its default, as
+`--data.dataset_path=` does.
 
 ### VLM architectures under tensor parallelism
 
@@ -608,7 +761,9 @@ on the config after the CLI overrides, so a TOML can leave the path to
 built: with `vision_encoder.feature_dim = 0`, a model whose config has no
 `hidden_size` fails there, with an error that names `vision_encoder.path` and
 asks for `vision_encoder.feature_dim`, the width of the features its vision
-tower returns.
+tower returns. The reverse, a path with the random encoder, which never reads
+one, is refused when the config loads (see
+[`VisionEncoderConfig`](#visionencoderconfig)).
 
 ### `[video]` and the `[data]` Hugging Face fields
 
