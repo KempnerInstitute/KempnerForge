@@ -1427,10 +1427,12 @@
         "clip_grad_norm_(model, max_norm, foreach, pp_group) -> Tensor",
         "new_control_group(timeout_sec) -> ProcessGroup | None",
         "any_rank(flag, group) -> bool",
-        "any_rank_each(flags, group) -> list[bool] (each flag reduced over the group, all in one MAX all-reduce)"
+        "any_rank_each(flags, group) -> list[bool] (each flag reduced over the group, all in one MAX all-reduce)",
+        "agree_across_ranks(error, what, *, group=None) (one all-reduce on group: a rank with an error re-raises it, the others raise naming the failed ranks; if the all-reduce itself fails, a rank with an error still raises its own, with that failure in a note)"
       ],
       "tested_by": [
         "tests/unit/test_distributed.py::TestClipGradNorm",
+        "tests/unit/test_distributed.py::TestAgreeAcrossRanks",
         "tests/unit/test_dp_info.py::TestDataParallelReduction",
         "tests/unit/test_shutdown_agreement.py::TestAnyRank",
         "tests/unit/test_ep_gradients.py::TestClipUnderExpertParallelism"
@@ -1990,6 +1992,7 @@
       "tests/unit/test_distributed.py": {
         "classes": [
           "TestClipGradNorm(4)",
+          "TestAgreeAcrossRanks(3)",
           "TestBuildBlockTPPlan(7)",
           "TestBuildCrossAttentionTPPlan(3)",
           "TestDetectIBInterface(5)",
@@ -2000,7 +2003,7 @@
           "TestBuildParallelModelVLM(6)",
           "TestFsdpWrapTransformerBlocksHelper(1)"
         ],
-        "count": 38
+        "count": 41
       },
       "tests/unit/test_resilience.py": {
         "classes": [

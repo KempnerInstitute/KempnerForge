@@ -290,15 +290,31 @@ def agree_across_ranks(
     Every rank passes the error its own part of ``what`` raised, or ``None``. A
     rank with an error re-raises it; when any rank has one, every other rank
     raises a ``RuntimeError`` naming the ranks that failed, so no rank is left
-    waiting in a later collective for a rank that has raised. Without an
-    initialized process group, ``error`` is raised if set.
+    waiting in a later collective for a rank that has raised. If the all-reduce
+    itself raises, as on a rank that waited in it past the group's timeout, a
+    rank with an error still re-raises its own, with the all-reduce's failure in
+    a note, not chained to it, and a rank without one raises the all-reduce's
+    error with a note naming ``what``. Without an initialized process group,
+    ``error`` is raised if set.
     """
     failed: list[int] = []
     if dist.is_initialized():
         flags = torch.zeros(dist.get_world_size(group), dtype=torch.int32)
         flags[dist.get_rank(group)] = int(error is not None)
-        dist.all_reduce(flags, group=group)
-        failed = flags.nonzero().flatten().tolist()
+        try:
+            dist.all_reduce(flags, group=group)
+        except Exception as collective_error:
+            if error is None:
+                collective_error.add_note(
+                    f"{what} succeeded on this rank but could not be agreed across ranks"
+                )
+                raise
+            error.add_note(
+                f"{what} could not be agreed across ranks: "
+                f"{type(collective_error).__name__}: {collective_error}"
+            )
+        else:
+            failed = flags.nonzero().flatten().tolist()
     if error is not None:
         raise error
     if failed:

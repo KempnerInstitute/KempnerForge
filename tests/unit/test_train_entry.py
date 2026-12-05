@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import time
 from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -55,6 +56,7 @@ VOCAB = 16
 DIM = 8
 DATA_PG_TIMEOUT_S = 30
 DATA_BUILD_DEADLINE_S = 15
+AGREEMENT_TIMEOUT_S = 5
 
 
 def _fake_batches(n: int) -> list[dict[str, torch.Tensor]]:
@@ -2009,6 +2011,12 @@ def _web_and_tiny(tiny_samples: int) -> DataPipeline:
     )
 
 
+def _wait_for_outcome(out_dir: str, rank: int) -> None:
+    """Return once ``rank`` has written its outcome."""
+    while not Path(out_dir, "outcome", f"rank{rank}").exists():
+        time.sleep(0.1)
+
+
 def _fail_the_data_on_the_last_rank(
     rank: int, world: int, port: int, case: str, ckpt_dir: str, out_dir: str
 ) -> None:
@@ -2016,9 +2024,12 @@ def _fail_the_data_on_the_last_rank(
 
     ``"raises"``: the last rank's ``data_fn`` raises. ``"refuses_a_phase"``: each rank's
     ``data_fn`` returns ``_web_and_tiny``, with 'tiny' empty on the last rank only, so only that
-    rank's sampler refuses the data phase at step 50. The checkpoint manager and the restore are
-    real, so the ranks share a real gloo group of the manager's. Writes how ``run_training``
-    ended on this rank.
+    rank's sampler refuses the data phase at step 50. ``"agreement_times_out"``: the last rank's
+    ``data_fn`` raises at once, and every other rank's returns only once the last rank has
+    written its outcome, so the last rank's wait in the agreement runs past the manager group's
+    ``AGREEMENT_TIMEOUT_S`` before any other rank enters it. The checkpoint manager and the
+    restore are real, so the ranks share a real gloo group of the manager's. Writes how
+    ``run_training`` ended on this rank, a line for the error and one for each of its notes.
     """
     with gloo_group(rank, world, port, timeout=timedelta(seconds=DATA_PG_TIMEOUT_S)):
         try:
@@ -2026,7 +2037,9 @@ def _fail_the_data_on_the_last_rank(
 
             config = make_config()
             config.checkpoint.dir = ckpt_dir
-            config.distributed.nccl_timeout_sec = DATA_PG_TIMEOUT_S
+            config.distributed.nccl_timeout_sec = (
+                AGREEMENT_TIMEOUT_S if case == "agreement_times_out" else DATA_PG_TIMEOUT_S
+            )
             runtime = dataclasses.replace(_runtime(), rank=rank, local_rank=rank, world_size=world)
             last = rank == world - 1
             if case == "refuses_a_phase":
@@ -2038,6 +2051,8 @@ def _fail_the_data_on_the_last_rank(
                     return _web_and_tiny(0 if last else 4)
                 if last:
                     raise RuntimeError(f"data_fn failed on rank {rank}")
+                if case == "agreement_times_out":
+                    _wait_for_outcome(out_dir, world - 1)
                 return DataPipeline()
 
             with pytest.MonkeyPatch.context() as patch:
@@ -2046,7 +2061,7 @@ def _fail_the_data_on_the_last_rank(
                 entry.run_training(config, data_fn=data_fn)
             outcome = "returned"
         except BaseException as e:
-            outcome = f"{type(e).__name__}: {e}"
+            outcome = "\n".join([f"{type(e).__name__}: {e}", *getattr(e, "__notes__", ())])
         write_outcome(out_dir, rank, outcome)
 
 
@@ -2054,8 +2069,9 @@ def _fail_the_data_on_the_last_rank(
 class TestADataPipelineErrorFailsEveryRank:
     """Two gloo ranks run ``run_training``, and only the last rank's data fails.
 
-    The ranks get 240 s to reach the data build, ``DATA_BUILD_DEADLINE_S`` in it and 60 s to
-    exit; the 360 s timeout covers all three and the 5 s grace period for stopping the ranks.
+    The ranks get 240 s to reach the data build, ``DATA_BUILD_DEADLINE_S`` in it, twice
+    ``AGREEMENT_TIMEOUT_S`` more when the agreement times out, and 60 s to exit; the 360 s
+    timeout covers all three and the 5 s grace period for stopping the ranks.
     """
 
     @pytest.mark.parametrize(
@@ -2080,6 +2096,27 @@ class TestADataPipelineErrorFailsEveryRank:
         )
         assert outcomes[0] == "RuntimeError: Data pipeline build failed on ranks [1]"
         assert outcomes[1].startswith(own_error), outcomes[1]
+
+    def test_the_failed_rank_raises_its_own_error_when_the_agreement_times_out(self, tmp_path):
+        """The last rank's ``data_fn`` raises at once, and the other rank enters the agreement
+        only once the last rank's wait in it has timed out. The last rank still raises its own
+        error, with the agreement's failure in a note, and the other rank's error notes the
+        agreement that failed."""
+        outcomes = run_to_outcomes(
+            _fail_the_data_on_the_last_rank,
+            2,
+            ("agreement_times_out", str(tmp_path / "ckpt")),
+            tmp_path / "outcomes",
+            part="the data pipeline build",
+            part_s=DATA_BUILD_DEADLINE_S + 2 * AGREEMENT_TIMEOUT_S,
+        )
+        assert outcomes[1].startswith(
+            "RuntimeError: data_fn failed on rank 1\n"
+            "Data pipeline build could not be agreed across ranks: "
+        ), outcomes[1]
+        assert outcomes[0].endswith(
+            "\nData pipeline build succeeded on this rank but could not be agreed across ranks"
+        ), outcomes[0]
 
 
 def _run_through_nans(
@@ -2392,8 +2429,8 @@ class TestBuildDataPipeline:
             dp.build_data_pipeline(config, _runtime())
 
     def test_check_phase_weights_checks_every_phase_against_the_built_mixture(self):
-        """Every configured phase is checked against the sampler a builder made, and a pipeline
-        without a mixture is not checked."""
+        """Every configured phase, one at step 0 too, is checked against the sampler a builder
+        made, and a pipeline without a mixture is not checked."""
         import kempnerforge.training.data_pipeline as dp
 
         config = make_config()
@@ -2402,6 +2439,12 @@ class TestBuildDataPipeline:
         dp.check_phase_weights(config, DataPipeline())
 
         with pytest.raises(ValueError, match=r"^Data phase at step 50: Sub-dataset 'tiny' has no"):
+            dp.check_phase_weights(config, _web_and_tiny(0))
+
+        config.data = DataConfig(
+            phases=[TrainingPhase(start_step=0, dataset_weights={"tiny": 0.5})]
+        )
+        with pytest.raises(ValueError, match=r"^Data phase at step 0: Sub-dataset 'tiny' has no"):
             dp.check_phase_weights(config, _web_and_tiny(0))
 
     @pytest.mark.parametrize(

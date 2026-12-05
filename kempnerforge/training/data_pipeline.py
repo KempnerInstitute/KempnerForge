@@ -440,8 +440,10 @@ class DataFn(Protocol):
         a sub-dataset that gives no rank a sample, and ``check_phase_weights``
         checks every phase's weights against it before training. An error the
         builder raises, or either refusal, on any rank fails ``run_training``
-        on every rank before training. A resume restores the loader's position
-        only if it has ``state_dict`` and ``load_state_dict``.
+        on every rank before training, unless the builder runs a collective of
+        its own that a failing rank never enters: the other ranks then wait in
+        it until its timeout. A resume restores the loader's position only if
+        it has ``state_dict`` and ``load_state_dict``.
         """
         ...
 
