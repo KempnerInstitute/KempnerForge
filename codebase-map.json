@@ -2235,11 +2235,11 @@
         "classes": [
           "TestNewtonSchulz(5)",
           "TestMuon(38)",
-          "TestMuonRouting(13)",
+          "TestMuonRouting(14)",
           "TestAdamW(2)",
           "TestWeightDecayScope(8)"
         ],
-        "count": 66
+        "count": 67
       },
       "tests/unit/test_orthogonalize.py": {
         "classes": [

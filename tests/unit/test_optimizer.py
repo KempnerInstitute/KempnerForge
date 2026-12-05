@@ -774,7 +774,8 @@ class TestMuonRouting:
 
     @pytest.mark.parametrize("muon_router", [None, False, True])
     def test_moe_router_gate_follows_muon_router(self, muon_router):
-        """The router gate goes to Muon only with muon_router; the experts go to Muon always."""
+        """The router gate goes to Muon only with muon_router; the experts go to Muon always,
+        and the output head never."""
         model = self._model(num_experts=4, moe_top_k=2, moe_router="sigmoid_topk")
         moe = model.layers["0"].mlp
         options = {} if muon_router is None else {"muon_router": muon_router}
@@ -784,6 +785,7 @@ class TestMuonRouting:
         assert (moe.router.gate.weight in adam) is not on_muon
         assert moe.router.expert_bias not in adam | muon
         assert {expert.up_proj.weight for expert in moe.experts} <= muon
+        assert model.output_head is not None and model.output_head.proj.weight in adam
 
     @pytest.mark.parametrize("muon_router", [False, True])
     def test_moma_router_gate_follows_muon_router(self, muon_router):
@@ -824,8 +826,8 @@ class TestMuonRouting:
 
     @pytest.mark.parametrize("muon_router", [False, True])
     def test_moe_router_that_declares_nothing_follows_muon_router(self, muon_router):
-        """MoEMLP takes a router that sets no muon_exempt, as a registered one may not, for a
-        router, as Muon did before modules declared it."""
+        """A router that sets no muon_exempt, as a registered one may not, follows muon_router
+        inside MoEMLP, as every router there did before modules declared it."""
         router = nn.Module()
         router.gate = nn.Linear(16, 4, bias=False)
         moe = MoEMLP(router, nn.ModuleList(build_mlp(16, 32) for _ in range(4)))
@@ -834,16 +836,34 @@ class TestMuonRouting:
         assert (router.gate.weight in muon) is muon_router
         assert (router.gate.weight in adam) is not muon_router
 
+    @pytest.mark.parametrize(
+        ("declared", "muon_router", "on_muon"), [(None, False, True), ("always", True, False)]
+    )
+    def test_moe_keeps_the_muon_exempt_a_router_declares(self, declared, muon_router, on_muon):
+        """MoEMLP marks only a router that declares nothing; a router's own value stands."""
+        router = nn.Module()
+        router.gate = nn.Linear(16, 4, bias=False)
+        router.muon_exempt = declared
+        moe = MoEMLP(router, nn.ModuleList(build_mlp(16, 32) for _ in range(4)))
+        config = OptimizerConfig(name="muon", muon_router=muon_router)
+        muon, adam = _split(build_optimizer(moe, config))
+        assert (router.gate.weight in muon) is on_muon
+        assert (router.gate.weight in adam) is not on_muon
+
     def test_an_unknown_muon_exempt_is_refused(self):
         model = _CustomMoEModel(SoftmaxTopKRouter(16, 4, 2))
         model.head.muon_exempt = True
         with pytest.raises(ValueError, match=r"head sets muon_exempt = True; Muon takes 'always'"):
             build_optimizer(model, OptimizerConfig(name="muon"))
 
-    def test_build_logs_the_orthogonalized_names(self, caplog, monkeypatch):
-        """At debug level, each orthogonalized name with its indices as *, and its count."""
+    @pytest.mark.parametrize("wrapper", [None, "compile"])
+    def test_build_logs_the_orthogonalized_names(self, caplog, monkeypatch, wrapper):
+        """At debug level, each orthogonalized name with its indices as *, and its count, named
+        as in the model that torch.compile wraps."""
         monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
         model = self._model(n_layers=2, num_experts=4, moe_top_k=2)
+        if wrapper == "compile":
+            model = torch.compile(model)
         with caplog.at_level(logging.DEBUG, logger="kempnerforge.training.optimizer"):
             build_optimizer(model, OptimizerConfig(name="muon"))
         [logged] = [
