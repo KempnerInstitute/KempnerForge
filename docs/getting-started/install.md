@@ -18,8 +18,9 @@ There is no `pip install kempnerforge` — you work from a clone.
   the unit tests that compile a model on CPU: Inductor builds CPU kernels with
   `g++ -std=c++20`. Where the system compiler is older, put a newer `g++`
   first on `PATH`.
-- **NVIDIA GPU** for any training or distributed test (H100, H200, or A100).
-  Unit tests run on CPU.
+- **NVIDIA GPU** for distributed tests and for training at speed (H100, H200,
+  or A100); several processes need a GPU each. Unit tests run on CPU, and so
+  does training in one process, slowly.
 - **uv** — install once per machine:
 
   ```bash

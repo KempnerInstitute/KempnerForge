@@ -115,7 +115,7 @@ Training-loop hyperparameters.
 | `grad_clip_norm` | `float` | `1.0` | `clip_grad_norm_` cap |
 | `seed` | `int` | `42` | torch/numpy/python RNG seed |
 | `data_seed` | `int \| None` | `None` | RNG seed for data and batch order; `None` → falls back to `seed` |
-| `compile_model` | `bool` | `True` | wrap the model with `torch.compile` |
+| `compile_model` | `bool` | `True` | wrap the model with `torch.compile`; under PP each stage is compiled in place (`Module.compile`) instead |
 | `mixed_precision` | `"bf16" \| "fp32" \| "fp8"` | `"bf16"` | compute dtype, and the master-weight dtype unless `fp32_master_weights` is set; `"fp8"` computes in fp8, with bf16 masters unless `fp32_master_weights` is set; `"fp16"` is rejected (no loss scaling) |
 | `fp32_master_weights` | `bool` | `False` | keep parameters, gradients and optimizer state in fp32 and compute in `param_dtype` through FSDP2's mixed precision; without an FSDP2 wrap (1 GPU, a pp-only mesh) the forward runs under `torch.autocast`; rejected with `mixed_precision = "fp32"`, and for MoE on a single GPU; see [FSDP2 § fp32 master weights](../distributed/fsdp2.md#fp32-master-weights) |
 | `tf32` | `bool` | `False` | run fp32 matmuls (a frozen fp32 vision encoder, `mixed_precision = "fp32"`) on TF32 tensor cores via `torch.set_float32_matmul_precision("high")`, applied at startup by training and `scripts/eval.py`; this also covers the matmuls that run in fp32 on purpose in a bf16 run, so Muon's Newton–Schulz step moves to TF32 (still more precise than the bf16 that `torch.optim.Muon` uses); `False` leaves torch's setting as it is |

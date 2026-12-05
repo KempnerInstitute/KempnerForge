@@ -147,6 +147,14 @@ Two positions cannot carry over to another data-parallel size, and
   saved data-parallel size and batch size; the checkpoints saved after
   that carry over to any size.
 
+A resume loads the checkpoint before it builds the loader, so
+`CheckpointManager.load()` keeps the position, and
+`CheckpointManager.apply_dataloader_state` hands it to the loader once it
+is built, before its first batch. A run that leaves the call out does not
+start: `run_training_loop` raises a `RuntimeError` that names it, rather
+than let the loader begin again at its first sample (see
+[Auto-resume](../checkpointing/auto-resume.md#where-its-called)).
+
 `CheckpointManager.apply_dataloader_state` checks the position on every
 rank with `check_state`, which changes nothing, and the ranks share their
 verdicts before any rank applies it, so every rank raises together and none

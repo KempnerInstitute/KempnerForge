@@ -32,6 +32,10 @@ You should see per-step loss / MFU / step_time logs. The run takes under a
 minute. It uses synthetic data (no dataset download) — useful for
 sanity-checking the install before pointing at real data.
 
+On a machine without a GPU the same command trains on CPU, slowly. Only a
+single process runs without CUDA: the multi-GPU runs below need a GPU for
+each process, and stop at startup without one.
+
 For a slower walkthrough of what this run does, what the log line means, and
 what ends up in the checkpoint directory, see {doc}`first-training-run`.
 

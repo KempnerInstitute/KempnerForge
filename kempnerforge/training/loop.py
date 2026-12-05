@@ -27,6 +27,7 @@ from kempnerforge.config.vlm import FreezeSpec
 from kempnerforge.data.dataloader import shutdown_workers
 from kempnerforge.distributed.expert_parallel import average_non_expert_grads_
 from kempnerforge.distributed.parallel import refresh_fsdp_dtypes
+from kempnerforge.distributed.pipeline_parallel import check_stage_ids
 from kempnerforge.distributed.utils import (
     any_rank,
     any_rank_each,
@@ -304,8 +305,19 @@ def _expert_balance(routers: list[tuple[str | None, torch.Tensor]]) -> dict[str,
     return balance
 
 
+_STAGE_KWARGS = ("doc_ids", "attention_group_ids")
+"""Batch keys a pipeline step hands every stage as schedule kwargs, when the batch has them."""
+
+
 def pipeline_step(session: TrainingSession, step: int) -> StepResult:
     """PP step: collect microbatches, hand them to the schedule, broadcast loss.
+
+    A batch's ``doc_ids`` and ``attention_group_ids``, when it carries them, go to
+    every stage as schedule kwargs, which the schedule splits into microbatches
+    with the tokens. Every rank checks them with ``check_stage_ids`` before the
+    schedule starts: a stage after the first reaches its own check only once the
+    previous stage's activations arrive, so ids only the first stage refused would
+    leave the others waiting in their receive until the process-group timeout.
 
     ``step`` is unused — MoE (the only step-dependent branch) is rejected
     with PP in ``JobConfig.validate``.
@@ -319,14 +331,16 @@ def pipeline_step(session: TrainingSession, step: int) -> StepResult:
     if pipeline is None:
         raise RuntimeError("pipeline_step requires TrainingSession.pipeline")
 
-    input_ids_list, labels_list, doc_ids_list = [], [], []
+    input_ids_list, labels_list = [], []
+    stage_kwargs: dict[str, list[torch.Tensor]] = {key: [] for key in _STAGE_KWARGS}
     for _ in range(tc.grad_accum_steps):
         if batches.has_data:
             batch = batches.next_batch()
             input_ids_list.append(batch["input_ids"].to(device))
             labels_list.append(batch["labels"].to(device))
-            if "doc_ids" in batch:
-                doc_ids_list.append(batch["doc_ids"].to(device))
+            for key, parts in stage_kwargs.items():
+                if key in batch:
+                    parts.append(batch[key].to(device))
         else:
             input_ids_list.append(
                 torch.randint(0, mc.vocab_size, (tc.batch_size, tc.seq_len), device=device)
@@ -337,7 +351,8 @@ def pipeline_step(session: TrainingSession, step: int) -> StepResult:
 
     full_input = torch.cat(input_ids_list, dim=0)
     full_labels = torch.cat(labels_list, dim=0)
-    pp_kwargs = {"doc_ids": torch.cat(doc_ids_list, dim=0)} if doc_ids_list else {}
+    pp_kwargs = {key: torch.cat(parts, dim=0) for key, parts in stage_kwargs.items() if parts}
+    check_stage_ids(full_input.shape[0], full_input.shape[1], **pp_kwargs)
 
     is_first = pipeline.rank == 0
     is_last = pipeline.rank == pipeline.size - 1
@@ -610,6 +625,10 @@ def _step_counts(
 def text_step(session: TrainingSession, step: int) -> StepResult:
     """Standard step (no PP, text-only), with optional per-dataset mixture metrics.
 
+    A batch's ``doc_ids`` reach the model, and so do its ``attention_group_ids`` when
+    it carries them; without them the model is called with no such argument, so a
+    registered model whose forward does not take one still runs.
+
     Each source's tokens and loss are counted only on a step the tracker will log,
     which is ``step + 1``: ``step`` counts the steps done before this one. The loss is
     the plain cross-entropy of the source's labeled tokens, without the z-loss or MoE
@@ -645,12 +664,14 @@ def text_step(session: TrainingSession, step: int) -> StepResult:
             doc_ids = None
         seq_len = input_ids.shape[1]
         total_tokens += input_ids.numel()
+        groups = batch.get("attention_group_ids")
+        extras = {} if groups is None else {"attention_group_ids": groups.to(device)}
 
         with maybe_no_sync(model, micro_step, tc.grad_accum_steps):
             if mc.is_moe:
                 inner_transformer(model).set_moe_step(step, tc.max_steps)  # type: ignore[attr-defined]
             with session.autocast():
-                logits = model(input_ids, doc_ids=doc_ids)
+                logits = model(input_ids, doc_ids=doc_ids, **extras)
                 loss = session.loss_fn(logits, labels)
 
             if ds_tokens is not None and ds_losses is not None and "dataset_idx" in batch:
@@ -1012,6 +1033,17 @@ def run_training_loop(
     than ending as if it completed. The NaN stop, once
     ``nan_detector.rollback_recommended``, saves nothing either and returns:
     nothing rolls back, and the rollback to an earlier checkpoint is manual.
+
+    Before anything else it raises ``RuntimeError`` when ``session.data`` has
+    a loader and ``session.checkpointer`` still holds a data position that
+    ``load()`` kept and ``apply_dataloader_state`` never applied: the loader
+    would start at its first sample and train again on batches the saved run
+    read. A run without a loader reads no position, so it starts. No
+    collective is needed: every rank reads the same broadcast train state, in
+    which every saving rank's entry holds a position or none does, and a
+    loader built from the config, as ``build_data_pipeline`` builds it,
+    exists on every rank or on none, pipeline stages included, so every rank
+    raises together.
     """
     config = session.config
     tc = config.train
@@ -1026,6 +1058,14 @@ def run_training_loop(
     data = session.data
     phases = session.phases
     prof = session.profiler
+
+    if data.dataloader is not None and ckpt_mgr.has_pending_dataloader_state:
+        raise RuntimeError(
+            "A data position the checkpoint load kept was never applied to the training "
+            "loader, so the loader would start again at its first sample and train on batches "
+            "the saved run already read. Call apply_dataloader_state(loader) on the checkpoint "
+            "manager after load() and before the loader's first batch, as run_training does."
+        )
 
     logger.info(
         f"Starting training: step={step}, max_steps={tc.max_steps}, "

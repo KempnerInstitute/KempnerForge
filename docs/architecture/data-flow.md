@@ -45,8 +45,10 @@ initializes the collaborators:
 - **`init_distributed(config.distributed, seed=...)`** from
   [`kempnerforge.distributed.setup`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/setup.py)
   — reads `RANK` / `LOCAL_RANK` / `WORLD_SIZE` (torchrun) or
-  `SLURM_PROCID` / `SLURM_NTASKS` (multi-node srun), calls
-  `dist.init_process_group`, builds the `DeviceMesh`, seeds torch.
+  `SLURM_PROCID` / `SLURM_NTASKS` (multi-node srun); for several
+  processes, each on a GPU of its own, calls `dist.init_process_group`
+  and builds the `DeviceMesh`, which one process, on a GPU or on CPU,
+  does without; seeds torch.
 - **`ShutdownHandler`** from
   [`kempnerforge.resilience.signal_handler`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/signal_handler.py)
   — installs SIGTERM / SIGUSR1 handlers for cooperative SLURM
@@ -73,8 +75,8 @@ initializes the collaborators:
   [`kempnerforge.resilience.elastic`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py)
   — follows the `latest` symlink or picks the newest `step_N` whose
   save completed. If non-`None`, `ckpt_mgr.load(resume_path)` restores
-  model, optimizer, scheduler, dataloader position, and RNG state
-  before the loop starts.
+  model, optimizer, scheduler and RNG state before the loop starts, and
+  keeps the dataloader position for the data pipeline below.
 - **`MetricsTracker`** from
   [`kempnerforge.metrics.tracker`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/metrics/tracker.py)
   — per-step metrics + EMA smoothing + WandB / TensorBoard backends.
@@ -89,7 +91,10 @@ initializes the collaborators:
   with the data-parallel partition `get_dp_info` gives it and a sampler
   that takes every data phase's weights (`check_phase_weights`), before
   any rank goes on, so a build that fails on one rank stops every rank,
-  the others with an error naming it.
+  the others with an error naming it. Right after that agreement,
+  `ckpt_mgr.apply_dataloader_state` hands the loader the position the
+  load kept; without that call `run_training_loop` stops before its first
+  step.
 - **Eval dataloader and `torch.profiler`** (optional).
 - **Phase schedule** (optional): for curriculum training, rebalances
   a `[[data.datasets]]` mixture and scales the LR, on any run, from
@@ -119,6 +124,14 @@ useful for smoke-testing the parallelism stack without any corpus.
 `doc_ids` is optional: non-`None` only when the dataset packs multiple
 documents into one sequence. It triggers the block-diagonal attention
 mask path (see [Model § Attention paths](model.md#attention-paths)).
+
+A collator of your own may add `attention_group_ids`, `(batch,
+seq_len)` int64 ids: tokens of one document that share a nonnegative id
+see each other in both directions (negative means no group). The step
+passes them to the model only when the batch has them, and under PP
+hands them to every stage with `doc_ids`. Each stage loads the batch
+itself and seeds its RNGs with `seed + pp_rank`, so ids a collator
+draws at random differ from stage to stage.
 
 ### 2 · `maybe_no_sync`
 

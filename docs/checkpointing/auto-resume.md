@@ -155,6 +155,16 @@ if resume_path or config.checkpoint.load_path:
         _tag_warm_start_run(config, ckpt_extra_loaded)
 ```
 
+The load runs before the data pipeline exists, so it keeps the saved data
+position rather than applying it. `run_training` hands the position to the
+loader with `ckpt_mgr.apply_dataloader_state(data.dataloader)` right after
+it builds the data, before the first batch. A run assembled from these
+pieces must make the same call: while a kept position waits for it
+(`CheckpointManager.has_pending_dataloader_state`) and the run has a data
+loader, `run_training_loop` raises a `RuntimeError` that names
+`apply_dataloader_state` before its first step, since the loader would
+start at its first sample and train again on batches the saved run read.
+
 So two things can trigger a resume:
 
 - **`resume_path` found**: auto-resume; user passed nothing. It
@@ -321,6 +331,18 @@ whose own part failed raises that error, and every other rank raises a
 for one that has already raised. Pruning runs only once `latest` has
 moved, so an error while pruning fails no rank (see
 [Retention cleanup](#retention-cleanup)).
+
+Before any rank writes a step, every rank creates its directory, builds
+the state DCP writes and waits for its own previous async write, and
+the ranks agree on the outcome in one more small all-reduce, like the
+barriers above. A failure there on one rank, such as a full disk at
+`mkdir`, then fails every rank at once, with the same errors, rather
+than leaving the others in DCP's collectives or the rank-state gather until
+`distributed.nccl_timeout_sec` runs out, and no rank writes the step.
+An async save still waiting for its `latest` is then committed if every
+rank's write of it ended well, and dropped if one failed. A write that
+failed raises once, from the first `save()`, `wait()` or
+`flush_pending_save()` that finds it, and the next save writes again.
 
 ## One run per checkpoint directory
 

@@ -351,8 +351,9 @@ if resume_path is not None:
 
 KempnerForge uses this for:
 
-- `phase_idx` — current curriculum phase (so training resumes the
-  correct data mix without skipping forward).
+- `phase_idx`: the index of the next data phase at save time, for
+  inspection only. Nothing reads it: a resume re-derives the phases from
+  the restored step in `build_phase_state`.
 - `plugins`: the run's `plugins` list, which the save also records in
   `metadata.json`. A resume, or a warm start that reads the train state,
   compares it with that record before reading any state and refuses a

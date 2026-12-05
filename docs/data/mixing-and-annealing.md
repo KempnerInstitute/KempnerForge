@@ -270,9 +270,9 @@ for i, phase in enumerate(active_phases):
         current_phase_idx = i + 1
 ```
 
-`current_phase_idx` itself is saved in the checkpoint's `extra` dict
-so the resume logic matches what was live at save time — see
-[Checkpointing § Train state](../checkpointing/train-state.md).
+`current_phase_idx` is also saved in the checkpoint's `extra` dict as
+`phase_idx`, but nothing reads it on resume: the replay above re-derives
+it from the step. See [Checkpointing § Train state](../checkpointing/train-state.md).
 
 ### Phase changes inside an epoch
 
@@ -348,6 +348,6 @@ Exposed names come from `DatasetSource.name` (auto-derived from
   the sub-dataset types you can mix.
 - [Sampler](sampler.md) — `MixtureSampler` rank partitioning details.
 - [Checkpointing § Train state](../checkpointing/train-state.md) —
-  `phase_idx` in the `extra` dict and why it's saved.
+  `phase_idx` in the `extra` dict.
 - [Training § Schedulers](../training/schedulers.md) — the base LR
   that `phase_lr_scale` multiplies.

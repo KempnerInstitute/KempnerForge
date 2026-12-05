@@ -25,18 +25,16 @@ Usage:
 
 from __future__ import annotations
 
-import random
 import sys
 from typing import Any
 
-import numpy as np
 import torch
 
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import load_config
 from kempnerforge.distributed.parallel import autocast_dtype
-from kempnerforge.distributed.setup import destroy_distributed, get_world_info
+from kempnerforge.distributed.setup import destroy_distributed
 from kempnerforge.metrics.tracker import MetricsTracker
 from kempnerforge.profiling.profiler import build_profiler
 from kempnerforge.resilience.health import NaNDetector
@@ -58,45 +56,20 @@ from kempnerforge.training.hooks import HookRunner
 from kempnerforge.training.loop import LossFn, TrainingSession, run_training_loop, select_step_fn
 from kempnerforge.training.loss import build_loss_fn
 from kempnerforge.training.optimizer import build_optimizer
-from kempnerforge.training.runtime import (
-    PipelineBundle,
-    RuntimeContext,
-    apply_matmul_precision,
-    setup_distributed,
-)
+from kempnerforge.training.runtime import PipelineBundle, RuntimeContext, setup_distributed
 from kempnerforge.training.scheduler import build_scheduler
 
 
 def start_runtime(config: JobConfig) -> RuntimeContext:
     """Validate the config for the world size, start the process group and seed the RNGs.
 
-    Mirrors ``setup_distributed``, the first thing ``run_training`` builds: the config is
+    Calls ``setup_distributed``, the first thing ``run_training`` builds: the config is
     checked for this world size before any rank joins the process group, so a config error
     stops every rank alike, and every later phase builds on the device and mesh this returns,
-    the model's initial weights drawn from the RNGs seeded with ``train.seed``.
-
-    ``setup_distributed`` needs a GPU, since for one process it selects CUDA device 0.
-    Without one, one process is set up here the way it sets one up, minus that call: the
-    config validated for a world of one, the torch, Python and NumPy generators seeded with
-    ``train.seed`` as ``init_distributed`` seeds them, and no process group. Several
-    processes need GPUs, because ``init_distributed`` builds a CUDA device mesh.
+    the model's initial weights drawn from the RNGs seeded with ``train.seed``. One process
+    runs on CPU on a machine without a GPU; several processes need a GPU each.
     """
-    if torch.cuda.is_available():
-        return setup_distributed(config)
-    _, _, world_size = get_world_info()
-    if world_size > 1:
-        raise RuntimeError(
-            f"WORLD_SIZE={world_size} on a machine without a GPU: several processes need "
-            "GPUs, since init_distributed builds a CUDA device mesh; run one process on CPU"
-        )
-    config.validate(world_size)
-    torch.manual_seed(config.train.seed)
-    random.seed(config.train.seed)
-    np.random.seed(config.train.seed)
-    apply_matmul_precision(config.train)
-    return RuntimeContext(
-        rank=0, local_rank=0, world_size=1, device=torch.device("cpu"), device_mesh=None
-    )
+    return setup_distributed(config)
 
 
 def build_model_and_loss(
@@ -210,12 +183,12 @@ def build_data(
     - ``apply_dataloader_state`` after the restore and the agreement on the build, before
       the loop draws a batch from the loader. The restore ran before the loader existed, so
       the load kept the saved data position rather than applying it, and this call applies
-      it; called before the restore, it would find nothing to apply. Leave it out and the
-      model, optimizer and scheduler still resume, the run still logs that it resumed from
-      the saved step and still exits 0, but the loader starts again at its first sample and
-      the run trains on batches it has already seen. Nothing reports it: the log only lacks
-      the line ``Applied stashed dataloader state``. Every rank calls it, since the ranks
-      check the position together before any of them applies it.
+      it; called before the restore, it would find nothing to apply, and the loop would
+      raise as if it were left out. Left out, the model, optimizer and scheduler would
+      resume while the loader started again at its first sample, so the run would train
+      on batches it has already seen: ``run_training_loop`` raises a ``RuntimeError``
+      that names this call before its first step instead. Every rank calls it, since the
+      ranks check the position together before any of them applies it.
     - ``build_phase_state`` after the restore and the data: it applies each data phase whose
       ``start_step`` is at or before the restored ``step``, so the run starts in the phase
       it stopped in, at that phase's ``lr_scale`` and, on a mixture, with that phase's

@@ -52,10 +52,10 @@ uv run python scripts/train.py configs/train/hf_wikitext.toml
 What this does:
 
 - `load_config` reads the TOML into a `JobConfig`.
-- `init_distributed` initializes process group (single-rank group on
-  1 GPU — still uses the distributed path).
-- `build_parallel_model` constructs the `Transformer` and applies
-  FSDP2 (`dp_shard = -1` auto-resolves to 1 on one rank).
+- `init_distributed` selects GPU 0 and seeds the RNGs. One process
+  starts no process group and builds no device mesh.
+- `build_parallel_model` constructs the `Transformer`. With one process
+  there is no mesh, so it applies no FSDP2.
 - The training loop streams Wikitext-103, computes cross-entropy,
   steps AdamW with a cosine schedule, and checkpoints to
   `checkpoints/hf_wikitext/step_N` every 100 steps.
