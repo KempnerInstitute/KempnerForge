@@ -4,11 +4,12 @@ Ranks are simulated with explicit ``num_replicas`` and ``rank``; the gloo tests 
 real process group through ``CheckpointManager``. The resize tests compare the samples
 consumed before and after a resume against the epoch's global order: together they
 must be one prefix of it, with no sample skipped and none read twice. The mixture,
-legacy, state and warm-start tests check refusals and what a resume restores. The loop
-tests resume through ``run_training_loop``, which refuses to start while the position a
-restore kept is still waiting for ``apply_dataloader_state``. The changed-topology tests
-auto-resume each rank's per-rank state, as the training entry does, with and without
-``checkpoint.ignore_rank_state_mismatch``.
+legacy, state and warm-start tests check refusals and what a resume restores. The reload
+tests load again after a load that kept a position: a load that restores none drops it.
+The loop tests resume through ``run_training_loop``, which refuses to start while the
+position a restore kept is still waiting for ``apply_dataloader_state``. The
+changed-topology tests auto-resume each rank's per-rank state, as the training entry
+does, with and without ``checkpoint.ignore_rank_state_mismatch``.
 """
 
 from __future__ import annotations
@@ -416,6 +417,57 @@ def test_auto_resume_refuses_a_position_that_cannot_carry_over(tmp_path):
     manager = _restore(tmp_path, warm_start=False)
     with pytest.raises(DataPositionError, match="predates the saved batch size"):
         manager.apply_dataloader_state(_loader(_Indices(4_096), 2, 0, 4))
+
+
+_RELOADS = ["weights_only", "no_train_state", "no_position"]
+
+
+def _reload(tmp_path: Path, second: str):
+    """A manager that kept the data position of one load, then loaded again as ``second``.
+
+    The first load reads ``saved/step_3``, 10 batches of 4 into ``_Indices(4_096)``, with no
+    loader, so the position stays pending. The second restores no position: it loads that
+    step's weights alone (``weights_only``), the step after it lost ``train_state.pt``
+    (``no_train_state``), or a step saved without a loader (``no_position``).
+    """
+    from kempnerforge.checkpoint.manager import CheckpointManager
+    from kempnerforge.config.checkpoint import CheckpointConfig
+
+    _, state = _run(_Indices(4_096), 1, 4, steps=10)
+    _save_loader_state(tmp_path / "saved", state)
+    model = torch.nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path / "new_run")), model, optimizer)
+    step_dir = tmp_path / "saved" / "step_3"
+    assert manager.load(path=str(step_dir))[0] == 3
+    assert manager.has_pending_dataloader_state
+    if second == "weights_only":
+        manager.load(path=str(step_dir), exclude_keys=["optimizer", "train_state"])
+    elif second == "no_train_state":
+        (step_dir / "train_state.pt").unlink()
+        manager.load(path=str(step_dir), exclude_keys=["optimizer"])
+    else:
+        plain = CheckpointConfig(dir=str(tmp_path / "plain"))
+        CheckpointManager(plain, model, optimizer).save(step=5)
+        assert manager.load(path=str(tmp_path / "plain" / "step_5"))[0] == 5
+    return manager
+
+
+@pytest.mark.parametrize("second", _RELOADS)
+def test_a_load_that_restores_no_position_drops_the_one_an_earlier_load_kept(tmp_path, second):
+    """Each load starts with no kept position, so the loop does not refuse a run whose last
+    load restored none."""
+    assert not _reload(tmp_path, second).has_pending_dataloader_state
+
+
+@pytest.mark.parametrize("second", _RELOADS)
+def test_a_load_that_restores_no_position_leaves_the_loader_at_its_first_sample(tmp_path, second):
+    """``apply_dataloader_state`` does not hand the loader the earlier checkpoint's position."""
+    manager = _reload(tmp_path, second)
+    loader = _loader(_Indices(4_096), 1, 0, 4)
+    manager.apply_dataloader_state(loader)
+    fresh = _loader(_Indices(4_096), 1, 0, 4)
+    assert next(iter(loader)).tolist() == next(iter(fresh)).tolist()
 
 
 class _Rows(torch.utils.data.Dataset):

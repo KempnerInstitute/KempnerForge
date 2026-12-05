@@ -2559,7 +2559,8 @@ class CheckpointManager:
             scheduler: LR scheduler to restore.
             dataloader: Stateful dataloader to restore. Without one, the saved data
                 position is kept until ``apply_dataloader_state`` takes it (see
-                ``has_pending_dataloader_state``).
+                ``has_pending_dataloader_state``). Each load first drops a position an
+                earlier load kept.
             exclude_keys: State to skip: the DCP keys ``"model"`` and
                 ``"optimizer"`` (e.g. ``["optimizer"]`` for fine-tuning), or
                 ``["optimizer", "train_state"]`` for a weights-only warm start
@@ -2689,6 +2690,10 @@ class CheckpointManager:
         more such all-reduce (see ``_agreed_dcp_keys``).
         """
         self._restored_optimizer = False
+        self._pending_dataloader_state = None
+        self._pending_dataloader_warm_start = False
+        self._pending_dataloader_carried = False
+        self._pending_dataloader_missing = False
         if exclude_keys is not None:
             validate_exclude_keys(exclude_keys, "exclude_keys")
         if exact_resume and is_weights_only(exclude_keys):
@@ -3319,8 +3324,11 @@ class CheckpointManager:
 
         A load given no ``dataloader`` keeps the position its train state holds, and
         ``apply_dataloader_state`` takes it whatever loader it is given, even one that cannot
-        hold a position. ``run_training_loop`` raises while a position is pending and the
-        session has a data loader, since that loader would start at its first sample.
+        hold a position. Each load first drops a position an earlier load kept, so a load that
+        restores none, such as a weights-only warm start or a load of a step without
+        ``train_state.pt``, leaves none pending. ``run_training_loop`` raises while a position
+        is pending and the session has a data loader, since that loader would start at its
+        first sample.
         """
         return self._pending_dataloader_state is not None
 
