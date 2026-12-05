@@ -172,6 +172,16 @@ def _check_split_matrices_rank(rank: int, world: int, port: int) -> None:
                 torch.testing.assert_close(matrix, expected)
 
 
+def _check_size_one_dim_rank(rank: int, world: int, port: int) -> None:
+    """A mesh dim of size one splits nothing, whatever dim its placement names; the dim of
+    size ``world`` splits the matrices when it shards inside them."""
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (1, world))
+        full = torch.randn(2, 4, 8, generator=torch.Generator().manual_seed(0))
+        assert holds_whole_matrices(distribute_tensor(full, mesh, [Shard(1), Shard(0)]))
+        assert not holds_whole_matrices(distribute_tensor(full, mesh, [Shard(0), Shard(1)]))
+
+
 class TestRowChunks:
     @pytest.mark.parametrize(("rows", "world"), [(10, 4), (3, 4), (8, 2), (7, 3)])
     def test_matches_torch_chunk(self, rows, world):
@@ -219,3 +229,6 @@ class TestMuonOnPackedExperts:
 
     def test_exact_refuses_a_stack_split_inside_its_matrices(self):
         spawn(_check_split_matrices_rank, 2)
+
+    def test_a_mesh_dim_of_size_one_splits_no_matrix(self):
+        spawn(_check_size_one_dim_rank, 2)

@@ -899,6 +899,32 @@ class TestMuonRouting:
             assert not packed & muon
             assert not any(batched)
 
+    def test_packed_experts_keep_their_modules_rate(self):
+        """Under lr_multipliers, a batched group keeps the module, rate and decay of the group
+        it came from."""
+        model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        moe = model.layers["0"].mlp
+        config = OptimizerConfig(
+            name="muon", lr=0.02, muon_packed_experts=True, lr_multipliers={"experts": 0.5}
+        )
+        optimizer = build_optimizer(model, config, module_patterns={"experts": ["layers.*.mlp.*"]})
+        [batched] = [group for group in optimizer.param_groups if group.get("batched")]
+        assert set(batched["params"]) == {moe.up_w, moe.down_w, moe.gate_w}
+        assert batched["module"] == "experts"
+        assert batched["lr"] == pytest.approx(0.01)
+        assert batched["weight_decay"] == config.weight_decay
+
+    def test_packed_experts_in_a_module_marked_always_use_adam(self):
+        """A module marked "always" leaves its packed expert weights to AdamW under
+        muon_packed_experts too."""
+        moe = build_moe(dim=16, hidden_dim=48, num_experts=4, top_k=2, packed_experts=True)
+        moe.muon_exempt = "always"
+        holder = nn.ModuleDict({"moe": moe, "proj": nn.Linear(16, 16, bias=False)})
+        config = OptimizerConfig(name="muon", muon_packed_experts=True)
+        muon, adam = _split(build_optimizer(holder, config))
+        assert {moe.up_w, moe.down_w, moe.gate_w} <= adam
+        assert muon == {holder["proj"].weight}
+
     @pytest.mark.parametrize("adjust_lr", ["original", "match_rms_adamw", "spectral_unclamped"])
     def test_packed_experts_step_as_the_same_experts_unpacked(self, adjust_lr):
         """From the same seed, two steps with muon_packed_experts move each packed expert as
