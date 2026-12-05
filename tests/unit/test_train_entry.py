@@ -1622,6 +1622,19 @@ class TestRunTraining:
             )
         assert applied == [(loader, [("Data pipeline build", None)])]
 
+    def test_a_data_phase_the_built_sampler_refuses_fails_through_the_agreement(self, monkeypatch):
+        """The builder's sampler refuses a later phase's weights; that refusal is this rank's
+        outcome in the ranks' agreement on the data build."""
+        from kempnerforge.training.entry import run_training
+
+        ckpt = _stub_entry(monkeypatch, nn.Linear(4, 4))
+        config = make_config()
+        config.data = _tiny_phases()
+
+        with pytest.raises(ValueError, match=r"^Data phase at step 50: Sub-dataset 'tiny'") as no:
+            run_training(config, data_fn=lambda _c, _r, **_k: _web_and_tiny(0))
+        assert ckpt.agreements == [("Data pipeline build", no.value)]
+
     def test_defaults_to_the_registry_selected_step_body(self, monkeypatch):
         from kempnerforge.training.entry import run_training
 
@@ -1967,13 +1980,45 @@ class TestRunTraining:
         assert (expected is not None) is vlm
 
 
-def _fail_the_data_on_the_last_rank(
-    rank: int, world: int, port: int, ckpt_dir: str, out_dir: str
-) -> None:
-    """Run ``run_training`` on one gloo rank, with a ``data_fn`` that raises on the last rank.
+def _tiny_phases() -> DataConfig:
+    """Data phases that turn source 'tiny' off from step 0 and weight it again from step 50."""
+    return DataConfig(
+        phases=[
+            TrainingPhase(start_step=0, dataset_weights={"tiny": 0.0}),
+            TrainingPhase(start_step=50, dataset_weights={"tiny": 0.5}),
+        ]
+    )
 
-    The checkpoint manager and the restore are real, so the ranks share a real gloo group of the
-    manager's. Writes how ``run_training`` ended on this rank.
+
+def _web_and_tiny(tiny_samples: int) -> DataPipeline:
+    """A mixture a builder split for this rank itself: 'web' of 50 samples, 'tiny' of
+    ``tiny_samples``, sampled with the step-0 weight 0 of ``_tiny_phases`` on 'tiny'."""
+    from torch.utils.data import TensorDataset
+
+    from kempnerforge.data.dataset import MixtureDataset
+    from kempnerforge.data.sampler import MixtureSampler
+
+    names = ["web", "tiny"]
+    sources = [TensorDataset(torch.arange(50)), TensorDataset(torch.arange(tiny_samples))]
+    mixture = MixtureDataset(sources, names)
+    sampler = MixtureSampler(
+        mixture.cumulative_sizes, [1.0, 0.0], num_replicas=1, rank=0, names=names
+    )
+    return DataPipeline(
+        mixture_dataset=mixture, mixture_sampler=sampler, mixture_weights={"web": 1.0, "tiny": 1.0}
+    )
+
+
+def _fail_the_data_on_the_last_rank(
+    rank: int, world: int, port: int, case: str, ckpt_dir: str, out_dir: str
+) -> None:
+    """Run ``run_training`` on one gloo rank, with a ``data_fn`` that fails on the last rank.
+
+    ``"raises"``: the last rank's ``data_fn`` raises. ``"refuses_a_phase"``: each rank's
+    ``data_fn`` returns ``_web_and_tiny``, with 'tiny' empty on the last rank only, so only that
+    rank's sampler refuses the data phase at step 50. The checkpoint manager and the restore are
+    real, so the ranks share a real gloo group of the manager's. Writes how ``run_training``
+    ended on this rank.
     """
     with gloo_group(rank, world, port, timeout=timedelta(seconds=DATA_PG_TIMEOUT_S)):
         try:
@@ -1983,10 +2028,15 @@ def _fail_the_data_on_the_last_rank(
             config.checkpoint.dir = ckpt_dir
             config.distributed.nccl_timeout_sec = DATA_PG_TIMEOUT_S
             runtime = dataclasses.replace(_runtime(), rank=rank, local_rank=rank, world_size=world)
+            last = rank == world - 1
+            if case == "refuses_a_phase":
+                config.data = _tiny_phases()
 
             def data_fn(cfg, runtime, *, tokens_per_image=None):
                 mark(out_dir, rank)
-                if rank == world - 1:
+                if case == "refuses_a_phase":
+                    return _web_and_tiny(0 if last else 4)
+                if last:
                     raise RuntimeError(f"data_fn failed on rank {rank}")
                 return DataPipeline()
 
@@ -2002,27 +2052,34 @@ def _fail_the_data_on_the_last_rank(
 
 @pytest.mark.timeout(360)
 class TestADataPipelineErrorFailsEveryRank:
-    """Two gloo ranks run ``run_training``, and only the last rank's ``data_fn`` raises.
+    """Two gloo ranks run ``run_training``, and only the last rank's data fails.
 
     The ranks get 240 s to reach the data build, ``DATA_BUILD_DEADLINE_S`` in it and 60 s to
     exit; the 360 s timeout covers all three and the 5 s grace period for stopping the ranks.
     """
 
-    def test_every_rank_raises_well_inside_the_process_group_timeout(self, tmp_path):
-        """The rank whose build succeeded raises an error naming the rank that failed, which
+    @pytest.mark.parametrize(
+        ("case", "own_error"),
+        [
+            ("raises", "RuntimeError: data_fn failed on rank 1"),
+            ("refuses_a_phase", "ValueError: Data phase at step 50: Sub-dataset 'tiny' has no"),
+        ],
+    )
+    def test_every_rank_raises_well_inside_the_process_group_timeout(
+        self, tmp_path, case, own_error
+    ):
+        """The rank whose data is fine raises an error naming the rank that failed, which
         raises its own error, within half the process-group timeout."""
         outcomes = run_to_outcomes(
             _fail_the_data_on_the_last_rank,
             2,
-            (str(tmp_path / "ckpt"),),
+            (case, str(tmp_path / "ckpt")),
             tmp_path / "outcomes",
             part="the data pipeline build",
             part_s=DATA_BUILD_DEADLINE_S,
         )
-        assert outcomes == {
-            0: "RuntimeError: Data pipeline build failed on ranks [1]",
-            1: "RuntimeError: data_fn failed on rank 1",
-        }
+        assert outcomes[0] == "RuntimeError: Data pipeline build failed on ranks [1]"
+        assert outcomes[1].startswith(own_error), outcomes[1]
 
 
 def _run_through_nans(
@@ -2333,6 +2390,19 @@ class TestBuildDataPipeline:
 
         with pytest.raises(ValueError, match=rf"^Data phase at step 0: {refusal}"):
             dp.build_data_pipeline(config, _runtime())
+
+    def test_check_phase_weights_checks_every_phase_against_the_built_mixture(self):
+        """Every configured phase is checked against the sampler a builder made, and a pipeline
+        without a mixture is not checked."""
+        import kempnerforge.training.data_pipeline as dp
+
+        config = make_config()
+        config.data = _tiny_phases()
+        dp.check_phase_weights(config, _web_and_tiny(4))
+        dp.check_phase_weights(config, DataPipeline())
+
+        with pytest.raises(ValueError, match=r"^Data phase at step 50: Sub-dataset 'tiny' has no"):
+            dp.check_phase_weights(config, _web_and_tiny(0))
 
     @pytest.mark.parametrize(
         "later", [{"tiny": 0.5}, {"web": 2.0}], ids=["weights_it", "leaves_it_at_its_base_weight"]

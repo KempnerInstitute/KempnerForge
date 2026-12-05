@@ -433,16 +433,15 @@ class DataFn(Protocol):
         The builder shards its own loader over the data-parallel ranks and
         returns the ``dp_rank`` and ``dp_size`` it used, which must be
         ``get_dp_info(runtime.device_mesh)``: the loop scales token counts by
-        ``dp_size``, and ``run_training`` refuses any other pair. An error it
-        raises on any rank, or that refusal, fails ``run_training`` on every
-        rank before training. Annealing
+        ``dp_size``, and ``run_training`` refuses any other pair. Annealing
         phases need ``mixture_dataset``, ``mixture_sampler`` and
         ``mixture_weights``. Build the sampler with the weights a data phase at
         step 0 sets, if one does: ``MixtureSampler`` refuses a positive weight on
-        a sub-dataset that gives no rank a sample, and ``build_phase_state``
-        checks every phase's weights against it before training. A resume
-        restores the loader's position only if it has ``state_dict`` and
-        ``load_state_dict``.
+        a sub-dataset that gives no rank a sample, and ``check_phase_weights``
+        checks every phase's weights against it before training. An error the
+        builder raises, or either refusal, on any rank fails ``run_training``
+        on every rank before training. A resume restores the loader's position
+        only if it has ``state_dict`` and ``load_state_dict``.
         """
         ...
 
@@ -578,11 +577,12 @@ def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> Phase
     """Resolve data-annealing phases and apply each one active at ``step``, the run's first.
 
     On a mixture, every phase's weights are first checked against the sampler, whichever
-    builder made it, so weights it would refuse stop the run before training, also for a
-    phase that starts after ``max_steps``. Every phase with ``start_step <= step`` is then
-    applied in order, so a phase at step 0 sets the ``lr_scale``, and on a mixture the
-    sampler weights, the first step of a fresh run uses, and a resume re-derives the phase
-    it stopped in. The ``lr_scale`` applies with or without a mixture.
+    builder made it (``check_phase_weights``), so weights it would refuse stop the run before
+    training, also for a phase that starts after ``max_steps``. Every phase with
+    ``start_step <= step`` is then applied in order, so a phase at step 0 sets the
+    ``lr_scale``, and on a mixture the sampler weights, the first step of a fresh run uses,
+    and a resume re-derives the phase it stopped in. The ``lr_scale`` applies with or without
+    a mixture.
 
     Raises:
         ValueError: The sampler refuses a phase's weights; the message names its
@@ -595,7 +595,7 @@ def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> Phase
         original_weights=dict(data.mixture_weights),
         temperature=config.data.mix_temperature,
     )
-    _check_phase_weights(state, data)
+    check_phase_weights(config, data)
 
     for i, phase in enumerate(phases):
         if step >= phase.start_step:
@@ -609,13 +609,22 @@ def build_phase_state(config: JobConfig, data: DataPipeline, step: int) -> Phase
     return state
 
 
-def _check_phase_weights(state: PhaseState, data: DataPipeline) -> None:
-    """Refuse a phase whose weights ``data``'s mixture sampler refuses, naming its start."""
+def check_phase_weights(config: JobConfig, data: DataPipeline) -> None:
+    """Refuse a data phase whose weights ``data``'s mixture sampler refuses; change nothing.
+
+    Every phase ``config`` sets is checked with ``MixtureSampler.check_weights``, also one
+    that starts after ``max_steps``, whichever builder made the sampler. A pipeline without
+    a mixture is not checked.
+
+    Raises:
+        ValueError: The sampler refuses a phase's weights; the message names its
+            ``start_step``.
+    """
     mixture, sampler = data.mixture_dataset, data.mixture_sampler
     if mixture is None or sampler is None:
         return
-    for phase in state.phases:
-        weights = _phase_weights(phase, state.original_weights, mixture.dataset_names)
+    for phase in _configured_phases(config):
+        weights = _phase_weights(phase, data.mixture_weights, mixture.dataset_names)
         try:
             sampler.check_weights(weights)
         except ValueError as error:

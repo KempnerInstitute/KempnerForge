@@ -50,6 +50,7 @@ from kempnerforge.training.data_pipeline import (
     build_data_pipeline,
     build_eval_dataloader,
     build_phase_state,
+    check_phase_weights,
 )
 from kempnerforge.training.freeze import (
     apply_freeze_specs,
@@ -274,12 +275,13 @@ def _agreed_data_pipeline(
 
     ``agree`` is the checkpoint manager's rank agreement. Every rank reports whether its build
     succeeded with the data-parallel partition ``get_dp_info(runtime.device_mesh)`` gives it
+    and a mixture sampler that takes every data phase's weights (``check_phase_weights``)
     before any rank goes on, so no rank is left waiting in the training loop's first
-    collective, until the process-group timeout, for a rank whose build raised.
+    collective, until the process-group timeout, for a rank whose build failed.
 
     Raises:
         Exception: On a rank whose ``data_fn`` raised, that error; ``ValueError`` on one whose
-            pipeline records another partition.
+            pipeline records another partition or whose sampler refuses a phase's weights.
         RuntimeError: On every other rank, naming the ranks that failed.
     """
     data: DataPipeline | None = None
@@ -293,6 +295,7 @@ def _agreed_data_pipeline(
                 f"rank's data-parallel partition is dp_rank={expected[0]}, "
                 f"dp_size={expected[1]} (get_dp_info(runtime.device_mesh))"
             )
+        check_phase_weights(config, data)
     except Exception as exc:
         error = exc
     agree(error, "Data pipeline build")
@@ -530,9 +533,9 @@ def run_training(
     ``build_data_pipeline`` is, after the model is built, so it receives the
     model's ``tokens_per_image`` on a packed or multi-image VLM run, and must
     follow the ``DataFn`` contract. Every rank reports whether its data pipeline
-    built before any rank applies a saved data position, so a build that raises
-    on one rank fails the run on every rank, the others with an error naming
-    it. A custom
+    built, with a sampler that takes every data phase's weights, before any rank
+    applies a saved data position, so a build that fails on one rank fails the
+    run on every rank, the others with an error naming it. A custom
     ``step_fn`` must run its forward and loss under ``session.autocast()``, which
     casts fp32 master weights to the compute dtype when no FSDP2 wrap does (one
     GPU, a pp-only mesh).

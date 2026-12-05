@@ -304,10 +304,11 @@ in order, then hands a `TrainingSession` to `run_training_loop`:
    `run_training(config, data_fn=...)` builds the training pipeline with
    `data_fn` in place of `build_data_pipeline`, following the `DataFn`
    contract in `kempnerforge/training/data_pipeline.py`; the eval loader
-   still comes from `build_eval_dataloader`. Every rank reports whether its
-   training pipeline built, over the checkpoint manager's gloo group, before
-   any rank goes on, so a build that raises on one rank stops every rank,
-   the others with an error naming it.
+   still comes from `build_eval_dataloader`. Every rank reports, over the
+   checkpoint manager's gloo group, whether its training pipeline built with
+   a sampler that takes every data phase's weights (`check_phase_weights`)
+   before any rank goes on, so a build that fails on one rank stops every
+   rank, the others with an error naming it.
 
 The full list with links lives in
 [Data flow § Startup, once](../architecture/data-flow.md#startup-once).
