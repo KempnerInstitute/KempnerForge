@@ -151,7 +151,9 @@ def test_one_process_starts_on_a_machine_without_cuda(monkeypatch, tmp_path):
 
 def test_several_processes_without_cuda_are_refused_before_any_setup(monkeypatch):
     """Each process would select the GPU of its local rank, so ``init_distributed`` refuses
-    them before it touches the environment or starts a process group."""
+    them before it touches the environment or starts a process group. The message names the
+    variables that set the process count, for a process that ``SLURM_NTASKS`` counts as one
+    of several inside an allocation."""
     from kempnerforge.config.schema import DistributedConfig
     from kempnerforge.distributed import setup
 
@@ -167,7 +169,10 @@ def test_several_processes_without_cuda_are_refused_before_any_setup(monkeypatch
 
     with pytest.raises(RuntimeError, match="4 processes need a CUDA GPU each") as refused:
         setup.init_distributed(DistributedConfig(), seed=42)
-    assert "Run one process to train on CPU" in str(refused.value)
+    assert str(refused.value).endswith(
+        "Run one process to train on CPU (WORLD_SIZE, or SLURM_NTASKS when it is unset, gives "
+        "the number of processes)."
+    )
 
 
 def test_set_seed_matches_checkpoint_coverage():

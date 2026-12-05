@@ -195,7 +195,8 @@ def init_distributed(config: DistributedConfig, seed: int = 42) -> DeviceMesh | 
         raise RuntimeError(
             f"{world_size} processes need a CUDA GPU each, and none is available: "
             "init_distributed gives each process the GPU of its local rank and builds a CUDA "
-            "device mesh. Run one process to train on CPU."
+            "device mesh. Run one process to train on CPU (WORLD_SIZE, or SLURM_NTASKS when "
+            "it is unset, gives the number of processes)."
         )
 
     _set_nccl_env()
