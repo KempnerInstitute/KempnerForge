@@ -1144,8 +1144,6 @@ def run_training_loop(
             optimizer.step()
             _route_balance(session, step_ran=True)
 
-            optimizer.zero_grad()
-
             step += 1
             tokens_seen += tokens_in_step
             if documents_in_step is not None:
@@ -1176,6 +1174,7 @@ def run_training_loop(
                     optimizer=optimizer,
                 )
             )
+            optimizer.zero_grad()
 
             if step_metrics is not None:
                 if applied_module_lrs:
