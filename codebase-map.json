@@ -1030,6 +1030,9 @@
         "tests/unit/test_train_entry.py::TestBatchStream",
         "tests/unit/test_train_entry.py::TestMoEMetrics",
         "tests/unit/test_train_entry.py::TestSelectStepFn",
+        "tests/unit/test_train_entry.py::TestTextStep",
+        "tests/unit/test_train_entry.py::TestPipelineStepPacked",
+        "tests/unit/test_pipeline_parallel.py::TestPipelineStepRefusesMalformedIds",
         "tests/unit/test_train_entry.py::TestCheckpointExtra",
         "tests/unit/test_train_entry.py::TestUnfreezeAtAStage",
         "tests/integration/test_freeze_schedule_compile.py",
@@ -1050,7 +1053,7 @@
       "purpose": "Training job orchestration — build phases, run the loop, tear down",
       "functions": [
         "run_training(config, step_fn=None, hooks=None)",
-        "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None]",
+        "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
         "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int]",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
@@ -1059,6 +1062,7 @@
       "tested_by": [
         "tests/unit/test_train_entry.py::TestRunTraining",
         "tests/unit/test_train_entry.py::TestBuildPhaseHelpers",
+        "tests/unit/test_pipeline_grad_clip.py::TestCompiledStageSync",
         "tests/unit/test_train_entry.py::TestResumePastAnUnfreezeStage",
         "tests/unit/test_train_entry.py::TestResumeACheckpointThatLeftTheModuleOut",
         "tests/unit/test_train_entry.py::TestStageChangeWarmStart",
@@ -1394,7 +1398,7 @@
         "PipelineStageModule": {
           "purpose": "Model chunk for a single pipeline stage",
           "methods": [
-            "forward(x)",
+            "forward(x, doc_ids=None, attention_group_ids=None)",
             "init_weights_and_freqs()"
           ]
         }
@@ -1403,16 +1407,23 @@
         "get_pp_mesh(device_mesh) -> DeviceMesh | None",
         "get_pp_rank(device_mesh) -> int",
         "get_pp_size(device_mesh) -> int",
+        "build_stage_group(device_mesh, timeout_sec=None) -> ProcessGroup",
         "compute_layer_assignment(n_layers, pp_size) -> list[tuple]",
+        "check_stage_ids(batch, seq_len, doc_ids=None, attention_group_ids=None) (refuses ids a stage cannot build its mask from: group ids not int64, or ids not shaped (batch, seq_len); the stage's forward and, before the schedule starts on every rank, pipeline_step call it)",
         "build_stage_module(config, pp_rank, pp_size) -> PipelineStageModule",
-        "build_pipeline_stage(stage_module, device_mesh, device, batch_size, seq_len, param_dtype) -> PipelineStage",
+        "build_pipeline_stage(stage_module, device_mesh, device, batch_size, seq_len, param_dtype, reduce_every_microbatch=False) -> PipelineStage",
         "build_pipeline_schedule(stage, n_microbatches, loss_fn, schedule)"
       ],
       "tested_by": [
         "tests/unit/test_pipeline_parallel.py::TestComputeLayerAssignment",
         "tests/unit/test_pipeline_parallel.py::TestPipelineStageModule",
         "tests/unit/test_pipeline_parallel.py::TestBuildStageModule",
-        "tests/unit/test_pipeline_parallel.py::TestPipelineScheduleConfig"
+        "tests/unit/test_pipeline_parallel.py::TestPipelineScheduleConfig",
+        "tests/unit/test_pipeline_parallel.py::TestStageModuleDocIds",
+        "tests/unit/test_pipeline_parallel.py::TestStageModuleGroupIds",
+        "tests/unit/test_pipeline_parallel.py::TestPipelineStepRefusesMalformedIds",
+        "tests/unit/test_pipeline_parallel.py::TestBuildStageGroup",
+        "tests/unit/test_pipeline_grad_clip.py::TestClipAcrossPipelineStages"
       ]
     },
     "kempnerforge/distributed/utils.py": {
@@ -1430,7 +1441,8 @@
         "tests/unit/test_distributed.py::TestClipGradNorm",
         "tests/unit/test_dp_info.py::TestDataParallelReduction",
         "tests/unit/test_shutdown_agreement.py::TestAnyRank",
-        "tests/unit/test_ep_gradients.py::TestClipUnderExpertParallelism"
+        "tests/unit/test_ep_gradients.py::TestClipUnderExpertParallelism",
+        "tests/unit/test_pipeline_grad_clip.py::TestClipAcrossPipelineStages"
       ]
     },
     "kempnerforge/checkpoint/state.py": {
@@ -2127,11 +2139,22 @@
       "tests/unit/test_pipeline_parallel.py": {
         "classes": [
           "TestComputeLayerAssignment(7)",
-          "TestPipelineStageModule(10)",
+          "TestPipelineStageModule(11)",
           "TestBuildStageModule(4)",
-          "TestPipelineScheduleConfig(2)"
+          "TestPipelineScheduleConfig(2)",
+          "TestStageModuleDocIds(3)",
+          "TestStageModuleGroupIds(2)",
+          "TestPipelineStepRefusesMalformedIds(1)",
+          "TestBuildStageGroup(2)"
         ],
-        "count": 23
+        "count": 32
+      },
+      "tests/unit/test_pipeline_grad_clip.py": {
+        "classes": [
+          "TestClipAcrossPipelineStages(11)",
+          "TestCompiledStageSync(2)"
+        ],
+        "count": 13
       },
       "tests/unit/test_loss.py": {
         "classes": [

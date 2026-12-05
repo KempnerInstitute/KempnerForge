@@ -114,6 +114,14 @@ useful for smoke-testing the parallelism stack without any corpus.
 documents into one sequence. It triggers the block-diagonal attention
 mask path (see [Model § Attention paths](model.md#attention-paths)).
 
+A collator of your own may add `attention_group_ids`, `(batch,
+seq_len)` int64 ids: tokens of one document that share a nonnegative id
+see each other in both directions (negative means no group). The step
+passes them to the model only when the batch has them, and under PP
+hands them to every stage with `doc_ids`. Each stage loads the batch
+itself and seeds its RNGs with `seed + pp_rank`, so ids a collator
+draws at random differ from stage to stage.
+
 ### 2 · `maybe_no_sync`
 
 ```python

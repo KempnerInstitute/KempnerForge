@@ -481,6 +481,29 @@ class TestTextStep:
         result = session.step_fn(session, 0)
         assert result.loss > 0
 
+    def test_group_ids_reach_the_model_when_the_batch_has_them(self):
+        """A batch's ``attention_group_ids`` reach the model; a batch without them adds none."""
+        seen: list[dict[str, Any]] = []
+
+        class GroupAwareModel(TinyTextModel):
+            def forward(self, input_ids, doc_ids=None, **kwargs):
+                seen.append(kwargs)
+                return super().forward(input_ids, doc_ids)
+
+        plain = {
+            "input_ids": torch.zeros(2, 4, dtype=torch.long),
+            "labels": torch.zeros(2, 4, dtype=torch.long),
+        }
+        groups = torch.tensor([[0, 0, -1, -1], [-1, 1, 1, -1]])
+        session = make_session(
+            make_config(grad_accum_steps=2),
+            model=GroupAwareModel(),
+            data=DataPipeline(dataloader=[{**plain, "attention_group_ids": groups}, plain]),
+        )
+        session.step_fn(session, 0)
+        assert [set(kwargs) for kwargs in seen] == [{"attention_group_ids"}, set()]
+        assert torch.equal(seen[0]["attention_group_ids"], groups)
+
 
 class TestAutocastFallback:
     """``TrainingSession.autocast_dtype`` puts the step body's forward under ``torch.autocast``."""
@@ -4563,9 +4586,10 @@ class TestPipelineStep:
 
 
 class TestPipelineStepPacked:
-    """``doc_ids`` reaches the schedule as a kwarg, on every rank.
+    """``doc_ids``, and ``attention_group_ids`` with them, reach the schedule as kwargs, on
+    every rank.
 
-    Two reasons it cannot be positional. A schedule hands positional args to
+    Two reasons they cannot be positional. A schedule hands positional args to
     stage 0 only, so later stages would never see them; and a positional arg
     becomes an inter-stage activation, which ``PipelineStage`` marks as
     requiring grad without checking dtype -- so an integer tensor fails as soon
@@ -4573,7 +4597,12 @@ class TestPipelineStepPacked:
     still runs, it just attends across document boundaries.
     """
 
-    def _packed_session(self, monkeypatch, rank, size, sched, *, packed=True):
+    GROUPS = ((0, 0, -1, -1, 1, 1, -1, -1),) * 2
+    """Each document's first two tokens see each other."""
+
+    def _packed_session(
+        self, monkeypatch, rank, size, sched, *, packed=True, groups=False, **replaced
+    ):
         import kempnerforge.training.loop as loop
         from kempnerforge.training.runtime import PipelineBundle
 
@@ -4587,6 +4616,9 @@ class TestPipelineStepPacked:
         }
         if packed:
             batch["doc_ids"] = torch.tensor([[0] * 4 + [1] * 4] * 2)
+        if groups:
+            batch["attention_group_ids"] = torch.tensor(self.GROUPS)
+        batch.update(replaced)
 
         config = make_config()
         config.distributed.pp = size
@@ -4611,6 +4643,52 @@ class TestPipelineStepPacked:
             and torch.equal(a, call["kwargs"]["doc_ids"])
             for a in call["args"][1:]
         ), f"{label} stage passed doc_ids positionally"
+
+    @pytest.mark.parametrize("rank,size,label", [(0, 2, "first"), (1, 2, "last"), (1, 3, "middle")])
+    def test_group_ids_arrive_as_a_kwarg(self, monkeypatch, rank, size, label):
+        """A batch's ``attention_group_ids`` reach every stage as ``doc_ids`` do."""
+        sched = FakeSchedule()
+        session = self._packed_session(monkeypatch, rank, size, sched, groups=True)
+        session.step_fn(session, 0)
+
+        call = sched.calls[0]
+        assert set(call["kwargs"]) == {"doc_ids", "attention_group_ids"}, f"{label} stage"
+        assert torch.equal(call["kwargs"]["attention_group_ids"], torch.tensor(self.GROUPS))
+        assert len(call["args"]) == int(rank == 0), f"{label} stage passed ids positionally"
+
+    @pytest.mark.parametrize(
+        ("replaced", "match"),
+        [
+            (
+                {"attention_group_ids": torch.tensor(GROUPS, dtype=torch.int32)},
+                r"attention_group_ids.dtype must be torch.long, got torch.int32",
+            ),
+            (
+                {"doc_ids": torch.tensor([[0] * 4 + [1] * 3] * 2)},
+                r"doc_ids must have shape \(batch, seq_len\) = \(2, 8\), got \(2, 7\)",
+            ),
+            (
+                {"attention_group_ids": torch.tensor(((0, 0, -1, -1, 1, 1, -1),) * 2)},
+                r"attention_group_ids must have shape \(batch, seq_len\) = \(2, 8\), got \(2, 7\)",
+            ),
+        ],
+        ids=["int32-group-ids", "short-doc-ids", "short-group-ids"],
+    )
+    @pytest.mark.parametrize("rank,size,label", [(0, 2, "first"), (1, 2, "last"), (1, 3, "middle")])
+    def test_malformed_ids_are_refused_before_the_schedule(
+        self, monkeypatch, rank, size, label, replaced, match
+    ):
+        """Every stage refuses ids a stage's forward would refuse, before the schedule runs.
+
+        A stage after the first reaches its forward only once the previous stage's activations
+        arrive, so ids refused there alone fail the first stage and leave the others waiting
+        in their receive. ``TestPipelineStepRefusesMalformedIds`` runs the real stages.
+        """
+        sched = FakeSchedule()
+        session = self._packed_session(monkeypatch, rank, size, sched, groups=True, **replaced)
+        with pytest.raises(ValueError, match=match):
+            session.step_fn(session, 0)
+        assert sched.calls == [], f"{label} stage reached the schedule"
 
     def test_unpacked_batch_sends_no_doc_ids(self, monkeypatch):
         """An unpacked run must not grow a kwarg it never had."""
@@ -6236,16 +6314,26 @@ class TestEosFromTokenizer:
 
 class TestPpBuildFlags:
     def test_fp8_and_compile_are_applied_on_the_pp_path(self, monkeypatch):
+        """The stage is compiled in place, so the build returns the stage itself."""
         stage, calls = FakeStageModule(), {}
         entry = _stub_pp(monkeypatch, stage, calls)
         compiled: list = []
-        monkeypatch.setattr(torch, "compile", lambda m: compiled.append(m) or m)
+
+        def fake_compile(target):
+            """Like ``torch.compile``: a module comes back wrapped, a function as a new one."""
+            compiled.append(target)
+            if isinstance(target, nn.Module):
+                return nn.Sequential(target)
+            return lambda *args, **kwargs: target(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "compile", fake_compile)
 
         config = make_config()
         config.distributed.pp = 2
         config.train.mixed_precision = "fp8"
         config.train.compile_model = True
 
-        entry.build_model(config, _pp_runtime(), "LOSS")
+        model, _ = entry.build_model(config, _pp_runtime(), "LOSS")
         assert calls.get("apply_float8") is True
-        assert compiled and compiled[0] is stage
+        assert model is stage
+        assert [getattr(fn, "__self__", None) for fn in compiled] == [stage]
