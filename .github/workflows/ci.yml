@@ -106,14 +106,15 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv venv
-      # pytest and rich stay at the versions uv.lock holds (9.0.2 and 14.3.3): from pytest 9.1 a
-      # test that sets propagate=True captures each record twice, and from rich 14.3.4 importing
-      # httpx draws from Python's global random, which moves the RNG stream that
-      # test_streaming_resume.py checks.
+      # .github/dependency-floors-constraints.txt pins every package this job installs, so a new
+      # release cannot change them; scripts/pin_dependency_floors.py writes it from pyproject.toml.
+      - name: Check that the pins are current with pyproject.toml
+        run: uv run --no-sync python scripts/pin_dependency_floors.py --check
       - name: Install every runtime dependency at its lower bound
         run: >-
           uv pip install --resolution lowest-direct -e . --group video
-          "pytest>=9.0.2" "pytest-timeout>=2.4.0" --constraint <(echo "rich<14.3.4")
+          "pytest>=9.0.2" "pytest-timeout>=2.4.0"
+          --constraint .github/dependency-floors-constraints.txt
       - run: uv pip list
       # lowest-direct installs the lowest version the other requirements allow, not the declared
       # bound, so a bound set below what they allow would pass here without ever being installed.
