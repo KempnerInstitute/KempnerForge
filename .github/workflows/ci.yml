@@ -155,7 +155,7 @@ jobs:
       - if: needs.changes.outputs.code != 'true' && needs.changes.outputs.doc_pages == 'true'
         run: test "${{ needs.unit-tests-doc-pages.result }}" = "success"
 
-  gpu-tests:
+  integration-cpu:
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch'
     steps:
