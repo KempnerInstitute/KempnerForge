@@ -3458,15 +3458,9 @@ class TestAFailedSaveCommitsNothing:
         assert any("No space left" in message for message in warned), warned
 
 
-def _save_past_a_hung_write(rank: int, world: int, port: int, ckpt_dir: str) -> None:
-    """Save step 1 while rank 1's write hangs, then step 2: both ranks raise, at once."""
-    from datetime import timedelta
-    from unittest.mock import patch
-
-    from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
-    from kempnerforge.checkpoint.manager import CheckpointManager
-
-    release = threading.Event()
+def _held_on_rank_one(rank: int, release: threading.Event):
+    """A ``dcp.async_save`` whose write runs on rank 1 until ``release`` is set, and ends at
+    once on any other rank."""
 
     def async_save(state_dict, checkpoint_id, process_group=None):
         written: Future[None] = Future()
@@ -3481,6 +3475,18 @@ def _save_past_a_hung_write(rank: int, world: int, port: int, ckpt_dir: str) -> 
             written.set_result(None)
         return written
 
+    return async_save
+
+
+def _save_past_a_hung_write(rank: int, world: int, port: int, ckpt_dir: str) -> None:
+    """Save step 1 while rank 1's write hangs, then step 2: both ranks raise, at once."""
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    release = threading.Event()
     config = CheckpointConfig(
         dir=ckpt_dir, async_mode=AsyncCheckpointMode.async_, wait_timeout_sec=1.0
     )
@@ -3488,7 +3494,7 @@ def _save_past_a_hung_write(rank: int, world: int, port: int, ckpt_dir: str) -> 
     with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
         model = torch.nn.Linear(4, 4)
         manager = CheckpointManager(config, model, torch.optim.SGD(model.parameters(), lr=0.1))
-        with patch.object(dcp, "async_save", async_save):
+        with patch.object(dcp, "async_save", _held_on_rank_one(rank, release)):
             manager.save(step=1)
             if rank == 1:
                 raised, match = CheckpointWriteTimeout, "step_1"
@@ -3509,12 +3515,54 @@ def _save_past_a_hung_write(rank: int, world: int, port: int, ckpt_dir: str) -> 
         assert latest.resolve() == (Path(ckpt_dir) / "step_3").resolve()
 
 
+def _wait_past_a_hung_stage_write(rank: int, world: int, port: int, ckpt_dir: str) -> None:
+    """Each rank saves a pipeline stage of its own, and rank 1's write of step 1 hangs: the
+    wait raises on both ranks, and step 1 is never committed."""
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    release = threading.Event()
+    config = CheckpointConfig(
+        dir=ckpt_dir, async_mode=AsyncCheckpointMode.async_, wait_timeout_sec=1.0
+    )
+    latest = Path(ckpt_dir) / "latest"
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
+        stages = [dist.new_group([r], backend="gloo") for r in range(world)]
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        manager = CheckpointManager(
+            config, model, optimizer, process_group=stages[rank], pp_rank=rank, pp_size=world
+        )
+        with patch.object(dcp, "async_save", _held_on_rank_one(rank, release)):
+            manager.save(step=1)
+            if rank == 1:
+                stage = Path(ckpt_dir) / "step_1" / "pp1"
+                raised, match = CheckpointWriteTimeout, re.escape(f"write of {stage} did not end")
+            else:
+                raised, match = RuntimeError, r"Checkpoint save failed on ranks \[1\]"
+            with pytest.raises(raised, match=match):
+                manager.wait()
+            assert not latest.exists()
+            release.set()
+            manager.wait()
+            assert not latest.exists()
+            manager.save(step=3)
+            manager.wait()
+        assert latest.resolve() == (Path(ckpt_dir) / "step_3").resolve()
+
+
 class TestWaitTimeout:
     """``checkpoint.wait_timeout_sec`` bounds each wait for an async write.
 
     A write still running when the wait runs out raises ``CheckpointWriteTimeout``, naming
     its checkpoint, instead of blocking the run with no error. The save stays pending, so
-    no second write starts while it runs, and nothing commits ``latest`` to its step.
+    no second write starts while it runs, and ``latest`` never names a step whose write did
+    not finish.
     """
 
     @pytest.fixture
@@ -3556,8 +3604,9 @@ class TestWaitTimeout:
 
     def test_a_wait_that_runs_out_names_the_write_and_keeps_it_pending(self, held, tmp_path):
         """The wait raises after about the timeout, naming the checkpoint, the timeout and
-        the writer thread still running; once the write ends, the next wait drains it."""
-        from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+        the writer thread still running; once the write ends, the next wait drains it. The
+        error is imported from the package, which exports it."""
+        from kempnerforge.checkpoint import CheckpointWriteTimeout
 
         release, _ = held
         ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_, wait_timeout_sec=0.5)
@@ -3685,6 +3734,11 @@ class TestWaitTimeout:
         """The agreement after the wait carries the timeout to the other rank, which raises
         naming it rather than waiting; both stay in step for the next wait and save."""
         spawn(_save_past_a_hung_write, 2, str(tmp_path))
+
+    def test_a_hung_stage_write_fails_every_stage_and_commits_nothing(self, tmp_path):
+        """Under PP the error names the stage directory, ``step_N/ppK``, and the stage
+        agreement in ``wait()`` makes every rank raise before rank 0 can commit."""
+        spawn(_wait_past_a_hung_stage_write, 2, str(tmp_path))
 
 
 class TestDurableTrainState:

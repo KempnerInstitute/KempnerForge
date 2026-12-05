@@ -1565,6 +1565,7 @@
         "tests/unit/test_checkpoint.py::TestFlushPendingSave",
         "tests/unit/test_checkpoint.py::TestHasPendingSave",
         "tests/unit/test_checkpoint.py::TestAFailedSaveCommitsNothing",
+        "tests/unit/test_checkpoint.py::TestWaitTimeout",
         "tests/unit/test_pipeline_checkpoint.py::TestAFailedSaveFailsEveryRank",
         "tests/unit/test_checkpoint.py::TestPeekSavedStep",
         "tests/unit/test_checkpoint.py::TestSaveVLMFreezeMetadata",
@@ -2070,7 +2071,7 @@
           "TestLoadVLMFreezeCompare(9)",
           "TestAsyncLatestSymlinkSafety(32)",
           "TestAFailedSaveCommitsNothing(20)",
-          "TestWaitTimeout(12)",
+          "TestWaitTimeout(13)",
           "TestDurableTrainState(6)",
           "TestSyncBarrierGroup(6)",
           "TestCheckpointManagerLoad(3)",
@@ -2089,7 +2090,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 386
+        "count": 387
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [
