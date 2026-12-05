@@ -313,7 +313,8 @@ submodules too. A value other than `"always"`, `"router"` or `None` fails
 the build. An unmarked `nn.Linear` head is orthogonalized like any hidden
 matrix. At debug level, which KempnerForge's logger prints on rank 0, the
 builder lists the names it orthogonalizes, each index as `*`, with a
-count per name.
+count per name. The names leave out the `torch.compile` and
+activation-checkpointing wrappers, as checkpoint names do.
 
 A resume needs the split its checkpoint was saved with. One saved before
 Muon routed by module, from a model whose embedding or head Muon then

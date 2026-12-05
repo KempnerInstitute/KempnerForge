@@ -835,7 +835,7 @@
         "_newton_schulz(G, steps) -> Tensor",
         "_orthogonalize_slices(stack, newton_schulz) -> Tensor (Newton-Schulz of each matrix of a 3-D stack)",
         "_muon_matrices(model, *, routers) -> (set[Tensor], set[Tensor]) (the nn.Linear weights, and the packed expert weights of every packed MoEMLP, which optimizer.muon_packed_experts gives Muon in batched groups; both less every parameter of a module whose muon_exempt is 'always', or 'router' unless routers; refuses other values)",
-        "_name_patterns(model, params) -> str (the names with each index as *, and each pattern's count; Muon's build logs them at debug level)",
+        "_name_patterns(model, params) -> str (the names without the activation-checkpoint and torch.compile wrappers, each index as *, and each pattern's count; Muon's build logs them at debug level)",
         "_should_decay(name, param, scope) -> bool"
       ],
       "globals": [

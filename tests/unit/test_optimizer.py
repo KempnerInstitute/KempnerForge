@@ -12,6 +12,7 @@ import torch.nn as nn
 from torch.overrides import TorchFunctionMode
 
 from kempnerforge.config.schema import ModelConfig, OptimizerConfig
+from kempnerforge.distributed.parallel import apply_ac
 from kempnerforge.model.mlp import build_mlp
 from kempnerforge.model.moe import MoEMLP, build_moe
 from kempnerforge.model.moma import ExpertChoiceMoE, ExpertChoiceSigmoidRouter
@@ -856,14 +857,16 @@ class TestMuonRouting:
         with pytest.raises(ValueError, match=r"head sets muon_exempt = True; Muon takes 'always'"):
             build_optimizer(model, OptimizerConfig(name="muon"))
 
-    @pytest.mark.parametrize("wrapper", [None, "compile"])
+    @pytest.mark.parametrize("wrapper", [None, "compile", "checkpoint"])
     def test_build_logs_the_orthogonalized_names(self, caplog, monkeypatch, wrapper):
         """At debug level, each orthogonalized name with its indices as *, and its count, named
-        as in the model that torch.compile wraps."""
+        without the torch.compile and activation-checkpoint wrappers."""
         monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
         model = self._model(n_layers=2, num_experts=4, moe_top_k=2)
         if wrapper == "compile":
             model = torch.compile(model)
+        elif wrapper == "checkpoint":
+            assert apply_ac(model, "full") == 2
         with caplog.at_level(logging.DEBUG, logger="kempnerforge.training.optimizer"):
             build_optimizer(model, OptimizerConfig(name="muon"))
         [logged] = [

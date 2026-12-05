@@ -30,6 +30,7 @@ from typing import Any, ClassVar
 import torch
 from torch.distributed._composable.fsdp import FSDPModule
 
+from kempnerforge.checkpoint.expert_layout import state_dict_name
 from kempnerforge.config.optimizer import (
     MUON_ADJUST_LR_MODES,
     MUON_NS_DTYPES,
@@ -747,12 +748,13 @@ def _name_patterns(model: torch.nn.Module, params: Iterable[torch.Tensor]) -> st
     """The names of ``params`` in ``model`` with each index as ``*``, and each pattern's count.
 
     ``layers.0.attention.q_proj.weight`` and ``layers.1.attention.q_proj.weight`` read
-    ``layers.*.attention.q_proj.weight (2)``.
+    ``layers.*.attention.q_proj.weight (2)``. The names leave out the activation-checkpoint and
+    ``torch.compile`` wrappers, as state-dict names do (see ``state_dict_name``).
     """
     wanted = set(params)
     counts = Counter(
-        ".".join("*" if part.isdigit() else part for part in name.split("."))
-        for name, param in getattr(model, "_orig_mod", model).named_parameters()
+        ".".join("*" if part.isdigit() else part for part in state_dict_name(name).split("."))
+        for name, param in model.named_parameters()
         if param in wanted
     )
     return ", ".join(f"{pattern} ({count})" for pattern, count in sorted(counts.items()))
