@@ -13,7 +13,7 @@ from torch.overrides import TorchFunctionMode
 
 from kempnerforge.config.schema import ModelConfig, OptimizerConfig
 from kempnerforge.model.mlp import build_mlp
-from kempnerforge.model.moe import MoEMLP
+from kempnerforge.model.moe import MoEMLP, build_moe
 from kempnerforge.model.moma import ExpertChoiceMoE, ExpertChoiceSigmoidRouter
 from kempnerforge.model.router import SigmoidTopKRouter, SoftmaxTopKRouter
 from kempnerforge.model.transformer import Transformer
@@ -184,6 +184,42 @@ class TestMuon:
         assert empty.shape == shape
         expected = -0.1 * _muon_update_scale("original", 4, 8) * _newton_schulz(weight.grad)
         torch.testing.assert_close(weight.data, expected)
+
+    @pytest.mark.parametrize("shape", [(3, 4, 16), (3, 16, 4)])
+    @pytest.mark.parametrize("adjust_lr", ["original", "match_rms_adamw", "spectral_unclamped"])
+    def test_batched_group_steps_each_matrix_as_its_linear_weight(self, adjust_lr, shape):
+        """Each (in, out) matrix of a batched weight steps by NS of its own update, scaled as
+        the out x in Linear weight it stands for."""
+        torch.manual_seed(0)
+        weight = nn.Parameter(torch.zeros(shape))
+        weight.grad = torch.randn(shape)
+        groups = [{"params": [weight], "batched": True}]
+        Muon(groups, [{"params": []}], lr=0.1, adjust_lr=adjust_lr).step()
+        _, n_in, n_out = shape
+        for matrix, grad in zip(weight.data, weight.grad, strict=True):
+            expected = -0.1 * _muon_update_scale(adjust_lr, n_out, n_in) * _newton_schulz(grad)
+            torch.testing.assert_close(matrix, expected)
+
+    @pytest.mark.parametrize("orthogonalize", ["local", "exact"])
+    def test_batched_group_steps_a_shard_with_no_matrices(self, orthogonalize):
+        """A rank holds no experts of a packed weight with fewer experts than FSDP2 shards. It
+        steps that weight and the rest of its group, the rest as it would without that weight."""
+        torch.manual_seed(0)
+        empty = nn.Parameter(torch.zeros(0, 4, 8))
+        weight = nn.Parameter(torch.zeros(2, 4, 8))
+        empty.grad = torch.zeros(0, 4, 8)
+        weight.grad = torch.randn(2, 4, 8)
+        groups = [{"params": [empty, weight], "batched": True}]
+        Muon(groups, [{"params": []}], lr=0.1, orthogonalize=orthogonalize).step()
+        assert empty.shape == (0, 4, 8)
+        for matrix, grad in zip(weight.data, weight.grad, strict=True):
+            expected = -0.1 * _muon_update_scale("original", 8, 4) * _newton_schulz(grad)
+            torch.testing.assert_close(matrix, expected)
+
+    def test_batched_group_refuses_a_weight_that_is_not_3d(self):
+        groups = [{"params": [nn.Parameter(torch.zeros(4, 4))], "batched": True}]
+        with pytest.raises(ValueError, match=r"3-D stacks of matrices, not weights of shapes"):
+            Muon(groups, [{"params": []}])
 
     def test_nesterov_orthogonalizes_the_lookahead(self):
         """With nesterov, Newton-Schulz sees grad + momentum * buffer."""
@@ -696,7 +732,8 @@ class TestMuon:
 
 
 class TestMuonRouting:
-    """Muon takes the hidden ``nn.Linear`` weights; its inner AdamW takes the rest."""
+    """Muon takes the hidden ``nn.Linear`` weights, and with ``muon_packed_experts`` the packed
+    expert weights; its inner AdamW takes the rest."""
 
     @staticmethod
     def _model(**overrides: Any) -> Transformer:
@@ -819,12 +856,77 @@ class TestMuonRouting:
         assert "router" not in logged
         assert "output_head" not in logged
 
-    def test_packed_experts_use_adam(self):
-        """Packed 3-D expert weights go to AdamW."""
+    @pytest.mark.parametrize("muon_packed_experts", [None, False, True])
+    def test_packed_experts_follow_muon_packed_experts(self, muon_packed_experts):
+        """Packed 3-D expert weights go to AdamW, or with muon_packed_experts to Muon in
+        batched groups after the others."""
         model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
         moe = model.layers["0"].mlp
-        _, adam = _split(build_optimizer(model, OptimizerConfig(name="muon")))
-        assert {moe.up_w, moe.down_w, moe.gate_w} <= adam
+        packed = {moe.up_w, moe.down_w, moe.gate_w}
+        options = {"muon_packed_experts": muon_packed_experts}
+        if muon_packed_experts is None:
+            options = {}
+        optimizer = build_optimizer(model, OptimizerConfig(name="muon", **options))
+        muon, adam = _split(optimizer)
+        batched = [bool(group.get("batched")) for group in optimizer.param_groups]
+        if muon_packed_experts:
+            stacks = {p for g in optimizer.param_groups if g.get("batched") for p in g["params"]}
+            assert stacks == packed
+            assert not packed & adam
+            assert batched == sorted(batched) and batched[0] is False
+        else:
+            assert packed <= adam
+            assert not packed & muon
+            assert not any(batched)
+
+    @pytest.mark.parametrize("adjust_lr", ["original", "match_rms_adamw", "spectral_unclamped"])
+    def test_packed_experts_step_as_the_same_experts_unpacked(self, adjust_lr):
+        """From the same seed, two steps with muon_packed_experts move each packed expert as
+        they move it unpacked, up to rounding."""
+        tokens = torch.randn(2, 16, 16, generator=torch.Generator().manual_seed(1))
+        layers = []
+        for packed in (False, True):
+            torch.manual_seed(0)
+            moe = build_moe(dim=16, hidden_dim=48, num_experts=4, top_k=2, packed_experts=packed)
+            config = OptimizerConfig(
+                name="muon", lr=0.02, muon_packed_experts=True, muon_adjust_lr=adjust_lr
+            )
+            optimizer = build_optimizer(moe, config)
+            start = {name: p.detach().clone() for name, p in moe.named_parameters()}
+            for _ in range(2):
+                moe(tokens).square().mean().backward()
+                optimizer.step()
+                optimizer.zero_grad()
+            moved = {name: (p - start[name]).abs().max() for name, p in moe.named_parameters()}
+            assert min(moved.values()) > 1e-3, moved
+            layers.append(moe)
+        unpacked, packed_moe = layers
+        for index, expert in enumerate(unpacked.experts):
+            for name in ("up", "down", "gate"):
+                weight = getattr(expert, f"{name}_proj").weight
+                torch.testing.assert_close(getattr(packed_moe, f"{name}_w")[index], weight.T)
+        torch.testing.assert_close(packed_moe.router.gate.weight, unpacked.router.gate.weight)
+
+    @pytest.mark.parametrize("muon_packed_experts", [False, True])
+    def test_build_says_where_packed_experts_go(self, caplog, monkeypatch, muon_packed_experts):
+        """Left to AdamW, the build says which flag gives them to Muon; on Muon, its debug list
+        names them apart from the matrices it orthogonalizes whole."""
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        config = OptimizerConfig(name="muon", muon_packed_experts=muon_packed_experts)
+        with caplog.at_level(logging.DEBUG, logger="kempnerforge.training.optimizer"):
+            build_optimizer(model, config)
+        records = [r for r in caplog.records if r.name == "kempnerforge.training.optimizer"]
+        info = " ".join(r.getMessage() for r in records if r.levelno == logging.INFO)
+        [debug] = [r.getMessage() for r in records if r.levelno == logging.DEBUG]
+        each = (
+            "; one expert at a time, layers.*.mlp.down_w (1), layers.*.mlp.gate_w (1), "
+            "layers.*.mlp.up_w (1)"
+        )
+        assert ("optimizer.muon_packed_experts = true orthogonalizes them" in info) is not (
+            muon_packed_experts
+        )
+        assert debug.endswith(each) is muon_packed_experts
 
 
 class TestAdamW:

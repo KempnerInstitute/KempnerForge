@@ -6,10 +6,17 @@ import pytest
 import torch
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
-from kempnerforge.training.optimizer import Muon, _newton_schulz
-from kempnerforge.training.orthogonalize import _row_chunks, orthogonalize_exact
+from kempnerforge.config.schema import OptimizerConfig
+from kempnerforge.model.moe import MoEMLP, build_moe
+from kempnerforge.training.optimizer import Muon, _newton_schulz, build_optimizer
+from kempnerforge.training.orthogonalize import (
+    _row_chunks,
+    holds_whole_matrices,
+    orthogonalize_exact,
+)
 from tests.gloo_ranks import gloo_group, spawn
 
 
@@ -103,6 +110,68 @@ def _check_muon_rank(rank: int, world: int, port: int, orthogonalize: str, optio
         assert torch.equal(sharded.to_local(), expected)
 
 
+def _check_packed_experts_rank(rank: int, world: int, port: int, orthogonalize: str) -> None:
+    """Train a packed MoE layer under FSDP2 for two Muon steps and compare with one process.
+
+    Every rank sees the same tokens, so the gradient FSDP2 reduce-scatters is the one
+    process's, and FSDP2's ``Shard(0)`` leaves each rank two whole experts of the four.
+    """
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        tokens = torch.randn(2, 16, 16, generator=torch.Generator().manual_seed(1))
+        config = OptimizerConfig(
+            name="muon",
+            lr=0.02,
+            fused=False,
+            muon_packed_experts=True,
+            muon_orthogonalize=orthogonalize,
+        )
+
+        def train(shard: bool) -> MoEMLP:
+            torch.manual_seed(0)
+            moe = build_moe(dim=16, hidden_dim=48, num_experts=4, top_k=2, packed_experts=True)
+            if shard:
+                fully_shard(moe, mesh=mesh)
+            optimizer = build_optimizer(moe, config)
+            for _ in range(2):
+                moe(tokens).square().mean().backward()
+                optimizer.step()
+                optimizer.zero_grad()
+            return moe
+
+        sharded, single = train(shard=True), train(shard=False)
+        for name in ("up_w", "down_w", "gate_w"):
+            weight = getattr(sharded, name)
+            assert isinstance(weight, DTensor) and weight.placements == (Shard(0),)
+            rows = slice(2 * rank, 2 * rank + 2)
+            assert torch.equal(weight.to_local(), getattr(single, name).detach()[rows]), name
+
+
+def _check_split_matrices_rank(rank: int, world: int, port: int) -> None:
+    """A stack split along its first dim holds whole matrices; one split inside them does not,
+    and exact Muon refuses it, while local Muon steps each rank's part of each matrix."""
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (world,))
+        full = torch.randn(2, 4, 8, generator=torch.Generator().manual_seed(0))
+        assert holds_whole_matrices(full)
+        for placement, whole in ((Shard(0), True), (Replicate(), True), (Shard(1), False)):
+            assert holds_whole_matrices(distribute_tensor(full, mesh, [placement])) is whole
+        for orthogonalize in ("exact", "local"):
+            weight = nn.Parameter(distribute_tensor(torch.zeros(2, 4, 8), mesh, [Shard(2)]))
+            weight.grad = distribute_tensor(full, mesh, [Shard(2)])
+            groups = [{"params": [weight], "batched": True}]
+            optimizer = Muon(groups, [{"params": []}], lr=0.1, orthogonalize=orthogonalize)
+            if orthogonalize == "exact":
+                split = r"weights of shapes \[\(2, 4, 8\)\] are split other than along"
+                with pytest.raises(RuntimeError, match=split):
+                    optimizer.step()
+                continue
+            optimizer.step()
+            for matrix, grad in zip(weight.to_local(), weight.grad.to_local(), strict=True):
+                expected = -0.1 * _newton_schulz(grad)
+                torch.testing.assert_close(matrix, expected)
+
+
 class TestRowChunks:
     @pytest.mark.parametrize(("rows", "world"), [(10, 4), (3, 4), (8, 2), (7, 3)])
     def test_matches_torch_chunk(self, rows, world):
@@ -140,3 +209,13 @@ class TestMuonOnRowShards:
     def test_step_matches_unsharded_muon(self, orthogonalize, options):
         """Exact steps a shard as rows of the full matrix; local steps it as its own matrix."""
         spawn(_check_muon_rank, 2, orthogonalize, options)
+
+
+class TestMuonOnPackedExperts:
+    @pytest.mark.parametrize("orthogonalize", ["local", "exact"])
+    def test_fsdp2_packed_experts_match_one_process(self, orthogonalize):
+        """Each rank holds whole experts, so both modes step them as one process does."""
+        spawn(_check_packed_experts_rank, 2, orthogonalize)
+
+    def test_exact_refuses_a_stack_split_inside_its_matrices(self):
+        spawn(_check_split_matrices_rank, 2)

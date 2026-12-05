@@ -105,11 +105,13 @@ module that owns it, with
 - **Muon group**: the weight of every `nn.Linear`, whatever its shape,
   except in a module that sets `muon_exempt`: the output head, and the
   MoE router gates unless `muon_router = true`. That leaves the
-  attention, MLP and unpacked expert projections.
+  attention, MLP and unpacked expert projections. With
+  `muon_packed_experts = true` it also takes the packed expert weights,
+  one expert at a time.
 - **AdamW fallback group**: the token embedding and output head, any
   other `nn.Embedding` or conv kernel, MoE router gates (unless
-  `muon_router = true`), packed expert weights, and 1D params (biases,
-  norm scales).
+  `muon_router = true`), packed expert weights (unless
+  `muon_packed_experts = true`), and 1D params (biases, norm scales).
 
 The builder logs the two counts. For `7b_16gpu_muon.toml`:
 

@@ -266,6 +266,7 @@ muon_adjust_lr = "original"
 muon_orthogonalize = "local"
 muon_ns_dtype = "fp32"
 muon_router = false
+muon_packed_experts = false
 # muon_adam_lr omitted -> the internal AdamW uses Muon's LR
 weight_decay = 0.1
 betas = [0.9, 0.95]                     # used by the internal AdamW
@@ -288,8 +289,11 @@ the module that owns it rather than by its shape:
   rectangular: attention, MLP, expert, cross-attention and adapter
   projections.
 - `nn.Embedding` tables (the token embedding, a vision tower's position
-  embedding), conv kernels (a vision tower's patch embedding), packed 3-D
-  expert weights, norms and biases → internal AdamW fallback.
+  embedding), conv kernels (a vision tower's patch embedding), norms and
+  biases → internal AdamW fallback.
+- Packed 3-D expert weights (`model.moe_packed_experts = true`) → internal
+  AdamW fallback, or Muon one expert at a time with
+  `muon_packed_experts = true` (see [Packed experts](#packed-experts)).
 - Every parameter of a module that sets `muon_exempt = "always"`, as the
   output head (`OutputHead`) does → internal AdamW fallback.
 - Every parameter of a module that sets `muon_exempt = "router"`, as the
@@ -313,10 +317,10 @@ count per name.
 
 A resume needs the split its checkpoint was saved with. One saved before
 Muon routed by module, from a model whose embedding or head Muon then
-orthogonalized, or saved with the other `muon_router`, fails to load and
-names the parameters that moved. A Muon checkpoint saved before the inner
-AdamW was checkpointed is the exception — see
-[DCP model § Loading](../checkpointing/dcp-model.md#loading).
+orthogonalized, or saved with the other `muon_router` or
+`muon_packed_experts`, fails to load and names the parameters that moved.
+A Muon checkpoint saved before the inner AdamW was checkpointed is the
+exception; see [DCP model § Loading](../checkpointing/dcp-model.md#loading).
 
 DTensor / FSDP2 notes:
 
@@ -402,6 +406,37 @@ The shipped
 [`7b_16gpu_muon.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_muon.toml)
 combines Muon with z-loss + chunked cross-entropy as an integration
 test of all three features together.
+
+### Packed experts
+
+With `model.moe_packed_experts = true` an MoE layer keeps its experts'
+weights as `up_w`, `down_w` and, under SwiGLU, `gate_w`: one
+`(num_experts, in, out)` tensor per projection, each expert's slice the
+transpose of the `nn.Linear` weight it replaces. By default Muon leaves
+them to the internal AdamW, as it did before the option existed, while
+the same experts unpacked are `nn.Linear` weights and get Muon, so the
+flag meant for grouped-GEMM speed also changes the optimizer of most of
+an MoE model's parameters. The build logs a line saying so.
+
+`muon_packed_experts = true` gives them Muon. They go in param groups
+marked `batched`, after the other Muon groups, and each step runs
+Newton-Schulz on every expert's `in × out` slice and takes the update
+scale for the `out × in` weight that slice stands for. From the same seed,
+packed and unpacked experts then take the same steps, up to rounding.
+Newton-Schulz runs once per expert, as it does on unpacked experts. FSDP2
+shards the packed tensors by expert (`Shard(0)`), expert parallelism gives
+each rank whole experts, and tensor parallelism leaves experts whole, so
+every rank holds whole slices: `"local"` and `"exact"` give the same,
+full-matrix update, and neither gathers anything. `"exact"` refuses a
+layout that splits a slice.
+
+The default is `false` so that packed-MoE Muon checkpoints saved without
+the option still resume. Turning it on, or off, moves the packed weights
+to the other optimizer, and a resume across the change is refused,
+naming them. To switch a run, continue from its weights with a fresh
+optimizer: `checkpoint.load_path` set to the checkpoint and
+`checkpoint.exclude_from_loading = ["optimizer"]`, with a
+`checkpoint.dir` that holds no checkpoint yet.
 
 ## Picking one
 

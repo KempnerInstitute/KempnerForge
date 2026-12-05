@@ -371,7 +371,8 @@ orthogonalized before it routed parameters by module has a saved
 `momentum_buffer` where its AdamW now keeps `exp_avg`, `exp_avg_sq` and
 `step`. The same holds for any other parameter that change moved, such
 as a vision tower's position table or an MQA key projection, for a
-router gate when `optimizer.muon_router` changes, and for every
+router gate when `optimizer.muon_router` changes, for the packed expert
+weights when `optimizer.muon_packed_experts` changes, and for every
 parameter when `optimizer.name` changes. The load compares the template's state
 entries with the checkpoint's metadata before reading anything and fails
 naming those parameters, instead of leaving `dcp.load` to stop at the

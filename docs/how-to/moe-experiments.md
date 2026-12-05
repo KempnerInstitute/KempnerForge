@@ -225,7 +225,10 @@ Replaces the `ModuleList` of experts with three packed
 
 At 8 experts the win is marginal; at 16+ it's worth the flag. Default
 is off because the EP integration (slicing packed tensors on the
-expert axis) is newer than the unpacked path.
+expert axis) is newer than the unpacked path. Under Muon, also set
+`optimizer.muon_packed_experts = true`, or the packed experts train on
+Muon's AdamW fallback (see
+[Optimizers § Packed experts](../training/optimizers.md#packed-experts)).
 
 ## Composition caveats
 

@@ -24,7 +24,7 @@ import fnmatch
 import functools
 import logging
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar
 
 import torch
@@ -37,7 +37,8 @@ from kempnerforge.config.optimizer import (
 )
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import OptimizerConfig
-from kempnerforge.training.orthogonalize import orthogonalize_exact
+from kempnerforge.model.moe import MoEMLP
+from kempnerforge.training.orthogonalize import holds_whole_matrices, orthogonalize_exact
 
 logger = logging.getLogger(__name__)
 
@@ -368,6 +369,16 @@ def _orthogonalize_matrix(
     return _newton_schulz(matrix.to(dtype), steps=steps).to(matrix.dtype)
 
 
+def _orthogonalize_slices(
+    stack: torch.Tensor, newton_schulz: Callable[[torch.Tensor], torch.Tensor]
+) -> torch.Tensor:
+    """``newton_schulz`` of each matrix ``stack[i]`` of a 3-D ``stack``, stacked alike."""
+    out = torch.empty_like(stack)
+    for index, matrix in enumerate(stack):
+        out[index] = newton_schulz(matrix)
+    return out
+
+
 def _muon_update_scale(adjust_lr: str, rows: int, cols: int) -> float:
     """Factor on Muon's orthogonalized update for a ``rows`` x ``cols`` matrix."""
     if adjust_lr == "match_rms_adamw":
@@ -414,6 +425,14 @@ class Muon(torch.optim.Optimizer):
     three decades, the cosine similarity drops to 0.62 to 0.91, at 0.97 to
     1.21 times the RMS. ``orthogonalize="exact"`` gives the full-matrix update.
 
+    A param group with ``batched`` set holds 3-D weights, each a stack of ``(in, out)``
+    matrices along its first dim, as a packed MoE layer stores its experts. Newton-Schulz runs
+    on each matrix, and the update scale takes it as ``out`` rows by ``in`` columns, the shape
+    of the ``nn.Linear`` weight it stands for. FSDP2 and expert parallelism split such a
+    weight along its first dim, so every rank holds whole matrices and the update is the
+    full-matrix one under either ``orthogonalize``; ``"exact"`` refuses a layout that splits a
+    matrix.
+
     The AdamW fallback follows Muon's schedule: each step sets every AdamW
     group's rate to its base rate, its own ``lr`` or else ``adam_lr``, times
     the ratio of Muon's first group's current rate to that group's base rate.
@@ -423,7 +442,8 @@ class Muon(torch.optim.Optimizer):
     load that restores a schedule saved under another ``lr`` keeps ``adam_lr``.
 
     Args:
-        muon_params: Parameter groups for Muon (the hidden ``nn.Linear`` weights).
+        muon_params: Parameter groups for Muon (the hidden ``nn.Linear`` weights, and in
+            groups with ``batched`` set, packed expert weights).
         adam_params: Parameter groups for AdamW fallback (every other parameter).
         lr: Learning rate for Muon.
         momentum: Momentum coefficient (default 0.95).
@@ -444,6 +464,10 @@ class Muon(torch.optim.Optimizer):
             it is scaled and applied.
         adam_fused: Whether the AdamW fallback runs PyTorch's fused kernel; False runs its
             single-tensor loop. None fuses it when CUDA is available.
+
+    Raises:
+        ValueError: A setting is not one of its values, or a ``batched`` group holds a weight
+            that is not 3-D.
     """
 
     LEGACY_GROUP_DEFAULTS: ClassVar[dict[str, Any]] = {
@@ -509,6 +533,18 @@ class Muon(torch.optim.Optimizer):
             ns_dtype=ns_dtype,
         )
         super().__init__(muon_params, defaults)
+        unstacked = [
+            tuple(p.shape)
+            for group in self.param_groups
+            if group.get("batched", False)
+            for p in group["params"]
+            if p.ndim != 3
+        ]
+        if unstacked:
+            raise ValueError(
+                f"a batched param group holds 3-D stacks of matrices, not weights of shapes "
+                f"{unstacked}"
+            )
 
     @property
     def inner_optimizers(self) -> tuple[torch.optim.Optimizer, ...]:
@@ -587,6 +623,7 @@ class Muon(torch.optim.Optimizer):
             adjust_lr = group["adjust_lr"]
             orthogonalize = group["orthogonalize"]
             ns_dtype = _NS_DTYPES[group["ns_dtype"]]
+            batched = group.get("batched", False)
 
             params = [p for p in group["params"] if p.grad is not None]
             inputs = []
@@ -600,11 +637,21 @@ class Muon(torch.optim.Optimizer):
                 buf_local.mul_(momentum).add_(g_local)
                 inputs.append(g_local.add(buf_local, alpha=momentum) if nesterov else buf_local)
 
-            matrices = [x.flatten(1) for x in inputs]
+            matrices = inputs if batched else [x.flatten(1) for x in inputs]
             if ns_dtype != torch.float32:
                 matrices = [matrix.to(ns_dtype) for matrix in matrices]
             newton_schulz = functools.partial(_orthogonalize_matrix, steps=ns_steps, dtype=ns_dtype)
-            if orthogonalize == "exact":
+            if batched:
+                if orthogonalize == "exact":
+                    split = [tuple(p.shape) for p in params if not holds_whole_matrices(p)]
+                    if split:
+                        raise RuntimeError(
+                            "orthogonalize='exact' runs Newton-Schulz on the matrices of batched "
+                            f"weights that each rank holds whole, but the weights of shapes "
+                            f"{split} are split other than along their first dim"
+                        )
+                orthos = [_orthogonalize_slices(stack, newton_schulz) for stack in matrices]
+            elif orthogonalize == "exact":
                 orthos = orthogonalize_exact(params, matrices, newton_schulz)
             else:
                 orthos = [newton_schulz(matrix) for matrix in matrices]
@@ -613,7 +660,9 @@ class Muon(torch.optim.Optimizer):
                 p_local = _get_local_tensor(p)
                 update = ortho.view(x.shape).to(x.dtype)
 
-                if orthogonalize == "exact":
+                if batched:
+                    m, n = x.shape[2], x.shape[1]
+                elif orthogonalize == "exact":
                     m, n = p.shape[0], p.shape[1:].numel()
                 else:
                     m, n = ortho.shape
@@ -654,13 +703,17 @@ class Muon(torch.optim.Optimizer):
 MUON_EXEMPT = ("always", "router")
 
 
-def _muon_matrices(model: torch.nn.Module, *, routers: bool) -> set[torch.Tensor]:
-    """Return the ``nn.Linear`` weights Muon orthogonalizes.
+def _muon_matrices(
+    model: torch.nn.Module, *, routers: bool
+) -> tuple[set[torch.Tensor], set[torch.Tensor]]:
+    """Return the weights Muon orthogonalizes whole, and those it can take one expert at a time.
 
-    A module that sets ``muon_exempt``, on its class or on itself, leaves every parameter it
-    holds, its submodules' included, to the AdamW fallback: ``"always"``, as ``OutputHead``
-    sets, does so always, and ``"router"``, as the MoE routers set, unless ``routers``.
-    ``None`` exempts nothing.
+    The first set holds the ``nn.Linear`` weights. The second holds the packed
+    ``(E, in, out)`` expert weights of every ``MoEMLP`` that packs its experts, which Muon
+    takes with ``optimizer.muon_packed_experts``. A module that sets ``muon_exempt``, on its
+    class or on itself, leaves every parameter it holds, its submodules' included, to the
+    AdamW fallback: ``"always"``, as ``OutputHead`` sets, does so always, and ``"router"``,
+    as the MoE routers set, unless ``routers``. ``None`` exempts nothing.
 
     Raises:
         ValueError: A module sets ``muon_exempt`` to another value.
@@ -675,11 +728,19 @@ def _muon_matrices(model: torch.nn.Module, *, routers: bool) -> set[torch.Tensor
             )
         if exempt == "always" or (exempt == "router" and not routers):
             adamw.update(module.parameters())
-    return {
+    matrices = {
         module.weight
         for module in model.modules()
         if isinstance(module, torch.nn.Linear) and module.weight not in adamw
     }
+    stacks: set[torch.Tensor] = {
+        param
+        for module in model.modules()
+        if isinstance(module, MoEMLP) and module.packed_experts
+        for param in module._expert_params()
+        if param not in adamw
+    }
+    return matrices, stacks
 
 
 def _name_patterns(model: torch.nn.Module, params: Iterable[torch.Tensor]) -> str:
@@ -703,22 +764,29 @@ def _build_muon(
     config: OptimizerConfig,
     model: torch.nn.Module,
 ) -> torch.optim.Optimizer:
-    on_muon = _muon_matrices(model, routers=config.muon_router)
+    on_muon, stacks = _muon_matrices(model, routers=config.muon_router)
     muon_groups = []
+    batched_groups = []
     adam_groups = []
 
     for group in param_groups:
         muon_params = []
+        batched_params = []
         adam_params = []
         for p in group["params"]:
             if p in on_muon:
                 muon_params.append(p)
+            elif p in stacks and config.muon_packed_experts:
+                batched_params.append(p)
             else:
                 adam_params.append(p)
         if muon_params:
             muon_groups.append({**group, "params": muon_params})
+        if batched_params:
+            batched_groups.append({**group, "params": batched_params, "batched": True})
         if adam_params:
             adam_groups.append({**group, "params": adam_params})
+    muon_groups += batched_groups
 
     if not adam_groups:
         adam_groups = [{"params": [], "weight_decay": 0.0}]
@@ -731,9 +799,20 @@ def _build_muon(
     n_muon = sum(p.numel() for g in muon_groups for p in g["params"])
     n_adam = sum(p.numel() for g in adam_groups for p in g["params"])
     logger.info(f"Muon: {n_muon:,} params (NS-orthogonalized), {n_adam:,} params (AdamW fallback)")
+    n_stacked = sum(p.numel() for g in adam_groups for p in g["params"] if p in stacks)
+    if n_stacked:
+        logger.info(
+            f"Muon leaves {n_stacked:,} params of packed expert weights to AdamW; "
+            "optimizer.muon_packed_experts = true orthogonalizes them one expert at a time, "
+            "as Muon does unpacked experts"
+        )
     if logger.isEnabledFor(logging.DEBUG):
-        orthogonalized = [p for g in muon_groups for p in g["params"]]
-        logger.debug(f"Muon orthogonalizes {_name_patterns(model, orthogonalized)}")
+        whole = [p for g in muon_groups if not g.get("batched") for p in g["params"]]
+        sliced = [p for g in batched_groups for p in g["params"]]
+        parts = [_name_patterns(model, whole)] if whole else []
+        if sliced:
+            parts.append(f"one expert at a time, {_name_patterns(model, sliced)}")
+        logger.debug(f"Muon orthogonalizes {'; '.join(parts)}")
 
     return Muon(
         muon_groups,
