@@ -405,6 +405,7 @@ class TestSigLIPPoolingHead:
             parameter.grad = torch.ones_like(parameter)
         optimizer.step()
         manager.save(step=1)
+        moments = {name: optimizer.state[p]["exp_avg"] for name, p in saved.named_parameters()}
         expected = saved.state_dict()
         load_path = str(tmp_path / "with_head" / "step_1")
         heads = len(_head_params(saved))
@@ -431,7 +432,10 @@ class TestSigLIPPoolingHead:
         assert any("vision_tower.head." in m and "left unread" in m for m in messages), messages
         for key, value in loaded.state_dict().items():
             torch.testing.assert_close(value, expected[key], rtol=0, atol=0)
-        assert optimizer.state
+        for name, parameter in loaded.named_parameters():
+            torch.testing.assert_close(
+                optimizer.state[parameter]["exp_avg"], moments[name], rtol=0, atol=0
+            )
 
 
 class TestHFVisionEncoderMocked:
