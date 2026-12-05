@@ -13,8 +13,9 @@ rewrites that file with a hash of the inputs it read from ``pyproject.toml``.
 A package the file already pins keeps that version while the requirements allow
 it, and a package it does not pin yet takes its ``uv.lock`` version when they
 allow that. The declared dependencies get no such preference, so each resolves
-to its lower bound. To move every pin back to ``uv.lock``, delete the file and
-run the script.
+to its lower bound. To re-derive every pin from ``uv.lock`` where the floors
+allow it and ``uv.lock`` has a version for Linux, delete the file and run the
+script.
 
 ``--check`` only compares the recorded hash with ``pyproject.toml``, with no
 uv or network. The job runs it before its install, which would otherwise fail

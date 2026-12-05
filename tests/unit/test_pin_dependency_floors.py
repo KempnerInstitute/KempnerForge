@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -11,10 +12,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "pin_dependency_floors.py"
+WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 def _load(name: str):
@@ -88,17 +91,27 @@ class TestInputHash:
         assert pins_script.input_hash(reordered) == pins_script.input_hash(PYPROJECT)
 
     @pytest.mark.parametrize(
-        ("path", "value"),
+        ("entry", "value"),
         [
             (("project", "dependencies"), ["torch>=2.12", "numpy>=2.0.0"]),
             (("project", "dependencies"), ["torch>=2.12", "numpy>=1.26.1", "einops>=0.8.0"]),
             (("dependency-groups", "video"), ["av>=17.2.0"]),
             (("project", "requires-python"), ">=3.13"),
             (("tool", "uv", "sources"), {"torch": {"index": "pytorch-cu131"}}),
+            ("JOB_REQUIREMENTS", (*pins_script.JOB_REQUIREMENTS, "pytest-xdist>=3.6.1")),
+            ("PYTHON_VERSION", "3.13"),
+            ("PYTHON_PLATFORM", "aarch64-manylinux_2_28"),
         ],
     )
-    def test_a_changed_input_changes_it(self, path, value):
-        assert pins_script.input_hash(_changed(path, value)) != pins_script.input_hash(PYPROJECT)
+    def test_a_changed_input_changes_it(self, entry, value, monkeypatch):
+        """``entry`` is a path into ``pyproject.toml``, or a constant of the script's own."""
+        before = pins_script.input_hash(PYPROJECT)
+        if isinstance(entry, str):
+            monkeypatch.setattr(pins_script, entry, value)
+            changed = PYPROJECT
+        else:
+            changed = _changed(entry, value)
+        assert pins_script.input_hash(changed) != before
 
     @pytest.mark.parametrize(
         ("path", "value"),
@@ -272,6 +285,12 @@ class TestCheck:
 class TestThisRepo:
     """The committed pins: current, at every declared floor, and the ones the floor leg uses."""
 
+    @staticmethod
+    def _floor_leg_runs() -> list[str]:
+        """The ``run`` command of each step of the floor leg's job, ``""`` for an action."""
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        return [step.get("run", "") for step in workflow["jobs"]["unit-tests-floors"]["steps"]]
+
     def test_the_pins_are_current_as_the_floor_leg_checks_them(self):
         command = [sys.executable, str(SCRIPT), "--check"]
         result = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
@@ -288,12 +307,25 @@ class TestThisRepo:
         }
         assert {name: pinned.get(name) for name in bounds} == bounds
 
-    def test_the_floor_leg_installs_with_these_pins(self):
-        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        expected = [
-            *(f'"{requirement}"' for requirement in pins_script.JOB_REQUIREMENTS),
-            *(f"--group {group}" for group in pins_script.GROUPS),
-            f"--constraint {pins_script.CONSTRAINTS.relative_to(ROOT).as_posix()}",
-            "python scripts/pin_dependency_floors.py --check",
-        ]
-        assert [text for text in expected if text not in workflow] == []
+    def test_the_floor_leg_checks_the_pins_before_its_install(self):
+        runs = self._floor_leg_runs()
+        checks = [i for i, run in enumerate(runs) if "pin_dependency_floors.py --check" in run]
+        installs = [i for i, run in enumerate(runs) if run.startswith("uv pip install ")]
+        assert len(checks) == len(installs) == 1 and checks[0] < installs[0], runs
+
+    def test_the_floor_leg_installs_what_the_pins_were_resolved_for(self):
+        """Its requirements and groups are the script's, and its constraints are the pins."""
+        (install,) = [run for run in self._floor_leg_runs() if run.startswith("uv pip install ")]
+        values: dict[str, list[str]] = {
+            option: [] for option in ("--resolution", "-e", "--group", "--constraint")
+        }
+        requirements: list[str] = []
+        words = iter(shlex.split(install)[3:])
+        for word in words:
+            if word in values:
+                values[word].append(next(words))
+            else:
+                requirements.append(word)
+        assert requirements == list(pins_script.JOB_REQUIREMENTS)
+        assert values["--group"] == list(pins_script.GROUPS)
+        assert values["--constraint"] == [pins_script.CONSTRAINTS.relative_to(ROOT).as_posix()]

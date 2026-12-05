@@ -106,8 +106,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv venv
-      # .github/dependency-floors-constraints.txt pins every package this job installs, so a new
-      # release cannot change them; scripts/pin_dependency_floors.py writes it from pyproject.toml.
       - name: Check that the pins are current with pyproject.toml
         run: uv run --no-sync python scripts/pin_dependency_floors.py --check
       - name: Install every runtime dependency at its lower bound

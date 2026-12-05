@@ -2565,9 +2565,9 @@
           "TestWrite(3)",
           "TestRunUv(3)",
           "TestCheck(3)",
-          "TestThisRepo(3)"
+          "TestThisRepo(4)"
         ],
-        "count": 21
+        "count": 22
       },
       "tests/unit/test_checkpoint_numpy.py": {
         "classes": [
