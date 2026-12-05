@@ -110,10 +110,16 @@ jobs:
       # test that sets propagate=True captures each record twice, and from rich 14.3.4 importing
       # httpx draws from Python's global random, which moves the RNG stream that
       # test_streaming_resume.py checks.
+      # --exclude-newer installs only releases uploaded before the cutoff, so the packages no bound
+      # fixes, such as the dependencies' own dependencies, stay the same from run to run, and an
+      # upstream release alone cannot turn this leg red. A PR that raises a bound, or adds a
+      # dependency, to a release uploaded after the cutoff moves the date forward in the same PR,
+      # to one at which this leg passes; the PR's own run of the leg tests it.
       - name: Install every runtime dependency at its lower bound
         run: >-
           uv pip install --resolution lowest-direct -e . --group video
           "pytest>=9.0.2" "pytest-timeout>=2.4.0" --constraint <(echo "rich<14.3.4")
+          --exclude-newer 2026-12-05T00:00:00Z
       - run: uv pip list
       # lowest-direct installs the lowest version the other requirements allow, not the declared
       # bound, so a bound set below what they allow would pass here without ever being installed.
