@@ -27,6 +27,7 @@ import torch.distributed as dist
 from kempnerforge.config.schema import DataConfig
 from kempnerforge.data.dataloader import DataPositionError, StatefulDataLoader
 from kempnerforge.data.sampler import DistributedSampler, MixtureSampler
+from kempnerforge.training.hooks import HookRunner, TrainingHook
 from tests.gloo_ranks import gloo_group, spawn
 
 SEED = 42
@@ -429,6 +430,16 @@ class _Rows(torch.utils.data.Dataset):
         return {"input_ids": tokens[:-1], "labels": tokens[1:]}
 
 
+class _Begun(TrainingHook):
+    """Counts the runs that reached ``on_train_begin``."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def on_train_begin(self, config) -> None:
+        self.calls += 1
+
+
 def _session(run_dir: Path, max_steps: int, *, with_loader: bool = True):
     """A loop session that trains ``test_train_entry``'s tiny text model to ``max_steps``
     on ``_Rows``, or on random tokens without ``with_loader``, saving every 2 steps
@@ -463,17 +474,20 @@ def _resume(session) -> tuple[int, int]:
 
 def test_a_resume_that_never_applies_the_saved_position_stops_before_its_first_step(tmp_path):
     """Its loader would start at the first sample and train on batches the saved run read,
-    so the loop raises on its start, naming the call left out, and reads no batch."""
+    so the loop raises on its start, naming the call left out, before any hook runs, and
+    reads no batch."""
     from kempnerforge.training.loop import run_training_loop
 
     run_training_loop(_session(tmp_path, max_steps=2)[0])
     resumed, read = _session(tmp_path, max_steps=4)
+    begun = _Begun()
+    resumed.hooks = HookRunner([begun])
     step, tokens_seen = _resume(resumed)
     with pytest.raises(RuntimeError, match=r"Call apply_dataloader_state\(loader\)"):
         run_training_loop(resumed, step=step, tokens_seen=tokens_seen)
 
     assert resumed.checkpointer.has_pending_dataloader_state
-    assert (step, read) == (2, [])
+    assert (step, read, begun.calls) == (2, [], 0)
     assert sorted(p.name for p in tmp_path.glob("step_*")) == ["step_2"]
 
 

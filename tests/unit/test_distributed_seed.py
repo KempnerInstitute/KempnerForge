@@ -139,14 +139,16 @@ def _start_alone(rank: int, world: int, port: int, out: str) -> None:
 def test_one_process_starts_on_a_machine_without_cuda(monkeypatch, tmp_path):
     """With CUDA hidden and ``set_device`` not stubbed, one process gets no mesh and is
     seeded as pipeline stage 0. It runs in a child that sees no GPU, so this holds on GPU
-    hosts too."""
+    hosts too. The expected draws are taken before the environment hides CUDA, since torch
+    keeps the device count it first sees for the rest of the test process."""
+    _set_seed(42, pp_rank=0)
+    expected = _draw_each()
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "")
     out = tmp_path / "alone.json"
     spawn(_start_alone, 1, str(out))
 
-    _set_seed(42, pp_rank=0)
-    assert json.loads(out.read_text()) == {"cuda": False, "mesh": False, "draws": _draw_each()}
+    assert json.loads(out.read_text()) == {"cuda": False, "mesh": False, "draws": expected}
 
 
 def test_several_processes_without_cuda_are_refused_before_any_setup(monkeypatch):
