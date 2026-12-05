@@ -1532,6 +1532,7 @@ def _assert_same_weights(unpacked: Transformer, packed: Transformer) -> None:
 
 def _check_sharded_meta_build(rank: int, world: int, port: int) -> None:
     with gloo_group(rank, world, port):
+        torch.manual_seed(0)
         config = ModelConfig(**_PACKED_INIT, moe_packed_experts=True)
         with torch.device("meta"):
             model = Transformer(config)
