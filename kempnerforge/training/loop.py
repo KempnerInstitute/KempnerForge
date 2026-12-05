@@ -217,7 +217,8 @@ class TrainingSession:
     documents_seen: int | None = None
     _batch_stream: BatchStream | None = field(default=None, init=False, repr=False)
     _dp_groups: tuple | None = field(default=None, init=False, repr=False)
-    _vote_seconds: list[float] = field(default_factory=list, init=False, repr=False)
+    _vote_seconds: float = field(default=0.0, init=False, repr=False)
+    _vote_count: int = field(default=0, init=False, repr=False)
 
     @property
     def batches(self) -> BatchStream:
@@ -937,12 +938,12 @@ def _record_vote(session: TrainingSession, seconds: float, step: int, *, log: bo
     """
     if session.control_group is None:
         return
-    votes = session._vote_seconds
-    votes.append(seconds)
+    session._vote_seconds += seconds
+    session._vote_count += 1
     if log:
-        mean_ms = 1000 * sum(votes) / len(votes)
+        mean_ms = 1000 * session._vote_seconds / session._vote_count
         session.tracker.log_eval({"distributed/shutdown_vote_ms": mean_ms}, step)
-        votes.clear()
+        session._vote_seconds, session._vote_count = 0.0, 0
 
 
 def _shutdown_if_requested(
@@ -1133,7 +1134,7 @@ def run_training_loop(
     owns_control_group = session.control_group is None
     if owns_control_group:
         session.control_group = new_control_group(config.distributed.nccl_timeout_sec)
-    session._vote_seconds.clear()
+    session._vote_seconds, session._vote_count = 0.0, 0
 
     try:
         while step < tc.max_steps:
