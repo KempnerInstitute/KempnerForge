@@ -294,7 +294,8 @@ in order, then hands a `TrainingSession` to `run_training_loop`:
    `JobConfig` dataclass (done by `scripts/train.py`).
 2. `setup_distributed(config)` — `JobConfig.validate(world_size)`, then
    `dist.init_process_group`, `DeviceMesh` and seeded RNG; returns a
-   `RuntimeContext`.
+   `RuntimeContext`. Several processes need a GPU each. One process gets
+   no process group or mesh, and runs on CPU where there is no GPU.
 3. `build_loss_fn(tc)` — loss registry lookup with optional z-loss wrap
    (see [Losses](losses.md)).
 4. `build_model(config, runtime, loss_fn)` — architecture + full
@@ -314,7 +315,10 @@ in order, then hands a `TrainingSession` to `run_training_loop`:
    `run_training(config, data_fn=...)` builds the training pipeline with
    `data_fn` in place of `build_data_pipeline`, following the `DataFn`
    contract in `kempnerforge/training/data_pipeline.py`; the eval loader
-   still comes from `build_eval_dataloader`.
+   still comes from `build_eval_dataloader`. Right after the training
+   pipeline, `ckpt_mgr.apply_dataloader_state` hands its loader the data
+   position the restore kept; `run_training_loop` raises before its first
+   step while that position is unapplied and the run has a loader.
 
 The full list with links lives in
 [Data flow § Startup, once](../architecture/data-flow.md#startup-once).

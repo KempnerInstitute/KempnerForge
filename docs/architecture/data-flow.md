@@ -45,8 +45,10 @@ initializes the collaborators:
 - **`init_distributed(config.distributed, seed=...)`** from
   [`kempnerforge.distributed.setup`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/setup.py)
   — reads `RANK` / `LOCAL_RANK` / `WORLD_SIZE` (torchrun) or
-  `SLURM_PROCID` / `SLURM_NTASKS` (multi-node srun), calls
-  `dist.init_process_group`, builds the `DeviceMesh`, seeds torch.
+  `SLURM_PROCID` / `SLURM_NTASKS` (multi-node srun); for several
+  processes, each on a GPU of its own, calls `dist.init_process_group`
+  and builds the `DeviceMesh`, which one process, on a GPU or on CPU,
+  does without; seeds torch.
 - **`ShutdownHandler`** from
   [`kempnerforge.resilience.signal_handler`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/signal_handler.py)
   — installs SIGTERM / SIGUSR1 handlers for cooperative SLURM
@@ -73,8 +75,8 @@ initializes the collaborators:
   [`kempnerforge.resilience.elastic`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py)
   — follows the `latest` symlink or picks the newest `step_N` whose
   save completed. If non-`None`, `ckpt_mgr.load(resume_path)` restores
-  model, optimizer, scheduler, dataloader position, and RNG state
-  before the loop starts.
+  model, optimizer, scheduler and RNG state before the loop starts, and
+  keeps the dataloader position for the data pipeline below.
 - **`MetricsTracker`** from
   [`kempnerforge.metrics.tracker`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/metrics/tracker.py)
   — per-step metrics + EMA smoothing + WandB / TensorBoard backends.
@@ -84,6 +86,9 @@ initializes the collaborators:
   streaming dataset, wrapped by `StreamingDataLoader` with no sampler.
   Both loaders are in
   [`kempnerforge.data`](https://github.com/KempnerInstitute/KempnerForge/tree/main/kempnerforge/data).
+  `ckpt_mgr.apply_dataloader_state` then hands the loader the position the
+  load kept; without that call `run_training_loop` stops before its first
+  step.
 - **Eval dataloader and `torch.profiler`** (optional).
 - **Phase schedule** (optional): for curriculum training, rebalances
   a `[[data.datasets]]` mixture and scales the LR, on any run, from

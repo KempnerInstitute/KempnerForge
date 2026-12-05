@@ -156,6 +156,11 @@ def _timeout_options(timeout: timedelta) -> dist.ProcessGroupNCCL.Options:
 def init_distributed(config: DistributedConfig, seed: int = 42) -> DeviceMesh | None:
     """Initialize distributed training and build the DeviceMesh.
 
+    One process starts no process group and builds no mesh: it selects CUDA device 0 when
+    CUDA is available and otherwise runs on CPU, seeded as pipeline stage 0 either way.
+    Several processes need a CUDA GPU each, since each process selects the GPU of its local
+    rank and the mesh is a CUDA mesh; without CUDA they raise before any process group starts.
+
     ``config.nccl_timeout_sec`` is the collective timeout of the default process group
     this creates and of every group ``init_device_mesh`` creates for the mesh, which would
     otherwise get PyTorch's default. ``init_device_mesh`` creates a group for each
@@ -173,14 +178,26 @@ def init_distributed(config: DistributedConfig, seed: int = 42) -> DeviceMesh | 
         seed: Random seed for reproducibility.
 
     Returns:
-        DeviceMesh if world_size > 1, None for single-GPU.
+        DeviceMesh if world_size > 1, None for one process.
+
+    Raises:
+        RuntimeError: Several processes and no CUDA GPU.
     """
     _, local_rank, world_size = get_world_info()
 
     if world_size == 1:
-        torch.cuda.set_device(0)
+        if torch.cuda.is_available():
+            torch.cuda.set_device(0)
         _set_seed(seed)
         return None
+
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            f"{world_size} processes need a CUDA GPU each, and none is available: "
+            "init_distributed gives each process the GPU of its local rank and builds a CUDA "
+            "device mesh. Run one process to train on CPU (WORLD_SIZE, or SLURM_NTASKS when "
+            "it is unset, gives the number of processes)."
+        )
 
     _set_nccl_env()
 
@@ -253,7 +270,7 @@ def init_distributed(config: DistributedConfig, seed: int = 42) -> DeviceMesh | 
 
     timeout = timedelta(seconds=config.nccl_timeout_sec)
     default_backend = dist.get_backend()
-    world_dims_create = torch.cuda.is_available() and default_backend == "gloo"
+    world_dims_create = default_backend == "gloo"
     device_mesh = init_device_mesh(
         device_type="cuda",
         mesh_shape=tuple(mesh_sizes),

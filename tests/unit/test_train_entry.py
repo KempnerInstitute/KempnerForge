@@ -83,6 +83,7 @@ class FakeCheckpointManager:
         self.write_ended = False
         self.restored_extra: dict = {}
         self.restored_optimizer = False
+        self.has_pending_dataloader_state = False
 
     @property
     def flushing(self) -> bool:

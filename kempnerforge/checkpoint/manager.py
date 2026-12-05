@@ -2632,7 +2632,10 @@ class CheckpointManager:
             path: Checkpoint path. If None, loads from ``config.load_path``
                 or the ``latest`` symlink.
             scheduler: LR scheduler to restore.
-            dataloader: Stateful dataloader to restore.
+            dataloader: Stateful dataloader to restore. Without one, the saved data
+                position is kept until ``apply_dataloader_state`` takes it (see
+                ``has_pending_dataloader_state``). Each load first drops a position an
+                earlier load kept.
             exclude_keys: State to skip: the DCP keys ``"model"`` and
                 ``"optimizer"`` (e.g. ``["optimizer"]`` for fine-tuning), or
                 ``["optimizer", "train_state"]`` for a weights-only warm start
@@ -2762,6 +2765,10 @@ class CheckpointManager:
         more such all-reduce (see ``_agreed_dcp_keys``).
         """
         self._restored_optimizer = False
+        self._pending_dataloader_state = None
+        self._pending_dataloader_warm_start = False
+        self._pending_dataloader_carried = False
+        self._pending_dataloader_missing = False
         if exclude_keys is not None:
             validate_exclude_keys(exclude_keys, "exclude_keys")
         if exact_resume and is_weights_only(exclude_keys):
@@ -3386,12 +3393,29 @@ class CheckpointManager:
         """
         return self._restored_optimizer
 
+    @property
+    def has_pending_dataloader_state(self) -> bool:
+        """Whether ``load()`` kept a data position that ``apply_dataloader_state`` has not taken.
+
+        A load given no ``dataloader`` keeps the position its train state holds, and
+        ``apply_dataloader_state`` takes it whatever loader it is given, even one that cannot
+        hold a position. Each load first drops a position an earlier load kept, so a load that
+        restores none, such as a weights-only warm start or a load of a step without
+        ``train_state.pt``, leaves none pending. ``run_training_loop`` raises while a position
+        is pending and the session has a data loader, since that loader would start at its
+        first sample.
+        """
+        return self._pending_dataloader_state is not None
+
     def apply_dataloader_state(self, dataloader: Any) -> None:
         """Apply any dataloader state stashed during load().
 
-        Training loops call load() before constructing the dataloader (since
-        the dataloader depends on phase/annealing state that load() restores).
-        This method applies the stashed state once the loader exists.
+        A load given no ``dataloader`` keeps the saved position (see
+        ``has_pending_dataloader_state``), since a run can build its loader after the
+        restore, as ``run_training`` does: it builds the data after the model, whose
+        ``tokens_per_image`` a VLM run's data reads, and after the restore. Call this after
+        ``load()`` and before the loader's first batch; ``run_training_loop`` raises if a
+        position is still pending when it starts and the session has a data loader.
 
         No-op if no state is pending, or if the loader does not support
         ``load_state_dict`` (e.g., a plain torch DataLoader). A

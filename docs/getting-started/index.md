@@ -27,7 +27,8 @@ how auto-resume finds the latest step, and what to change next.
 ## Prerequisites before you start
 
 - A Linux host with Python 3.12+ and at least one NVIDIA GPU (H100/H200/A100).
-  CPU-only also works for the unit tests; training steps will be slow.
+  CPU-only also works for the unit tests and for training in one process,
+  with slow steps; several processes need a GPU each.
 - [uv](https://docs.astral.sh/uv/) installed. All commands in these pages use
   `uv run`, which activates the project venv automatically — you do not need
   to `source .venv/bin/activate` yourself.

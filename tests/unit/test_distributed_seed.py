@@ -2,19 +2,24 @@
 
 Cold-start seeding must cover the same four RNGs captured on checkpoint
 (Python random, NumPy, torch CPU, torch CUDA) so that cold-start runs
-have the same reproducibility guarantees as warm-resumed runs.
+have the same reproducibility guarantees as warm-resumed runs. One process
+starts and is seeded on a machine without CUDA too; several are refused there.
 """
 
 from __future__ import annotations
 
 import inspect
+import json
+import os
 import random
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
 from kempnerforge.distributed.setup import _set_seed
+from tests.gloo_ranks import spawn
 
 
 def test_set_seed_seeds_all_four_generators():
@@ -63,7 +68,10 @@ class _Mesh:
 
 
 def _draws_after_init(monkeypatch: pytest.MonkeyPatch, rank: int, pp_rank: int) -> list[float]:
-    """Python ``random``'s first draws after ``init_distributed`` as ``rank`` of 4 on a stage."""
+    """Python ``random``'s first draws after ``init_distributed`` as ``rank`` of 4 on a stage.
+
+    Several processes need CUDA, so the ranks see it, with ``set_device`` stubbed.
+    """
     from kempnerforge.config.schema import DistributedConfig
     from kempnerforge.distributed import setup
 
@@ -71,7 +79,7 @@ def _draws_after_init(monkeypatch: pytest.MonkeyPatch, rank: int, pp_rank: int) 
     monkeypatch.setattr(setup, "_set_nccl_env", lambda: None)
     monkeypatch.setattr(setup.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(setup.dist, "get_backend", lambda group=None: "gloo")
-    monkeypatch.setattr(setup.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(setup.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(setup.torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(setup, "init_device_mesh", lambda **kwargs: _Mesh(pp_rank))
     monkeypatch.setattr(setup, "_barrier_with_timeout", lambda seconds, reason: None)
@@ -109,6 +117,64 @@ def test_a_single_process_is_seeded_as_pipeline_stage_zero(monkeypatch):
 
     assert setup.init_distributed(DistributedConfig(), seed=42) is None
     assert [random.random() for _ in range(4)] == stage0
+
+
+def _draw_each() -> list[float]:
+    """The next draw of Python ``random``, NumPy and torch on CPU."""
+    return [random.random(), float(np.random.random()), float(torch.rand(()))]
+
+
+def _start_alone(rank: int, world: int, port: int, out: str) -> None:
+    """One process: whether it sees CUDA, whether ``init_distributed`` built a mesh, and the
+    draws after it, written to ``out``."""
+    from kempnerforge.config.schema import DistributedConfig
+    from kempnerforge.distributed import setup
+
+    os.environ.update(RANK="0", LOCAL_RANK="0", WORLD_SIZE="1")
+    mesh = setup.init_distributed(DistributedConfig(), seed=42)
+    report = {"cuda": torch.cuda.is_available(), "mesh": mesh is not None, "draws": _draw_each()}
+    Path(out).write_text(json.dumps(report))
+
+
+def test_one_process_starts_on_a_machine_without_cuda(monkeypatch, tmp_path):
+    """With CUDA hidden and ``set_device`` not stubbed, one process gets no mesh and is
+    seeded as pipeline stage 0. It runs in a child that sees no GPU, so this holds on GPU
+    hosts too. The expected draws are taken before the environment hides CUDA, since torch
+    keeps the device count it first sees for the rest of the test process."""
+    _set_seed(42, pp_rank=0)
+    expected = _draw_each()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "")
+    out = tmp_path / "alone.json"
+    spawn(_start_alone, 1, str(out))
+
+    assert json.loads(out.read_text()) == {"cuda": False, "mesh": False, "draws": expected}
+
+
+def test_several_processes_without_cuda_are_refused_before_any_setup(monkeypatch):
+    """Each process would select the GPU of its local rank, so ``init_distributed`` refuses
+    them before it touches the environment or starts a process group. The message names the
+    variables that set the process count, for a process that ``SLURM_NTASKS`` counts as one
+    of several inside an allocation."""
+    from kempnerforge.config.schema import DistributedConfig
+    from kempnerforge.distributed import setup
+
+    def set_up(*args, **kwargs) -> None:
+        pytest.fail("init_distributed set something up for several processes without CUDA")
+
+    monkeypatch.setattr(setup, "get_world_info", lambda: (1, 1, 4))
+    monkeypatch.setattr(setup.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(setup.torch.cuda, "set_device", set_up)
+    monkeypatch.setattr(setup, "_set_nccl_env", set_up)
+    monkeypatch.setattr(setup.dist, "init_process_group", set_up)
+    monkeypatch.setattr(setup, "init_device_mesh", set_up)
+
+    with pytest.raises(RuntimeError, match="4 processes need a CUDA GPU each") as refused:
+        setup.init_distributed(DistributedConfig(), seed=42)
+    assert str(refused.value).endswith(
+        "Run one process to train on CPU (WORLD_SIZE, or SLURM_NTASKS when it is unset, gives "
+        "the number of processes)."
+    )
 
 
 def test_set_seed_matches_checkpoint_coverage():
