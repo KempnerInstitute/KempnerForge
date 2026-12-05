@@ -115,15 +115,17 @@ class TestAgreeAcrossRanks:
             f"Data pipeline build could not be agreed across ranks: RuntimeError: {self.TIMED_OUT}"
         ]
 
-    def test_an_interrupt_propagates_noting_the_ranks_own_error(self, monkeypatch):
-        interrupt = KeyboardInterrupt()
-        self._all_reduce_raises(monkeypatch, interrupt)
-        error = OSError(28, "No space left on device")
-        with pytest.raises(KeyboardInterrupt) as raised:
-            agree_across_ranks(error, "Checkpoint save")
-        assert raised.value is interrupt
-        assert interrupt.__notes__ == [
-            "Checkpoint save failed on this rank: OSError: [Errno 28] No space left on device"
+    def test_an_interrupt_still_raises_the_ranks_own_error(self, monkeypatch):
+        self._all_reduce_raises(monkeypatch, KeyboardInterrupt())
+        cause = ValueError("weights must sum to > 0")
+        error = ValueError("Data phase at step 0: weights must sum to > 0")
+        error.__cause__ = cause
+        with pytest.raises((ValueError, KeyboardInterrupt)) as raised:
+            agree_across_ranks(error, "Data pipeline build")
+        assert raised.value is error
+        assert error.__cause__ is cause
+        assert error.__notes__ == [
+            "Data pipeline build could not be agreed across ranks: KeyboardInterrupt"
         ]
 
 
