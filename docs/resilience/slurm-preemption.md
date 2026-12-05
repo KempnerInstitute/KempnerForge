@@ -153,10 +153,13 @@ distributed run logs its cost instead on each logged step, as
 since the last logged step, including any wait for a rank that reached
 the vote later (see
 [Metrics tracker § Eval path](../metrics-and-profiling/metrics-tracker.md#eval-path)).
-Its value from a multi-node run decides whether the shutdown flag should
+Its value from a multi-node run decides whether the vote's two flags should
 ride on the all-reduce that `NaNDetector.check_loss` already makes at
 every step instead, which would drop one collective per step
 ([#564](https://github.com/KempnerInstitute/KempnerForge/issues/564)).
+Folding would save only the all-reduce's own latency: time rank 0 spends
+waiting for a rank that reached the vote later would move to the next
+collective rather than go away.
 
 ### Forced-exit timer
 
