@@ -50,6 +50,7 @@ from torch.distributed.tensor.parallel import (
 
 from kempnerforge.model.mlp import SwiGLUMLP
 from kempnerforge.model.moe import MoEMLP
+from kempnerforge.model.moma import MoMaFFN
 
 logger = logging.getLogger(__name__)
 
@@ -60,9 +61,12 @@ def _build_mlp_tp_plan(mlp: nn.Module, *, sequence_parallel: bool) -> dict:
     The input projections (``gate_proj`` for SwiGLU, ``up_proj``) are column-parallel
     and ``down_proj`` is row-parallel, with ``Shard(1)`` layouts under sequence
     parallelism. An ``MoEMLP`` gets no entries: its experts stay whole on every TP rank,
-    and expert parallelism partitions them instead.
+    and expert parallelism partitions them instead. A ``MoMaFFN`` gets none either: it
+    keeps its experts in per-modality groups and has no ``up_proj`` or ``down_proj`` of
+    its own, so those entries would match nothing. Its expert groups stay whole on every
+    TP rank; sharding them is the rest of issue #769.
     """
-    if isinstance(mlp, MoEMLP):
+    if isinstance(mlp, (MoEMLP, MoMaFFN)):
         return {}
     col_kw = {"input_layouts": Shard(1)} if sequence_parallel else {}
     row_kw = {"output_layouts": Shard(1)} if sequence_parallel else {}
