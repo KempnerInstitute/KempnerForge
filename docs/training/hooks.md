@@ -48,31 +48,52 @@ update used (with the default warmup, `0` at step 1). For
 (`schedule_free_warmup_steps`) inside `step()`, so `lr` shows the rate
 before that warmup.
 
-`model` and `optimizer` are the live references — you can read
-parameter values and optimizer state. **Gradients have already been
-zeroed by the time `on_step_end` fires.** The loop order is:
+`model` and `optimizer` are the live references: you can read
+parameter values, gradients and optimizer state. `on_step_end` fires
+after the optimizer step and before the loop clears the gradients:
 
 ```python
 optimizer.step()
-scheduler.step()
-optimizer.zero_grad()                   # grads cleared here
-...
+step += 1
+_apply_step_transitions(session, step)   # freeze stages and data phases due at step
+_advance_lr_schedule(session)            # scheduler.step(), then the phase lr_scale
 tracker.end_step(...)
 hook_runner.on_step_end(StepContext(...))
+optimizer.zero_grad()                    # grads cleared here, before eval and checkpointing
 ```
 
-If your hook needs to inspect gradients, it can't — you need to
-modify `train.py` and capture them before `optimizer.zero_grad()`. The
-`wandb.log` of `p.grad.norm()` in the module's docstring example
-requires capturing the norms during the backward pass (via a
-pre-`zero_grad` hook), not reading `p.grad` in `on_step_end`.
+Each parameter's `p.grad` therefore holds the gradient the update
+applied: accumulated over the step's micro-steps, averaged over the EP
+group for a parameter every EP rank holds a copy of, and clipped to
+`train.grad_clip_norm`. `grad_norm` is their norm before clipping, and
+clipping scales every gradient by the same factor,
+`min(1, grad_clip_norm / (grad_norm + 1e-6))`. A freeze stage due at
+the new step has already run, so a parameter it froze still holds its
+gradient but no longer requires grad. A step skipped for a NaN / Inf
+loss fires no hook and clears its gradients itself, so the next
+`on_step_end` sees only the next step's gradients.
+
+### Gradients under FSDP2, TP and PP
+
+Under FSDP2 or tensor parallelism, `p.grad`, like `p`, is a DTensor
+that holds this rank's shard. A reduction of it, such as
+`p.grad.norm()`, stays partial: `.item()` on it reads this rank's
+share, not the parameter's value. Call `full_tensor()` on the reduction
+first, as the [example](#example-per-parameter-gradient-norms) does.
+That call is a collective, so every rank must run the same hooks and
+make the same calls in the same order, or the run hangs. Gate only the
+logging on the rank, not the reduction. Reducing a statistic moves one
+number, while `p.grad.full_tensor()` gathers the whole gradient on every
+rank, on top of the step's gradients and optimizer state. Under
+pipeline parallelism `ctx.model` is this rank's stage, so a hook sees
+that stage's parameters only.
 
 ## Lifecycle events
 
 | Event | Fires at | What you get |
 |-------|----------|--------------|
 | `on_train_begin(config)` | Once, after setup, before the loop | Full `JobConfig` |
-| `on_step_end(ctx)` | Every training step that updates the model, after metrics; not a NaN-skipped step | `StepContext` |
+| `on_step_end(ctx)` | Every training step that updates the model, after metrics and before its gradients are cleared; not a NaN-skipped step | `StepContext` |
 | `on_eval_end(metrics, step)` | After every eval round | `{"eval/loss": ..., "eval/perplexity": ...}` |
 | `on_checkpoint_save(step, path)` | After a DCP checkpoint is written | `path` is `config.checkpoint.dir` |
 | `on_train_end(step, tokens_seen)` | Once, after the loop exits (normal or shutdown) | Final counters |
@@ -83,6 +104,7 @@ Ordering at step boundaries:
 … step body …
 tracker.end_step(...)                   # metrics dispatched to WandB/TB
 hook_runner.on_step_end(StepContext(...))
+optimizer.zero_grad()                   # the step's gradients cleared
 # MoE-specific metrics logged
 # NCCL health / eval / profiler / checkpoint / shutdown
 ```
@@ -114,7 +136,7 @@ them. A config-driven hook registry is not yet wired up.
 | Custom WandB logging (histograms, attention maps from eval) | **Hook** (`on_step_end`, `on_eval_end`) |
 | External heartbeat / health ping | **Hook** (`on_step_end`) |
 | Upload checkpoint to S3 after save | **Hook** (`on_checkpoint_save`) |
-| Inspect gradients | **Fork** (grads are zeroed before `on_step_end`) |
+| Inspect gradients | **Hook** (`on_step_end`; `p.grad` holds the step's clipped gradients) |
 | Inject a custom optimizer step | **Fork** (no `on_pre_optimizer_step` event) |
 | Change the loss function mid-run | **Fork** (`loss_fn` is closed over once at setup) |
 | Custom learning-rate schedule not in the registry | Register a new scheduler, not a hook |
@@ -123,40 +145,45 @@ The guiding principle: hooks observe, they don't intervene. Anything
 that needs to modify the step (not just log about it) belongs in a
 fork or a new registry entry.
 
-## Example: per-step gradient-norm histogram
+## Example: per-parameter gradient norms
 
 ```python
-class GradHistogramHook(TrainingHook):
-    """Stash pre-clip grad norms during backward, log them in on_step_end.
+from torch.distributed.tensor import DTensor
 
-    This requires adding a forward hook during on_train_begin because
-    gradients are zeroed by the time on_step_end fires.
-    """
-    def __init__(self) -> None:
-        self._norms: dict[str, float] = {}
 
-    def on_train_begin(self, config) -> None:
-        # Subclass or patch training loop to populate _norms during backward
-        pass
+class GradNormHook(TrainingHook):
+    """Log each parameter's gradient norm every ``interval`` steps."""
+
+    def __init__(self, interval: int = 100) -> None:
+        self.interval = interval
 
     def on_step_end(self, ctx: StepContext) -> None:
-        if self._norms:
-            wandb.log(
-                {f"grad_norm/{n}": v for n, v in self._norms.items()},
-                step=ctx.step,
-            )
-            self._norms.clear()
+        if ctx.step % self.interval != 0:
+            return
+        norms = {}
+        for name, p in ctx.model.named_parameters():
+            if p.grad is not None:
+                norm = p.grad.norm()
+                if isinstance(norm, DTensor):
+                    norm = norm.full_tensor()
+                norms[f"grad_norm/{name}"] = norm.item()
+        if wandb.run is not None:
+            wandb.log(norms, step=ctx.step)
 ```
 
-The pragmatic version: for a one-off gradient-norm histogram, just
-edit the step body to log it directly after the microbatch loop —
-the hook machinery adds complexity when you only ever need one
-logger.
+Every rank computes the norms, and only rank 0, which holds the WandB
+run, logs them. They are norms of the clipped gradients: on a step
+whose `ctx.grad_norm` is above `train.grad_clip_norm`, divide each by
+the clipping factor above to get its norm before clipping.
+[`examples/custom_hook.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/examples/custom_hook.py)
+has a hook like this one, one that tracks weight norms and gradient
+signal-to-noise ratios, and two more.
 
 ## See also
 
 - [Training loop § Metrics and hooks](training-loop.md#metrics-and-hooks)
-  — exact ordering of `tracker.end_step` vs `hook_runner.on_step_end`.
+  — exact ordering of `tracker.end_step`, `hook_runner.on_step_end` and
+  `optimizer.zero_grad()`.
 - [Metrics and profiling](../metrics-and-profiling/index.md) —
   `MetricsTracker`, the out-of-the-box logger your hook complements.
 - [Evaluation § In-loop](evaluation.md#in-loop-evaluation) — where

@@ -133,13 +133,16 @@ that. See
 ```python
 optimizer.step()
 _route_balance(session, step_ran=True)
-optimizer.zero_grad()
 step += 1
 _apply_step_transitions(session, step)   # freeze stages and data phases due at step
 scheduler.step()
 if phase_lr_scale != 1.0:
     for pg in optimizer.param_groups: pg["lr"] *= phase_lr_scale
 ```
+
+The step's gradients are not cleared here: `optimizer.zero_grad()` runs
+after the `on_step_end` hooks, so the hooks can read them (see
+[Metrics and hooks](#metrics-and-hooks)).
 
 With MoE, `_route_balance` applies the sigmoid routers' balancing right
 after the update: one all-reduce sums their expert counts over the
@@ -187,7 +190,7 @@ set only `phase_lr_scale`.
 
 ## Metrics and hooks
 
-Metrics fire first, hooks second:
+Metrics fire first, hooks second, and the gradients are cleared last:
 
 ```python
 applied_lr = optimizer.param_groups[0]["lr"]   # read before optimizer.step()
@@ -201,6 +204,7 @@ hook_runner.on_step_end(StepContext(
     step=step, loss=loss, grad_norm=result.grad_norm, lr=applied_lr,
     tokens_seen=tokens_seen, model=model, optimizer=optimizer,
 ))
+optimizer.zero_grad()
 ```
 
 `loss` is the mean of the step's loss over the data-parallel ranks, the
@@ -214,9 +218,12 @@ body that reports none), in one reduction with the step's documents and
 encoder images; a VLM step counts the image positions in the residual
 stream as well as the text.
 
-`StepContext` freezes the full step state for hooks that need to read
-gradients or parameter values before the next iteration. See
-[Hooks](hooks.md).
+`StepContext` holds the live model and optimizer. The hooks run before
+`optimizer.zero_grad()`, so each parameter's `p.grad` still holds the
+step's clipped gradient (see [Hooks](hooks.md)). The gradients are
+cleared right after, before the periodic work below, so eval and the
+checkpoint save run without them. `tracker.end_step` reads GPU memory
+while they are still allocated, so `gpu/allocated_gb` includes them.
 
 MoE-specific metrics (`moe/aux_loss`, per-expert token counts) are
 logged immediately after, only when `step_metrics is not None` — that
