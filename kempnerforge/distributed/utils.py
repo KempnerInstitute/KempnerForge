@@ -294,8 +294,10 @@ def agree_across_ranks(
     itself raises, as on a rank that waited in it past the group's timeout, a
     rank with an error still re-raises its own, with the all-reduce's failure in
     a note, not chained to it, and a rank without one raises the all-reduce's
-    error with a note naming ``what``. Without an initialized process group,
-    ``error`` is raised if set.
+    error with a note naming ``what``. A failure that is not an ``Exception``,
+    such as ``KeyboardInterrupt``, propagates instead of a rank's own error,
+    which it notes. Without an initialized process group, ``error`` is raised
+    if set.
     """
     failed: list[int] = []
     if dist.is_initialized():
@@ -303,10 +305,15 @@ def agree_across_ranks(
         flags[dist.get_rank(group)] = int(error is not None)
         try:
             dist.all_reduce(flags, group=group)
-        except Exception as collective_error:
+        except BaseException as collective_error:
             if error is None:
                 collective_error.add_note(
                     f"{what} succeeded on this rank but could not be agreed across ranks"
+                )
+                raise
+            if not isinstance(collective_error, Exception):
+                collective_error.add_note(
+                    f"{what} failed on this rank: {type(error).__name__}: {error}"
                 )
                 raise
             error.add_note(

@@ -65,18 +65,23 @@ class TestAgreeAcrossRanks:
 
     TIMED_OUT = "Timed out waiting 5000ms for send operation to complete"
 
-    @pytest.fixture
-    def collective_error(self, monkeypatch) -> RuntimeError:
-        """Make this rank 0 of 2 in a process group whose all-reduce raises the returned error."""
-        error = RuntimeError(self.TIMED_OUT)
+    @staticmethod
+    def _all_reduce_raises(monkeypatch, failure: BaseException) -> None:
+        """Make this rank 0 of 2 in a process group whose all-reduce raises ``failure``."""
 
         def all_reduce(tensor, group=None):
-            raise error
+            raise failure
 
         monkeypatch.setattr(dist, "is_initialized", lambda: True)
         monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
         monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
         monkeypatch.setattr(dist, "all_reduce", all_reduce)
+
+    @pytest.fixture
+    def collective_error(self, monkeypatch) -> RuntimeError:
+        """Make this rank 0 of 2 in a process group whose all-reduce raises the returned error."""
+        error = RuntimeError(self.TIMED_OUT)
+        self._all_reduce_raises(monkeypatch, error)
         return error
 
     def test_a_rank_with_an_error_raises_it_noting_the_failure(self, collective_error):
@@ -108,6 +113,17 @@ class TestAgreeAcrossRanks:
         assert error.__cause__ is cause
         assert error.__notes__ == [
             f"Data pipeline build could not be agreed across ranks: RuntimeError: {self.TIMED_OUT}"
+        ]
+
+    def test_an_interrupt_propagates_noting_the_ranks_own_error(self, monkeypatch):
+        interrupt = KeyboardInterrupt()
+        self._all_reduce_raises(monkeypatch, interrupt)
+        error = OSError(28, "No space left on device")
+        with pytest.raises(KeyboardInterrupt) as raised:
+            agree_across_ranks(error, "Checkpoint save")
+        assert raised.value is interrupt
+        assert interrupt.__notes__ == [
+            "Checkpoint save failed on this rank: OSError: [Errno 28] No space left on device"
         ]
 
 
