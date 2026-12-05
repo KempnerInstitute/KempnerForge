@@ -19,20 +19,29 @@ Covers:
   layout (shared QKVO + per-modality MoE FFN).
 - End-to-end ``Transformer`` + ``MoMaConfig``: build, forward, gradient
   flow, output shape.
+- Tensor parallelism: on 2 gloo CPU ranks the plan shards the attention
+  projections, resolves every key and keeps the expert groups whole, and
+  the model matches an unsharded copy.
 
 No GPU required; uses CPU tensors.
 """
 
 from __future__ import annotations
 
+import copy
 import math
+import warnings
 
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
 
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.config.vlm import MoMaConfig
+from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
 from kempnerforge.model.attention import Attention
 from kempnerforge.model.modality import ModalityContext
 from kempnerforge.model.moma import (
@@ -43,6 +52,7 @@ from kempnerforge.model.moma import (
 )
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.model.vlm import MoMaStrategy
+from tests.gloo_ranks import gloo_group, spawn
 
 DEVICE = torch.device("cpu")
 
@@ -805,3 +815,65 @@ def test_k_e_formula_matches_paper():
         expected = max(1, math.ceil(c * n))
         assert expected >= 1
         assert expected <= n
+
+
+def _check_tp_shards_attention_and_keeps_experts_whole(rank: int, world: int, port: int) -> None:
+    with gloo_group(rank, world, port):
+        torch.manual_seed(0)
+        config = ModelConfig(
+            dim=64,
+            n_layers=2,
+            n_heads=4,
+            n_kv_heads=2,
+            vocab_size=128,
+            max_seq_len=32,
+            ffn_hidden_dim=128,
+            tie_embeddings=True,
+        )
+        vlm = MoMaConfig(moma_experts_per_modality={"image": 2, "text": 2}, moma_gumbel_noise=False)
+        model = Transformer(config, vlm_config=vlm, num_image_tokens=4)
+        reference = copy.deepcopy(model)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            apply_tensor_parallel(model, init_device_mesh("cpu", (2,), mesh_dim_names=("tp",)))
+        messages = [str(w.message) for w in caught]
+        unresolved = [m.split(":")[0] for m in messages if "could not be resolved" in m]
+        assert not unresolved, unresolved
+
+        params = dict(model.named_parameters())
+        attention = {n for n in params if ".attention." in n and n.endswith("_proj.weight")}
+        sharded = {n for n, p in params.items() if isinstance(p, DTensor)}
+        assert len(attention) == 8, sorted(attention)
+        assert sharded == attention, sorted(sharded ^ attention)
+        for name in attention:
+            assert params[name].placements == (Shard(1 if "o_proj" in name else 0),), name
+
+        generator = torch.Generator().manual_seed(1)
+        tokens = torch.randint(0, 128, (2, 8), generator=generator)
+        image = torch.randn(2, 4, 64, generator=generator)
+        modality_ids = torch.ones(2, 12, dtype=torch.long)
+        modality_ids[:, :4] = 0
+        context = ModalityContext(
+            prefix_embeds=image, output_slice=slice(4, None), modality_ids=modality_ids
+        )
+        logits = []
+        for each in (model, reference):
+            out = each(tokens, modality=context)
+            F.cross_entropy(out.flatten(0, 1), tokens.flatten()).backward()
+            logits.append(out.detach())
+        torch.testing.assert_close(logits[0], logits[1])
+        expected = dict(reference.named_parameters())
+        for name, param in params.items():
+            grad = param.grad.full_tensor() if isinstance(param.grad, DTensor) else param.grad
+            torch.testing.assert_close(grad, expected[name].grad, msg=name)
+
+
+class TestMoMaTensorParallel:
+    """Under tensor parallelism on two gloo CPU ranks, with tied embeddings (MoMa's only way
+    to turn SequenceParallel off), every plan key resolves and only the attention
+    projections are sharded: Q/K/V column-wise and O row-wise. The routers and expert groups
+    stay whole, plain tensors on every rank, and the model computes what an unsharded copy
+    computes: the logits and every parameter's full gradient."""
+
+    def test_the_attention_is_sharded_and_the_expert_groups_stay_whole(self):
+        spawn(_check_tp_shards_attention_and_keeps_experts_whole, 2)
