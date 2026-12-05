@@ -2190,9 +2190,14 @@
           "TestNewtonSchulz(5)",
           "TestMuon(35)",
           "TestMuonRouting(6)",
-          "TestAdamW(2)"
+          "TestAdamW(2)",
+          "TestWeightDecayScope(8)"
         ],
-        "count": 48
+        "count": 56
+      },
+      "tests/unit/test_muon_ns_dtype.py": {
+        "note": "Module-level pytest functions (no Test* classes): optimizer.muon_ns_dtype defaults to fp32, takes bf16 and refuses other values; Muon refuses other ns_dtype values too; build_optimizer passes it to every Muon param group; _orthogonalize_matrix iterates Newton-Schulz in the dtype it is given (fp32 and bf16) and returns fp32; the bf16 path casts before normalizing and back to fp32 at the end; bf16 Newton-Schulz stays within accumulated bf16 rounding of fp32 and orthogonalizes alike; the default step is bitwise the fp32 formula and the fp32 setting's step; a bf16 step iterates in bf16, keeps the parameter and momentum buffer in fp32 and tracks the fp32 step; a resume keeps the saved dtype, and a state saved before the option resumes as fp32",
+        "count": 9
       },
       "tests/unit/test_eval.py": {
         "classes": [
@@ -2438,9 +2443,10 @@
           "TestRandomVisionEncoderBatchInvariance(5)",
           "TestHFEncoders(1)",
           "TestVisionEncoderRegistry(3)",
+          "TestSigLIPPoolingHead(7)",
           "TestHFVisionEncoderMocked(11)"
         ],
-        "count": 26
+        "count": 33
       },
       "tests/unit/test_cross_attention.py": {
         "classes": [
