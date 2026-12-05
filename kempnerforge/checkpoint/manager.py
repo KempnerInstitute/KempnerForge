@@ -1783,7 +1783,10 @@ class CheckpointManager:
             self._claim = None
 
     def _drain_pending_finalize(
-        self, overwriting: Path | None = None, error: BaseException | None = None
+        self,
+        overwriting: Path | None = None,
+        error: BaseException | None = None,
+        agreed: bool = False,
     ) -> BaseException | None:
         """Commit a deferred async checkpoint once its flush is durable.
 
@@ -1797,6 +1800,10 @@ class CheckpointManager:
         save's flush is rewriting, is dropped uncommitted and unregistered;
         that save's own deferred commit points `latest` at it and registers it.
 
+        With ``agreed`` the ranks have already agreed that every rank's flush
+        ended well, as ``save()`` does before its own write (see
+        ``_agree_to_write``), so no stage agreement runs.
+
         Returns the error this rank still has to report: ``error``, or the one
         rank 0's commit raised.
         """
@@ -1804,7 +1811,8 @@ class CheckpointManager:
             return error
         step, ckpt_dir = self._pending_finalize
         self._pending_finalize = None
-        self._await_every_stage(error)
+        if not agreed:
+            self._await_every_stage(error)
         if self._rank == 0 and error is None and ckpt_dir != overwriting:
             return _attempt(self._commit_latest, step, ckpt_dir)
         return error
@@ -1829,10 +1837,81 @@ class CheckpointManager:
         """
         agree_across_ranks(error, what, group=self._sync_group)
 
+    def _agree_to_write(
+        self, error: BaseException | None, flush_error: BaseException | None
+    ) -> None:
+        """Agree, before any rank dispatches a save's DCP write, that every rank can make it.
+
+        Every rank passes what its part of the save raised so far: ``error`` from creating
+        the checkpoint's directories or building the state DCP writes (see
+        ``_prepare_save``), and ``flush_error`` from the wait for its previous async write.
+        One all-reduce on the manager's gloo group tells every rank which ranks failed, and
+        whether any rank's previous write did, so a failure on one rank stops every rank
+        before DCP's collectives, which that rank would never join.
+
+        On a failure every rank first settles the checkpoint still waiting for its
+        ``latest`` commit: rank 0 commits it when every rank's write of it ended well, and
+        it is dropped when any rank's failed. Then a rank with an error re-raises its own,
+        and every other rank raises a ``RuntimeError`` naming the ranks that failed (see
+        ``agree``).
+        """
+        own = error if error is not None else flush_error
+        if error is not None and flush_error is not None:
+            logger.warning(
+                f"The previous async checkpoint write also failed on this rank: "
+                f"{type(flush_error).__name__}: {_error_text(flush_error)}"
+            )
+        failed: list[int] = []
+        flush_failed = flush_error is not None
+        if dist.is_initialized():
+            flags = torch.zeros(2, dist.get_world_size(self._sync_group), dtype=torch.int32)
+            rank = dist.get_rank(self._sync_group)
+            flags[0, rank] = int(own is not None)
+            flags[1, rank] = int(flush_failed)
+            dist.all_reduce(flags, group=self._sync_group)
+            failed = flags[0].nonzero().flatten().tolist()
+            flush_failed = bool(flags[1].any())
+        if own is None and not failed:
+            return
+        if flush_failed:
+            self._pending_finalize = None
+        else:
+            commit_error = self._drain_pending_finalize(agreed=True)
+            if commit_error is not None:
+                logger.warning(
+                    f"Could not commit the previous checkpoint after a save failed before its "
+                    f"write: {type(commit_error).__name__}: {_error_text(commit_error)}"
+                )
+        if own is not None:
+            raise own
+        raise RuntimeError(f"Checkpoint save failed on ranks {failed}")
+
+    def _prepare_save(
+        self, ckpt_dir: Path, dcp_dir: Path
+    ) -> tuple[dict[str, Any], ExpertLayout | None]:
+        """Create ``ckpt_dir`` and ``dcp_dir``; return the state DCP writes there, and its layout.
+
+        This rank's part of ``save()`` before the write. It makes no collective call, so the
+        ranks agree on its outcome once (see ``_agree_to_write``). Under expert parallelism
+        each rank's experts are placed among all of them (see ``ExpertLayout``), and the
+        layout that placed them comes back with the state; otherwise the layout is ``None``.
+        """
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        dcp_dir.mkdir(parents=True, exist_ok=True)
+        dcp_state: dict[str, Any] = {"model": get_model_state_dict(self.model)}
+        if any(optimizer.state for optimizer in self.checkpointed_optimizers):
+            optim_state = get_optimizer_state_dict(self.model, self.checkpointed_optimizers)
+            dcp_state["optimizer"] = optim_state
+            dcp_state[_NEVER_STEPPED_KEY] = _never_stepped_record(optim_state)
+        layout = expert_layout(self.model)
+        if layout is not None:
+            dcp_state = layout.to_global(dcp_state)
+        return dcp_state, layout
+
     def _present_experts(
         self,
         dcp_state: dict[str, Any],
-        load_from: Path | None = None,
+        load_from: Path,
         saved_keys: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], ExpertLayout | None]:
         """``dcp_state`` as the checkpoint holds it, and the layout that translated it.
@@ -1846,20 +1925,18 @@ class CheckpointManager:
         that fails raises on every rank.
         """
         layout = expert_layout(self.model)
-        check = load_from is not None and any(True for _ in moe_layers(self.model))
+        check = any(True for _ in moe_layers(self.model))
         if layout is None and not check:
             return dcp_state, None
 
         def present() -> dict[str, Any]:
             if check:
-                assert load_from is not None
                 saved = saved_keys or _dcp_keys(load_from)
                 check_saved_experts(self.model, saved, load_from)
             return layout.to_global(dcp_state) if layout is not None else dcp_state
 
         presented: list[dict[str, Any]] = []
-        what = "Checkpoint save" if load_from is None else "Checkpoint load"
-        self.agree(_attempt(lambda: presented.append(present())), what)
+        self.agree(_attempt(lambda: presented.append(present())), "Checkpoint load")
         return presented[0], layout
 
     def _check_model_fits(
@@ -2364,6 +2441,12 @@ class CheckpointManager:
         copies into one tensor. An EP save writes each such chunk from its lowest rank
         instead, so the checkpoint holds one EP rank's copy whole.
 
+        Before any rank dispatches the write, every rank creates the checkpoint's directories,
+        builds the state DCP writes and waits for its previous async write, and the ranks
+        agree on the outcome (see ``_agree_to_write``). A failure on one rank, such as a full
+        disk at ``mkdir``, then raises on every rank at once: no rank writes this step, and
+        ``latest`` never names it.
+
         Args:
             step: Current training step.
             tokens_seen: Total tokens processed.
@@ -2372,36 +2455,28 @@ class CheckpointManager:
             extra: Additional metadata.
         """
         ckpt_dir = self._checkpoint_dir(step)
-
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        self._inflight_dir = ckpt_dir
-
-        dcp_dir = ckpt_dir / f"pp{self._pp_rank}" if self._pp_rank is not None else ckpt_dir
-        dcp_dir.mkdir(parents=True, exist_ok=True)
+        dcp_dir = self._dcp_dir(ckpt_dir)
 
         with _evaluation_point(self.optimizer):
-            dcp_state: dict[str, Any] = {"model": get_model_state_dict(self.model)}
-            if any(optimizer.state for optimizer in self.checkpointed_optimizers):
-                optim_state = get_optimizer_state_dict(self.model, self.checkpointed_optimizers)
-                dcp_state["optimizer"] = optim_state
-                dcp_state[_NEVER_STEPPED_KEY] = _never_stepped_record(optim_state)
-            dcp_state, layout = self._present_experts(dcp_state)
+            prepared: list[tuple[dict[str, Any], ExpertLayout | None]] = []
+            error = _attempt(lambda: prepared.append(self._prepare_save(ckpt_dir, dcp_dir)))
+            flush_error = _attempt(self._async_ckpt.wait)
+            self._agree_to_write(error, flush_error)
+            dcp_state, layout = prepared[0]
+            self._inflight_dir = ckpt_dir
             save = self._async_ckpt.save
             if layout is not None:
                 save = partial(save, planner=DefaultSavePlanner(dedup_save_to_lowest_rank=True))
-            flush_error = _attempt(self._async_ckpt.wait)
-            error = flush_error
-            if flush_error is None:
-                error = _attempt(
-                    save,
-                    dcp_state,
-                    checkpoint_id=str(dcp_dir),
-                    process_group=self._process_group,
-                )
+            error = _attempt(
+                save,
+                dcp_state,
+                checkpoint_id=str(dcp_dir),
+                process_group=self._process_group,
+            )
 
         sync_mode = self.config.async_mode == AsyncCheckpointMode.disabled
 
-        drain_error = self._drain_pending_finalize(overwriting=ckpt_dir, error=flush_error)
+        drain_error = self._drain_pending_finalize(overwriting=ckpt_dir, agreed=True)
         if drain_error is not None:
             error = drain_error
 
@@ -3599,9 +3674,9 @@ class CheckpointManager:
         (``CheckpointConfig.is_dynamic_milestone``), so the dense early-dynamics
         checkpoints survive even with a finite ``keep_last_n``. A save drains
         ``_pending_finalize``, which runs this cleanup, only after its own
-        flush is dispatched, so ``_inflight_dir`` is what keeps a checkpoint
-        that is not among the newest, as after a rewind, from being deleted
-        while it is written.
+        flush is dispatched, or when it fails before writing anything, so
+        ``_inflight_dir`` is what keeps a checkpoint that is not among the
+        newest, as after a rewind, from being deleted while it is written.
 
         A directory that NFS briefly keeps non-empty is retried after 0.05, 0.1,
         0.2 and 0.4 s, waits that all the removals of one cleanup share, so a
