@@ -351,7 +351,10 @@ class TestSigLIPPoolingHead:
             for name in ("_test_declares", "_test_forwards"):
                 registry.unregister("vision_encoder", name)
 
-    def test_a_checkpoint_with_the_head_loads_without_it(self, monkeypatch, tmp_path):
+    def test_a_bare_dcp_load_fills_the_headless_encoder(self, monkeypatch, tmp_path):
+        """``dcp.load``, which reads only the tensors it is given, fills an encoder built
+        without the head from a checkpoint saved with it. ``CheckpointManager.load`` refuses
+        that checkpoint unless ``checkpoint.ignore_extra_model_tensors`` is set."""
         import torch.distributed.checkpoint as dcp
 
         _tiny_siglip(monkeypatch)
@@ -369,6 +372,66 @@ class TestSigLIPPoolingHead:
         assert set(state) < set(expected)
         for key, value in loaded.state_dict().items():
             torch.testing.assert_close(value, expected[key], rtol=0, atol=0)
+
+    def test_a_checkpoint_with_the_head_is_refused_unless_extra_tensors_are_ignored(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """A VLM built without the head refuses a checkpoint saved with it, naming
+        ``checkpoint.ignore_extra_model_tensors``. With that flag set, it loads the model and
+        optimizer state it has and warns that the head's tensors are left unread."""
+        import logging
+
+        from kempnerforge.checkpoint.manager import CheckpointManager
+        from kempnerforge.config.adapter import AdapterConfig
+        from kempnerforge.config.checkpoint import CheckpointConfig
+        from kempnerforge.config.model import ModelConfig
+        from kempnerforge.config.vision import VisionEncoderConfig
+        from kempnerforge.config.vlm import JointDecoderConfig
+        from kempnerforge.model.vlm import build_vlm_wrapper
+
+        _tiny_siglip(monkeypatch)
+        model = ModelConfig(dim=32, n_layers=1, n_heads=2, vocab_size=64, max_seq_len=128)
+
+        def run(drop: bool, **checkpoint):
+            vision = VisionEncoderConfig(type="siglip2", path="tiny", drop_pooling_head=drop)
+            vlm = JointDecoderConfig(max_text_len=32)
+            wrapper = build_vlm_wrapper(model, vision, AdapterConfig(), vlm)
+            optimizer = torch.optim.AdamW(wrapper.parameters(), lr=0.1)
+            manager = CheckpointManager(CheckpointConfig(**checkpoint), wrapper, optimizer)
+            return wrapper, optimizer, manager
+
+        saved, optimizer, manager = run(False, dir=str(tmp_path / "with_head"))
+        for parameter in saved.parameters():
+            parameter.grad = torch.ones_like(parameter)
+        optimizer.step()
+        manager.save(step=1)
+        expected = saved.state_dict()
+        load_path = str(tmp_path / "with_head" / "step_1")
+        heads = len(_head_params(saved))
+
+        _, _, refused = run(True, dir=str(tmp_path / "refused"), load_path=load_path)
+        with pytest.raises(
+            ValueError,
+            match=rf"holds {heads} model tensors this run's model does not have, such as "
+            r"\['model\.vision_encoder\.vision_tower\.head\..*"
+            r"checkpoint\.ignore_extra_model_tensors = true",
+        ):
+            refused.load()
+
+        loaded, optimizer, manager = run(
+            True,
+            dir=str(tmp_path / "loaded"),
+            load_path=load_path,
+            ignore_extra_model_tensors=True,
+        )
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with caplog.at_level(logging.WARNING, logger="kempnerforge"):
+            assert manager.load()[0] == 1
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("vision_tower.head." in m and "left unread" in m for m in messages), messages
+        for key, value in loaded.state_dict().items():
+            torch.testing.assert_close(value, expected[key], rtol=0, atol=0)
+        assert optimizer.state
 
 
 class TestHFVisionEncoderMocked:

@@ -2443,10 +2443,10 @@
           "TestRandomVisionEncoderBatchInvariance(5)",
           "TestHFEncoders(1)",
           "TestVisionEncoderRegistry(3)",
-          "TestSigLIPPoolingHead(7)",
+          "TestSigLIPPoolingHead(8)",
           "TestHFVisionEncoderMocked(11)"
         ],
-        "count": 33
+        "count": 34
       },
       "tests/unit/test_cross_attention.py": {
         "classes": [
