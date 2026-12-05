@@ -9,9 +9,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 
 from kempnerforge.config.schema import ModelConfig
+from kempnerforge.config.vlm import MoTConfig
+from kempnerforge.distributed.parallel import apply_fsdp2
 from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
 from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
 from kempnerforge.model.attention import Attention, KVCache
@@ -19,9 +23,11 @@ from kempnerforge.model.embedding import OutputHead, TokenEmbedding
 from kempnerforge.model.init import init_weights
 from kempnerforge.model.mlp import StandardMLP, SwiGLUMLP, build_mlp
 from kempnerforge.model.modality import ModalityContext
+from kempnerforge.model.moe import MoEMLP
 from kempnerforge.model.norm import RMSNorm, build_norm
 from kempnerforge.model.position import apply_rope, precompute_rope_frequencies
 from kempnerforge.model.transformer import Transformer, TransformerBlock
+from tests.gloo_ranks import gloo_group, spawn
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -1460,6 +1466,132 @@ class TestInitWeights:
         with torch.device("meta"):
             model = Transformer(_INIT_CONFIG)
         init_weights(model, _INIT_CONFIG)
+
+
+_PACKED_INIT = dict(
+    dim=64, n_layers=8, n_heads=4, vocab_size=128, max_seq_len=16, num_experts=4, moe_top_k=2
+)
+_PACKED_PROJECTIONS = {"gate_w": "gate_proj", "up_w": "up_proj", "down_w": "down_proj"}
+_LAYOUT_CASES = pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"activation": "gelu"},
+        {"moe_router": "sigmoid_topk"},
+        {"moe_shared_experts": 1},
+        {"moe_frequency": 2},
+    ],
+    ids=["swiglu", "gelu", "sigmoid_router", "shared_expert", "every_other_layer"],
+)
+
+
+def _both_layouts(
+    *, meta: bool = False, vlm_config: MoTConfig | None = None, **overrides
+) -> tuple[Transformer, Transformer]:
+    """An unpacked and a packed model, each built from seed 0.
+
+    With ``meta``, each is built on the meta device, materialized with ``to_empty``, filled
+    with NaN so a weight that init skips shows, and initialized with ``init_weights_and_freqs``.
+    """
+    extra = {"vlm_config": vlm_config, "num_image_tokens": 4} if vlm_config else {}
+    models = []
+    for packed in (False, True):
+        config = ModelConfig(**{**_PACKED_INIT, **overrides}, moe_packed_experts=packed)
+        torch.manual_seed(0)
+        if not meta:
+            models.append(Transformer(config, **extra))
+            continue
+        with torch.device("meta"):
+            model = Transformer(config, **extra)
+        model.to_empty(device="cpu")
+        with torch.no_grad():
+            for param in model.parameters():
+                param.fill_(float("nan"))
+        model.init_weights_and_freqs()
+        models.append(model)
+    return models[0], models[1]
+
+
+def _moe_layers(model: Transformer) -> list[tuple[str, MoEMLP]]:
+    return [(name, m) for name, m in model.named_modules() if isinstance(m, MoEMLP)]
+
+
+def _assert_same_weights(unpacked: Transformer, packed: Transformer) -> None:
+    """Each expert's slice of a packed weight is that unpacked expert's weight transposed,
+    and every other parameter is equal."""
+    reference = dict(unpacked.named_parameters())
+    for name, param in packed.named_parameters():
+        layer, _, attr = name.rpartition(".")
+        if attr not in _PACKED_PROJECTIONS:
+            assert torch.equal(param, reference[name]), name
+            continue
+        for expert in range(param.shape[0]):
+            weight = reference[f"{layer}.experts.{expert}.{_PACKED_PROJECTIONS[attr]}.weight"]
+            assert torch.equal(param[expert], weight.t()), f"{name}[{expert}]"
+
+
+def _check_sharded_meta_build(rank: int, world: int, port: int) -> None:
+    with gloo_group(rank, world, port):
+        config = ModelConfig(**_PACKED_INIT, moe_packed_experts=True)
+        with torch.device("meta"):
+            model = Transformer(config)
+        apply_fsdp2(model, init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",)))
+        model.to_empty(device="cpu")
+        model.init_weights_and_freqs()
+        residual = config.init_std / math.sqrt(2.0 * config.n_layers)
+        for name, moe in _moe_layers(model):
+            assert isinstance(moe.down_w, DTensor), name
+            down, up = moe.down_w.full_tensor(), moe.up_w.full_tensor()
+            assert down.std().item() == pytest.approx(residual, rel=0.05), f"{name}.down_w"
+            assert up.std().item() == pytest.approx(config.init_std, rel=0.05), f"{name}.up_w"
+
+
+class TestPackedExpertInit:
+    """Packed experts start as the unpacked experts they stack (#779): the same draws, one
+    expert at a time after the layer's router and shared expert, with ``down_w`` at the
+    residual std ``init_std / sqrt(2 * n_layers)`` that each unpacked ``down_proj`` gets."""
+
+    @_LAYOUT_CASES
+    def test_down_w_gets_the_residual_std(self, overrides):
+        unpacked, packed = _both_layouts(**overrides)
+        config = packed.config
+        residual = config.init_std / math.sqrt(2.0 * config.n_layers)
+        layers = zip(_moe_layers(packed), _moe_layers(unpacked), strict=True)
+        for (name, moe), (_, reference) in layers:
+            down_proj = torch.stack([e.down_proj.weight for e in reference.experts])
+            assert down_proj.std().item() == pytest.approx(residual, rel=0.05), name
+            for attr in _PACKED_PROJECTIONS:
+                if hasattr(moe, attr):
+                    expected = residual if attr == "down_w" else config.init_std
+                    std = getattr(moe, attr).std().item()
+                    assert std == pytest.approx(expected, rel=0.05), f"{name}.{attr}"
+
+    @_LAYOUT_CASES
+    def test_one_seed_gives_both_layouts_the_same_weights(self, overrides):
+        _assert_same_weights(*_both_layouts(**overrides))
+
+    def test_a_meta_build_gets_the_same_weights(self):
+        """The build under tensor parallelism: ``to_empty``, then ``init_weights_and_freqs``."""
+        unpacked, packed = _both_layouts(meta=True, moe_router="sigmoid_topk", moe_shared_experts=1)
+        _assert_same_weights(unpacked, packed)
+        residual = packed.config.init_std / math.sqrt(2.0 * packed.config.n_layers)
+        for name, moe in _moe_layers(packed):
+            assert moe.down_w.std().item() == pytest.approx(residual, rel=0.05), f"{name}.down_w"
+
+    def test_mot_experts_get_the_same_weights(self):
+        """A MoT layer holds one ``MoEMLP`` per modality."""
+        _assert_same_weights(*_both_layouts(vlm_config=MoTConfig(max_text_len=8)))
+
+    def test_a_meta_model_stays_on_the_meta_device(self):
+        with torch.device("meta"):
+            model = Transformer(ModelConfig(**_PACKED_INIT, moe_packed_experts=True))
+        init_weights(model, model.config)
+        assert all(p.is_meta for p in model.parameters())
+
+    def test_a_sharded_meta_build_draws_down_w_at_the_residual_std(self):
+        """FSDP2 shards a meta build before init, as the build under tensor parallelism does,
+        so each packed weight is a DTensor that init draws whole."""
+        spawn(_check_sharded_meta_build, 2)
 
 
 def _decoupled_config(**kw) -> ModelConfig:

@@ -639,12 +639,15 @@
       ]
     },
     "kempnerforge/model/init.py": {
-      "purpose": "Standard initialization: Linear+Embedding ~ N(0, init_std); residual o_proj/down_proj scaled by 1/sqrt(2*n_layers); cross-attention block o_proj/down_proj zero-init; MoT per-modality o_proj.{m}.weight + mlp.{m}.down_proj.weight zero-init via a second isinstance pass (MoTAttention / MoTBlock)",
+      "purpose": "Standard initialization: Linear+Embedding ~ N(0, init_std); residual o_proj/down_proj scaled by 1/sqrt(2*n_layers); packed MoE experts drawn as the unpacked experts they stack (after the layer's router and shared expert, one expert at a time in the (out, in) layout, down_w at the residual scale), so one seed gives both layouts the same weights; cross-attention block o_proj/down_proj zero-init; MoT per-modality o_proj.{m}.weight + mlp.{m}.down_proj.weight zero-init via a second isinstance pass (MoTAttention / MoTBlock)",
       "functions": [
-        "init_weights(model, config)"
+        "init_weights(model, config)",
+        "_init_parameter(name, param, std, residual_std) (one parameter by its name; skips meta and below-2-D parameters)",
+        "_init_packed_experts(moe, std, residual_std) (a packed MoEMLP's experts as the unpacked layout draws them; a DTensor weight, as FSDP2 leaves a meta build under tensor parallelism, is drawn whole at the same std)"
       ],
       "tested_by": [
-        "tests/unit/test_model.py::TestInitWeights"
+        "tests/unit/test_model.py::TestInitWeights",
+        "tests/unit/test_model.py::TestPackedExpertInit"
       ]
     },
     "kempnerforge/model/moe.py": {
@@ -1948,9 +1951,10 @@
           "TestModalityIdsCrossArgs(3)",
           "TestCrossAttentionInterleaving(10)",
           "TestMoT(10)",
-          "TestInitWeights(5)"
+          "TestInitWeights(5)",
+          "TestPackedExpertInit(6)"
         ],
-        "count": 80
+        "count": 86
       },
       "tests/unit/test_config.py": {
         "classes": [
