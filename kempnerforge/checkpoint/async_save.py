@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import weakref
+from concurrent.futures import CancelledError, Future
 from functools import partial
 from typing import Any
 
@@ -36,6 +37,20 @@ logger = logging.getLogger(__name__)
 def _reuses_stager() -> bool:
     """Whether this torch's DefaultStager can serve more than one save (2.13 and later)."""
     return torch.__version__ >= "2.13"
+
+
+def _ended_with(future: Future, error: BaseException) -> bool:
+    """Whether ``error``, raised by ``future.result()``, is how the write ended.
+
+    It is when the write raised it, or when the write was cancelled and it is that
+    ``CancelledError``. Anything else, such as a ``KeyboardInterrupt`` that lands in
+    ``result()``, is not, even once the write has ended.
+    """
+    if not future.done():
+        return False
+    if future.cancelled():
+        return isinstance(error, CancelledError)
+    return future.exception() is error
 
 
 class AsyncCheckpointer:
@@ -66,6 +81,9 @@ class AsyncCheckpointer:
         planner: SavePlanner | None = None,
     ) -> None:
         """Save distributed state, potentially asynchronously.
+
+        A previous async save that failed raises its error here, once (see ``wait``), and
+        this save is not dispatched.
 
         Args:
             state_dict: DCP-compatible state dict (model + optimizer).
@@ -140,7 +158,6 @@ class AsyncCheckpointer:
         try:
             self.wait()
         finally:
-            self._pending_future = None
             if self._release_stager is not None:
                 self._release_stager()
                 self._release_stager = None
@@ -149,11 +166,26 @@ class AsyncCheckpointer:
             self._stager = None
 
     def wait(self) -> None:
-        """Block until any pending async save completes."""
-        if self._pending_future is not None:
-            self._pending_future.result()
-            self._pending_future = None
-            logger.info("Async checkpoint completed")
+        """Block until any pending async save completes, and raise its error if it failed.
+
+        The save stops being pending once a wait returns or raises the write's own error
+        (``CancelledError`` for a cancelled write), so a failed save's error is raised once,
+        by the first ``wait`` or ``save`` that finds it, and the next ``save`` writes again.
+        A wait interrupted, as by ``KeyboardInterrupt``, leaves the save pending, also when
+        the write has already ended, so neither a write that is still running nor the error
+        of one that failed is lost: the next wait waits for the write, or raises its error.
+        """
+        future = self._pending_future
+        if future is None:
+            return
+        try:
+            future.result()
+        except BaseException as error:
+            if _ended_with(future, error):
+                self._pending_future = None
+            raise
+        self._pending_future = None
+        logger.info("Async checkpoint completed")
 
     @property
     def is_pending(self) -> bool:
