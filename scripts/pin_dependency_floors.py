@@ -104,16 +104,19 @@ def input_hash(pyproject: Mapping[str, Any]) -> str:
     """A sha256 of what the pins are resolved from, independent of the order of dependencies.
 
     It covers ``requires-python``, ``[project].dependencies``, the job's dependency
-    groups, ``[tool.uv]`` (which holds torch's index), and this script's own
-    requirements and target.
+    groups, ``[tool.uv]`` (which holds torch's index) apart from ``default-groups``,
+    which only chooses the groups of project commands such as ``uv sync``, and this
+    script's own requirements and target. ``[build-system]`` is left out: the pins
+    cover what the job installs, not the isolated build of the project.
     """
     project = pyproject.get("project", {})
     groups = pyproject.get("dependency-groups", {})
+    uv = pyproject.get("tool", {}).get("uv", {})
     inputs = {
         "requires-python": project.get("requires-python"),
         "dependencies": sorted(project.get("dependencies", [])),
         "groups": {group: sorted(group_requirements(groups, group)) for group in GROUPS},
-        "tool.uv": pyproject.get("tool", {}).get("uv", {}),
+        "tool.uv": {key: value for key, value in uv.items() if key != "default-groups"},
         "job": [*JOB_REQUIREMENTS, PYTHON_VERSION, PYTHON_PLATFORM],
     }
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()
@@ -184,9 +187,8 @@ def write(pyproject_path: Path, constraints_path: Path) -> None:
     project = pyproject_path.parent
     direct = {name for name in map(requirement_name, declared(pyproject)) if name}
     current = constraints_path.read_text() if constraints_path.exists() else ""
-    groups = [arg for group in GROUPS for arg in ("--group", group)]
     export = ["export", "--frozen", "--format", "requirements.txt", "--no-hashes"]
-    export += ["--no-header", "--no-annotate", "--no-emit-project", *groups]
+    export += ["--no-header", "--no-annotate", "--no-emit-project", "--all-groups"]
     locked = run_uv(export, project)
     resolved = resolve(project, preferences(current, locked, direct))
     constraints_path.write_text(with_hash(resolved, input_hash(pyproject)))

@@ -100,9 +100,17 @@ class TestInputHash:
     def test_a_changed_input_changes_it(self, path, value):
         assert pins_script.input_hash(_changed(path, value)) != pins_script.input_hash(PYPROJECT)
 
-    def test_a_group_the_job_does_not_install_leaves_it(self):
-        changed = _changed(("dependency-groups", "dev"), ["pytest", "ruff"])
-        assert pins_script.input_hash(changed) == pins_script.input_hash(PYPROJECT)
+    @pytest.mark.parametrize(
+        ("path", "value"),
+        [
+            (("dependency-groups", "dev"), ["pytest", "ruff"]),
+            (("tool", "uv", "default-groups"), ["dev", "video"]),
+            (("build-system",), {"requires": ["hatchling>=1.27"]}),
+        ],
+    )
+    def test_what_the_job_does_not_install_from_leaves_it(self, path, value):
+        """The job names its groups, and the pins do not cover the project's own build."""
+        assert pins_script.input_hash(_changed(path, value)) == pins_script.input_hash(PYPROJECT)
 
     def test_a_group_the_job_installs_counts_the_groups_it_includes(self):
         def including(av: str) -> dict[str, Any]:
@@ -179,6 +187,7 @@ class TestWrite:
             *resolved[2:],
         ]
         assert uv.preferred == ["certifi==2026.2.25\n"]
+        assert uv.commands[0][:2] == ["export", "--frozen"] and "--all-groups" in uv.commands[0]
         compile_command = " ".join(uv.commands[1])
         for option in (
             "pip compile pyproject.toml",
