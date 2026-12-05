@@ -4,8 +4,8 @@ The part of the repository's ``tests/gloo_ranks.py`` that the evaluator tests us
 the example's tests stay self-contained. The test process holds the store on a port the kernel
 picked until the ranks are done, so no other process can take the port while they start, and a
 rank leaves the group only once every rank has finished its block. A rank whose work returns
-ends with ``exit_rank``, without the interpreter's shutdown, where gloo's worker threads can
-abort it; a rank that raises still reports its error to the test.
+should end with ``exit_rank``, without the interpreter's shutdown, where gloo's worker threads
+can abort it; a rank that raises still reports its error to the test.
 """
 
 from __future__ import annotations
@@ -78,9 +78,9 @@ def exit_rank() -> NoReturn:
     (pytorch/pytorch#179238). This saves what a running ``coverage`` measured in the process,
     flushes ``sys.stdout`` and ``sys.stderr``, and leaves with ``os._exit(0)``, so exit handlers
     and finalizers never run, and no thread or child process is joined. Call it only once the
-    rank's work has succeeded, its process groups are destroyed and every output the test reads
-    is written and closed. A rank that raises must instead let its error reach
-    ``mp.start_processes``, which reports it to the test.
+    rank's function has returned without raising, its process groups are destroyed and every
+    output the test reads is written and closed. A rank that raises must instead let its error
+    reach ``mp.start_processes``, which reports it to the test.
     """
     coverage = sys.modules.get("coverage")
     measuring = coverage.Coverage.current() if coverage is not None else None

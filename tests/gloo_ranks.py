@@ -118,9 +118,9 @@ def exit_rank() -> NoReturn:
     (pytorch/pytorch#179238). This saves what a running ``coverage`` measured in the process,
     flushes ``sys.stdout`` and ``sys.stderr``, and leaves with ``os._exit(0)``, so exit handlers
     and finalizers never run, and no thread or child process is joined. Call it only once the
-    rank's work has succeeded, its process groups are destroyed and every output the test reads
-    is written and closed. A rank that raises must instead let its error reach ``mp.spawn``,
-    which reports it to the test.
+    rank's function has returned without raising, its process groups are destroyed and every
+    output the test reads is written and closed. A rank that raises must instead let its error
+    reach ``mp.spawn``, which reports it to the test.
     """
     coverage = sys.modules.get("coverage")
     measuring = coverage.Coverage.current() if coverage is not None else None
