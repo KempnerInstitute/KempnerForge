@@ -12,6 +12,7 @@ import dataclasses
 import json
 import math
 from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -47,10 +48,13 @@ from kempnerforge.training.loop import (
     vlm_step,
 )
 from kempnerforge.training.runtime import RuntimeContext
+from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, write_outcome
 from tests.loader_workers import worker_sockets_fit
 
 VOCAB = 16
 DIM = 8
+DATA_PG_TIMEOUT_S = 30
+DATA_BUILD_DEADLINE_S = 15
 
 
 def _fake_batches(n: int) -> list[dict[str, torch.Tensor]]:
@@ -83,10 +87,17 @@ class FakeCheckpointManager:
         self.write_ended = False
         self.restored_extra: dict = {}
         self.restored_optimizer = False
+        self.agreements: list[tuple[str, BaseException | None]] = []
 
     @property
     def flushing(self) -> bool:
         return self.has_pending_save and not self.write_ended
+
+    def agree(self, error: BaseException | None, what: str = "Checkpoint save") -> None:
+        """Record what the ranks agree on; one rank, so its own error is the outcome."""
+        self.agreements.append((what, error))
+        if error is not None:
+            raise error
 
     def save(self, step, tokens_seen=0, scheduler=None, dataloader=None, extra=None) -> None:
         self.saves.append((step, tokens_seen, dict(extra or {})))
@@ -1571,17 +1582,45 @@ class TestRunTraining:
 
     @pytest.mark.parametrize("partition", [(1, 1), (0, 2)])
     def test_a_data_fn_with_another_partition_is_refused(self, monkeypatch, partition):
-        """A builder whose dp_rank/dp_size differ from the mesh's is refused before training."""
+        """A builder whose dp_rank/dp_size differ from the mesh's is refused before training,
+        through the ranks' agreement on the data build."""
         from kempnerforge.training.entry import run_training
 
-        _stub_entry(monkeypatch, nn.Linear(4, 4))
+        ckpt = _stub_entry(monkeypatch, nn.Linear(4, 4))
         rank, size = partition
 
         def data_fn(cfg, runtime, *, tokens_per_image=None):
             return DataPipeline(dp_rank=rank, dp_size=size)
 
-        with pytest.raises(ValueError, match=rf"dp_rank={rank}, dp_size={size}, but"):
+        with pytest.raises(ValueError, match=rf"dp_rank={rank}, dp_size={size}, but") as refused:
             run_training(_vlm_config(), data_fn=data_fn)
+        assert ckpt.agreements == [("Data pipeline build", refused.value)]
+
+    def test_the_ranks_agree_on_the_data_build_before_its_loader_state_is_applied(
+        self, monkeypatch
+    ):
+        """The saved loader position is applied only once every rank reported its build."""
+        import kempnerforge.training.entry as entry
+        from kempnerforge.training.entry import run_training
+
+        class Applied(Exception):
+            pass
+
+        applied: list[tuple[object, list]] = []
+
+        class Recording(FakeCheckpointManager):
+            def apply_dataloader_state(self, dataloader) -> None:
+                applied.append((dataloader, list(self.agreements)))
+                raise Applied
+
+        _stub_entry(monkeypatch, nn.Linear(4, 4))
+        monkeypatch.setattr(entry, "build_checkpoint_manager", lambda *_a, **_k: Recording())
+        loader = object()
+        with pytest.raises(Applied):
+            run_training(
+                make_config(), data_fn=lambda _c, _r, **_k: DataPipeline(dataloader=loader)
+            )
+        assert applied == [(loader, [("Data pipeline build", None)])]
 
     def test_defaults_to_the_registry_selected_step_body(self, monkeypatch):
         from kempnerforge.training.entry import run_training
@@ -1928,6 +1967,64 @@ class TestRunTraining:
         assert (expected is not None) is vlm
 
 
+def _fail_the_data_on_the_last_rank(
+    rank: int, world: int, port: int, ckpt_dir: str, out_dir: str
+) -> None:
+    """Run ``run_training`` on one gloo rank, with a ``data_fn`` that raises on the last rank.
+
+    The checkpoint manager and the restore are real, so the ranks share a real gloo group of the
+    manager's. Writes how ``run_training`` ended on this rank.
+    """
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=DATA_PG_TIMEOUT_S)):
+        try:
+            import kempnerforge.training.entry as entry
+
+            config = make_config()
+            config.checkpoint.dir = ckpt_dir
+            config.distributed.nccl_timeout_sec = DATA_PG_TIMEOUT_S
+            runtime = dataclasses.replace(_runtime(), rank=rank, local_rank=rank, world_size=world)
+
+            def data_fn(cfg, runtime, *, tokens_per_image=None):
+                mark(out_dir, rank)
+                if rank == world - 1:
+                    raise RuntimeError(f"data_fn failed on rank {rank}")
+                return DataPipeline()
+
+            with pytest.MonkeyPatch.context() as patch:
+                _stub_entry(patch, TinyTextModel(), real_checkpoints=True)
+                patch.setattr(entry, "setup_distributed", lambda _config: runtime)
+                entry.run_training(config, data_fn=data_fn)
+            outcome = "returned"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
+@pytest.mark.timeout(360)
+class TestADataPipelineErrorFailsEveryRank:
+    """Two gloo ranks run ``run_training``, and only the last rank's ``data_fn`` raises.
+
+    The ranks get 240 s to reach the data build, ``DATA_BUILD_DEADLINE_S`` in it and 60 s to
+    exit; the 360 s timeout covers all three and the 5 s grace period for stopping the ranks.
+    """
+
+    def test_every_rank_raises_well_inside_the_process_group_timeout(self, tmp_path):
+        """The rank whose build succeeded raises an error naming the rank that failed, which
+        raises its own error, within half the process-group timeout."""
+        outcomes = run_to_outcomes(
+            _fail_the_data_on_the_last_rank,
+            2,
+            (str(tmp_path / "ckpt"),),
+            tmp_path / "outcomes",
+            part="the data pipeline build",
+            part_s=DATA_BUILD_DEADLINE_S,
+        )
+        assert outcomes == {
+            0: "RuntimeError: Data pipeline build failed on ranks [1]",
+            1: "RuntimeError: data_fn failed on rank 1",
+        }
+
+
 def _run_through_nans(
     monkeypatch, ckpt_dir: Path, nan_steps: set[int], shutdown_after: int | None = None
 ) -> list[int]:
@@ -2209,6 +2306,33 @@ class TestBuildDataPipeline:
             drawn = list(sampler)
             assert len(drawn) == len(sampler)
             assert not any(index < 2 for index in drawn)
+
+    @pytest.mark.parametrize(
+        ("weights", "refusal"),
+        [
+            ({"tiny": 0.5}, r"Sub-dataset 'tiny' has fewer samples \(2\) than data-parallel ranks"),
+            ({"web": 2.0}, r"Sub-dataset 'tiny' has fewer samples \(2\) than data-parallel ranks"),
+            (
+                {"tiny": 0.0, "web": 0.0},
+                r"MixtureSampler\(weights=\.\.\.\): weights must sum to > 0",
+            ),
+        ],
+        ids=["weights_the_small_source", "leaves_it_at_its_base_weight", "zeroes_every_source"],
+    )
+    def test_a_step_zero_phase_whose_weights_the_sampler_refuses_is_named(
+        self, monkeypatch, tmp_path, weights, refusal
+    ):
+        """The sampler, built with a step-0 phase's weights, refuses them on 3 data-parallel
+        ranks; the error names the phase, as a later phase's does."""
+        import kempnerforge.training.data_pipeline as dp
+
+        config = self._small_source_mixture(
+            tmp_path, phases=[TrainingPhase(start_step=0, dataset_weights=weights)]
+        )
+        monkeypatch.setattr(dp, "get_dp_info", lambda _mesh: (1, 3))
+
+        with pytest.raises(ValueError, match=rf"^Data phase at step 0: {refusal}"):
+            dp.build_data_pipeline(config, _runtime())
 
     @pytest.mark.parametrize(
         "later", [{"tiny": 0.5}, {"web": 2.0}], ids=["weights_it", "leaves_it_at_its_base_weight"]

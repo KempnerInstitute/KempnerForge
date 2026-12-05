@@ -46,6 +46,7 @@ from kempnerforge.resilience.health import NaNDetector
 from kempnerforge.resilience.signal_handler import ShutdownHandler, resolve_shutdown_timeouts
 from kempnerforge.training.data_pipeline import (
     DataFn,
+    DataPipeline,
     build_data_pipeline,
     build_eval_dataloader,
     build_phase_state,
@@ -260,6 +261,43 @@ def _mot_text_warm_start(
     agree(error, f"MoT warm-start: reading {vlm_cfg.mot_warm_start_path}")
     mot_warm_start_from_text_stack(inner_transformer(model), source)
     logger.info(f"MoT warm-start: copied dense block weights from {vlm_cfg.mot_warm_start_path}")
+
+
+def _agreed_data_pipeline(
+    config: JobConfig,
+    runtime: RuntimeContext,
+    data_fn: DataFn,
+    tokens_per_image: int | None,
+    agree: Callable[[BaseException | None, str], None],
+) -> DataPipeline:
+    """This rank's training data pipeline from ``data_fn``, once every rank has built its own.
+
+    ``agree`` is the checkpoint manager's rank agreement. Every rank reports whether its build
+    succeeded with the data-parallel partition ``get_dp_info(runtime.device_mesh)`` gives it
+    before any rank goes on, so no rank is left waiting in the training loop's first
+    collective, until the process-group timeout, for a rank whose build raised.
+
+    Raises:
+        Exception: On a rank whose ``data_fn`` raised, that error; ``ValueError`` on one whose
+            pipeline records another partition.
+        RuntimeError: On every other rank, naming the ranks that failed.
+    """
+    data: DataPipeline | None = None
+    error: Exception | None = None
+    try:
+        data = data_fn(config, runtime, tokens_per_image=tokens_per_image)
+        expected = get_dp_info(runtime.device_mesh)
+        if (data.dp_rank, data.dp_size) != expected:
+            raise ValueError(
+                f"data_fn returned dp_rank={data.dp_rank}, dp_size={data.dp_size}, but this "
+                f"rank's data-parallel partition is dp_rank={expected[0]}, "
+                f"dp_size={expected[1]} (get_dp_info(runtime.device_mesh))"
+            )
+    except Exception as exc:
+        error = exc
+    agree(error, "Data pipeline build")
+    assert data is not None
+    return data
 
 
 def _resume_path_on_rank_zero(checkpoint_dir: str, num_stages: int | None) -> Path | None:
@@ -491,7 +529,10 @@ def run_training(
     All default to what ``scripts/train.py`` uses; ``data_fn`` is called as
     ``build_data_pipeline`` is, after the model is built, so it receives the
     model's ``tokens_per_image`` on a packed or multi-image VLM run, and must
-    follow the ``DataFn`` contract. A custom
+    follow the ``DataFn`` contract. Every rank reports whether its data pipeline
+    built before any rank applies a saved data position, so a build that raises
+    on one rank fails the run on every rank, the others with an error naming
+    it. A custom
     ``step_fn`` must run its forward and loss under ``session.autocast()``, which
     casts fp32 master weights to the compute dtype when no FSDP2 wrap does (one
     GPU, a pp-only mesh).
@@ -550,14 +591,9 @@ def run_training(
 
         laid_out = config.data.pack_sequences or config.data.hf_max_images != 1
         tokens_per_image = packed_tokens_per_image(model) if config.is_vlm and laid_out else None
-        data = (data_fn or build_data_pipeline)(config, runtime, tokens_per_image=tokens_per_image)
-        expected = get_dp_info(runtime.device_mesh)
-        if (data.dp_rank, data.dp_size) != expected:
-            raise ValueError(
-                f"data_fn returned dp_rank={data.dp_rank}, dp_size={data.dp_size}, but this "
-                f"rank's data-parallel partition is dp_rank={expected[0]}, "
-                f"dp_size={expected[1]} (get_dp_info(runtime.device_mesh))"
-            )
+        data = _agreed_data_pipeline(
+            config, runtime, data_fn or build_data_pipeline, tokens_per_image, ckpt_mgr.agree
+        )
         if data.dataloader is not None:
             ckpt_mgr.apply_dataloader_state(data.dataloader)
 

@@ -242,6 +242,11 @@ def _phase_weights(phase: TrainingPhase, base: dict[str, float], names: list[str
     return [phase.dataset_weights.get(name, base[name]) for name in names]
 
 
+def _phase_refusal(phase: TrainingPhase, error: ValueError) -> ValueError:
+    """The mixture sampler's refusal ``error`` of ``phase``'s weights, naming the phase."""
+    return ValueError(f"Data phase at step {phase.start_step}: {error}")
+
+
 def _build_mixture_pipeline(
     config: JobConfig, dp_rank: int, dp_size: int, eos_token_id: int | None
 ) -> DataPipeline:
@@ -250,6 +255,10 @@ def _build_mixture_pipeline(
     The sampler is built with the weights a data phase at step 0 sets, if one
     does, so such a phase can turn off a source the sampler would refuse to
     weight; ``build_phase_state`` checks every phase's weights before training.
+
+    Raises:
+        ValueError: The sampler refuses the weights it is built with; the message
+            names the data phase at step 0 when that phase set them.
     """
     tc = config.train
 
@@ -287,16 +296,21 @@ def _build_mixture_pipeline(
     mixture_dataset = MixtureDataset(sub_datasets, names)
     base: dict[str, float] = dict(zip(names, weights, strict=True))
     first = next((phase for phase in _configured_phases(config) if phase.start_step == 0), None)
-    sampler = MixtureSampler(
-        cumulative_sizes=mixture_dataset.cumulative_sizes,
-        weights=weights if first is None else _phase_weights(first, base, names),
-        num_replicas=dp_size,
-        rank=dp_rank,
-        shuffle=True,
-        seed=tc.effective_data_seed,
-        temperature=config.data.mix_temperature,
-        names=names,
-    )
+    try:
+        sampler = MixtureSampler(
+            cumulative_sizes=mixture_dataset.cumulative_sizes,
+            weights=weights if first is None else _phase_weights(first, base, names),
+            num_replicas=dp_size,
+            rank=dp_rank,
+            shuffle=True,
+            seed=tc.effective_data_seed,
+            temperature=config.data.mix_temperature,
+            names=names,
+        )
+    except ValueError as error:
+        if first is None:
+            raise
+        raise _phase_refusal(first, error) from error
     dataloader = StatefulDataLoader(
         mixture_dataset,
         batch_size=tc.batch_size,
@@ -419,7 +433,9 @@ class DataFn(Protocol):
         The builder shards its own loader over the data-parallel ranks and
         returns the ``dp_rank`` and ``dp_size`` it used, which must be
         ``get_dp_info(runtime.device_mesh)``: the loop scales token counts by
-        ``dp_size``, and ``run_training`` refuses any other pair. Annealing
+        ``dp_size``, and ``run_training`` refuses any other pair. An error it
+        raises on any rank, or that refusal, fails ``run_training`` on every
+        rank before training. Annealing
         phases need ``mixture_dataset``, ``mixture_sampler`` and
         ``mixture_weights``. Build the sampler with the weights a data phase at
         step 0 sets, if one does: ``MixtureSampler`` refuses a positive weight on
@@ -603,7 +619,7 @@ def _check_phase_weights(state: PhaseState, data: DataPipeline) -> None:
         try:
             sampler.check_weights(weights)
         except ValueError as error:
-            raise ValueError(f"Data phase at step {phase.start_step}: {error}") from error
+            raise _phase_refusal(phase, error) from error
 
 
 def _apply_phase(phase: TrainingPhase, state: PhaseState, data: DataPipeline) -> bool:
