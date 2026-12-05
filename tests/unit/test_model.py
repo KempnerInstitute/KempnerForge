@@ -1571,7 +1571,7 @@ class TestPackedExpertInit:
         _assert_same_weights(*_both_layouts(**overrides))
 
     def test_a_meta_build_gets_the_same_weights(self):
-        """The build under tensor parallelism: ``to_empty``, then ``init_weights_and_freqs``."""
+        """An unsharded meta-device build: ``to_empty``, then ``init_weights_and_freqs``."""
         unpacked, packed = _both_layouts(meta=True, moe_router="sigmoid_topk", moe_shared_experts=1)
         _assert_same_weights(unpacked, packed)
         residual = packed.config.init_std / math.sqrt(2.0 * packed.config.n_layers)

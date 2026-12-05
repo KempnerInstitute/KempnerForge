@@ -346,9 +346,10 @@ applies the GPT-2 / Llama convention:
   layout and stored transposed, with `down_w` at the same
   `1 / sqrt(2 * n_layers)` scale as `down_proj`. From one seed, both
   layouts start with the same weights. The exception is a build under
-  tensor parallelism that also has a data-parallel dimension: FSDP2 shards
-  its meta-device model before init, so each packed weight is drawn whole,
-  at the same scales but with other values.
+  tensor parallelism: its device mesh always has a `dp_shard` dimension
+  (of size 1 without data parallelism), so FSDP2 shards the meta-device
+  model before init, and each packed weight is drawn whole, at the same
+  scales but with other values.
 - Biases and norm weights are left at their defaults (zeros and ones).
 - Meta-device parameters are skipped — `init_weights_and_freqs()` runs
   after materialization.
