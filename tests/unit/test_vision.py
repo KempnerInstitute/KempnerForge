@@ -354,7 +354,8 @@ class TestSigLIPPoolingHead:
     def test_a_bare_dcp_load_fills_the_headless_encoder(self, monkeypatch, tmp_path):
         """``dcp.load``, which reads only the tensors it is given, fills an encoder built
         without the head from a checkpoint saved with it. ``CheckpointManager.load`` refuses
-        that checkpoint unless ``checkpoint.ignore_extra_model_tensors`` is set."""
+        a VLM checkpoint saved with the head unless ``checkpoint.ignore_extra_model_tensors``
+        is set."""
         import torch.distributed.checkpoint as dcp
 
         _tiny_siglip(monkeypatch)
