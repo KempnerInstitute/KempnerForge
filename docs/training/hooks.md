@@ -183,9 +183,6 @@ parameters, and under expert parallelism the routed experts are rank
 the clipped gradients: on a step whose `ctx.grad_norm` is above
 `train.grad_clip_norm`, divide each by the clipping factor above to get
 its norm before clipping.
-[`examples/custom_hook.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/examples/custom_hook.py)
-has a hook like this one, one that tracks weight norms and gradient
-signal-to-noise ratios, and two more.
 
 ## See also
 
