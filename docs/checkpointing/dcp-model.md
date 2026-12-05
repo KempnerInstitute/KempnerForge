@@ -111,10 +111,11 @@ metadata. Those go in `train_state.pt` alongside —
 
 `get_optimizer_state_dict` keeps only an optimizer's own `state` and
 `param_groups`; any other key its `state_dict()` returns is dropped.
-Muon hands every parameter but the hidden `nn.Linear` weights — the
-embedding and output head, conv kernels, packed expert weights, MoE
-router gates unless `optimizer.muon_router` is set, norms and biases —
-to an inner `torch.optim.AdamW` that its own `param_groups` do not list, so
+Muon hands every parameter it does not orthogonalize (the embedding and
+output head, conv kernels, packed expert weights unless
+`optimizer.muon_packed_experts` is set, MoE router gates unless
+`optimizer.muon_router` is set, norms and biases) to an inner
+`torch.optim.AdamW` that its own `param_groups` do not list, so
 passing Muon alone would leave that AdamW's moments out of the
 checkpoint and restart them from zero on every resume.
 
