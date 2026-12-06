@@ -458,26 +458,47 @@ def build_data_pipeline(
 
 
 def _error_summary(error: BaseException) -> str:
-    """``error``'s type and message as a traceback ends with them; never raises."""
-    return "".join(traceback.format_exception_only(error)).strip()
+    """``error``'s type and message as a traceback ends with them, or its type's name when
+    they cannot be formatted; never raises."""
+    try:
+        return "".join(traceback.format_exception_only(error)).strip()
+    except Exception:
+        return f"<unprintable {type(error).__name__}>"
 
 
-def _broadcast_hf_eval_set(
+def broadcast_hf_eval_set(
     config: JobConfig, dataset_name: str, device: torch.device
 ) -> torch.Tensor:
     """Return the Hugging Face eval set ``dataset_name`` as rank 0 packs it, on every rank.
 
-    Each row holds ``train.seq_len + 1`` tokens. Rank 0 alone builds the rows and broadcasts
-    them over the default process group, or in their place why it could not, so every rank
-    evaluates the same rows or every rank raises at once, instead of the others waiting in the
-    broadcast for a rank that has raised. Every rank calls this or none does.
+    Rank 0 alone builds the rows and broadcasts them over the default process group, or in
+    their place why it could not, so every rank evaluates the same rows or every rank raises at
+    once, instead of the others waiting in the broadcast for a rank that has raised. Every rank
+    calls this or none does. Rank 0's outcome goes first, over torch's object-collective
+    device: the CPU under the default ``cpu:gloo,cuda:nccl`` backend and under ``gloo``, the
+    current GPU under ``nccl`` alone. The rows then go over ``device``.
+
+    Args:
+        config: The job config. ``eval.hf_dataset_split``, ``eval.hf_dataset_config``,
+            ``data.hf_dataset_text_field`` and ``data.tokenizer_path`` say what to build, and
+            ``train.seq_len`` sets the width of the rows.
+        dataset_name: The Hugging Face dataset the set is built from.
+        device: A device the default group's backend broadcasts on, such as this rank's GPU
+            under NCCL.
+
+    Returns:
+        The packed rows, ``train.seq_len + 1`` tokens each, on the CPU.
 
     Raises:
         Exception: On rank 0, or without a process group, what building the set raised. When
             rank 0 could not send it to the other ranks, a note on it says why.
         RuntimeError: On every other rank, naming rank 0's error.
+        BaseException: On a rank without a build error, what the broadcast of rank 0's
+            outcome raised when it failed, as on a rank that waited in it past the group's
+            timeout, with a note naming the eval set.
     """
     eval_config = config.eval
+    eval_set = f"the eval set from {dataset_name} ({eval_config.hf_dataset_split})"
     width = config.train.seq_len + 1
     rows = torch.empty(0, width, dtype=torch.long)
     error: Exception | None = None
@@ -505,6 +526,7 @@ def _broadcast_hf_eval_set(
         dist.broadcast_object_list(outcome, src=0)
     except BaseException as send_error:
         if error is None:
+            send_error.add_note(f"Rank 0's outcome for {eval_set} could not be broadcast")
             raise
         error.add_note(
             f"Rank 0 could not send this error to the other ranks: {_error_summary(send_error)}"
@@ -513,10 +535,7 @@ def _broadcast_hf_eval_set(
         raise error
     n_rows, reason = outcome[0]
     if reason is not None:
-        raise RuntimeError(
-            f"Rank 0 could not build the eval set from {dataset_name} "
-            f"({eval_config.hf_dataset_split}): {reason}"
-        )
+        raise RuntimeError(f"Rank 0 could not build {eval_set}: {reason}")
     if dist.get_rank() != 0:
         rows = torch.empty(n_rows, width, dtype=torch.long)
     on_device = rows.to(device)
@@ -534,7 +553,8 @@ def build_eval_dataloader(config: JobConfig, runtime: RuntimeContext) -> Any | N
         ValueError: Under pipeline parallelism, the eval set gives a data-parallel
             rank less than one full batch.
         Exception: On rank 0, what building a Hugging Face eval set raised; every
-            other rank then raises a ``RuntimeError`` naming it.
+            other rank then raises a ``RuntimeError`` naming it (see
+            ``broadcast_hf_eval_set``).
     """
     tc = config.train
     eval_config = config.eval
@@ -560,7 +580,7 @@ def build_eval_dataloader(config: JobConfig, runtime: RuntimeContext) -> Any | N
         )
         logger.info(f"Eval dataset: {len(eval_dataset):,} samples from {eval_config.dataset_path}")
     elif eval_config.hf_dataset_name:
-        packed = _broadcast_hf_eval_set(config, eval_config.hf_dataset_name, device)
+        packed = broadcast_hf_eval_set(config, eval_config.hf_dataset_name, device)
         eval_dataset = _EvalTensorDataset(packed)
         logger.info(
             f"Eval dataset: {len(eval_dataset):,} packed sequences from "

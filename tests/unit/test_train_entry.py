@@ -4660,20 +4660,61 @@ class TestEvalDataloaderBuilder:
             "RuntimeError: Connection closed by peer"
         ]
 
-    def test_a_rank_without_a_build_error_raises_a_failed_send(self, monkeypatch):
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_a_rank_without_a_build_error_raises_a_failed_send_naming_the_eval_set(
+        self, monkeypatch, rank
+    ):
+        """A failed broadcast of rank 0's outcome raises on a rank without a build error, rank 0
+        after it built the set included, with a note naming the eval set, so a bare collective
+        error still says which step of the run it ended."""
         import kempnerforge.training.data_pipeline as dp
         from kempnerforge.config.eval import EvalConfig
 
-        def timed_out(objects, src):
-            raise RuntimeError("Timed out waiting for rank 0")
+        def lost_peer(objects, src):
+            raise RuntimeError("Connection closed by peer")
 
+        monkeypatch.setattr(dp.HuggingFaceDataset, "__init__", _three_eval_rows)
         monkeypatch.setattr(dp.dist, "is_initialized", lambda: True)
-        monkeypatch.setattr(dp.dist, "get_rank", lambda: 1)
-        monkeypatch.setattr(dp.dist, "broadcast_object_list", timed_out)
+        monkeypatch.setattr(dp.dist, "get_rank", lambda: rank)
+        monkeypatch.setattr(dp.dist, "broadcast_object_list", lost_peer)
         config = make_config()
         config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
-        with pytest.raises(RuntimeError, match="Timed out waiting for rank 0"):
+        with pytest.raises(RuntimeError, match="Connection closed by peer") as raised:
             dp.build_eval_dataloader(config, _runtime())
+        assert raised.value.__notes__ == [
+            f"Rank 0's outcome for the eval set from {EVAL_SET} (validation) could not be broadcast"
+        ]
+
+    def test_rank_zero_sends_a_build_error_it_cannot_format(self, monkeypatch):
+        """Rank 0 sends a build error whose summary cannot be formatted, a malformed
+        ``SyntaxError`` here, by its type's name and then raises it, so no other rank is left
+        waiting for an outcome that rank 0 never sends."""
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.config.eval import EvalConfig
+
+        class Unprintable:
+            def __str__(self) -> str:
+                raise RuntimeError("no message")
+
+        malformed = SyntaxError(Unprintable(), ("eval.py", 1, 1, "eval set\n"))
+        sent: list = []
+
+        def raise_malformed(self, **kwargs: Any) -> None:
+            raise malformed
+
+        def record(objects, src):
+            sent.extend(objects)
+
+        monkeypatch.setattr(dp.HuggingFaceDataset, "__init__", raise_malformed)
+        monkeypatch.setattr(dp.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dp.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(dp.dist, "broadcast_object_list", record)
+        config = make_config()
+        config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+        with pytest.raises(SyntaxError) as raised:
+            dp.build_eval_dataloader(config, _runtime())
+        assert raised.value is malformed
+        assert sent == [(0, "<unprintable SyntaxError>")]
 
     def test_no_source_configured_returns_none(self):
         import kempnerforge.training.data_pipeline as dp

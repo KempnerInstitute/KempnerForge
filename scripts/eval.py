@@ -41,7 +41,7 @@ from kempnerforge.distributed.utils import data_parallel_groups, get_dp_info
 from kempnerforge.metrics.logger import get_logger
 from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.training import build_loss_fn, run_eval
-from kempnerforge.training.data_pipeline import _broadcast_hf_eval_set
+from kempnerforge.training.data_pipeline import broadcast_hf_eval_set
 from kempnerforge.training.runtime import apply_matmul_precision
 
 logger = get_logger(__name__)
@@ -137,7 +137,7 @@ def main() -> None:
             token_dtype=eval_config.token_dtype,
         )
     elif eval_config.hf_dataset_name:
-        packed = _broadcast_hf_eval_set(config, eval_config.hf_dataset_name, device)
+        packed = broadcast_hf_eval_set(config, eval_config.hf_dataset_name, device)
 
         class _EvalTensorDataset(torch.utils.data.Dataset):
             def __init__(self, data: torch.Tensor) -> None:
