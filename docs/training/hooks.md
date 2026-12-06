@@ -185,12 +185,12 @@ live model, optimizer and scheduler:
   already uses the lower rate, and a later checkpoint saves it with the
   scheduler's state. A resume sets each `initial_lr` to the restored
   base rate, and with `optimizer.muon_adam_lr` set, Muon's AdamW
-  fallback takes its schedule's factor from the first group's
-  `initial_lr`: without the second line, the fallback runs at the cut
-  rate until a resume and at the full rate after it. With that line it
-  stays on `muon_adam_lr`'s schedule before and after a resume, so the
-  cut lowers Muon's own groups only; without `muon_adam_lr` the
-  fallback takes the cut with them. Setting
+  fallback takes its schedule's factor from the `initial_lr` of Muon's
+  first param group. With the base rates cut alone, the fallback runs
+  at the cut rate until a resume and at the full rate after it. With
+  `initial_lr` set as well, it stays on `muon_adam_lr`'s schedule
+  before and after a resume, so the cut lowers Muon's own groups only;
+  without `muon_adam_lr` the fallback takes the cut with them. Setting
   `ctx.optimizer.param_groups[i]["lr"]` instead does not last:
   `scheduler.step()` rewrites it before the next update. With
   `optimizer.lr_multipliers` set, a resume after a cut also logs a
