@@ -791,6 +791,7 @@ class TestFloat8TensorParallelTraining:
 
 def _check_vlm_build(rank: int, world: int, port: int, arch: str) -> None:
     from torchao.float8.float8_linear import Float8Linear
+    from torchao.float8.fsdp_utils import WeightWithDynamicFloat8CastTensor
 
     from kempnerforge.config.adapter import AdapterConfig
     from kempnerforge.config.vision import VisionEncoderConfig
@@ -827,6 +828,9 @@ def _check_vlm_build(rank: int, world: int, port: int, arch: str) -> None:
             for proj, dim in ((attention.q_proj, 0), (attention.o_proj, 1)):
                 assert isinstance(proj, Float8Linear), type(proj).__name__
                 assert _tp_placement(proj.weight) == Shard(dim), type(proj.weight).__name__
+        for param in model.transformer.parameters():
+            local = param.to_local() if isinstance(param, DTensor) else param
+            assert not isinstance(local, WeightWithDynamicFloat8CastTensor), type(local).__name__
         modules = model.transformer.named_modules()
         assert not [n for n, m in modules if ".experts." in n and isinstance(m, Float8Linear)]
 
@@ -841,8 +845,9 @@ def _check_vlm_build(rank: int, world: int, port: int, arch: str) -> None:
 
 class TestFloat8TensorParallelVLM:
     """The VLM build converts the transformer to float8 before tensor parallelism too, for each
-    arch that runs it: the attention projections are float8 and split, MoMa's experts stay in
-    high precision, and a forward and backward run on two gloo CPU ranks."""
+    arch that runs it: the attention projections are float8 and split, the float8 all-gather
+    stays off, MoMa's experts stay in high precision, and a forward and backward run on two gloo
+    CPU ranks."""
 
     @pytest.mark.parametrize("arch", ["joint_decoder", "cross_attention", "moma"])
     def test_the_vlm_build_trains_in_float8_under_tp(self, arch):
