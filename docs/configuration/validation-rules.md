@@ -52,8 +52,9 @@ File:
   are fine. That surfaces as a loud compile-time error, not silent corruption,
   so it is documented rather than guarded.
 - `attention_backend = "flex"` with an `sdpa_backend` other than `"auto"` logs a
-  warning: only a forward given a `BlockMask` (document or attention-group ids
-  without a key padding mask) runs FlexAttention, which ignores `sdpa_backend`.
+  warning: only a forward given a `BlockMask` (document or attention-group ids,
+  or a sliding window, without a key padding mask) runs FlexAttention, which
+  ignores `sdpa_backend`.
   Every other forward runs exactly as with `attention_backend = "sdpa"`, and
   `sdpa_backend` applies to it as it does there.
 - `attention_backend = "flex"` requires `train.seq_len ≥ 128`, checked by
@@ -67,6 +68,12 @@ File:
   unaffected at every length, so existing packed runs are not at risk. Not
   reduced further; the bound is empirical. It costs nothing, since a sequence
   below the mask block size has no block sparsity to exploit.
+- `sliding_window` is `None` or a positive int; a bool is refused. With
+  `attention_backend = "sdpa"` it logs a warning: the window is a dense
+  `seq_len x seq_len` mask every forward, which costs O(seq_len²) memory and
+  keeps SDPA off its FlashAttention kernel, while `"flex"` skips the blocks
+  outside the window. `JobConfig` refuses it with `[vlm]` (see
+  [Sliding window](#sliding-window)).
 - When `num_experts > 0` (MoE):
   - `moe_top_k > 0`
   - `moe_top_k ≤ num_experts`
@@ -343,6 +350,8 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   [`ModelConfig`](#modelconfig)).
 - `model.model_type` must name a registered model, and the built-in one
   on a VLM or pipeline-parallel run (see [Model type](#model-type)).
+- `model.sliding_window` is refused with `[vlm]` (see
+  [Sliding window](#sliding-window)).
 
 ### Model type
 
@@ -369,6 +378,21 @@ refuse such a `model_type` too, for a caller that builds a model from a
 config changed in code: `build_parallel_model` with a VLM config,
 `build_vlm_wrapper` and `PipelineStageModule` (`build_stage_module`) raise
 a `ValueError` before they build anything.
+
+### Sliding window
+
+```
+model.sliding_window set && vlm set  →  ValueError
+```
+
+Checked when `JobConfig` is built, and again by `validate` for a config
+changed after it was built. The window is built and tested for text runs
+only: under Joint-Decoder, MoT and MoMa the image tokens sit in the residual
+stream before the text, so text more than `sliding_window` positions past
+them would no longer see the image. Remove `model.sliding_window` or train
+without `[vlm]`. A MoT model built in code refuses the window too:
+`Transformer` raises before it builds the MoT blocks, since MoT attends over
+its modality streams with RoPE positions that restart at 0 in each.
 
 ## Cross-section rules — `JobConfig.validate(world_size)`
 
@@ -807,6 +831,7 @@ model.sdpa_backend == "flash" && (
     data.pack_sequences && model.attention_backend == "sdpa" && a data source
     || video && vlm.arch in {"joint_decoder", "mot", "moma"}
              && the vlm section's class is not MoT
+    || model.sliding_window set && model.attention_backend == "sdpa"
 )  →  ValueError
 ```
 
@@ -818,10 +843,11 @@ mask to `Attention`, such as video evaluation's frame mask under
 Joint-Decoder or MoMa, raises the `ValueError` from
 `Attention.forward`. PyTorch's CUDA FlashAttention
 kernel takes no attention mask, and these runs build one: packed rows
-read from a dataset mask their documents from each other, and the padded
+read from a dataset mask their documents from each other, a sliding window
+under `attention_backend = "sdpa"` masks the keys outside it, and the padded
 frames of a video run are masked in self-attention, under
 `attention_backend = "flex"` too, which turns only document and group
-masks into a block mask. The modality strategy, which `vlm.arch` picks,
+masks and a sliding window into a block mask. The modality strategy, which `vlm.arch` picks,
 masks frames in self-attention under Joint-Decoder, MoT and MoMa, while
 Cross-Attention masks them in its cross-attention layers only, and the
 attention the model builds, which the section's class picks, runs under

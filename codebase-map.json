@@ -64,7 +64,7 @@
       ],
       "classes": {
         "ModelConfig": {
-          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, MoE, QK-norm)",
+          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, MoE, QK-norm, sliding_window: one causal window for every layer, None for full causal attention)",
           "properties": [
             "is_moe",
             "tp_sequence_parallel",
@@ -186,8 +186,9 @@
           "methods": [
             "validate(world_size)",
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
+            "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
-            "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask; the training setup calls it on CUDA)"
+            "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window under attention_backend='sdpa' included; the training setup calls it on CUDA)"
           ]
         }
       },
@@ -224,7 +225,8 @@
         "tests/unit/test_vision_config.py::TestHFEncoderPath",
         "tests/unit/test_video_config.py::TestJobConfigVideoWiring",
         "tests/unit/test_config.py::TestCrossAttentionUnderTensorParallelism",
-        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn"
+        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn",
+        "tests/unit/test_sliding_window.py::TestConfig"
       ]
     },
     "kempnerforge/config/vlm.py": {
@@ -327,9 +329,9 @@
           ]
         },
         "Transformer": {
-          "purpose": "Full decoder-only transformer (embed -> blocks -> norm -> head). Branches on isinstance(config.vlm, MoTConfig) to build MoTBlocks + per-modality mot_norms + per-modality forward path; on isinstance(config.vlm, CrossAttentionConfig) to interleave CrossAttentionBlocks at cadence; otherwise the JD / text-only path. Forward accepts a `modality: ModalityContext` kwarg with cross-arg invariants vs kv_caches",
+          "purpose": "Full decoder-only transformer (embed -> blocks -> norm -> head). Branches on isinstance(config.vlm, MoTConfig) to build MoTBlocks + per-modality mot_norms + per-modality forward path; on isinstance(config.vlm, CrossAttentionConfig) to interleave CrossAttentionBlocks at cadence; otherwise the JD / text-only path. Forward accepts a `modality: ModalityContext` kwarg with cross-arg invariants vs kv_caches. Refuses model.sliding_window with a MoT config",
           "methods": [
-            "forward(tokens, *, modality, kv_caches, doc_ids, position_ids, attention_group_ids)",
+            "forward(tokens, *, modality, kv_caches, doc_ids, position_ids, attention_group_ids) (builds one attention mask per forward, model.sliding_window included; decoding against kv_caches keeps to the window)",
             "init_weights_and_freqs() (ties a tied output head to the embedding again after to_empty, then initializes)",
             "get_moe_aux_loss()",
             "get_moe_router_z_loss()",
@@ -358,7 +360,9 @@
         "tests/unit/test_model.py::TestModalityIdsCrossArgs",
         "tests/unit/test_model.py::TestCrossAttentionInterleaving",
         "tests/unit/test_model.py::TestMoT",
-        "tests/unit/test_mot.py::TestMoTMoEAccessors"
+        "tests/unit/test_mot.py::TestMoTMoEAccessors",
+        "tests/unit/test_sliding_window.py::TestWindowedAttention",
+        "tests/unit/test_sliding_window.py::TestKVCacheDecode"
       ]
     },
     "kempnerforge/model/modality.py": {
@@ -551,14 +555,18 @@
     "kempnerforge/model/masking.py": {
       "functions": [
         "flex_attention_fn(compiled) -> Callable  # torch.compile'd on CUDA, eager on CPU",
-        "build_doc_causal_block_mask(doc_ids, device) -> BlockMask  # block-diagonal causal",
+        "build_attention_mask(*, backend, batch, seq_len, device, doc_ids, group_ids, key_padding_mask, sliding_window) -> Tensor | BlockMask | None  # the one mask per forward; never None while a window is set",
+        "build_cached_attention_mask(*, seq_len, valid_keys, sliding_window) -> Tensor  # tokens appended to a filled KVCache, within the window",
+        "build_dense_attention_mask(*, batch, seq_len, device, doc_ids, group_ids, key_padding_mask, sliding_window) -> Tensor | None  # the SDPA form",
+        "build_doc_causal_block_mask(doc_ids, device, group_ids=None, *, sliding_window=None, seq_len=None) -> BlockMask  # block-diagonal causal, narrowed to the window, skipping the blocks outside it",
         "use_dynamic_flex_shapes(enabled) -> None  # select the flex pair compiled for a varying batch size (packed VLM runs) or the pinned-shape pair"
       ],
-      "purpose": "FlexAttention BlockMask builders for packed sequences (model.attention_backend='flex'); replaces the dense (B, 1, S, S) SDPA mask",
+      "purpose": "Attention mask builders: document, group, key-validity and sliding-window terms in one mask per forward, a FlexAttention BlockMask under model.attention_backend='flex' that skips fully masked blocks, or the dense (B, 1, S, S) SDPA mask",
       "tested_by": [
         "tests/unit/test_masking.py",
         "tests/unit/test_packing.py::TestPackedModelFlexBackend",
-        "tests/integration/test_compile.py::TestFlexCompile"
+        "tests/integration/test_compile.py::TestFlexCompile",
+        "tests/unit/test_sliding_window.py::TestWindowMask"
       ]
     },
     "kempnerforge/model/mlp.py": {
@@ -1406,7 +1414,7 @@
         "PipelineStageModule": {
           "purpose": "Model chunk for a single pipeline stage",
           "methods": [
-            "forward(x, doc_ids=None, attention_group_ids=None)",
+            "forward(x, doc_ids=None, attention_group_ids=None) (builds its attention mask from the ids and model.sliding_window, as Transformer.forward does)",
             "init_weights_and_freqs()"
           ]
         }
@@ -1431,7 +1439,8 @@
         "tests/unit/test_pipeline_parallel.py::TestStageModuleGroupIds",
         "tests/unit/test_pipeline_parallel.py::TestPipelineStepRefusesMalformedIds",
         "tests/unit/test_pipeline_parallel.py::TestBuildStageGroup",
-        "tests/unit/test_pipeline_grad_clip.py::TestClipAcrossPipelineStages"
+        "tests/unit/test_pipeline_grad_clip.py::TestClipAcrossPipelineStages",
+        "tests/unit/test_sliding_window.py::TestPipelineStage"
       ]
     },
     "kempnerforge/distributed/utils.py": {
@@ -1748,14 +1757,15 @@
     "kempnerforge/metrics/mfu.py": {
       "functions": [
         "get_gpu_peak_tflops(device) -> float",
-        "estimate_model_flops_per_token(config, seq_len) -> int",
+        "estimate_model_flops_per_token(config, seq_len) -> int (the attention term counts min(seq_len, model.sliding_window) positions)",
         "compute_mfu(tokens_per_sec, config, seq_len, gpu_peak_tflops) -> float",
         "vision_flops_per_image(model) -> float (vision encoder and adapter, for train/mfu_vlm)"
       ],
       "tested_by": [
         "tests/unit/test_performance.py::TestMFU",
         "tests/unit/test_performance.py::TestEstimatesCountTheBuiltMLP",
-        "tests/unit/test_performance.py::TestVisionFlops"
+        "tests/unit/test_performance.py::TestVisionFlops",
+        "tests/unit/test_sliding_window.py::TestMFU"
       ]
     },
     "kempnerforge/profiling/profiler.py": {
@@ -2174,6 +2184,18 @@
           "TestCompiledStageSync(2)"
         ],
         "count": 13
+      },
+      "tests/unit/test_sliding_window.py": {
+        "classes": [
+          "TestConfig(9)",
+          "TestSdpaWarning(2)",
+          "TestWindowMask(9)",
+          "TestWindowedAttention(7)",
+          "TestKVCacheDecode(1)",
+          "TestPipelineStage(2)",
+          "TestMFU(2)"
+        ],
+        "count": 32
       },
       "tests/unit/test_loss.py": {
         "classes": [

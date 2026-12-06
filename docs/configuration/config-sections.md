@@ -78,7 +78,8 @@ Architecture hyperparameters and MoE knobs.
 | `init_std` | `float` | `0.02` | weight-init std (GPT-2 / Llama convention) |
 | `model_type` | `str` | `"transformer"` | `model` registry key: core's `Transformer` or a model a plugin registered; a name nothing registers fails to load. Only a text run without pipeline parallelism builds the model it names, so a VLM or pipeline-parallel run refuses any other name (see [Validation rules](validation-rules.md#model-type)) |
 | `sdpa_backend` | `str` | `"auto"` | one of `"auto"`, `"flash"`, `"efficient"`, `"cudnn"`, `"math"`; `"flash"` takes no attention mask on CUDA, so training runs that build one are refused (see [Validation rules](validation-rules.md#flash-attention-and-masked-runs)) |
-| `attention_backend` | `str` | `"sdpa"` | `"sdpa"` or `"flex"`; `"flex"` routes packed batches (`data.pack_sequences`) through FlexAttention's block-sparse mask. Requires `train.seq_len ≥ 128` and `head_dim ≥ 16` |
+| `attention_backend` | `str` | `"sdpa"` | `"sdpa"` or `"flex"`; `"flex"` routes packed batches (`data.pack_sequences`) and a sliding window through FlexAttention's block-sparse mask. Requires `train.seq_len ≥ 128` and `head_dim ≥ 16` |
+| `sliding_window` | `int \| None` | `None` | every layer attends to the last `sliding_window` positions, the query's own included; `None` attends to every earlier position. Under `attention_backend = "sdpa"` the window is a dense `seq_len x seq_len` mask and the config logs a warning; `"flex"` skips the blocks outside it. Refused with `[vlm]` and by the MoT model (see [Model § Sliding window](../architecture/model.md#sliding-window)) |
 
 ### MoE (all defaults produce a dense model)
 

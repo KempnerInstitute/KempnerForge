@@ -79,6 +79,11 @@ per layer, times `n_layers`. For a 7B Llama-3 at `batch=1, total_len=8192,
 bf16` that's ~2 GB of KV cache — easily fits on a single H200 but
 watch the budget for larger batches or longer contexts.
 
+Under `model.sliding_window`, each new token attends to the last
+`sliding_window` positions only, so decoding matches the full forward, but
+the cache still holds all `total_len` positions: a cache of
+`sliding_window` slots is not implemented.
+
 ## Stop criteria
 
 Two:
