@@ -32,6 +32,7 @@ from kempnerforge.model.router import SigmoidTopKRouter
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.freeze import freeze_params
 from kempnerforge.training.optimizer import build_optimizer
+from tests.gloo_ranks import exit_rank
 
 
 def _config(**overrides) -> ModelConfig:
@@ -421,6 +422,7 @@ def _balance_on_ranks(rank: int, world: int, store: str) -> None:
             assert full.abs().sum() > 0
     finally:
         dist.destroy_process_group()
+    exit_rank()
 
 
 class TestFSDP2:

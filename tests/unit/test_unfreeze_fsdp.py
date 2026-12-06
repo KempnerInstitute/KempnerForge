@@ -74,14 +74,27 @@ def _loss(model: nn.Module, batch: tuple[torch.Tensor, torch.Tensor]) -> torch.T
     return logits.float().square().mean()
 
 
+def _live_grads(model: nn.Module) -> dict[str, torch.Tensor]:
+    """A copy of each gradient the model's parameters hold, gathered whole from a DTensor."""
+    from torch.distributed.tensor import DTensor
+
+    return {
+        name: (p.grad.full_tensor() if isinstance(p.grad, DTensor) else p.grad).clone()
+        for name, p in model.named_parameters()
+        if p.grad is not None
+    }
+
+
 def _check_unfreeze(rank: int, world: int, port: int, unfreeze: bool) -> None:
     """Build a VLM whose encoder the build freezes, with bf16 compute over fp32 storage.
 
     Without a stage that unfreezes it, the encoder stays an unwrapped replica in eval mode.
-    With one, it is FSDP2-wrapped and a step leaves it as it is. After the stage,
-    ``refresh_fsdp_dtypes`` unshards only the units that manage the parameters it gets,
-    and the next step's encoder gradients are fp32 and match an unsharded reference fed
-    every rank's batch, which one rank's own batch would not.
+    With one, it is FSDP2-wrapped and a step leaves it as it is. The stage runs where the
+    training loop runs it, after the optimizer step and before ``zero_grad``:
+    ``refresh_fsdp_dtypes`` unshards only the units that manage the parameters it gets and
+    leaves every gradient the step left as it was. The next step's encoder gradients are
+    fp32 and match an unsharded reference fed every rank's batch, which one rank's own
+    batch would not.
     """
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
@@ -115,8 +128,9 @@ def _check_unfreeze(rank: int, world: int, port: int, unfreeze: bool) -> None:
 
         _loss(model, _batch(rank, 0)).backward()
         optimizer.step()
-        optimizer.zero_grad()
         assert all(torch.equal(p.full_tensor(), b) for p, b in zip(encoder, before, strict=True))
+        held = _live_grads(model)
+        assert any(name.startswith("transformer") for name in held)
 
         apply_freeze_specs(model, stage.specs, vlm.module_patterns)
         unsharded: list = []
@@ -138,6 +152,10 @@ def _check_unfreeze(rank: int, world: int, port: int, unfreeze: bool) -> None:
         finally:
             FSDPModule.unshard = unshard
         assert unsharded == [model.vision_encoder, block]
+        after = _live_grads(model)
+        assert after.keys() == held.keys()
+        assert [name for name in held if not torch.equal(after[name], held[name])] == []
+        optimizer.zero_grad()
 
         weights = {
             name: (p.full_tensor() if isinstance(p, DTensor) else p).detach().clone()

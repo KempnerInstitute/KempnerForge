@@ -119,7 +119,10 @@ def _check_save_and_resume(
     ckpt_dir: str,
     async_mode: AsyncCheckpointMode,
 ) -> None:
-    """Save every stage through ``build_checkpoint_manager``, then resume a fresh model from it."""
+    """Save every stage through ``build_checkpoint_manager``, then resume a fresh model from it.
+
+    Every rank records the step it resumed, which the loop reads to skip saving step 0 again.
+    """
     with gloo_group(rank, world, port):
         mesh = init_device_mesh("cpu", shape, mesh_dim_names=names)
         pp_size = mesh["pp"].size()
@@ -150,6 +153,7 @@ def _check_save_and_resume(
             config, runtime, resumed, resumed_optimizer, pipeline
         )
         assert restore_checkpoint(config, resumed, None, resume_manager) == (STEP, TOKENS)
+        assert resume_manager.resumed_step == STEP
         _assert_same(resumed.state_dict(), saved.state_dict())
         _assert_same(resumed_optimizer.state_dict()["state"], saved_optimizer.state_dict()["state"])
 

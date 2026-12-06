@@ -155,6 +155,7 @@ are shared (AdamW/Lion) or optimizer-specific.
 | `muon_orthogonalize` | `"local" \| "exact"` | `"local"` | Newton–Schulz on each rank's shard, or on the full matrix |
 | `muon_ns_dtype` | `"fp32" \| "bf16"` | `"fp32"` | dtype Newton–Schulz iterates in; the momentum and the applied update keep the parameter dtype, so with bf16 parameters (the default without `train.fp32_master_weights`) `"bf16"` changes only that precision, and with fp32 parameters it also halves the `"exact"` all-to-alls; see [Optimizers § Muon](../training/optimizers.md#muon) |
 | `muon_router` | `bool` | `False` | Orthogonalize MoE router gates with Muon instead of its AdamW fallback |
+| `muon_packed_experts` | `bool` | `True` | Orthogonalize packed expert weights (`model.moe_packed_experts`) with Muon, one expert at a time as unpacked experts are, instead of its AdamW fallback. A resume across a change is refused, so a packed-MoE Muon checkpoint saved before the option existed resumes with `False`; see [Optimizers § Packed experts](../training/optimizers.md#packed-experts) |
 | `schedule_free_warmup_steps` | `int` | `0` | internal warmup for schedule-free |
 | `weight_decay_scope` | `"exclude_norms_and_biases" \| "all"` | `"exclude_norms_and_biases"` | which parameters are decayed; `"all"` decays every parameter, as `torch.optim.AdamW` does by default. A resume that restores optimizer state saved under the other scope is refused |
 | `lr_multipliers` | `dict[str, float]` | `{}` | per-module learning rates: each `vlm.module_patterns` module listed trains at `lr` times its multiplier, in its own param groups (see [Optimizers § Per-module learning rates](../training/optimizers.md#per-module-learning-rates)). A resume that restores optimizer or scheduler state saved with other multipliers, or other patterns for their modules, is refused |
@@ -322,7 +323,7 @@ dynamics at fine granularity.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
-| `start` | `int` | `0` | first step of the dense window; `0` captures the initial weights before any training step |
+| `start` | `int` | `0` | first step of the dense window; `0` captures the initial weights before any training step, and a run that resumes the train state of that `step_0` does not save it again |
 | `stop` | `int` | `512` | last step of the dense window |
 | `strategy` | `str` | `"power2"` | name of a registered strategy (see below) |
 

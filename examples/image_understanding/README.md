@@ -641,7 +641,8 @@ Each such step is deferred: it is evaluated once a later step has been saved, or
 the end of training, never while it may be half rewritten. If the run does save it
 again, it holds new weights, so its earlier `results.json` and `launched.json` are
 removed, with a warning, and it is evaluated again. A run that resumes from step 0
-of a dynamic checkpoint window saves step 0 again with the weights it loaded, so
+of a dynamic checkpoint window does not save step 0 again, unless that step has no
+`train_state.pt`: the run then saves step 0 again with the weights it loaded, so
 that step is deferred too, and its records still count. If the step directories
 cannot be looked at when training begins, which ones exist is unknown, so every step
 the run saves is treated as one it saves again, with a warning.

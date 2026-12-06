@@ -42,6 +42,7 @@ jobs:
               - "!pyrightconfig.json"
               - "!.github/ISSUE_TEMPLATE/**"
               - "!.github/PULL_REQUEST_TEMPLATE.md"
+              - "!.github/release.yml"
               - "!.github/workflows/ci-example.yml"
               - "!.github/workflows/docs.yml"
               - "!docs/**"
@@ -110,10 +111,18 @@ jobs:
       # test that sets propagate=True captures each record twice, and from rich 14.3.4 importing
       # httpx draws from Python's global random, which moves the RNG stream that
       # test_streaming_resume.py checks.
+      # --exclude-newer installs only releases uploaded before the cutoff, so the packages no bound
+      # fixes, such as the dependencies' own dependencies, stay the same from run to run, and a new
+      # release of one of them alone cannot turn this leg red. A PR that raises a bound, or adds a
+      # dependency, to a release uploaded after the cutoff moves the date forward in the same PR,
+      # to a time already past at which this leg passes, in the same UTC form (uv reads a bare
+      # date in the runner's time zone, through the end of that day); the PR's own run of the leg
+      # tests it.
       - name: Install every runtime dependency at its lower bound
         run: >-
           uv pip install --resolution lowest-direct -e . --group video
           "pytest>=9.0.2" "pytest-timeout>=2.4.0" --constraint <(echo "rich<14.3.4")
+          --exclude-newer 2026-12-05T00:00:00Z
       - run: uv pip list
       # lowest-direct installs the lowest version the other requirements allow, not the declared
       # bound, so a bound set below what they allow would pass here without ever being installed.
@@ -149,7 +158,7 @@ jobs:
       - if: needs.changes.outputs.code != 'true' && needs.changes.outputs.doc_pages == 'true'
         run: test "${{ needs.unit-tests-doc-pages.result }}" = "success"
 
-  gpu-tests:
+  integration-cpu:
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch'
     steps:

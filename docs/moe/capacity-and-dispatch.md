@@ -203,6 +203,12 @@ as E grows. Peak memory is approximately the same.
 along the expert axis) is newer than the unpacked path. Flip it on for
 MoE runs with ≥ 16 experts.
 
+Under [Muon](../training/optimizers.md#packed-experts) the packed
+weights get Muon one expert's slice at a time, as unpacked experts get
+it, so turning packing on keeps the experts' optimizer.
+`optimizer.muon_packed_experts = false` leaves them to Muon's AdamW
+fallback instead.
+
 A checkpoint keeps the layout it was saved with: packed experts are
 saved as `up_w` and `down_w`, with `gate_w` for SwiGLU experts, and
 unpacked ones as `experts.{i}.*`, so a checkpoint loads only with the

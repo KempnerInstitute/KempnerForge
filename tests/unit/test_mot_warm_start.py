@@ -16,6 +16,7 @@ from kempnerforge.config.vlm import MoTConfig
 from kempnerforge.distributed.utils import agree_across_ranks
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.entry import _mot_text_warm_start
+from tests.gloo_ranks import exit_rank
 
 CASES = [(0, False), (1, False), (1, True), (None, False)]
 
@@ -129,6 +130,7 @@ def _read_on_every_rank(rank, root):
             dist.barrier()
     finally:
         dist.destroy_process_group()
+    exit_rank()
 
 
 @pytest.mark.timeout(60)
