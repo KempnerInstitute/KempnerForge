@@ -8,7 +8,8 @@ Covers:
 - ``MoMaStrategy``: ``ModalityContext`` construction (prefix_embeds,
   output_slice, modality_ids), modality_ids value/shape/dtype, num_image_tokens.
 - ``ExpertChoiceSigmoidRouter``: forward shapes, Gumbel-noise behavior
-  (train vs eval), empty input, k_e clamping, expert_counts metric.
+  (train vs eval, and the order its two samples are added in), empty
+  input, k_e clamping, expert_counts metric.
 - ``ExpertChoiceMoE``: forward shape, empty input, gradient flow,
   multi-expert accumulation onto the same token, zero contribution when
   no expert picks a token.
@@ -52,6 +53,7 @@ from kempnerforge.model.moma import (
     ExpertChoiceSigmoidRouter,
     MoMaBlock,
     MoMaFFN,
+    _gumbel_like,
 )
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.model.vlm import MoMaStrategy
@@ -288,6 +290,22 @@ class TestMoMaStrategy:
         assert strategy.num_image_tokens(wrapper) == 7
 
 
+def _noised_logits(router: ExpertChoiceSigmoidRouter, x: torch.Tensor) -> torch.Tensor:
+    """The logits, noise included, that ``router`` passes to the sigmoid when it routes ``x``."""
+    seen: list[torch.Tensor] = []
+    sigmoid = torch.sigmoid
+
+    def record(logits: torch.Tensor) -> torch.Tensor:
+        seen.append(logits)
+        return sigmoid(logits)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch, "sigmoid", record)
+        router(x)
+    assert len(seen) == 1
+    return seen[0]
+
+
 class TestExpertChoiceSigmoidRouter:
     def test_construction_rejects_nonpositive_experts(self):
         with pytest.raises(ValueError, match="num_experts must be positive"):
@@ -349,6 +367,24 @@ class TestExpertChoiceSigmoidRouter:
         torch.manual_seed(1)
         scores_b, _ = router(x)
         assert not torch.allclose(scores_a, scores_b)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+    def test_gumbel_noise_adds_one_sample_at_a_time(self, dtype: torch.dtype) -> None:
+        """Without a mesh the noised logits are ``logits + first - second`` bit for bit, with
+        the two Gumbel samples in the order they are drawn. At these sizes adding their
+        difference as one term rounds differently, so it would change every noised run."""
+        torch.manual_seed(0)
+        router = ExpertChoiceSigmoidRouter(dim=64, num_experts=8, capacity_factor=0.125).to(dtype)
+        router.train()
+        x = torch.randn(256, 64, dtype=dtype)
+        torch.manual_seed(1)
+        noised = _noised_logits(router, x)
+        torch.manual_seed(1)
+        logits = router.gate(x)
+        first = _gumbel_like(logits)
+        second = _gumbel_like(logits)
+        assert torch.equal(noised, logits + first - second)
+        assert not torch.equal(logits + first - second, logits + (first - second))
 
     def test_eval_mode_deterministic(self):
         router = ExpertChoiceSigmoidRouter(
@@ -992,11 +1028,12 @@ def _check_each_tp_group_takes_its_first_ranks_noise(rank: int, world: int, port
         router = ExpertChoiceSigmoidRouter(dim=8, num_experts=4, capacity_factor=0.25)
         x = torch.randn(16, 8)
         torch.manual_seed(100 + first)
-        _, expected = router(x)
+        expected = _noised_logits(router, x)
         router.noise_mesh = mesh
         torch.manual_seed(100 + rank)
-        _, picked = router(x)
-        assert torch.equal(picked, expected), f"rank {rank} did not take rank {first}'s noise"
+        noised = _noised_logits(router, x)
+        message = f"rank {rank} did not add rank {first}'s noise as a router without a mesh does"
+        assert torch.equal(noised, expected), message
 
 
 class TestMoMaTensorParallel:
@@ -1008,9 +1045,10 @@ class TestMoMaTensorParallel:
     copied). In eval mode the model computes what an unsharded copy computes, logits and
     every parameter's full gradient, a batch whose image positions are all padding included
     (its image experts get zero gradients). In training, every TP rank adds the routing
-    noise of its group's first rank, so the ranks pick the same tokens even when their random
-    number streams differ. Each rank runs one intra-op thread, since the ranks share the CPU
-    and more threads per rank make the steps time out under load."""
+    noise of its group's first rank, as a router without a mesh adds its own, so the ranks
+    pick the same tokens even when their random number streams differ. Each rank runs one
+    intra-op thread, since the ranks share the CPU and more threads per rank make the steps
+    time out under load."""
 
     @pytest.mark.parametrize("layout", sorted(TP_LAYOUTS))
     def test_the_attention_and_every_expert_are_sharded(self, layout):
@@ -1033,5 +1071,8 @@ class TestMoMaTensorParallel:
 
     def test_each_tp_group_takes_its_first_ranks_noise(self):
         """On a 2 x 2 data- and tensor-parallel mesh, ranks 2 and 3 take rank 2's noise: the
-        broadcast's source is the group's first rank, not global rank 0."""
+        broadcast's source is the group's first rank, not global rank 0. Every rank's noised
+        logits equal, bit for bit, those of a router without a mesh seeded as its group's
+        first rank, so the noise is added with the same arithmetic as without tensor
+        parallelism."""
         spawn(_check_each_tp_group_takes_its_first_ranks_noise, 4)

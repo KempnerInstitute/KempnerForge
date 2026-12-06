@@ -93,11 +93,14 @@ class ExpertChoiceSigmoidRouter(nn.Module):
     Under tensor parallelism each rank holds a shard of every expert and the
     shards' outputs are summed, so every rank of the group must pick the same
     tokens. ``apply_tensor_parallel`` sets ``noise_mesh`` to the 1-D
-    tensor-parallel mesh, and in training each rank then adds the Gumbel
-    noise that the mesh's first rank drew, received over a functional
-    broadcast that ``torch.compile`` can trace. The choice does not depend on
-    the ranks' random number streams staying aligned. The router holds the
-    mesh rather than its process group, which ``copy.deepcopy`` cannot copy.
+    tensor-parallel mesh, and in training each rank then adds the two Gumbel
+    samples that the mesh's first rank drew, received stacked in one
+    functional broadcast that ``torch.compile`` can trace. The choice does
+    not depend on the ranks' random number streams staying aligned. With or
+    without the mesh the samples are added one at a time, as
+    ``logits + G' - G''`` from left to right, so the noised logits round the
+    same way either way. The router holds the mesh rather than its process
+    group, which ``copy.deepcopy`` cannot copy.
 
     ``capacity_factor`` controls ``k_e`` as ``k_e = ceil(c_e * N)`` where
     ``N`` is the number of tokens of this modality in the current batch.
@@ -154,10 +157,12 @@ class ExpertChoiceSigmoidRouter(nn.Module):
 
         logits = self.gate(x)
         if self.training and self.gumbel_noise:
-            noise = _gumbel_like(logits) - _gumbel_like(logits)
+            first = _gumbel_like(logits)
+            second = _gumbel_like(logits)
             if self.noise_mesh is not None:
-                noise = funcol.broadcast(noise, 0, self.noise_mesh)
-            logits = logits + noise
+                both = funcol.broadcast(torch.stack((first, second)), 0, self.noise_mesh)
+                first, second = both.unbind(0)
+            logits = logits + first - second
         scores = torch.sigmoid(logits)
 
         k_e = max(1, math.ceil(self.capacity_factor * n_tokens))

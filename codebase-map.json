@@ -444,7 +444,7 @@
     "kempnerforge/model/moma.py": {
       "classes": {
         "ExpertChoiceSigmoidRouter": {
-          "purpose": "Expert-choice + sigmoid router for one modality group (Lin et al. 2024): each expert picks its top-k_e tokens by sigmoid score, with optional Gumbel noise in training. With noise_mesh set (apply_tensor_parallel sets the 1-D TP mesh), every rank adds the noise of the mesh's first rank, received over a functional broadcast",
+          "purpose": "Expert-choice + sigmoid router for one modality group (Lin et al. 2024): each expert picks its top-k_e tokens by sigmoid score, with optional Gumbel noise in training, added one sample at a time (logits + G' - G'', left to right). With noise_mesh set (apply_tensor_parallel sets the 1-D TP mesh), every rank adds the two samples of the mesh's first rank, received stacked in one functional broadcast, the same way",
           "properties": [
             "expert_counts",
             "noise_mesh"
@@ -2510,7 +2510,7 @@
         "classes": [
           "TestMoMaConfig(14)",
           "TestMoMaStrategy(3)",
-          "TestExpertChoiceSigmoidRouter(11)",
+          "TestExpertChoiceSigmoidRouter(12)",
           "TestExpertChoiceMoE(7)",
           "TestMoMaFFN(12)",
           "TestMoMaBlock(4)",
@@ -2518,7 +2518,7 @@
           "TestMoMaTensorParallel(3)"
         ],
         "note": "Also module-level functions: the experts honor moe_expert_ffn_multiplier, padded positions stay out of expert-choice routing, a fully masked modality's experts get zero rather than missing gradients, and k_e follows the paper's formula (4)",
-        "count": 66
+        "count": 67
       },
       "tests/unit/test_vlm.py": {
         "classes": [
