@@ -48,8 +48,9 @@ class ModelConfig:
 
     ``sliding_window`` limits every layer's causal attention to the last
     ``sliding_window`` positions, the query's own included; ``None`` attends to every
-    earlier position. ``JobConfig`` refuses it on a VLM run, and the MoT model refuses
-    it when it is built.
+    earlier position. A window that covers all of a forward's keys builds no mask there,
+    so one of at least ``max_seq_len`` never binds. ``JobConfig`` refuses it on a VLM
+    run, and the MoT model refuses it when it is built.
     """
 
     dim: int = 4096
@@ -160,10 +161,10 @@ class ModelConfig:
 
                 logging.getLogger(__name__).warning(
                     "With attention_backend='flex', only a forward given a BlockMask "
-                    "(document or attention-group ids, or a sliding window, without a key "
-                    "padding mask) runs FlexAttention, which ignores sdpa_backend=%r. Every "
-                    "other forward runs exactly as with attention_backend='sdpa', and "
-                    "sdpa_backend applies to it as it does there.",
+                    "(document or attention-group ids, or a sliding window shorter than the "
+                    "sequence, without a key padding mask) runs FlexAttention, which ignores "
+                    "sdpa_backend=%r. Every other forward runs exactly as with "
+                    "attention_backend='sdpa', and sdpa_backend applies to it as it does there.",
                     self.sdpa_backend,
                 )
 
@@ -178,14 +179,15 @@ class ModelConfig:
                     "attends to (its own included), or None to attend to every earlier position "
                     f"(got {self.sliding_window!r})"
                 )
-            if self.attention_backend == "sdpa":
+            if self.attention_backend == "sdpa" and self.sliding_window < self.max_seq_len:
                 import logging
 
                 logging.getLogger(__name__).warning(
                     "model.sliding_window = %d with attention_backend='sdpa' builds a dense "
-                    "seq_len x seq_len mask every forward, which costs O(seq_len^2) memory and "
-                    "keeps SDPA off its FlashAttention kernel. attention_backend='flex' applies "
-                    "the window inside the kernel and skips the blocks outside it.",
+                    "seq_len x seq_len mask for every forward longer than the window, which "
+                    "costs O(seq_len^2) memory and keeps SDPA off its FlashAttention kernel. "
+                    "attention_backend='flex' applies the window inside the kernel and skips "
+                    "the blocks outside it.",
                     self.sliding_window,
                 )
 

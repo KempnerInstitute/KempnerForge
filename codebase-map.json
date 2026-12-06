@@ -188,7 +188,7 @@
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
-            "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window under attention_backend='sdpa' included; the training setup calls it on CUDA)"
+            "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window shorter than model.max_seq_len under attention_backend='sdpa' included; the training setup calls it on CUDA)"
           ]
         }
       },
@@ -555,8 +555,8 @@
     "kempnerforge/model/masking.py": {
       "functions": [
         "flex_attention_fn(compiled) -> Callable  # torch.compile'd on CUDA, eager on CPU",
-        "build_attention_mask(*, backend, batch, seq_len, device, doc_ids, group_ids, key_padding_mask, sliding_window) -> Tensor | BlockMask | None  # the one mask per forward; never None while a window is set",
-        "build_cached_attention_mask(*, seq_len, valid_keys, sliding_window) -> Tensor  # tokens appended to a filled KVCache, each within the last sliding_window valid keys (counted in valid keys, not cache slots)",
+        "build_attention_mask(*, backend, batch, seq_len, device, doc_ids, group_ids, key_padding_mask, sliding_window) -> Tensor | BlockMask | None  # the one mask per forward; a sliding_window of at least seq_len narrows nothing and is dropped, so a window alone builds a mask only when shorter",
+        "build_cached_attention_mask(*, seq_len, valid_keys, sliding_window) -> Tensor  # tokens appended to a filled KVCache, each within the last sliding_window valid keys (counted in valid keys, not cache slots); a window of at least the keys is dropped",
         "build_dense_attention_mask(*, batch, seq_len, device, doc_ids, group_ids, key_padding_mask, sliding_window) -> Tensor | None  # the SDPA form",
         "build_doc_causal_block_mask(doc_ids, device, group_ids=None, *, sliding_window=None, seq_len=None) -> BlockMask  # block-diagonal causal, narrowed to the window, skipping the blocks outside it",
         "use_dynamic_flex_shapes(enabled) -> None  # select the flex pair compiled for a varying batch size (packed VLM runs) or the pinned-shape pair"
@@ -2187,15 +2187,15 @@
       },
       "tests/unit/test_sliding_window.py": {
         "classes": [
-          "TestConfig(9)",
+          "TestConfig(10)",
           "TestSdpaWarning(2)",
           "TestWindowMask(10)",
-          "TestWindowedAttention(7)",
-          "TestKVCacheDecode(2)",
+          "TestWindowedAttention(8)",
+          "TestKVCacheDecode(3)",
           "TestPipelineStage(2)",
           "TestMFU(2)"
         ],
-        "count": 34
+        "count": 37
       },
       "tests/unit/test_loss.py": {
         "classes": [

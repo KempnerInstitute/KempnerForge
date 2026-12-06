@@ -9,7 +9,8 @@ where ``causal(q, k)`` is ``k <= q``, narrowed to ``q - k < W`` by a sliding
 window of ``W`` positions. The window narrows only the causal term, so tokens
 that share a group still see each other at any distance. Tokens appended to a
 filled KV cache count their window in valid keys instead, so the keys a row
-skips use none of it (``build_cached_attention_mask``).
+skips use none of it (``build_cached_attention_mask``). A window at least as
+long as the keys narrows nothing, so both builders drop it.
 
 ``build_attention_mask`` materializes it once per forward, in whichever form
 the configured backend consumes: a FlexAttention ``BlockMask`` under
@@ -106,16 +107,23 @@ def _validate_mask_inputs(
             )
 
 
-def _validate_sliding_window(sliding_window: int | None) -> None:
-    """Reject a window that would hide a query's own key.
+def _binding_window(sliding_window: int | None, keys: int) -> int | None:
+    """``sliding_window`` if it narrows attention over ``keys`` keys, else ``None``.
+
+    No query sees more than ``keys`` keys, so a window of at least that many narrows
+    nothing: dropping it is exact and keeps plain causal attention on its fast path.
 
     Raises:
-        ValueError: If ``sliding_window`` is given and below 1.
+        ValueError: If ``sliding_window`` is given and below 1, which would hide a
+            query's own key.
     """
-    if sliding_window is not None and sliding_window < 1:
+    if sliding_window is None:
+        return None
+    if sliding_window < 1:
         raise ValueError(
             f"sliding_window must be a positive number of positions, got {sliding_window}"
         )
+    return sliding_window if sliding_window < keys else None
 
 
 def build_attention_mask(
@@ -161,13 +169,15 @@ def build_attention_mask(
         sliding_window: Optional number of positions each query sees: its own
             and the ``sliding_window - 1`` before it (``q - k < W``). Narrows
             the causal term only, so a group still reaches all of itself.
-            ``None`` keeps every earlier position visible.
+            ``None``, or a window of at least ``seq_len``, which narrows
+            nothing, keeps every earlier position visible.
 
     Returns:
         A ``BlockMask``, a dense ``(batch, 1, seq_len, seq_len)`` bool tensor,
         or ``None`` when no term applies and attention is plain causal. A
-        window always builds a mask; alone, it builds a ``BlockMask`` or a
-        ``(1, 1, seq_len, seq_len)`` tensor, either broadcast over the batch.
+        window shorter than ``seq_len`` always builds a mask; alone, it builds
+        a ``BlockMask`` or a ``(1, 1, seq_len, seq_len)`` tensor, either
+        broadcast over the batch.
 
     Raises:
         ValueError: If any input's shape is not exactly ``(batch, seq_len)``, or
@@ -180,11 +190,11 @@ def build_attention_mask(
         group_ids=group_ids,
         key_padding_mask=key_padding_mask,
     )
-    _validate_sliding_window(sliding_window)
-    has_terms = doc_ids is not None or group_ids is not None or sliding_window is not None
+    window = _binding_window(sliding_window, seq_len)
+    has_terms = doc_ids is not None or group_ids is not None or window is not None
     if backend == "flex" and key_padding_mask is None and has_terms:
         return build_doc_causal_block_mask(
-            doc_ids, device, group_ids, sliding_window=sliding_window, seq_len=seq_len
+            doc_ids, device, group_ids, sliding_window=window, seq_len=seq_len
         )
     return build_dense_attention_mask(
         batch=batch,
@@ -193,7 +203,7 @@ def build_attention_mask(
         doc_ids=doc_ids,
         group_ids=group_ids,
         key_padding_mask=key_padding_mask,
-        sliding_window=sliding_window,
+        sliding_window=window,
     )
 
 
@@ -207,8 +217,9 @@ def build_cached_attention_mask(
     batch can skip cached padding. ``sliding_window`` then keeps only the last
     ``sliding_window`` of the keys left, the token's own included. The window
     counts valid keys, not cache slots, so the keys a row skips use none of it
-    and a right-padded row decodes as it would alone. A query left with no key
-    is unmasked, as in ``build_dense_attention_mask``.
+    and a right-padded row decodes as it would alone. A window of at least
+    ``cached + seq_len`` narrows nothing and is dropped. A query left with no
+    key is unmasked, as in ``build_dense_attention_mask``.
 
     Args:
         seq_len: Number of tokens appended by this forward.
@@ -232,12 +243,12 @@ def build_cached_attention_mask(
     keys = valid_keys.shape[1]
     if keys < seq_len:
         raise ValueError(f"valid_keys covers {keys} keys, fewer than the {seq_len} appended")
-    _validate_sliding_window(sliding_window)
+    window = _binding_window(sliding_window, keys)
     causal = _causal_term(seq_len, keys, valid_keys.device, None)
     mask = causal.unsqueeze(0).unsqueeze(0) & valid_keys.unsqueeze(1).unsqueeze(1)
-    if sliding_window is not None:
+    if window is not None:
         ordinal = valid_keys.cumsum(dim=-1)
-        cutoff = ordinal[:, keys - seq_len :] - sliding_window
+        cutoff = ordinal[:, keys - seq_len :] - window
         mask = mask & (ordinal.unsqueeze(1) > cutoff.unsqueeze(-1)).unsqueeze(1)
     return mask | ~mask.any(dim=-1, keepdim=True)
 

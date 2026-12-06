@@ -720,7 +720,7 @@ class Transformer(nn.Module):
         window = self.config.sliding_window
         if cached:
             keys = valid_keys
-            if keys is None and window is not None:
+            if keys is None and window is not None and window < cached + seq_len:
                 keys = torch.ones(batch, cached + seq_len, dtype=torch.bool, device=text.device)
             attn_mask = (
                 None

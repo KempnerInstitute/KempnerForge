@@ -210,6 +210,19 @@ class TestConfig:
         job("auto").check_flash_attention_masks()
         job("flash", window=None).check_flash_attention_masks()
 
+    @pytest.mark.parametrize(("window", "refused"), [(1023, True), (1024, False), (4096, False)])
+    def test_flash_attention_is_kept_where_the_window_never_binds(self, window, refused):
+        """A window of at least ``model.max_seq_len`` covers every key, so no mask is built."""
+        job = JobConfig(
+            model=ModelConfig(max_seq_len=1024, sdpa_backend="flash", sliding_window=window),
+            train=TrainConfig(seq_len=512),
+        )
+        if refused:
+            with pytest.raises(ValueError, match=f"model.sliding_window = {window} under"):
+                job.check_flash_attention_masks()
+        else:
+            job.check_flash_attention_masks()
+
     def test_mot_refuses_a_window_when_it_is_built(self):
         config = ModelConfig(
             dim=64, n_layers=1, n_heads=4, vocab_size=64, max_seq_len=16, sliding_window=4
@@ -240,20 +253,29 @@ class TestSdpaWarning:
             ModelConfig(**overrides)
         return [r.getMessage() for r in caplog.records if r.name == "kempnerforge.config.model"]
 
-    def test_sdpa_warns_once_that_the_mask_is_dense_and_points_to_flex(self, caplog):
-        messages = self._messages(caplog, sliding_window=64)
+    @pytest.mark.parametrize("window", [64, 2047])
+    def test_sdpa_warns_once_that_the_mask_is_dense_and_points_to_flex(self, caplog, window):
+        """The default ``max_seq_len`` is 2048, so both windows bind on a long enough forward."""
+        messages = self._messages(caplog, sliding_window=window)
         assert len(messages) == 1
-        assert "model.sliding_window = 64 with attention_backend='sdpa'" in messages[0]
+        assert f"model.sliding_window = {window} with attention_backend='sdpa'" in messages[0]
         assert "O(seq_len^2) memory" in messages[0]
         assert "FlashAttention kernel" in messages[0]
         assert "attention_backend='flex'" in messages[0]
 
     @pytest.mark.parametrize(
         "overrides",
-        [{"sliding_window": 64, "attention_backend": "flex"}, {}],
-        ids=["flex", "no_window"],
+        [
+            {"sliding_window": 64, "attention_backend": "flex"},
+            {},
+            {"sliding_window": 2048},
+            {"sliding_window": 512, "max_seq_len": 512},
+            {"sliding_window": 8192},
+        ],
+        ids=["flex", "no_window", "max_seq_len", "small_model", "past_max_seq_len"],
     )
     def test_silent_without_a_dense_window(self, caplog, overrides):
+        """A window of at least ``max_seq_len`` never binds, so it builds no mask."""
         assert self._messages(caplog, **overrides) == []
 
 
@@ -300,6 +322,7 @@ class TestWindowMask:
     def test_every_combination_matches_the_oracle(
         self, window, doc_ids, group_ids, key_padding, backend
     ):
+        """``None`` is plain causal attention, built only where no term narrows it."""
         mask = build_attention_mask(
             backend=backend,
             batch=1,
@@ -310,7 +333,9 @@ class TestWindowMask:
             key_padding_mask=_bool(key_padding),
             sliding_window=window,
         )
-        assert mask is not None
+        if mask is None:
+            assert window >= 10 and doc_ids is None and group_ids is None and key_padding is None
+            mask = torch.ones(1, 1, 10, 10, dtype=torch.bool).tril()
         expected = window_oracle(10, window, doc_ids, group_ids, key_padding)
         assert torch.equal(_elementwise(mask, 1, 10)[0], expected)
 
@@ -339,12 +364,19 @@ class TestWindowMask:
 
     @pytest.mark.parametrize("backend", ["sdpa", "flex"])
     @pytest.mark.parametrize("window", [8, 9, 100])
-    def test_a_window_of_at_least_seq_len_is_exactly_causal(self, backend, window):
-        mask = build_attention_mask(
+    def test_a_window_of_at_least_seq_len_builds_no_mask(self, backend, window):
+        """It narrows nothing, so plain causal attention keeps ``is_causal``; ids still apply."""
+        alone = build_attention_mask(
             backend=backend, batch=1, seq_len=8, device=CPU, sliding_window=window
         )
-        assert mask is not None
-        assert torch.equal(_elementwise(mask, 1, 8)[0], torch.ones(8, 8, dtype=torch.bool).tril())
+        assert alone is None
+        doc_ids = torch.tensor([[0, 0, 0, 1, 1, 1, 1, 1]])
+        with_ids = build_attention_mask(
+            backend=backend, batch=1, seq_len=8, device=CPU, doc_ids=doc_ids, sliding_window=window
+        )
+        assert with_ids is not None
+        expected = window_oracle(8, 8, doc_ids[0].tolist())
+        assert torch.equal(_elementwise(with_ids, 1, 8)[0], expected)
 
     def test_a_window_of_one_sees_only_the_query_itself(self):
         mask = build_dense_attention_mask(batch=1, seq_len=6, device=CPU, sliding_window=1)
@@ -440,16 +472,34 @@ class TestWindowedAttention:
         torch.testing.assert_close(out[:, 6:], base[:, 6:], rtol=0, atol=0)
         assert not torch.allclose(out[:, 5], base[:, 5])
 
+    @pytest.mark.parametrize("backend", ["sdpa", "flex"])
     @pytest.mark.parametrize("window", [12, 20])
-    def test_a_window_of_at_least_seq_len_is_full_causal_attention(self, window):
+    def test_a_window_of_at_least_seq_len_is_full_causal_attention(self, backend, window):
+        """No mask is built, so the model runs exactly as one without a window."""
         tokens = _tokens(2, 12)
         with torch.no_grad():
-            windowed = _model(window)(tokens)
-            full = _model(None)
-            dense_causal = full(tokens, doc_ids=torch.zeros(2, 12, dtype=torch.long))
+            windowed = _model(window, backend)(tokens)
+            full = _model(None, backend)
             is_causal = full(tokens)
-        torch.testing.assert_close(windowed, dense_causal, rtol=0, atol=0)
-        torch.testing.assert_close(windowed, is_causal, rtol=1e-5, atol=1e-6)
+            dense_causal = full(tokens, doc_ids=torch.zeros(2, 12, dtype=torch.long))
+        torch.testing.assert_close(windowed, is_causal, rtol=0, atol=0)
+        torch.testing.assert_close(windowed, dense_causal, rtol=1e-5, atol=1e-6)
+
+    @pytest.mark.parametrize("backend", ["sdpa", "flex"])
+    def test_a_window_of_at_least_seq_len_keeps_the_is_causal_path(self, backend, monkeypatch):
+        """With no mask to pass, every layer calls SDPA with ``is_causal=True``."""
+        calls: list[dict[str, object]] = []
+        real = F.scaled_dot_product_attention
+
+        def record(*args, **kwargs):
+            calls.append(kwargs)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(F, "scaled_dot_product_attention", record)
+        with torch.no_grad():
+            _model(12, backend)(_tokens(2, 12))
+        assert len(calls) == 2
+        assert all(call.get("attn_mask") is None and call.get("is_causal") for call in calls)
 
     @pytest.mark.parametrize("n_kv_heads", [None, 2], ids=["mha", "gqa"])
     @pytest.mark.parametrize("packed", [False, True], ids=["one_doc", "docs"])
@@ -542,6 +592,28 @@ class TestKVCacheDecode:
             unwindowed = _model(None, backend, n_kv_heads=2)(tokens)
         torch.testing.assert_close(torch.cat(parts, dim=1), full, rtol=1e-5, atol=1e-5)
         assert not torch.allclose(full[:, 6:], unwindowed[:, 6:], rtol=1e-3, atol=1e-3)
+
+    @pytest.mark.parametrize("backend", ["sdpa", "flex"])
+    def test_a_step_builds_a_mask_only_once_its_keys_outnumber_the_window(
+        self, backend, monkeypatch
+    ):
+        """At W = 6, a 4-token prefill and the steps up to 6 keys pass SDPA no mask."""
+        masks: list[object] = []
+        real = F.scaled_dot_product_attention
+
+        def record(*args, **kwargs):
+            masks.append(kwargs.get("attn_mask"))
+            return real(*args, **kwargs)
+
+        model = _model(6, backend, n_layers=1)
+        caches = self._caches(model, batch=1)
+        tokens = _tokens(1, 9)
+        monkeypatch.setattr(F, "scaled_dot_product_attention", record)
+        with torch.no_grad():
+            model(tokens[:, :4], kv_caches=caches)
+            for step in range(4, 9):
+                model(tokens[:, step : step + 1], kv_caches=caches)
+        assert [mask is None for mask in masks] == [True, True, True, False, False, False]
 
     @pytest.mark.parametrize("window", [3, 6])
     @pytest.mark.parametrize("prompt_len", [2, 5, 7])

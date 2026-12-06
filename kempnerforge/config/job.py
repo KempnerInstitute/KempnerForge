@@ -330,9 +330,10 @@ class JobConfig:
         PyTorch's CUDA FlashAttention kernel takes no attention mask. Under
         ``attention_backend="sdpa"``, packed rows mask their documents from each other
         where a run reads them from a dataset, and ``model.sliding_window`` masks the keys
-        outside the window; flex turns both into a block mask. The padded frames of a
-        video run are masked under either backend where
-        ``masks_frames_in_backend_attention`` says so: Joint-Decoder and MoMa. The training
+        outside the window, unless it is at least ``model.max_seq_len`` and so never binds;
+        flex turns both into a block mask. The padded frames of a video run are masked
+        under either backend where ``masks_frames_in_backend_attention`` says so:
+        Joint-Decoder and MoMa. The training
         setup calls this on CUDA, after the CLI overrides and before the process group
         starts. Evaluation and generation are not checked at setup: on CUDA, a forward
         there that passes a dense mask to ``Attention``, such as video evaluation's frame
@@ -355,7 +356,11 @@ class JobConfig:
         elif self.video is not None and self.masks_frames_in_backend_attention():
             assert self.vlm is not None
             masked = f"[video] on vlm.arch={self.vlm.arch!r}, which masks padded frames"
-        elif self.model.sliding_window is not None and self.model.attention_backend == "sdpa":
+        elif (
+            self.model.sliding_window is not None
+            and self.model.sliding_window < self.model.max_seq_len
+            and self.model.attention_backend == "sdpa"
+        ):
             masked = (
                 f"model.sliding_window = {self.model.sliding_window} under "
                 "attention_backend='sdpa', which masks the keys outside the window"

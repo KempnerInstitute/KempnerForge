@@ -88,6 +88,15 @@ of different lengths, gets a window that counts the keys `valid_keys` keeps
 rather than cache slots, so a row padded on the right decodes as it would
 alone.
 
+Each decoding step whose keys, the cached ones and its own, outnumber
+`sliding_window` passes the window to SDPA as a dense mask, under either
+attention backend, so on CUDA, decoding past the first `sliding_window`
+positions needs an `sdpa_backend` other than `"flash"`. Under
+`attention_backend = "sdpa"` a prompt longer than the window needs it from
+the prefill on; under `"flex"` the prefill takes a block mask instead. A
+window of at least `model.max_seq_len`, which `total_len` never exceeds,
+builds no mask at any step.
+
 ## Stop criteria
 
 Two:

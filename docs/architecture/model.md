@@ -97,7 +97,7 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
 ### Attention paths
 
 1. **Masked** (packed `doc_ids`, visibility groups or a key padding mask passed
-   to the model, or `model.sliding_window` set):
+   to the model, or a `model.sliding_window` shorter than the sequence):
    `kempnerforge.model.masking.build_attention_mask` combines document
    isolation, bidirectional visibility groups, the sliding window and key
    validity into one mask, built once per forward at the Transformer or
@@ -105,9 +105,11 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    dense boolean mask for SDPA; for flex a `BlockMask`, or the dense mask when
    a key padding mask applies). Every block receives it as `attn_mask`.
 2. **Standard causal** (training and prefill into an empty cache, no mask
-   inputs and no sliding window): SDPA with `is_causal=True`.
+   inputs and no sliding window shorter than the sequence): SDPA with
+   `is_causal=True`.
 3. **Single-token decode** (`seq_len == 1` with a KV cache, no sliding
-   window): no mask, so the query attends to all cached positions.
+   window shorter than the keys): no mask, so the query attends to all
+   cached positions.
    `is_causal=True` here would incorrectly restrict attention to only the
    first key. A prefill into an
    empty cache accepts attention groups (as an argument or on the
@@ -117,8 +119,9 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    keys): SDPA with `torch.nn.attention.bias.causal_lower_right`, so each new
    token attends to every cached key and to the new keys up to its own
    position. `is_causal=True` would align the triangle to the first key
-   instead. With `valid_keys` or a sliding window, a forward on a filled
-   cache, of one token or several, uses the dense mask from
+   instead. With `valid_keys` or a sliding window shorter than the keys after
+   the append, a forward on a filled cache, of one token or several, uses the
+   dense mask from
    `kempnerforge.model.masking.build_cached_attention_mask` instead: the same
    end-aligned causal triangle, narrowed to each row's valid keys and then to
    the last `W` of those.
@@ -149,8 +152,9 @@ model does:
   `enable_gqa`.
 - Under `attention_backend = "sdpa"` the window is a dense
   `seq_len x seq_len` mask, which costs O(seq_len²) memory and keeps SDPA off
-  the FlashAttention kernel; `ModelConfig` logs a warning that says so.
-  Under `"flex"` it is a `BlockMask`, unless a key padding mask applies, and
+  the FlashAttention kernel; `ModelConfig` logs a warning that says so,
+  unless the window is at least `max_seq_len`. Under `"flex"` it is a
+  `BlockMask`, unless a key padding mask applies, and
   the blocks outside the band are skipped: at `seq_len = 1024` and `W = 128`,
   each 128-query block reads at most 2 key blocks, where causal attention
   reads up to 8.
@@ -160,8 +164,11 @@ model does:
   slots, so a row of a batch padded on the right decodes as it would alone,
   as one padded on the left does. The cache still holds every position up to
   its `max_seq_len`; a cache of `W` slots is not implemented.
-- A window of at least `seq_len` attends as no window does, but still builds
-  a mask.
+- A window that covers every key, at least `seq_len` in a forward or at
+  least the cached and appended keys in a decoding step, narrows nothing and
+  builds no mask, so attention takes path 2, 3 or 4 as it does without a
+  window, FlashAttention kernel included. A window of at least `max_seq_len`
+  never binds.
 - MFU counts `min(seq_len, W)` positions in the attention term (see
   [MFU](../metrics-and-profiling/mfu.md)).
 - `dcp-to-hf` writes the window into a Mixtral export and refuses a dense
@@ -172,8 +179,8 @@ A VLM run (`[vlm]`) refuses the window, and so does a MoT model when it is
 built, since MoT attends over its modality streams with RoPE positions that
 restart at 0 in each. MoMa runs the shared `Attention` over one residual
 stream, so a MoMa model built in code takes the window. Under
-`model.sdpa_backend = "flash"` the training setup refuses a window with
-`attention_backend = "sdpa"` (see
+`model.sdpa_backend = "flash"` the training setup refuses a window shorter
+than `max_seq_len` with `attention_backend = "sdpa"` (see
 [Validation rules](../configuration/validation-rules.md#flash-attention-and-masked-runs)).
 
 ### KV cache placement
@@ -195,12 +202,13 @@ silent-incorrectness risk. Keep them module-level.
 
 `sdpa_backend` (default `"auto"`) selects flash / mem-efficient / cudnn /
 math via a context manager. `"auto"` lets PyTorch pick. Cached multi-token
-appends without `valid_keys` or a sliding window use `causal_lower_right`
-without a dense mask or kernel fallback, so a pinned flash backend stays
-enabled.
+appends without `valid_keys` or a sliding window shorter than their keys use
+`causal_lower_right` without a dense mask or kernel fallback, so a pinned
+flash backend stays enabled.
 The CUDA flash kernel takes no dense mask, so under `"flash"` a forward
 that passes one to SDPA on CUDA (packed documents, padded frames,
-attention groups, a sliding window) raises a `ValueError`, and the training
+attention groups, a sliding window shorter than the keys) raises a
+`ValueError`, and the training
 setup refuses the configs that build one (see
 [Validation rules](../configuration/validation-rules.md#flash-attention-and-masked-runs)).
 Capturing attention weights computes attention without SDPA and is not
@@ -220,7 +228,8 @@ applies: the mask predicate compiles into
 the attention kernel, fully-masked blocks are skipped rather than computed,
 and GQA goes through `enable_gqa`, so repeated K/V heads are never
 materialized. The setting only matters for a masked forward; an unpacked
-batch without a sliding window takes the `is_causal` fast path either way.
+batch without a sliding window shorter than its sequence takes the
+`is_causal` fast path either way.
 
 Measured on one H200 with torch 2.14.1, 134M params (`dim=768`, 12 layers,
 12 heads), forward+backward, 8 documents per sequence, median of 3 runs
