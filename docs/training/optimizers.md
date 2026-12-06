@@ -423,14 +423,20 @@ as it is.
 Under `muon_packed_experts = true`, the default, they go in param groups
 marked `batched`, after the other Muon groups, and each step runs
 Newton-Schulz on every expert's `in × out` slice and takes the update
-scale for the `out × in` weight that slice stands for. From the same seed,
-packed and unpacked experts then take the same steps, up to rounding.
+scale for the `out × in` weight that slice stands for.
 Newton-Schulz runs once per expert, as it does on unpacked experts. FSDP2
 shards the packed tensors by expert (`Shard(0)`), expert parallelism gives
 each rank whole experts, and tensor parallelism leaves experts whole, so
 every rank holds whole slices: `"local"` and `"exact"` give the same,
 full-matrix update, and neither gathers anything. `"exact"` refuses a
 layout that splits a slice.
+
+From the same seed, packed and unpacked experts take the same steps, up
+to rounding, on one process and under `"exact"`. Under FSDP2 with the
+default `"local"` they do not: FSDP2 shards an unpacked expert's weight
+by rows and Newton-Schulz runs on each rank's rows, while a packed
+expert's slice is orthogonalized whole. The packed experts then step as
+they would on one process, and the unpacked ones do not.
 
 `muon_packed_experts = false` leaves the packed weights to the internal
 AdamW, as Muon did before the option existed, and the build logs a line
