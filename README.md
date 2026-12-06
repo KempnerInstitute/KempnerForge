@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/ci.yml"><img src="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
   <a href="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/docs.yml"><img src="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/docs.yml/badge.svg" alt="Docs"/></a>
-  <a href="https://codecov.io/gh/KempnerInstitute/KempnerForge"><img src="https://codecov.io/gh/KempnerInstitute/KempnerForge/graph/badge.svg?token=JvU079LEsl" alt="codecov"/></a>
+  <a href="https://codecov.io/gh/KempnerInstitute/KempnerForge"><img src="https://codecov.io/gh/KempnerInstitute/KempnerForge/graph/badge.svg?token=JvU079LEsl" alt="codecov: unit tests only" title="Coverage of the unit tests (tests/unit/) alone: CI runs no GPU tests"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"/></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.12+-blue.svg" alt="Python 3.12+"/></a>
   <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/pytorch-2.12+-ee4c2c.svg" alt="PyTorch 2.12+"/></a>
@@ -126,7 +126,7 @@ sbatch --partition=<partition> --account=<account> scripts/slurm/singlenode.sh \
     configs/train/debug.toml --checkpoint.dir=checkpoints/debug_slurm
 ```
 
-`debug.toml` trains a 20M-parameter model on synthetic tokens, so these commands need no dataset, but they do need CUDA GPUs: one for the debug run, four for the other two. A run resumes from the latest checkpoint in its `checkpoint.dir`, so each command writes to its own. Most other configs in `configs/train/` set `dataset_path = "/path/to/tokenized/dataset"`, a placeholder: pass `--data.dataset_path=<your shards>` or edit the config before running them (see [available configs](docs/reference/available-configs.md)). The sbatch scripts in `scripts/slurm/` carry placeholder `--partition` and `--account` values in their `#SBATCH` headers; the `sbatch` flags above override them, or you can edit the headers. The scripts write their output to `logs/`; Slurm 23.02 and later create it, and older versions fail the job silently without it.
+`debug.toml` trains a 20M-parameter model on synthetic tokens, so these commands need no dataset. The debug run takes one CUDA GPU, or runs on CPU, slowly, on a machine without one; the other two need four GPUs, since several processes need a GPU each. A run resumes from the latest checkpoint in its `checkpoint.dir`, so each command writes to its own. Most other configs in `configs/train/` set `dataset_path = "/path/to/tokenized/dataset"`, a placeholder: pass `--data.dataset_path=<your shards>` or edit the config before running them (see [available configs](docs/reference/available-configs.md)). The sbatch scripts in `scripts/slurm/` carry placeholder `--partition` and `--account` values in their `#SBATCH` headers; the `sbatch` flags above override them, or you can edit the headers. The scripts write their output to `logs/`; Slurm 23.02 and later create it, and older versions fail the job silently without it.
 
 Further reading:
 - [`docs/getting-started/quickstart.md`](docs/getting-started/quickstart.md): 5-minute walkthrough (install → debug → multi-GPU → custom data → optimizer swap → MoE → hooks)
@@ -260,7 +260,7 @@ tests/         # unit, integration, distributed, and end-to-end tests
 
 ## Contributing
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the editor loop, build commands, and style conventions.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the editor loop, build commands, and style conventions. CI runs on CPU runners only: the coverage badge counts the unit tests (`tests/unit/`) alone, and the GPU tests run by hand.
 
 ## License
 

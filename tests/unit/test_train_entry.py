@@ -83,6 +83,8 @@ class FakeCheckpointManager:
         self.write_ended = False
         self.restored_extra: dict = {}
         self.restored_optimizer = False
+        self.has_pending_dataloader_state = False
+        self.resumed_step: int | None = None
 
     @property
     def flushing(self) -> bool:
@@ -797,6 +799,28 @@ class TestRunTrainingLoop:
         run_training_loop(session, step=2, tokens_seen=99)
         ckpt: FakeCheckpointManager = session.checkpointer  # type: ignore[assignment]
         assert 0 not in ckpt.saved_steps
+
+    def test_a_resume_from_step_0_does_not_save_it_again(self, monkeypatch, caplog):
+        """The run loaded step 0, which a second save would rewrite in place (#319); the
+        window's later steps are still saved, each with its hook."""
+        import logging
+
+        config = make_config(max_steps=2)
+        config.checkpoint.dyn_ckpt_window = DynamicCheckpointWindow(start=0, stop=8)
+        ckpt = FakeCheckpointManager()
+        ckpt.resumed_step = 0
+        hook = RecordingHook()
+        session = make_session(config, checkpointer=ckpt, hooks=HookRunner([hook]))
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with caplog.at_level(logging.INFO, logger="kempnerforge"):
+            run_training_loop(session, step=0)
+        assert ckpt.saved_steps == [1, 2]
+        assert hook.saves == [1, 2]
+        skips = [r.getMessage() for r in caplog.records if "step 0 again" in r.getMessage()]
+        assert skips == [
+            "Not saving step 0 again: the run resumed from step_0, and a second save would "
+            "rewrite its shards in place"
+        ]
 
     def test_resume_continues_the_token_count(self):
         config = make_config(max_steps=3)
@@ -2017,6 +2041,70 @@ class TestNanCountAcrossResume:
         assert state.pop("consecutive_nans") == 2
         torch.save(state, state_path)
         assert _run_through_nans(monkeypatch, tmp_path, nan_steps) == [2, 3, 4]
+
+
+class TestResumeFromStepZero:
+    """A run resumed from the step-0 checkpoint of a ``dyn_ckpt_window`` leaves it as it was.
+
+    Both runs go through ``run_training`` on one CPU process, with the real distributed
+    setup, model, checkpoint manager and restore. The first run saves step 0, trains one
+    step and saves step 1; the second resumes from step 0, as after a kill between the two
+    saves (#319).
+    """
+
+    @staticmethod
+    def _train(monkeypatch, ckpt_dir: Path) -> None:
+        import kempnerforge.training.entry as entry
+
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        monkeypatch.setenv("WORLD_SIZE", "1")
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(entry, "ShutdownHandler", lambda **_kw: FakeShutdownHandler())
+        config = make_config(max_steps=1)
+        config.checkpoint.dir = str(ckpt_dir)
+        config.checkpoint.dyn_ckpt_window = DynamicCheckpointWindow(start=0, stop=0)
+        entry.run_training(config)
+
+    def test_the_resumed_run_leaves_the_step_0_checkpoint_untouched(
+        self, monkeypatch, caplog, tmp_path
+    ):
+        """No file of step_0 is written or replaced, and DCP warns of no overwrite. Every
+        file's time is set back first, so a rewrite shows even on coarse timestamps. Step 1
+        is moved out of the directory rather than removed, since NFS can refuse to remove a
+        directory whose files were written a moment before."""
+        import logging
+        import os
+        import warnings
+
+        ckpt = tmp_path / "ckpt"
+        self._train(monkeypatch, ckpt)
+        assert sorted(p.name for p in ckpt.glob("step_*")) == ["step_0", "step_1"]
+        (ckpt / "step_1").rename(tmp_path / "first_run_step_1")
+        (ckpt / "latest").unlink()
+        (ckpt / "latest").symlink_to("step_0")
+        step_0 = ckpt / "step_0"
+        stamp = 1_000_000_000 * 10**9
+        for path in step_0.iterdir():
+            os.utime(path, ns=(stamp, stamp))
+        before = {p.name: (p.stat().st_ino, p.stat().st_mtime_ns) for p in step_0.iterdir()}
+        assert {"__0_0.distcp", ".metadata", "train_state.pt"} <= set(before)
+
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with (
+            caplog.at_level(logging.INFO, logger="kempnerforge"),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            self._train(monkeypatch, ckpt)
+
+        after = {p.name: (p.stat().st_ino, p.stat().st_mtime_ns) for p in step_0.iterdir()}
+        assert after == before
+        assert not [w for w in caught if "Detected an existing checkpoint" in str(w.message)]
+        messages = [r.getMessage() for r in caplog.records]
+        assert "Resumed from step 0, 0 tokens seen" in messages
+        assert sum(m.startswith("Not saving step 0 again") for m in messages) == 1
+        assert (ckpt / "latest").resolve() == (ckpt / "step_1").resolve()
 
 
 class TestBuildPhaseHelpers:

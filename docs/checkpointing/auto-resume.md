@@ -155,6 +155,16 @@ if resume_path or config.checkpoint.load_path:
         _tag_warm_start_run(config, ckpt_extra_loaded)
 ```
 
+The load runs before the data pipeline exists, so it keeps the saved data
+position rather than applying it. `run_training` hands the position to the
+loader with `ckpt_mgr.apply_dataloader_state(data.dataloader)` right after
+it builds the data, before the first batch. A run assembled from these
+pieces must make the same call: while a kept position waits for it
+(`CheckpointManager.has_pending_dataloader_state`) and the run has a data
+loader, `run_training_loop` raises a `RuntimeError` that names
+`apply_dataloader_state` before its first step, since the loader would
+start at its first sample and train again on batches the saved run read.
+
 So two things can trigger a resume:
 
 - **`resume_path` found**: auto-resume; user passed nothing. It
@@ -459,6 +469,12 @@ committed and the save still succeeds on every rank.
   paths in resume.
 - **Empty checkpoint directory** — `resolve_resume_path` returns
   `None`, training starts from step 0. No error.
+- **A resume from `step_0`**: a run that resumes the train state of
+  the step-0 checkpoint of a `dyn_ckpt_window` that starts at 0 does
+  not save step 0 again, and logs that at INFO, since that save would
+  rewrite in place the DCP shards of the checkpoint it just loaded. A
+  `step_0` without `train_state.pt` restores no train state, so the run
+  still saves step 0 again.
 - **`latest` points at a removed or damaged checkpoint**: if the link's
   target is gone, the resolver goes straight to the `step_N` scan; if
   the target is there but is not a complete save, it warns, naming

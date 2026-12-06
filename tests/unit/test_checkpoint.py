@@ -6464,3 +6464,64 @@ class TestRestoredExtra:
         manager._restored_extra = {"documents_seen": 3}
         assert manager.load() == (0, 0, {})
         assert manager.restored_extra == {}
+
+
+class TestResumedStep:
+    """The manager records the step an exact resume restored, for the loop to read (#319)."""
+
+    @staticmethod
+    def _manager(ckpt_dir: Path):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        return CheckpointManager(CheckpointConfig(dir=str(ckpt_dir)), model, optimizer)
+
+    def _run(self, run_dir: Path) -> None:
+        """Save step 0 before the first update, as a ``dyn_ckpt_window`` from 0 does, then
+        step 5 after one."""
+        saver = self._manager(run_dir)
+        saver.save(step=0)
+        saver.model(torch.ones(2, 4)).sum().backward()
+        saver.optimizer.step()
+        saver.save(step=5, tokens_seen=500)
+
+    @pytest.mark.parametrize("step", [0, 5])
+    def test_an_exact_resume_records_the_step_it_restored(self, tmp_path, step):
+        self._run(tmp_path)
+        manager = self._manager(tmp_path)
+        assert manager.resumed_step is None
+        assert manager.load(path=str(tmp_path / f"step_{step}"), exact_resume=True)[0] == step
+        assert manager.resumed_step == step
+
+    @pytest.mark.parametrize(
+        "second", ["warm_start", "weights_only", "no_train_state", "none", "raises"]
+    )
+    def test_a_load_that_resumes_no_step_records_none(self, tmp_path, second):
+        """Each load starts with no step recorded, so a load after an exact resume that
+        resumes no step leaves none: a warm start, the weights alone, a step_0 that lost its
+        train_state.pt, no checkpoint at all, or a load that raises. The step directories are
+        moved aside rather than removed, since NFS can refuse to remove a directory whose
+        files were written a moment before."""
+        self._run(tmp_path)
+        manager = self._manager(tmp_path)
+        assert manager.load(exact_resume=True)[0] == 5
+        assert manager.resumed_step == 5
+        step_0, step_5 = tmp_path / "step_0", tmp_path / "step_5"
+        if second == "warm_start":
+            assert manager.load(path=str(step_5), warm_start=True)[0] == 5
+        elif second == "weights_only":
+            weights_only = ["optimizer", "train_state"]
+            assert manager.load(path=str(step_5), exclude_keys=weights_only)[0] == 0
+        elif second == "no_train_state":
+            (step_0 / "train_state.pt").unlink()
+            assert manager.load(path=str(step_0), exact_resume=True)[0] == 0
+        elif second == "raises":
+            with pytest.raises(FileNotFoundError):
+                manager.load(path=str(tmp_path / "step_9"), exact_resume=True)
+        else:
+            (tmp_path / "latest").unlink()
+            step_0.rename(tmp_path / "moved_step_0")
+            step_5.rename(tmp_path / "moved_step_5")
+            assert manager.load(exact_resume=True) == (0, 0, {})
+        assert manager.resumed_step is None

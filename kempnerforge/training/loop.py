@@ -1033,6 +1033,24 @@ def run_training_loop(
     than ending as if it completed. The NaN stop, once
     ``nan_detector.rollback_recommended``, saves nothing either and returns:
     nothing rolls back, and the rollback to an earlier checkpoint is manual.
+
+    Before anything else it raises ``RuntimeError`` when ``session.data`` has
+    a loader and ``session.checkpointer`` still holds a data position that
+    ``load()`` kept and ``apply_dataloader_state`` never applied: the loader
+    would start at its first sample and train again on batches the saved run
+    read. A run without a loader reads no position, so it starts. No
+    collective is needed: every rank reads the same broadcast train state, in
+    which every saving rank's entry holds a position or none does, and a
+    loader built from the config, as ``build_data_pipeline`` builds it,
+    exists on every rank or on none, pipeline stages included, so every rank
+    raises together.
+
+    A run that starts at step 0 inside a ``dyn_ckpt_window`` that starts at 0
+    saves step 0 before its first step, unless ``session.checkpointer``
+    resumed step 0 (``resumed_step``): that save would rewrite in place the
+    shards of the checkpoint the run loaded, so the loop logs that it skips
+    it, and no ``on_checkpoint_save`` hook runs for step 0. Every rank skips
+    it or none does, since every rank reads the same broadcast train state.
     """
     config = session.config
     tc = config.train
@@ -1047,6 +1065,14 @@ def run_training_loop(
     data = session.data
     phases = session.phases
     prof = session.profiler
+
+    if data.dataloader is not None and ckpt_mgr.has_pending_dataloader_state:
+        raise RuntimeError(
+            "A data position the checkpoint load kept was never applied to the training "
+            "loader, so the loader would start again at its first sample and train on batches "
+            "the saved run already read. Call apply_dataloader_state(loader) on the checkpoint "
+            "manager after load() and before the loader's first batch, as run_training does."
+        )
 
     logger.info(
         f"Starting training: step={step}, max_steps={tc.max_steps}, "
@@ -1064,21 +1090,27 @@ def run_training_loop(
         prof.start()
 
     if step == 0 and config.checkpoint.is_dynamic_milestone(0):
-        with _logged_time(tracker, "checkpoint/save_sec", 0):
-            ckpt_mgr.save(
-                step=0,
-                tokens_seen=0,
-                scheduler=scheduler,
-                dataloader=data.dataloader,
-                extra=checkpoint_extra(
-                    config,
-                    0,
-                    phases,
-                    session.documents_seen,
-                    consecutive_nans=session.nan_detector.state.consecutive_nans,
-                ),
+        if ckpt_mgr.resumed_step == 0:
+            logger.info(
+                "Not saving step 0 again: the run resumed from step_0, and a second save "
+                "would rewrite its shards in place"
             )
-        hooks.on_checkpoint_save(0, config.checkpoint.dir)
+        else:
+            with _logged_time(tracker, "checkpoint/save_sec", 0):
+                ckpt_mgr.save(
+                    step=0,
+                    tokens_seen=0,
+                    scheduler=scheduler,
+                    dataloader=data.dataloader,
+                    extra=checkpoint_extra(
+                        config,
+                        0,
+                        phases,
+                        session.documents_seen,
+                        consecutive_nans=session.nan_detector.state.consecutive_nans,
+                    ),
+                )
+            hooks.on_checkpoint_save(0, config.checkpoint.dir)
 
     completed_normally = False
     ckpt_extra: dict = {}
@@ -1125,8 +1157,6 @@ def run_training_loop(
             optimizer.step()
             _route_balance(session, step_ran=True)
 
-            optimizer.zero_grad()
-
             step += 1
             tokens_seen += tokens_in_step
             if documents_in_step is not None:
@@ -1157,6 +1187,7 @@ def run_training_loop(
                     optimizer=optimizer,
                 )
             )
+            optimizer.zero_grad()
 
             if step_metrics is not None:
                 if applied_module_lrs:
