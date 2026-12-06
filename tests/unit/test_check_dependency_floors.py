@@ -50,10 +50,12 @@ SELF_REFERENCING = {
             "video": ["av>=17.1.0"],
             "all": ["example[video]", "rich>=14"],
             "loop": ["example[all,loop]"],
+            "plots": ["matplotlib>=3.8"],
         },
     },
     "dependency-groups": {
         "video": ["example[video]"],
+        "both": ["example[video,plots]"],
         "plain": ["example"],
         "elsewhere": ['example[video]; python_version < "3.0"'],
         "broken": ["example[nope]"],
@@ -116,6 +118,10 @@ class TestDeclaredRequirements:
     def test_a_self_reference_to_an_extra_it_does_not_declare_is_refused(self):
         with pytest.raises(floors_script.UsageError, match="no extra 'nope'"):
             floors_script.declared_requirements(SELF_REFERENCING, groups=["broken"])
+
+    def test_a_self_reference_reads_each_extra_it_names(self):
+        requirements = floors_script.declared_requirements(SELF_REFERENCING, groups=["both"])
+        assert _texts(requirements) == ["torch>=2.12", "matplotlib>=3.8", "av>=17.1.0"]
 
 
 class TestLowerBound:

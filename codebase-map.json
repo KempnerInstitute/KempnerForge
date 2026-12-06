@@ -2568,14 +2568,14 @@
       },
       "tests/unit/test_check_dependency_floors.py": {
         "classes": [
-          "TestDeclaredRequirements(9)",
+          "TestDeclaredRequirements(10)",
           "TestLowerBound(1)",
           "TestFloors(4)",
           "TestCheck(3)",
           "TestMain(5)",
           "TestThisRepo(3)"
         ],
-        "count": 25
+        "count": 26
       },
       "tests/unit/test_checkpoint_numpy.py": {
         "classes": [
