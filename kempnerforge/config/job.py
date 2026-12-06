@@ -617,11 +617,13 @@ class JobConfig:
                         "of each cross-attention block's MLP across the tp ranks"
                     )
 
-        if self.train.is_fp8 and self.distributed.tp > 1:
+        if self.train.is_fp8 and self.distributed.tp > 1 and self.distributed.pp > 1:
             raise ValueError(
-                "FP8 + Tensor Parallelism is not yet supported (torchao Float8Linear "
-                "does not compose with DTensor sharding). Use FP8 with FSDP only, "
-                "or TP without FP8."
+                "train.mixed_precision='fp8' with tensor parallelism is not supported with "
+                f"pipeline parallelism yet (distributed.tp={self.distributed.tp}, "
+                f"distributed.pp={self.distributed.pp}): torchao's float8 tensor-parallel "
+                "styles have not been tested on pipeline stages. Set distributed.pp = 1 or "
+                "distributed.tp = 1, or train in bf16."
             )
         if self.train.is_fp8 and self.model.dim % FP8_DIM_MULTIPLE:
             raise ValueError(

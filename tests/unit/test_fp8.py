@@ -39,16 +39,43 @@ class TestFP8Config:
         assert TrainConfig(mixed_precision="bf16").param_dtype == torch.bfloat16
         assert TrainConfig(mixed_precision="fp32").param_dtype == torch.float32
 
-    def test_fp8_plus_tp_rejected(self):
-        """FP8 + TP is not supported — should fail config validation."""
+    @pytest.mark.parametrize("num_experts", [0, 4], ids=["dense", "moe"])
+    def test_fp8_plus_tp_accepted(self, num_experts):
+        """FP8 + TP passes config validation: Float8 runs before the TP plan (#565)."""
         from kempnerforge.config.schema import DistributedConfig, JobConfig, ModelConfig
 
-        with pytest.raises(ValueError, match="FP8.*Tensor Parallelism.*not yet supported"):
+        JobConfig(
+            model=ModelConfig(
+                dim=256, n_layers=4, n_heads=4, vocab_size=32000, num_experts=num_experts
+            ),
+            train=TrainConfig(mixed_precision="fp8"),
+            distributed=DistributedConfig(tp=2, dp_shard=2),
+        ).validate(world_size=4)
+
+    def test_fp8_plus_tp_plus_pp_rejected(self):
+        """FP8 with TP on pipeline stages is untested, so validation still refuses it."""
+        from kempnerforge.config.schema import DistributedConfig, JobConfig, ModelConfig
+
+        with pytest.raises(
+            ValueError,
+            match=r"fp8' with tensor parallelism is not supported with pipeline parallelism yet "
+            r"\(distributed.tp=2, distributed.pp=2\)",
+        ):
             JobConfig(
                 model=ModelConfig(dim=256, n_layers=4, n_heads=4, vocab_size=32000),
                 train=TrainConfig(mixed_precision="fp8"),
-                distributed=DistributedConfig(tp=2, dp_shard=2),
+                distributed=DistributedConfig(tp=2, pp=2),
             ).validate(world_size=4)
+
+    def test_fp8_plus_pp_without_tp_accepted(self):
+        """Only the TP + PP combination is refused; FP8 with PP alone still validates."""
+        from kempnerforge.config.schema import DistributedConfig, JobConfig, ModelConfig
+
+        JobConfig(
+            model=ModelConfig(dim=256, n_layers=4, n_heads=4, vocab_size=32000),
+            train=TrainConfig(mixed_precision="fp8"),
+            distributed=DistributedConfig(pp=2, dp_shard=2),
+        ).validate(world_size=4)
 
     def test_fp8_plus_fsdp_accepted(self):
         """FP8 + FSDP (no TP) should pass config validation."""
