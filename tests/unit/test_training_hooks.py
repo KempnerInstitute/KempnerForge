@@ -549,8 +549,8 @@ def _rates_across_a_resume(
 
 
 class TestOnNanStep:
-    """``on_nan_step`` fires on each step skipped for a NaN/Inf loss, once the loop has cleared
-    the step's gradients and before it stops on ``rollback_recommended``."""
+    """``on_nan_step`` fires on each step skipped for a NaN/Inf loss or gradient norm, once the
+    loop has cleared the step's gradients and before it stops on ``rollback_recommended``."""
 
     def test_each_skipped_step_fires_it_once_with_its_step_and_count(self, monkeypatch):
         """The iterations that start at steps 1, 2 and 4 are skipped, so steps 2, 3 and 5 fire it

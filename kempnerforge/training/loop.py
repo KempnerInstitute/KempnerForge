@@ -1033,8 +1033,9 @@ def run_training_loop(
     than ending as if it completed. The NaN stop, once
     ``nan_detector.rollback_recommended``, saves nothing either and returns:
     nothing rolls back, and the rollback to an earlier checkpoint is manual.
-    Every step skipped for a NaN/Inf loss runs the ``on_nan_step`` hooks once
-    its gradients are cleared, the step that trips that stop included.
+    Every step skipped for a NaN/Inf loss or gradient norm runs the
+    ``on_nan_step`` hooks once its gradients are cleared, the step that trips
+    that stop included.
 
     Before anything else it raises ``RuntimeError`` when ``session.data`` has
     a loader and ``session.checkpointer`` still holds a data position that

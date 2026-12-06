@@ -28,8 +28,8 @@ runner costs one branch per call site.
 ## `StepContext`
 
 Passed to `on_step_end`, every step that updates the model (a step
-skipped for a NaN / Inf loss fires [`on_nan_step`](#nanstepcontext)
-instead):
+skipped for a NaN / Inf loss or gradient norm fires
+[`on_nan_step`](#nanstepcontext) instead):
 
 ```python
 @dataclass
@@ -72,9 +72,9 @@ clipping scales every gradient by the same factor,
 `min(1, grad_clip_norm / (grad_norm + 1e-6))`. A freeze stage due at
 the new step has already run, so a parameter it froze still holds its
 gradient but no longer requires grad. A step skipped for a NaN / Inf
-loss fires `on_nan_step`, not `on_step_end`, and clears its gradients
-before it does, so the next `on_step_end` sees only the next step's
-gradients.
+loss or gradient norm fires `on_nan_step`, not `on_step_end`, and
+clears its gradients before it does, so the next `on_step_end` sees
+only the next step's gradients.
 
 ### Gradients under FSDP2, TP, PP and EP
 
@@ -114,13 +114,14 @@ class NaNStepContext:
 `step` is the number `StepContext.step` would have given the step, so
 each step reaches one of the two hooks under its own number: with a NaN
 in the second step, `on_step_end` gets 1, `on_nan_step` 2 and
-`on_step_end` 3. The NaN detector's warning names the same step one
-lower, by the count of steps done before it. `consecutive_nans` counts
-the skipped steps in a row, this one included; a resumed run carries on
-the count its checkpoint saved. `loss` and `grad_norm` are this rank's,
-as the step body reported them, not averaged over the ranks as
-`StepContext.loss` is: at least one of them is NaN / Inf on some rank,
-and when both are finite here, the bad value came from another rank.
+`on_step_end` 3. The NaN detector's warning, its `state.nan_steps` and
+the loop's stop message name the same step one lower, by the count of
+steps done before it. `consecutive_nans` counts the skipped steps in a
+row, this one included; a resumed run carries on the count its
+checkpoint saved. `loss` and `grad_norm` are this rank's, as the step
+body reported them, not averaged over the ranks as `StepContext.loss`
+is: at least one of them is NaN / Inf on some rank, and when both are
+finite here, the bad value came from another rank.
 
 The hooks run once the loop has cleared the skipped step's gradients,
 before anything else happens to the step:
@@ -152,6 +153,9 @@ hook may run collectives there under the rule `on_step_end` follows:
 every rank runs the same hooks and makes the same calls in the same
 order.
 
+With `train.nan_action = "raise"` no step is skipped: the check raises
+on every rank first, and no `on_nan_step` runs.
+
 ### What the hook may change
 
 The other events observe. `on_nan_step` is also the place to try a
@@ -164,7 +168,10 @@ live model, optimizer and scheduler:
   such as zeroing AdamW's moments in place or lowering `weight_decay`.
 - Change the weights in place, such as restoring a copy a hook kept at
   an earlier `on_step_end`. Each rank restores the shard, or under
-  pipeline parallelism the stage, it holds.
+  pipeline parallelism the stage, it holds. Under `schedule_free_adamw`
+  each update rebuilds the weights from the optimizer's `z` and `x`
+  state, so change those and then call `ctx.optimizer.train_params()`;
+  a change to the weights alone lasts only until the next update.
 - Lower the learning rate through the scheduler's base rates, and set
   each param group's `initial_lr` to its new base rate:
 
@@ -203,7 +210,7 @@ event does, and the loop saves nothing on the way out.
 |-------|----------|--------------|
 | `on_train_begin(config)` | Once, after setup, before the loop | Full `JobConfig` |
 | `on_step_end(ctx)` | Every training step that updates the model, after metrics and before its gradients are cleared; not a NaN-skipped step | `StepContext` |
-| `on_nan_step(ctx)` | Every step skipped for a NaN / Inf loss, after its gradients are cleared and before the loop stops on `rollback_recommended` | `NaNStepContext` |
+| `on_nan_step(ctx)` | Every step skipped for a NaN / Inf loss or gradient norm, after its gradients are cleared and before the loop stops on `rollback_recommended`; never with `train.nan_action = "raise"` | `NaNStepContext` |
 | `on_eval_end(metrics, step)` | After every eval round | `{"eval/loss": ..., "eval/perplexity": ...}` |
 | `on_checkpoint_save(step, path)` | After a DCP checkpoint is written | `path` is `config.checkpoint.dir` |
 | `on_train_end(step, tokens_seen)` | Once, after the loop exits (normal, shutdown or NaN stop) | Final counters |

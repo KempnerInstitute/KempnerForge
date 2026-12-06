@@ -74,7 +74,7 @@ tick except the shutdown check are dropped:
 
 | Work | On a skipped step |
 |------|-------------------|
-| Optimizer update | Skipped. Gradients are zeroed and the sigmoid routers' expert counts dropped; weights, optimizer state and the routers' balancing state stay as they were. |
+| Optimizer update | Skipped. Gradients are zeroed and the sigmoid routers' expert counts dropped; weights, optimizer state and the routers' balancing state stay as they were, unless an `on_nan_step` hook changes them. |
 | `tokens_seen`, metrics, `on_step_end` hooks | Skipped. |
 | `on_nan_step` hooks | Run on every rank, once the gradients are zeroed and before everything below (see [Hooks § `NaNStepContext`](../training/hooks.md#nanstepcontext)). |
 | `FreezeStage` and data phases due at the new step | Applied. A `FreezeStage` waits behind the same async-save fence as on a finite step. |

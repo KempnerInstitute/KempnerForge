@@ -95,7 +95,7 @@ class TrainingHook:
         """Called after each optimizer step and its metrics, before its gradients are cleared."""
 
     def on_nan_step(self, ctx: NaNStepContext) -> None:
-        """Called on each step skipped for a NaN/Inf loss, after its gradients are cleared."""
+        """Called on each step skipped for a NaN/Inf loss or gradient norm, after zero_grad()."""
 
     def on_eval_end(self, metrics: dict[str, float], step: int) -> None:
         """Called after each evaluation round completes."""
