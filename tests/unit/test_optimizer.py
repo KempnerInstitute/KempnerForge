@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -11,7 +12,11 @@ import torch.nn as nn
 from torch.overrides import TorchFunctionMode
 
 from kempnerforge.config.schema import ModelConfig, OptimizerConfig
-from kempnerforge.model.moma import ExpertChoiceMoE
+from kempnerforge.distributed.parallel import apply_ac
+from kempnerforge.model.mlp import build_mlp
+from kempnerforge.model.moe import MoEMLP, build_moe
+from kempnerforge.model.moma import ExpertChoiceMoE, ExpertChoiceSigmoidRouter
+from kempnerforge.model.router import SigmoidTopKRouter, SoftmaxTopKRouter
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.optimizer import (
     Muon,
@@ -62,6 +67,18 @@ def _spectrum_matrix(rows: int, cols: int, decades: int | None) -> torch.Tensor:
     left, _ = torch.linalg.qr(torch.randn(rows, rank, generator=generator))
     right, _ = torch.linalg.qr(torch.randn(cols, rank, generator=generator))
     return (left * torch.logspace(0, -decades, rank)) @ right.T
+
+
+class _CustomMoEModel(nn.Module):
+    """A model of its own classes: an MoE block around an in-tree router, and a plain
+    ``nn.Linear`` head marked exempt."""
+
+    def __init__(self, router: nn.Module) -> None:
+        super().__init__()
+        self.router = router
+        self.experts = nn.ModuleList(nn.Linear(16, 16, bias=False) for _ in range(4))
+        self.head = nn.Linear(16, 32, bias=False)
+        self.head.muon_exempt = "always"
 
 
 def _first_update(*grads: torch.Tensor) -> torch.Tensor:
@@ -168,6 +185,42 @@ class TestMuon:
         assert empty.shape == shape
         expected = -0.1 * _muon_update_scale("original", 4, 8) * _newton_schulz(weight.grad)
         torch.testing.assert_close(weight.data, expected)
+
+    @pytest.mark.parametrize("shape", [(3, 4, 16), (3, 16, 4)])
+    @pytest.mark.parametrize("adjust_lr", ["original", "match_rms_adamw", "spectral_unclamped"])
+    def test_batched_group_steps_each_matrix_as_its_linear_weight(self, adjust_lr, shape):
+        """Each (in, out) matrix of a batched weight steps by NS of its own update, scaled as
+        the out x in Linear weight it stands for."""
+        torch.manual_seed(0)
+        weight = nn.Parameter(torch.zeros(shape))
+        weight.grad = torch.randn(shape)
+        groups = [{"params": [weight], "batched": True}]
+        Muon(groups, [{"params": []}], lr=0.1, adjust_lr=adjust_lr).step()
+        _, n_in, n_out = shape
+        for matrix, grad in zip(weight.data, weight.grad, strict=True):
+            expected = -0.1 * _muon_update_scale(adjust_lr, n_out, n_in) * _newton_schulz(grad)
+            torch.testing.assert_close(matrix, expected)
+
+    @pytest.mark.parametrize("orthogonalize", ["local", "exact"])
+    def test_batched_group_steps_a_shard_with_no_matrices(self, orthogonalize):
+        """A rank holds no experts of a packed weight with fewer experts than FSDP2 shards. It
+        steps that weight and the rest of its group, the rest as it would without that weight."""
+        torch.manual_seed(0)
+        empty = nn.Parameter(torch.zeros(0, 4, 8))
+        weight = nn.Parameter(torch.zeros(2, 4, 8))
+        empty.grad = torch.zeros(0, 4, 8)
+        weight.grad = torch.randn(2, 4, 8)
+        groups = [{"params": [empty, weight], "batched": True}]
+        Muon(groups, [{"params": []}], lr=0.1, orthogonalize=orthogonalize).step()
+        assert empty.shape == (0, 4, 8)
+        for matrix, grad in zip(weight.data, weight.grad, strict=True):
+            expected = -0.1 * _muon_update_scale("original", 8, 4) * _newton_schulz(grad)
+            torch.testing.assert_close(matrix, expected)
+
+    def test_batched_group_refuses_a_weight_that_is_not_3d(self):
+        groups = [{"params": [nn.Parameter(torch.zeros(4, 4))], "batched": True}]
+        with pytest.raises(ValueError, match=r"3-D stacks of matrices, not weights of shapes"):
+            Muon(groups, [{"params": []}])
 
     def test_nesterov_orthogonalizes_the_lookahead(self):
         """With nesterov, Newton-Schulz sees grad + momentum * buffer."""
@@ -680,7 +733,8 @@ class TestMuon:
 
 
 class TestMuonRouting:
-    """Muon takes the hidden ``nn.Linear`` weights; its inner AdamW takes the rest."""
+    """Muon takes the hidden ``nn.Linear`` weights, and unless ``muon_packed_experts`` is off
+    the packed expert weights; its inner AdamW takes the rest."""
 
     @staticmethod
     def _model(**overrides: Any) -> Transformer:
@@ -721,7 +775,8 @@ class TestMuonRouting:
 
     @pytest.mark.parametrize("muon_router", [None, False, True])
     def test_moe_router_gate_follows_muon_router(self, muon_router):
-        """The router gate goes to Muon only with muon_router; the experts go to Muon always."""
+        """The router gate goes to Muon only with muon_router; the experts go to Muon always,
+        and the output head never."""
         model = self._model(num_experts=4, moe_top_k=2, moe_router="sigmoid_topk")
         moe = model.layers["0"].mlp
         options = {} if muon_router is None else {"muon_router": muon_router}
@@ -731,6 +786,7 @@ class TestMuonRouting:
         assert (moe.router.gate.weight in adam) is not on_muon
         assert moe.router.expert_bias not in adam | muon
         assert {expert.up_proj.weight for expert in moe.experts} <= muon
+        assert model.output_head is not None and model.output_head.proj.weight in adam
 
     @pytest.mark.parametrize("muon_router", [False, True])
     def test_moma_router_gate_follows_muon_router(self, muon_router):
@@ -741,12 +797,203 @@ class TestMuonRouting:
         assert (moe.router.gate.weight in muon) is muon_router
         assert (moe.router.gate.weight in adam) is not muon_router
 
-    def test_packed_experts_use_adam(self):
-        """Packed 3-D expert weights go to AdamW."""
+    @pytest.mark.parametrize("muon_router", [False, True])
+    def test_a_custom_models_plain_linear_head_marked_always_uses_adam(self, muon_router):
+        """A head that is a plain Linear, marked "always", goes to AdamW as OutputHead does."""
+        model = _CustomMoEModel(SoftmaxTopKRouter(16, 4, 2))
+        config = OptimizerConfig(name="muon", muon_router=muon_router)
+        muon, adam = _split(build_optimizer(model, config))
+        assert model.head.weight in adam
+        assert model.head.weight not in muon
+
+    @pytest.mark.parametrize(
+        "router",
+        [
+            lambda: SoftmaxTopKRouter(16, 4, 2),
+            lambda: SigmoidTopKRouter(16, 4, 2),
+            lambda: ExpertChoiceSigmoidRouter(16, 4, capacity_factor=0.5),
+        ],
+        ids=["softmax_topk", "sigmoid_topk", "expert_choice"],
+    )
+    @pytest.mark.parametrize("muon_router", [False, True])
+    def test_an_in_tree_router_in_a_custom_block_follows_muon_router(self, router, muon_router):
+        """Each in-tree router's gate follows muon_router in a model's own MoE block too."""
+        model = _CustomMoEModel(router())
+        config = OptimizerConfig(name="muon", muon_router=muon_router)
+        muon, adam = _split(build_optimizer(model, config))
+        assert (model.router.gate.weight in muon) is muon_router
+        assert (model.router.gate.weight in adam) is not muon_router
+        assert {expert.weight for expert in model.experts} <= muon
+
+    @pytest.mark.parametrize("muon_router", [False, True])
+    def test_moe_router_that_declares_nothing_follows_muon_router(self, muon_router):
+        """A router that sets no muon_exempt, as a registered one may not, follows muon_router
+        inside MoEMLP, as every router there did before modules declared it."""
+        router = nn.Module()
+        router.gate = nn.Linear(16, 4, bias=False)
+        moe = MoEMLP(router, nn.ModuleList(build_mlp(16, 32) for _ in range(4)))
+        config = OptimizerConfig(name="muon", muon_router=muon_router)
+        muon, adam = _split(build_optimizer(moe, config))
+        assert (router.gate.weight in muon) is muon_router
+        assert (router.gate.weight in adam) is not muon_router
+
+    @pytest.mark.parametrize(
+        ("declared", "muon_router", "on_muon"), [(None, False, True), ("always", True, False)]
+    )
+    def test_moe_keeps_the_muon_exempt_a_router_declares(self, declared, muon_router, on_muon):
+        """MoEMLP marks only a router that declares nothing; a router's own value stands."""
+        router = nn.Module()
+        router.gate = nn.Linear(16, 4, bias=False)
+        router.muon_exempt = declared
+        moe = MoEMLP(router, nn.ModuleList(build_mlp(16, 32) for _ in range(4)))
+        config = OptimizerConfig(name="muon", muon_router=muon_router)
+        muon, adam = _split(build_optimizer(moe, config))
+        assert (router.gate.weight in muon) is on_muon
+        assert (router.gate.weight in adam) is not on_muon
+
+    def test_an_unknown_muon_exempt_is_refused(self):
+        model = _CustomMoEModel(SoftmaxTopKRouter(16, 4, 2))
+        model.head.muon_exempt = True
+        with pytest.raises(ValueError, match=r"head sets muon_exempt = True; Muon takes 'always'"):
+            build_optimizer(model, OptimizerConfig(name="muon"))
+
+    @pytest.mark.parametrize("wrapper", [None, "compile", "checkpoint"])
+    def test_build_logs_the_orthogonalized_names(self, caplog, monkeypatch, wrapper):
+        """At debug level, each orthogonalized name with its indices as *, and its count, named
+        without the torch.compile and activation-checkpoint wrappers."""
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        model = self._model(n_layers=2, num_experts=4, moe_top_k=2)
+        if wrapper == "compile":
+            model = torch.compile(model)
+        elif wrapper == "checkpoint":
+            assert apply_ac(model, "full") == 2
+        with caplog.at_level(logging.DEBUG, logger="kempnerforge.training.optimizer"):
+            build_optimizer(model, OptimizerConfig(name="muon"))
+        [logged] = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "kempnerforge.training.optimizer" and r.levelno == logging.DEBUG
+        ]
+        assert logged.startswith("Muon orthogonalizes layers.*.attention.k_proj.weight (2), ")
+        assert "layers.*.mlp.experts.*.up_proj.weight (8)" in logged
+        assert "router" not in logged
+        assert "output_head" not in logged
+
+    def test_build_skips_the_names_without_debug_logging(self, caplog, monkeypatch):
+        """Above debug level, the build neither computes nor logs the names it orthogonalizes,
+        whole or one expert at a time."""
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        looked_up = []
+
+        def name_patterns(model: nn.Module, params: list[torch.Tensor]) -> str:
+            looked_up.append(params)
+            return ""
+
+        monkeypatch.setattr("kempnerforge.training.optimizer._name_patterns", name_patterns)
+        model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        with caplog.at_level(logging.INFO, logger="kempnerforge.training.optimizer"):
+            build_optimizer(model, OptimizerConfig(name="muon"))
+        levels = [r.levelno for r in caplog.records if r.name == "kempnerforge.training.optimizer"]
+        assert levels and logging.DEBUG not in levels
+        assert looked_up == []
+
+    @pytest.mark.parametrize("muon_packed_experts", [None, False, True])
+    def test_packed_experts_follow_muon_packed_experts(self, muon_packed_experts):
+        """Packed 3-D expert weights go to Muon in batched groups after the others, by default
+        and with muon_packed_experts, and to AdamW with it off."""
         model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
         moe = model.layers["0"].mlp
-        _, adam = _split(build_optimizer(model, OptimizerConfig(name="muon")))
+        packed = {moe.up_w, moe.down_w, moe.gate_w}
+        options = {"muon_packed_experts": muon_packed_experts}
+        if muon_packed_experts is None:
+            options = {}
+        optimizer = build_optimizer(model, OptimizerConfig(name="muon", **options))
+        muon, adam = _split(optimizer)
+        batched = [bool(group.get("batched")) for group in optimizer.param_groups]
+        if muon_packed_experts is not False:
+            stacks = {p for g in optimizer.param_groups if g.get("batched") for p in g["params"]}
+            assert stacks == packed
+            assert not packed & adam
+            assert batched == sorted(batched) and batched[0] is False
+        else:
+            assert packed <= adam
+            assert not packed & muon
+            assert not any(batched)
+
+    def test_packed_experts_keep_their_modules_rate(self):
+        """Under lr_multipliers, a batched group keeps the module, rate and decay of the group
+        it came from."""
+        model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        moe = model.layers["0"].mlp
+        config = OptimizerConfig(
+            name="muon", lr=0.02, muon_packed_experts=True, lr_multipliers={"experts": 0.5}
+        )
+        optimizer = build_optimizer(model, config, module_patterns={"experts": ["layers.*.mlp.*"]})
+        [batched] = [group for group in optimizer.param_groups if group.get("batched")]
+        assert set(batched["params"]) == {moe.up_w, moe.down_w, moe.gate_w}
+        assert batched["module"] == "experts"
+        assert batched["lr"] == pytest.approx(0.01)
+        assert batched["weight_decay"] == config.weight_decay
+
+    def test_packed_experts_in_a_module_marked_always_use_adam(self):
+        """A module marked "always" leaves its packed expert weights to AdamW under
+        muon_packed_experts too."""
+        moe = build_moe(dim=16, hidden_dim=48, num_experts=4, top_k=2, packed_experts=True)
+        moe.muon_exempt = "always"
+        holder = nn.ModuleDict({"moe": moe, "proj": nn.Linear(16, 16, bias=False)})
+        config = OptimizerConfig(name="muon", muon_packed_experts=True)
+        muon, adam = _split(build_optimizer(holder, config))
         assert {moe.up_w, moe.down_w, moe.gate_w} <= adam
+        assert muon == {holder["proj"].weight}
+
+    @pytest.mark.parametrize("adjust_lr", ["original", "match_rms_adamw", "spectral_unclamped"])
+    def test_packed_experts_step_as_the_same_experts_unpacked(self, adjust_lr):
+        """From the same seed, two steps with muon_packed_experts move each packed expert as
+        they move it unpacked, up to rounding."""
+        tokens = torch.randn(2, 16, 16, generator=torch.Generator().manual_seed(1))
+        layers = []
+        for packed in (False, True):
+            torch.manual_seed(0)
+            moe = build_moe(dim=16, hidden_dim=48, num_experts=4, top_k=2, packed_experts=packed)
+            config = OptimizerConfig(
+                name="muon", lr=0.02, muon_packed_experts=True, muon_adjust_lr=adjust_lr
+            )
+            optimizer = build_optimizer(moe, config)
+            start = {name: p.detach().clone() for name, p in moe.named_parameters()}
+            for _ in range(2):
+                moe(tokens).square().mean().backward()
+                optimizer.step()
+                optimizer.zero_grad()
+            moved = {name: (p - start[name]).abs().max() for name, p in moe.named_parameters()}
+            assert min(moved.values()) > 1e-3, moved
+            layers.append(moe)
+        unpacked, packed_moe = layers
+        for index, expert in enumerate(unpacked.experts):
+            for name in ("up", "down", "gate"):
+                weight = getattr(expert, f"{name}_proj").weight
+                torch.testing.assert_close(getattr(packed_moe, f"{name}_w")[index], weight.T)
+        torch.testing.assert_close(packed_moe.router.gate.weight, unpacked.router.gate.weight)
+
+    @pytest.mark.parametrize("muon_packed_experts", [False, True])
+    def test_build_says_where_packed_experts_go(self, caplog, monkeypatch, muon_packed_experts):
+        """Left to AdamW, the build says which flag gives them to Muon; on Muon, its debug list
+        names them apart from the matrices it orthogonalizes whole."""
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        config = OptimizerConfig(name="muon", muon_packed_experts=muon_packed_experts)
+        with caplog.at_level(logging.DEBUG, logger="kempnerforge.training.optimizer"):
+            build_optimizer(model, config)
+        records = [r for r in caplog.records if r.name == "kempnerforge.training.optimizer"]
+        info = " ".join(r.getMessage() for r in records if r.levelno == logging.INFO)
+        [debug] = [r.getMessage() for r in records if r.levelno == logging.DEBUG]
+        each = (
+            "; one expert at a time, layers.*.mlp.down_w (1), layers.*.mlp.gate_w (1), "
+            "layers.*.mlp.up_w (1)"
+        )
+        assert ("optimizer.muon_packed_experts = true orthogonalizes them" in info) is not (
+            muon_packed_experts
+        )
+        assert debug.endswith(each) is muon_packed_experts
 
 
 class TestAdamW:

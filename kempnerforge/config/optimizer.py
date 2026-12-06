@@ -54,6 +54,7 @@ class OptimizerConfig:
     muon_orthogonalize: str = "local"
     muon_ns_dtype: str = "fp32"
     muon_router: bool = False
+    muon_packed_experts: bool = True
     schedule_free_warmup_steps: int = 0
     weight_decay_scope: str = "exclude_norms_and_biases"
     lr_multipliers: dict[str, float] = field(default_factory=dict)
