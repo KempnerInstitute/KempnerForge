@@ -74,10 +74,11 @@ install at the newest release the other requirements allow among those uploaded
 before a fixed cutoff date, which the job passes to
 `uv pip install --exclude-newer`. A new release of one of those packages
 therefore cannot change what the job installs, or turn it red on its own. The
-cutoff applies to the bounds too: a change that raises a bound, or adds a
-dependency, to a release uploaded after the cutoff also moves the date forward
-in `ci.yml`, to a time already past at which the job passes, written as a UTC
-timestamp.
+cutoff applies to the bounds and to the build too: a change that raises a
+bound, adds a dependency, or moves a build pin in
+`[tool.uv] build-constraint-dependencies` to a release uploaded after the
+cutoff also moves the date forward in `ci.yml`, to a time already past at which
+the job passes, written as a UTC timestamp.
 
 ## Optional: docs dependencies
 
