@@ -151,7 +151,7 @@ Three separate constraints:
   — EP compatibility notes with FP8.
 - [Capacity and dispatch § Path A](capacity-and-dispatch.md#path-a-grouped-gemm-bf16fp16)
   — the grouped-GEMM path that bypasses `Float8Linear`.
-- [Parallelism order § Float8 before AC and FSDP](../architecture/parallelism-order.md)
-  — where FP8 conversion sits in the apply sequence.
-- [Validation rules](../configuration/validation-rules.md) — the
-  FP8 + TP config check.
+- [Parallelism order § Float8 first](../architecture/parallelism-order.md):
+  where FP8 conversion sits in the apply sequence.
+- [Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp):
+  the config check that refuses FP8 with TP on pipeline stages.

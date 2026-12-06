@@ -19,11 +19,13 @@ page is the researcher-facing decision and workflow.
 | You need TP (`distributed.tp > 1`) | yes, without PP; see [Compatibility matrix](#compatibility-matrix) |
 | You need the absolute-best eval loss at small step counts | maybe not — see [Accuracy tradeoff](#accuracy-tradeoff) |
 
-Where the gain comes from on Hopper: the FSDP2 all-gather moves half
-the bytes, and the converted matmuls run as FP8 GEMMs, whose peak is
-twice the bf16 peak. How much of that reaches end-to-end throughput
-depends on the model and batch shape, so compare `tok/s` against a bf16
-run of the same config; the logged MFU uses the bf16 peak for both
+Where the gain comes from on Hopper: without TP, the FSDP2 all-gather
+moves half the bytes (under TP it stays in bf16, and the
+SequenceParallel all-gathers move float8 instead), and the converted
+matmuls run as FP8 GEMMs, whose peak is twice the bf16 peak. How much
+of that reaches end-to-end throughput depends on the model and batch
+shape, so compare `tok/s` against a bf16 run of the same config; the
+logged MFU uses the bf16 peak for both
 ([MFU § FP8 caveat](../metrics-and-profiling/mfu.md#fp8-caveat)). No FP8
 throughput measurement has been published for this repo yet;
 [Reference § Benchmarks](../reference/benchmarks.md) covers bf16 runs

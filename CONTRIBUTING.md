@@ -365,11 +365,11 @@ tests/
 2. Add config fields in `kempnerforge/config/distributed.py`.
 3. Update `validate_world_size()` if it adds a new mesh dimension.
 4. Respect the parallelism application order — wrong order causes silent correctness bugs:
-   1. **Tensor Parallelism** — must see raw `nn.Linear` modules
-   2. **Expert Parallelism** — partitions MoE experts across EP group
-   3. **Float8 Training** — converts `nn.Linear` to `Float8Linear` (excludes experts/router)
-   4. **Activation Checkpointing** — wraps blocks in `CheckpointWrapper`
-   5. **FSDP2** — shards everything (uses float8 all-gather when FP8 is enabled)
+   1. **Float8 Training**: converts `nn.Linear` to `Float8Linear` (excludes experts/router), which the TP plan then gives torchao's float8 styles
+   2. **Tensor Parallelism**: must see the blocks before AC wraps them
+   3. **Expert Parallelism**: partitions MoE experts across EP group
+   4. **Activation Checkpointing**: wraps blocks in `CheckpointWrapper`
+   5. **FSDP2**: shards everything (uses float8 all-gather when FP8 is enabled without TP)
 5. Add distributed tests with `torchrun --nproc_per_node=4`.
 6. Add an E2E test with the new parallelism configuration.
 
@@ -538,7 +538,7 @@ uv run torchrun --nproc_per_node=4 scripts/train.py configs/train/debug.toml \
 |---------|---------------|-----|
 | Skip `ruff format --check` | CI format check fails even when lint passes | Run `uv run ruff format` before pushing |
 | GPU-dependent unit test | CI unit tests run on CPU-only runners | Use `DEVICE = torch.device("cuda" if ... else "cpu")` |
-| Wrong parallelism order | Silent numerical correctness bugs | Follow the 5-step order: TP -> EP -> FP8 -> AC -> FSDP |
+| Wrong parallelism order | Silent numerical correctness bugs | Follow the 5-step order: FP8 -> TP -> EP -> AC -> FSDP |
 | `print()` in library code | Duplicated output on every rank | Use `get_logger(__name__)` |
 | New config without validation | Invalid values accepted silently | Add `__post_init__` check + rejection test |
 | New config with breaking default | Existing configs break | Default to disabled (`0`, `False`, `"none"`) |
