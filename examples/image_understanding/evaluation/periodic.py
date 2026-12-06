@@ -46,6 +46,7 @@ import torch.distributed as dist
 from evaluation.checkpoint import step_dir_complete
 from evaluation.evaluator import RESULTS_FILE
 from evaluation.tasks import load_tasks
+from kempnerforge.checkpoint.layout import TRAIN_STATE_FILE
 from kempnerforge.config.job import JobConfig
 from kempnerforge.metrics.logger import get_logger
 from kempnerforge.resilience.elastic import resolve_resume_path
@@ -247,16 +248,20 @@ def _resume_of(config: JobConfig) -> tuple[int | None, bool]:
     only through rank 0's writes, inside a save the other ranks wait for, so the answer
     holds still while rank 0 looks, even once the other ranks begin to save step 0. It is
     None when no checkpoint is found, when the one found is not named ``step_N``, or when
-    the look raised. The run saves the step again when it is step 0 and a dynamic
-    checkpoint milestone, as the loop then saves step 0 before its first step. Never
-    raises, and logs nothing: the run logged this same look, so what it logs here is
-    dropped.
+    the look raised. The run saves the step again when it is step 0, a dynamic checkpoint
+    milestone, and the checkpoint has no ``train_state.pt``: the loop saves step 0 before
+    its first step unless the run resumed step 0's train state (see
+    ``CheckpointManager.resumed_step``). Never raises, and logs nothing: the run logged
+    this same look, so what it logs here is dropped.
     """
     try:
         with _unlogged(_RESUME_LOGGERS):
             path = resolve_resume_path(config.checkpoint.dir, config.distributed.pp)
-        step = None if path is None else _step_of(path.name)
-        return step, step == 0 and config.checkpoint.is_dynamic_milestone(0)
+        if path is None:
+            return None, False
+        step = _step_of(path.name)
+        dynamic_zero = step == 0 and config.checkpoint.is_dynamic_milestone(0)
+        return step, dynamic_zero and not (path / TRAIN_STATE_FILE).exists()
     except Exception:
         return None, False
 
@@ -670,9 +675,9 @@ class PeriodicEvaluationHook(TrainingHook):
 
     At train begin the hook looks once, on the training thread, for the step the run
     resumed from, found as the run found it, and whether the run saves that step again
-    (step 0 of a dynamic checkpoint window); the launcher defers the steps the run may save
-    again, so none is evaluated while it may be half rewritten. That look never raises and
-    logs nothing.
+    (step 0 of a dynamic checkpoint window whose checkpoint has no ``train_state.pt``);
+    the launcher defers the steps the run may save again, so none is evaluated while it
+    may be half rewritten. That look never raises and logs nothing.
     """
 
     def __init__(
