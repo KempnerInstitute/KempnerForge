@@ -162,6 +162,9 @@ model does:
   a mask.
 - MFU counts `min(seq_len, W)` positions in the attention term (see
   [MFU](../metrics-and-profiling/mfu.md)).
+- `dcp-to-hf` writes the window into a Mixtral export and refuses a dense
+  export, since Llama has no window (see
+  [HF conversion](../checkpointing/hf-conversion.md#what-transformers-can-load)).
 
 A VLM run (`[vlm]`) refuses the window, and so does a MoT model when it is
 built, since MoT attends over its modality streams with RoPE positions that

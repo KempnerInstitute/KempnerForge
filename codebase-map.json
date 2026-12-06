@@ -1907,8 +1907,8 @@
       "functions": [
         "_kf_to_hf_key()",
         "_hf_to_kf_key()",
-        "_build_hf_config()",
-        "_architecture_problems() (each setting the exported Llama or Mixtral cannot hold, a model_type other than the built-in Transformer's included; refused unless --no-architecture-check)",
+        "_build_hf_config() (a Mixtral export carries model.sliding_window)",
+        "_architecture_problems() (each setting the exported Llama or Mixtral cannot hold, a model_type other than the built-in Transformer's and a dense model's sliding window included; refused unless --no-architecture-check)",
         "_load_stages() (a pipeline-parallel checkpoint, each stage from its own DCP index, the indexes checked together; refuses a tied config)",
         "_stage_model_keys() (each stage's model entries; refuses a stage without an index or a tensor two stages hold)"
       ],
