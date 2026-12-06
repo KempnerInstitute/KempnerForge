@@ -1,4 +1,4 @@
-"""Sliding-window attention: the config field, the masks, the model and the pipeline stage.
+"""Sliding-window attention: the config field, the masks, the model, the pipeline stage and MFU.
 
 ``model.sliding_window = W`` lets each token attend to the last ``W`` positions, its own
 included. FlexAttention has no CPU backward, so every flex check here is forward-only.
@@ -19,6 +19,7 @@ from kempnerforge.config.schema import AdapterConfig, TrainConfig, VisionEncoder
 from kempnerforge.config.vlm import MoMaConfig, MoTConfig
 from kempnerforge.distributed import pipeline_parallel
 from kempnerforge.distributed.pipeline_parallel import build_stage_module
+from kempnerforge.metrics.mfu import estimate_model_flops_per_token
 from kempnerforge.model import transformer as transformer_module
 from kempnerforge.model.attention import KVCache
 from kempnerforge.model.masking import (
@@ -577,3 +578,37 @@ class TestPipelineStage:
         assert type(stage_mask) is type(model_mask)
         assert torch.equal(_elementwise(stage_mask, 2, 16), _elementwise(model_mask, 2, 16))
         assert torch.equal(_elementwise(model_mask, 2, 16)[0], window_oracle(16, 3))
+
+
+class TestMFU:
+    """The attention term counts ``min(S, W)`` positions, dense and MoE alike."""
+
+    BASE = {"dim": 256, "n_layers": 4, "n_heads": 8, "vocab_size": 1000, "max_seq_len": 4096}
+    MOE = {"num_experts": 4, "moe_top_k": 2, "moe_shared_experts": 1}
+
+    @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+    def test_the_attention_term_uses_min_of_seq_len_and_window(self, moe):
+        extra = self.MOE if moe else {}
+        windowed = ModelConfig(**self.BASE, **extra, sliding_window=512, attention_backend="flex")
+        full = ModelConfig(**self.BASE, **extra, attention_backend="flex")
+        attn_dim = full.n_heads * full.head_dim
+        saved = 12 * full.n_layers * attn_dim * (2048 - 512)
+        assert estimate_model_flops_per_token(windowed, seq_len=2048) == (
+            estimate_model_flops_per_token(full, seq_len=2048) - saved
+        )
+        assert estimate_model_flops_per_token(windowed, seq_len=2048) == (
+            estimate_model_flops_per_token(full, seq_len=512)
+        )
+        assert estimate_model_flops_per_token(windowed) == estimate_model_flops_per_token(
+            full, seq_len=512
+        )
+
+    @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+    @pytest.mark.parametrize("seq_len", [256, 512])
+    def test_a_window_of_at_least_seq_len_changes_nothing(self, moe, seq_len):
+        extra = self.MOE if moe else {}
+        windowed = ModelConfig(**self.BASE, **extra, sliding_window=512, attention_backend="flex")
+        full = ModelConfig(**self.BASE, **extra, attention_backend="flex")
+        assert estimate_model_flops_per_token(windowed, seq_len) == (
+            estimate_model_flops_per_token(full, seq_len)
+        )
