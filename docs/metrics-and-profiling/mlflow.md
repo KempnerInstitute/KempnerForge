@@ -359,11 +359,11 @@ environment, as described under credentials below.
 A harness that scores checkpoints can publish through the same functions. Anything beyond
 metrics, such as a summary table or a `scores.json`, goes to the same run through
 `mlflow.MlflowClient(tracking_uri=target.tracking_uri)`: `log_dict` for a dict, `log_table` for a
-table (it needs pandas, `uv sync --group eval`). Give each evaluation its own directory, for
-example `eval/step_<N>/<UTC timestamp>/`, so repeated or concurrent evaluations never overwrite
-each other. Treat publishing as best effort: write the scores to a local file first, and report a
-refusal or a server error as a warning, so a publishing problem never costs a finished
-evaluation.
+table (it needs pandas, which installs with KempnerForge). Give each evaluation its own
+directory, for example `eval/step_<N>/<UTC timestamp>/`, so repeated or concurrent evaluations
+never overwrite each other. Treat publishing as best effort: write the scores to a local file
+first, and report a refusal or a server error as a warning, so a publishing problem never costs a
+finished evaluation.
 
 ## What gets logged
 

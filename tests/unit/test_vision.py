@@ -7,7 +7,9 @@ HF-backed encoders (SigLIP2, CLIP) require network access and the
 
 from __future__ import annotations
 
+import contextlib
 import os
+from collections.abc import Iterator
 
 import pytest
 import torch
@@ -17,6 +19,17 @@ from kempnerforge.config.registry import registry
 from kempnerforge.model.vision import RandomVisionEncoder, VisionEncoder
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+@contextlib.contextmanager
+def _cpu_threads(count: int) -> Iterator[None]:
+    """Run the block with ``count`` intra-op CPU threads, then restore the previous count."""
+    before = torch.get_num_threads()
+    torch.set_num_threads(count)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(before)
 
 
 class TestRandomVisionEncoder:
@@ -52,6 +65,61 @@ class TestRandomVisionEncoder:
 
     def test_subclasses_visionencoder(self):
         assert issubclass(RandomVisionEncoder, VisionEncoder)
+
+
+class TestRandomVisionEncoderBatchInvariance:
+    """An image's tokens depend on that image alone, never on the batch it arrives in."""
+
+    @pytest.mark.parametrize("threads", [1, 4])
+    @pytest.mark.parametrize("batch", [2, 3, 4])
+    @pytest.mark.parametrize("size", [224, 16, 15, 112])
+    def test_an_image_gets_the_same_tokens_alone_and_anywhere_in_a_batch(
+        self, size: int, batch: int, threads: int
+    ):
+        enc = RandomVisionEncoder(num_tokens=4, feature_dim=8)
+        gen = torch.Generator().manual_seed(size)
+        image = torch.randn(1, 3, size, size, generator=gen)
+        others = torch.randn(batch - 1, 3, size, size, generator=gen)
+        with _cpu_threads(threads):
+            alone = enc(image)[0]
+            for position in range(batch):
+                rows = torch.cat([others[:position], image, others[position:]])
+                assert torch.equal(enc(rows)[position], alone), f"position {position}"
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    def test_a_half_precision_image_gets_the_tokens_of_its_float32_values(self, dtype: torch.dtype):
+        enc = RandomVisionEncoder(num_tokens=4, feature_dim=8)
+        images = torch.randn(3, 3, 16, 16, generator=torch.Generator().manual_seed(0)).to(dtype)
+        expected = enc(images.float())
+        assert torch.equal(enc(images), expected)
+        for i in range(images.shape[0]):
+            assert torch.equal(enc(images[i : i + 1])[0], expected[i]), f"image {i}"
+
+    def test_tokens_do_not_depend_on_the_cpu_thread_count(self):
+        enc = RandomVisionEncoder(num_tokens=4, feature_dim=8)
+        images = torch.randn(3, 3, 224, 224, generator=torch.Generator().manual_seed(0))
+        with _cpu_threads(1):
+            one = [enc(image[None]) for image in images]
+        with _cpu_threads(4):
+            four = [enc(image[None]) for image in images]
+        assert all(torch.equal(a, b) for a, b in zip(one, four, strict=True))
+
+    def test_the_seed_offsets_the_tokens_of_every_image(self):
+        images = torch.randn(2, 3, 16, 16, generator=torch.Generator().manual_seed(0))
+        first = RandomVisionEncoder(num_tokens=4, feature_dim=8, seed=0)(images)
+        second = RandomVisionEncoder(num_tokens=4, feature_dim=8, seed=1)(images)
+        assert not torch.equal(first[0], second[0])
+        assert not torch.equal(first[1], second[1])
+        assert torch.equal(first, RandomVisionEncoder(num_tokens=4, feature_dim=8, seed=0)(images))
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+    def test_cuda_images_get_the_cpu_tokens_at_every_batch_size(self):
+        images = torch.randn(4, 3, 224, 224, generator=torch.Generator().manual_seed(0))
+        on_cpu = RandomVisionEncoder(num_tokens=4, feature_dim=8)
+        expected = torch.cat([on_cpu(image[None]) for image in images])
+        on_cuda = RandomVisionEncoder(num_tokens=4, feature_dim=8).cuda()
+        for batch in (1, 2, 3, 4):
+            assert torch.equal(on_cuda(images[:batch].cuda()).cpu(), expected[:batch])
 
 
 class TestVisionEncoderRegistry:
@@ -254,12 +322,12 @@ class TestSigLIPPoolingHead:
 
         assert _head_params(build(False)) and not _head_params(build(True))
 
-    @pytest.mark.parametrize("encoder", ["random", "clip"])
-    def test_encoders_without_the_option_are_refused_at_config_time(self, encoder):
+    @pytest.mark.parametrize(("encoder", "path"), [("random", ""), ("clip", "x")])
+    def test_encoders_without_the_option_are_refused_at_config_time(self, encoder, path):
         from kempnerforge.config.vision import VisionEncoderConfig
 
         with pytest.raises(ValueError, match="cannot drop a pooling head"):
-            VisionEncoderConfig(type=encoder, path="x", drop_pooling_head=True)
+            VisionEncoderConfig(type=encoder, path=path, drop_pooling_head=True)
 
     def test_a_registered_builder_takes_the_option_only_by_declaring_it(self):
         from typing import Any
@@ -283,7 +351,11 @@ class TestSigLIPPoolingHead:
             for name in ("_test_declares", "_test_forwards"):
                 registry.unregister("vision_encoder", name)
 
-    def test_a_checkpoint_with_the_head_loads_without_it(self, monkeypatch, tmp_path):
+    def test_a_bare_dcp_load_fills_the_headless_encoder(self, monkeypatch, tmp_path):
+        """``dcp.load``, which reads only the tensors it is given, fills an encoder built
+        without the head from a checkpoint saved with it. ``CheckpointManager.load`` refuses
+        a VLM checkpoint saved with the head unless ``checkpoint.ignore_extra_model_tensors``
+        is set."""
         import torch.distributed.checkpoint as dcp
 
         _tiny_siglip(monkeypatch)
@@ -301,6 +373,70 @@ class TestSigLIPPoolingHead:
         assert set(state) < set(expected)
         for key, value in loaded.state_dict().items():
             torch.testing.assert_close(value, expected[key], rtol=0, atol=0)
+
+    def test_a_checkpoint_with_the_head_is_refused_unless_extra_tensors_are_ignored(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """A VLM built without the head refuses a checkpoint saved with it, naming
+        ``checkpoint.ignore_extra_model_tensors``. With that flag set, it loads the model and
+        optimizer state it has and warns that the head's tensors are left unread."""
+        import logging
+
+        from kempnerforge.checkpoint.manager import CheckpointManager
+        from kempnerforge.config.adapter import AdapterConfig
+        from kempnerforge.config.checkpoint import CheckpointConfig
+        from kempnerforge.config.model import ModelConfig
+        from kempnerforge.config.vision import VisionEncoderConfig
+        from kempnerforge.config.vlm import JointDecoderConfig
+        from kempnerforge.model.vlm import build_vlm_wrapper
+
+        _tiny_siglip(monkeypatch)
+        model = ModelConfig(dim=32, n_layers=1, n_heads=2, vocab_size=64, max_seq_len=128)
+
+        def run(drop: bool, **checkpoint):
+            vision = VisionEncoderConfig(type="siglip2", path="tiny", drop_pooling_head=drop)
+            vlm = JointDecoderConfig(max_text_len=32)
+            wrapper = build_vlm_wrapper(model, vision, AdapterConfig(), vlm)
+            optimizer = torch.optim.AdamW(wrapper.parameters(), lr=0.1)
+            manager = CheckpointManager(CheckpointConfig(**checkpoint), wrapper, optimizer)
+            return wrapper, optimizer, manager
+
+        saved, optimizer, manager = run(False, dir=str(tmp_path / "with_head"))
+        for parameter in saved.parameters():
+            parameter.grad = torch.ones_like(parameter)
+        optimizer.step()
+        manager.save(step=1)
+        moments = {name: optimizer.state[p]["exp_avg"] for name, p in saved.named_parameters()}
+        expected = saved.state_dict()
+        load_path = str(tmp_path / "with_head" / "step_1")
+        heads = len(_head_params(saved))
+
+        _, _, refused = run(True, dir=str(tmp_path / "refused"), load_path=load_path)
+        with pytest.raises(
+            ValueError,
+            match=rf"holds {heads} model tensors this run's model does not have, such as "
+            r"\['model\.vision_encoder\.vision_tower\.head\..*"
+            r"checkpoint\.ignore_extra_model_tensors = true",
+        ):
+            refused.load()
+
+        loaded, optimizer, manager = run(
+            True,
+            dir=str(tmp_path / "loaded"),
+            load_path=load_path,
+            ignore_extra_model_tensors=True,
+        )
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with caplog.at_level(logging.WARNING, logger="kempnerforge"):
+            assert manager.load()[0] == 1
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("vision_tower.head." in m and "left unread" in m for m in messages), messages
+        for key, value in loaded.state_dict().items():
+            torch.testing.assert_close(value, expected[key], rtol=0, atol=0)
+        for name, parameter in loaded.named_parameters():
+            torch.testing.assert_close(
+                optimizer.state[parameter]["exp_avg"], moments[name], rtol=0, atol=0
+            )
 
 
 class TestHFVisionEncoderMocked:

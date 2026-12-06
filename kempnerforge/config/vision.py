@@ -11,9 +11,10 @@ Field summary:
   (see ``registry.register_vision_encoder``). Defaults to ``"random"``
   for tests; production configs set ``"siglip2"`` / ``"clip"`` etc.
 - ``path`` is the HF Hub id or local path passed to the encoder
-  builder. Empty string is accepted for stub encoders (``"random"``);
-  ``JobConfig.validate`` refuses it for the HF-backed ``"siglip2"`` and
-  ``"clip"``.
+  builder. The ``"random"`` stub never reads it, so a non-empty path with
+  that type, the default, is refused here: it would otherwise train on random
+  features in place of the encoder the path names. ``JobConfig.validate``
+  refuses an empty path for the HF-backed ``"siglip2"`` and ``"clip"``.
 - ``feature_dim`` is the output feature dim of the encoder. ``0`` means
   "infer from the encoder at build time"; an HF-backed encoder reads its
   model config's ``hidden_size``, and its build raises when that is
@@ -46,9 +47,12 @@ Field summary:
 - ``drop_pooling_head`` removes a SigLIP tower's attention-pooling head, which
   HF runs for a pooled output the encoder never returns. Only an encoder whose
   builder declares a ``drop_pooling_head`` parameter takes it (``siglip2``);
-  any other type is refused here. A checkpoint saved with the head loads into
-  a model built without it, since the head's tensors are not requested; one
-  saved without the head does not load into a model that has it.
+  any other type is refused here. A run built without the head refuses to
+  resume or warm start from a checkpoint saved with it unless
+  ``checkpoint.ignore_extra_model_tensors`` is set, which leaves the head's
+  tensors, and any other tensor the model does not have, unread with a warning.
+  A checkpoint saved without the head does not load into a model that has it,
+  even with that flag.
 """
 
 from __future__ import annotations
@@ -87,6 +91,14 @@ class VisionEncoderConfig:
         if self.type not in registered:
             raise ValueError(
                 f"Unknown vision_encoder.type: {self.type!r}. Registered: {sorted(registered)}."
+            )
+        if self.type == "random" and self.path:
+            others = sorted(name for name in registered if name != "random")
+            raise ValueError(
+                f"vision_encoder.path = {self.path!r} is set, but vision_encoder.type is "
+                "'random' (the default when type is not set), the test encoder, which never "
+                "reads a path. Set vision_encoder.type to the encoder the path names (one of "
+                f"{others}), or clear vision_encoder.path to use the random encoder."
             )
         if self.feature_dim < 0:
             raise ValueError(

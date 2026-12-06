@@ -18,8 +18,9 @@ There is no `pip install kempnerforge` — you work from a clone.
   the unit tests that compile a model on CPU: Inductor builds CPU kernels with
   `g++ -std=c++20`. Where the system compiler is older, put a newer `g++`
   first on `PATH`.
-- **NVIDIA GPU** for any training or distributed test (H100, H200, or A100).
-  Unit tests run on CPU.
+- **NVIDIA GPU** for distributed tests and for training at speed (H100, H200,
+  or A100); several processes need a GPU each. Unit tests run on CPU, and so
+  does training in one process, slowly.
 - **uv** — install once per machine:
 
   ```bash
@@ -60,10 +61,23 @@ If all four pass, your environment is ready.
 not go through the lock, `pyproject.toml` gives every runtime dependency a
 lower bound, the oldest release KempnerForge supports. CI tests those bounds:
 its `unit-tests (dependency floors)` job installs every runtime dependency at
-its lower bound on Python 3.12 and runs the unit tests. The commands are in
-`.github/workflows/ci.yml`. The floors are tested on Python 3.12 only: some of
-the oldest releases, such as Pillow 10.0.0 and PyYAML 6.0.1, publish no wheels
-for Python 3.13 or newer.
+its lower bound on Python 3.12 and runs the unit tests. Before the tests,
+`scripts/check_dependency_floors.py` fails the job if a dependency did not
+install at exactly its lower bound, which happens when the bound is lower than
+the other requirements allow. The commands are in `.github/workflows/ci.yml`.
+The floors are tested on Python 3.12 only: some of the oldest releases, such as
+Pillow 10.0.0, PyYAML 6.0.1 and NumPy 1.26.1, publish no wheels for Python 3.13
+or newer.
+
+The packages that no bound fixes, such as the dependencies of the dependencies,
+install at the newest release the other requirements allow among those uploaded
+before a fixed cutoff date, which the job passes to
+`uv pip install --exclude-newer`. A new release of one of those packages
+therefore cannot change what the job installs, or turn it red on its own. The
+cutoff applies to the bounds too: a change that raises a bound, or adds a
+dependency, to a release uploaded after the cutoff also moves the date forward
+in `ci.yml`, to a time already past at which the job passes, written as a UTC
+timestamp.
 
 ## Optional: docs dependencies
 

@@ -12,7 +12,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-from torch.distributed.checkpoint.filesystem import FileSystemWriter
+from torch.distributed.checkpoint.filesystem import FileSystemReader, FileSystemWriter
 from torch.distributed.checkpoint.staging import DefaultStager
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
@@ -119,7 +119,10 @@ def _check_save_and_resume(
     ckpt_dir: str,
     async_mode: AsyncCheckpointMode,
 ) -> None:
-    """Save every stage through ``build_checkpoint_manager``, then resume a fresh model from it."""
+    """Save every stage through ``build_checkpoint_manager``, then resume a fresh model from it.
+
+    Every rank records the step it resumed, which the loop reads to skip saving step 0 again.
+    """
     with gloo_group(rank, world, port):
         mesh = init_device_mesh("cpu", shape, mesh_dim_names=names)
         pp_size = mesh["pp"].size()
@@ -150,6 +153,7 @@ def _check_save_and_resume(
             config, runtime, resumed, resumed_optimizer, pipeline
         )
         assert restore_checkpoint(config, resumed, None, resume_manager) == (STEP, TOKENS)
+        assert resume_manager.resumed_step == STEP
         _assert_same(resumed.state_dict(), saved.state_dict())
         _assert_same(resumed_optimizer.state_dict()["state"], saved_optimizer.state_dict()["state"])
 
@@ -232,7 +236,20 @@ def _fail_part(rank: int, world: int, failing: str) -> None:
     ``"shards"`` is the DCP write of the last rank, ``"staging"`` the copy of its state that an
     async save takes before that write starts, ``"metadata"`` the ``metadata.json`` that rank 0
     alone writes, and ``"pruning"`` rank 0's removal of old checkpoints once ``latest`` has moved.
+    ``"mkdir"`` is the last rank's creation of the step directory, and ``"state_dict"`` its build
+    of the model state, both before any rank writes.
     """
+    if failing == "mkdir" and rank == world - 1:
+        mkdir = Path.mkdir
+
+        def mkdir_but_the_step(path: Path, *args: Any, **kwargs: Any) -> None:
+            if path.name.startswith("step_"):
+                _no_space_left()
+            mkdir(path, *args, **kwargs)
+
+        Path.mkdir = mkdir_but_the_step
+    if failing == "state_dict" and rank == world - 1:
+        manager_module.get_model_state_dict = _no_space_left
     if failing == "shards" and rank == world - 1:
         FileSystemWriter.write_data = _no_space_left
     if failing == "staging" and rank == world - 1:
@@ -446,6 +463,40 @@ class TestAFailedSaveFailsEveryRank:
         assert (tmp_path / "ckpt" / "latest").resolve().name == "step_1"
 
     @pytest.mark.parametrize(
+        ("shape", "names", "async_mode", "failing", "failed"),
+        [
+            ((2,), ("dp_shard",), AsyncCheckpointMode.disabled, "mkdir", [1]),
+            ((2,), ("dp_shard",), AsyncCheckpointMode.async_, "mkdir", [1]),
+            ((2,), ("dp_shard",), AsyncCheckpointMode.disabled, "state_dict", [1]),
+            ((2,), ("dp_shard",), AsyncCheckpointMode.async_, "state_dict", [1]),
+            ((2,), ("pp",), AsyncCheckpointMode.async_, "mkdir", [1]),
+            ((2, 2), ("pp", "dp_shard"), AsyncCheckpointMode.disabled, "state_dict", [3]),
+        ],
+        ids=[
+            "fsdp2-mkdir",
+            "fsdp2-async-mkdir",
+            "fsdp2-state-dict",
+            "fsdp2-async-state-dict",
+            "pp2-async-mkdir",
+            "pp2-fsdp2-state-dict",
+        ],
+    )
+    def test_a_failure_before_the_write_stops_every_rank_before_it(
+        self, tmp_path, shape, names, async_mode, failing, failed
+    ):
+        """The last rank cannot create the step directory or build its state.
+
+        Every rank raises at the agreement before the write, well within the 45 s the case
+        gets, though the failed rank stays alive and in the group until every rank has left
+        the save: it raises its own error, every other rank one naming it. No rank writes a
+        file, so ``latest`` stays unset.
+        """
+        outcomes = _outcomes(tmp_path, shape, names, async_mode, failing)
+        _assert_every_rank_raised(outcomes, failed)
+        assert [p for p in (tmp_path / "ckpt").rglob("*") if p.is_file()] == []
+        assert not (tmp_path / "ckpt" / "latest").is_symlink()
+
+    @pytest.mark.parametrize(
         ("shape", "names", "async_mode"),
         [
             ((2,), ("pp",), AsyncCheckpointMode.disabled),
@@ -460,3 +511,197 @@ class TestAFailedSaveFailsEveryRank:
         outcomes = _outcomes(tmp_path, shape, names, async_mode, "pruning")
         assert outcomes == {0: "returned", 1: "returned"}
         assert (tmp_path / "ckpt" / "latest").resolve().name == f"step_{STEP}"
+
+
+def _check_a_failed_read(
+    rank: int,
+    world: int,
+    port: int,
+    shape: tuple[int, ...],
+    names: tuple[str, ...],
+    root: str,
+    exclude: list[str] | None,
+    cut: str,
+    out_dir: str,
+) -> None:
+    """Every rank saves step 3, then the shards ``cut`` matches in it are cut to 64 bytes;
+    write how restoring step 3 ends on this rank.
+
+    Without ``exclude`` the run resumes; with it, a new run warm starts from step 3 through
+    ``checkpoint.load_path``, leaving out what ``exclude`` names.
+    """
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", shape, mesh_dim_names=names)
+        saved = Path(root) / "saved"
+        config, runtime, pipeline = _job(
+            rank, world, mesh, str(saved), AsyncCheckpointMode.disabled
+        )
+        stage = _stage(mesh, seed=0)
+        build_checkpoint_manager(config, runtime, stage, _stepped_optimizer(stage), pipeline).save(
+            STEP, tokens_seen=TOKENS
+        )
+        dist.barrier()
+        if rank == 1:
+            for shard in (saved / f"step_{STEP}").glob(cut):
+                shard.write_bytes(shard.read_bytes()[:64])
+        dist.barrier()
+        if exclude is not None:
+            config.checkpoint.dir = str(Path(root) / "warm")
+            config.checkpoint.load_path = str(saved / f"step_{STEP}")
+            config.checkpoint.exclude_from_loading = exclude
+        resumed = _stage(mesh, seed=1)
+        optimizer = torch.optim.AdamW(resumed.parameters(), lr=0.1)
+        manager = build_checkpoint_manager(config, runtime, resumed, optimizer, pipeline)
+        mark(out_dir, rank)
+        try:
+            restore_checkpoint(config, resumed, None, manager)
+            outcome = "returned"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
+SIGMOID_MOE = ModelConfig(
+    dim=32,
+    n_layers=2,
+    n_heads=4,
+    vocab_size=64,
+    max_seq_len=16,
+    num_experts=4,
+    moe_top_k=2,
+    moe_router="sigmoid_topk",
+)
+
+
+def _failing_once(read_metadata):
+    """``read_metadata`` that fails on its first call, as a transient file system error does."""
+    failed: list[bool] = []
+
+    def read(reader):
+        if not failed:
+            failed.append(True)
+            raise OSError("Stale file handle")
+        return read_metadata(reader)
+
+    return read
+
+
+def _check_a_failed_index_read(rank: int, world: int, port: int, root: str, out_dir: str) -> None:
+    """Every rank saves an MoE model with the sigmoid router, whose derived buffers a load reads
+    the DCP index for, then loads it without the optimizer state while rank 1's next read of
+    the index fails; write how the load ends on this rank."""
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        torch.manual_seed(0)
+        model = Transformer(SIGMOID_MOE)
+        fp32 = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
+        apply_fsdp2(model, mesh, mp_policy=fp32)
+        config = CheckpointConfig(dir=root)
+        manager_module.CheckpointManager(config, model, _stepped_optimizer(model)).save(STEP)
+        dist.barrier()
+        if rank == 1:
+            FileSystemReader.read_metadata = _failing_once(FileSystemReader.read_metadata)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        manager = manager_module.CheckpointManager(config, model, optimizer)
+        mark(out_dir, rank)
+        try:
+            manager.load(exclude_keys=["optimizer"])
+            outcome = "returned"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
+@pytest.mark.timeout(360)
+class TestAFailedReadFailsEveryRank:
+    """A checkpoint read that fails on some ranks, of the shards or of the DCP index, raises
+    on every rank at once.
+
+    Under PP each stage reads its ``pp{k}`` directory through its own process group, so DCP
+    reports a failed read to that stage's ranks alone. The other stages used to go on and wait
+    for them, in the agreement after the read or, on a load without the optimizer, in the
+    train-state broadcast, until the group timed out; a weights-only warm start returned on
+    them. Each case runs under ``run_to_outcomes``: 240 s to reach the load, 45 s in it and
+    60 s to exit, within the class's 360 s timeout.
+    """
+
+    @pytest.mark.parametrize(
+        ("shape", "names", "cut", "exclude", "failed"),
+        [
+            ((2,), ("pp",), "pp1/*.distcp", None, [1]),
+            ((2,), ("pp",), "pp1/*.distcp", ["optimizer"], [1]),
+            ((2,), ("pp",), "pp1/*.distcp", ["optimizer", "train_state"], [1]),
+            ((2, 2), ("pp", "dp_shard"), "pp1/*.distcp", None, [2, 3]),
+            ((2,), ("dp_shard",), "__1_*.distcp", None, [0, 1]),
+        ],
+        ids=[
+            "pp2-resume",
+            "pp2-warm-start",
+            "pp2-weights-only",
+            "pp2-fsdp2-resume",
+            "fsdp2-resume",
+        ],
+    )
+    def test_every_rank_raises_and_none_waits(self, tmp_path, shape, names, cut, exclude, failed):
+        """The ranks in ``failed`` raise the read's error: the ranks of the stage whose read
+        failed or, without PP, every rank, which DCP reads with. Every other rank raises a
+        ``RuntimeError`` naming them."""
+        outcomes = run_to_outcomes(
+            _check_a_failed_read,
+            math.prod(shape),
+            (shape, names, str(tmp_path), exclude, cut),
+            tmp_path / "outcomes",
+            part="the load",
+            part_s=45,
+        )
+        for rank, outcome in outcomes.items():
+            if rank in failed:
+                assert outcome.startswith("CheckpointException"), f"rank {rank}: {outcome}"
+            else:
+                expected = f"RuntimeError: Checkpoint load failed on ranks {failed}"
+                assert outcome == expected, f"rank {rank}: {outcome}"
+
+    @pytest.mark.parametrize("exclude", [None, ["optimizer"]], ids=["resume", "warm-start"])
+    def test_without_a_process_group_the_load_raises_the_read_error(self, tmp_path, exclude):
+        torch.manual_seed(0)
+        model = Transformer(MODEL)
+        config = CheckpointConfig(dir=str(tmp_path))
+        manager_module.CheckpointManager(config, model, _stepped_optimizer(model)).save(STEP)
+        for shard in (tmp_path / f"step_{STEP}").glob("*.distcp"):
+            shard.write_bytes(shard.read_bytes()[:64])
+        resumed = Transformer(MODEL)
+        optimizer = torch.optim.AdamW(resumed.parameters(), lr=0.1)
+        manager = manager_module.CheckpointManager(config, resumed, optimizer)
+        with pytest.raises(dcp.CheckpointException):
+            manager.load(exclude_keys=exclude)
+
+    def test_an_index_read_that_fails_on_one_rank_fails_every_rank(self, tmp_path):
+        """A load without the optimizer state reads the DCP index on each rank for the sigmoid
+        router's derived buffers. Rank 1's read fails; it used to raise alone while rank 0
+        waited in the expert check's agreement until the group timed out."""
+        outcomes = run_to_outcomes(
+            _check_a_failed_index_read,
+            2,
+            (str(tmp_path / "ckpt"),),
+            tmp_path / "outcomes",
+            part="the load",
+            part_s=45,
+        )
+        assert outcomes == {
+            0: "RuntimeError: Checkpoint load failed on ranks [1]",
+            1: "OSError: Stale file handle",
+        }
+
+    def test_without_a_process_group_a_failed_index_read_raises_its_error(
+        self, tmp_path, monkeypatch
+    ):
+        torch.manual_seed(0)
+        model = Transformer(SIGMOID_MOE)
+        config = CheckpointConfig(dir=str(tmp_path))
+        manager_module.CheckpointManager(config, model, _stepped_optimizer(model)).save(STEP)
+        failing = _failing_once(FileSystemReader.read_metadata)
+        monkeypatch.setattr(FileSystemReader, "read_metadata", failing)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        manager = manager_module.CheckpointManager(config, model, optimizer)
+        with pytest.raises(OSError, match="Stale file handle"):
+            manager.load(exclude_keys=["optimizer"])

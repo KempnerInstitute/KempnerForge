@@ -21,21 +21,29 @@ dcp_state = {
     "optimizer":               optim_state,
     "optimizer_never_stepped": _never_stepped_record(optim_state),
 }
-dcp_state, layout = self._present_experts(dcp_state)
+layout = expert_layout(self.model)
+if layout is not None:
+    dcp_state = layout.to_global(dcp_state)
 save = self._async_ckpt.save
 if layout is not None:
     save = partial(save, planner=DefaultSavePlanner(dedup_save_to_lowest_rank=True))
 save(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
 ```
 
-`_present_experts` returns the state as it is unless a layer splits its
-experts with expert parallelism. Then it places each rank's experts,
-and their optimizer state, among all of the layer's experts, so the
-checkpoint holds every expert; `load` does the same before DCP and
-undoes it after. Such a save also writes each chunk that several ranks
-hold from its lowest rank, so the EP ranks' copies of the other weights
-are not mixed. See
+`expert_layout` is `None` unless a layer splits its experts with expert
+parallelism. Then `to_global` places each rank's experts, and their
+optimizer state, among all of the layer's experts, so the checkpoint
+holds every expert; `load` does the same before DCP and undoes it
+after. Such a save also writes each chunk that several ranks hold from
+its lowest rank, so the EP ranks' copies of the other weights are not
+mixed. See
 [Expert parallelism § Checkpoints](../distributed/expert-parallelism.md#checkpoints).
+
+Every rank creates the step's directory and builds this state before
+any rank calls `save`, and the ranks first agree that every one of them
+did, so a rank that fails here fails the save on every rank before
+DCP's collectives (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)).
 
 `checkpointed_optimizers` is the optimizer plus any inner optimizers it
 hands parameters to — see [Inner optimizers](#inner-optimizers).
@@ -214,7 +222,14 @@ wraps DCP's `save` / `async_save` behind a mode flag:
 Every `save()` call first does `self.wait()` — the previous async
 save must fully complete before starting a new one. This avoids
 holding two CPU snapshots at once and avoids racing on the same
-directory.
+directory. `wait()` lets go of a save only once it returns or raises
+the write's own error, so a save whose write failed raises its error
+once, from the first `wait()` or `save()` that finds it, and the next
+`save()` writes again. A wait interrupted, as by `KeyboardInterrupt`,
+keeps the save pending, also when the write has already ended: a write
+that is still running is not dropped and still reads as flushing (see
+below), and the next `wait()` raises the error of a write that failed,
+so `latest` never names its step.
 
 With `"async_with_pinned_mem"`, the first save allocates and pins a CPU
 copy of the rank's state. Later saves refill the copy of every tensor whose
@@ -266,9 +281,18 @@ dcp_state = {
 }
 local_names = list(dcp_state["model"])
 dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
+saved_left_out = set(layout.global_names(left_out)) if layout is not None else left_out
+planner = _NeverSteppedStatePlanner(saved_left_out)
 every_rank = layout.group_names(local_names) if layout is not None else ()
-self._check_model_fits(dcp_state["model"], every_rank, dcp_dir, restaged, saved_keys)
-dcp.load(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
+self._check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys, planner)
+read_error = _attempt(
+    dcp.load,
+    dcp_state,
+    checkpoint_id=str(dcp_dir),
+    process_group=self._process_group,
+    planner=planner,
+)
+self.agree(read_error, "Checkpoint load")
 if layout is not None:
     dcp_state = layout.to_local(dcp_state)
 set_model_state_dict(self.model, dcp_state["model"])
@@ -287,13 +311,26 @@ the model. See
 Before `dcp.load` reads anything, `_check_model_fits` compares the model
 entry with the checkpoint's DCP index, which lists each tensor's global
 size. Every rank sends rank 0 the index it reads and the shape of each
-model tensor it loads, keyed as DCP flattens the state, with the names
-of every expert-parallel rank's experts; rank 0 reads each index once and
-broadcasts one verdict, so every rank refuses alike a checkpoint that
-holds a model tensor none of them loads, or one of another size, or that
-lacks one a rank loads, before any rank's `dcp.load` could fail on it
-alone. See
+model tensor it loads, keyed as DCP's load planner will read the state
+from that index, with the names of every expert-parallel rank's experts;
+rank 0 reads each index once and broadcasts one verdict, so every rank
+refuses alike a checkpoint that holds a model tensor none of them loads,
+or one of another size, or that lacks one a rank loads, before any rank's
+`dcp.load` could fail on it alone. The planner reads the whole state in
+one key layout: the one torch flattens nested entries to since 2.4, or,
+when the index holds a key that only the layout of torch 2.3 and earlier
+gives the state, that layout, which keeps a nested entry holding no
+tensor whole. A saved tensor that only the other layout keys is never
+read, so it counts as one no rank loads. See
 [Resharding § What to check if resharding fails](resharding.md#what-to-check-if-resharding-fails).
+
+Under pipeline parallelism each stage reads its `pp{i}/` shards through
+its own group, so DCP reports a read that fails, as on a shard cut short,
+to that stage's ranks alone. Every rank therefore agrees on the read's
+outcome on the manager's gloo group before any state is set: the ranks
+DCP reported the failure to raise its error, and every other rank a
+`RuntimeError` naming them, instead of waiting for them in a later
+collective.
 
 A Muon checkpoint saved before the inner AdamW was checkpointed is the
 one exception: the load passes Muon alone — see

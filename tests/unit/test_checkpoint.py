@@ -380,6 +380,44 @@ class TestCheckpointRetention:
         assert slept == []
         assert len(warnings) == 1 and "step_10" in warnings[0], warnings
 
+    @pytest.mark.parametrize("stray", ["step_best_directory", "step_best_link", "step_3_old"])
+    def test_an_entry_not_named_step_n_is_neither_counted_nor_removed(
+        self, tmp_path, monkeypatch, pruned_dirs, stray
+    ):
+        """Five saves with ``keep_last_n=3`` prune step_1 and step_2, as with no stray entry.
+
+        Nothing warns, and the entry is left as it was: ``step_best`` is not read as a step,
+        and ``step_3_old``, a copy holding a file, does not take step_3's place (#426). Each
+        pruned directory counts once: one that NFS kept is tried again at the next save.
+        """
+        from kempnerforge.checkpoint import manager as mgr_mod
+
+        if stray == "step_best_directory":
+            (tmp_path / "step_best").mkdir()
+        elif stray == "step_best_link":
+            (tmp_path / "step_2").mkdir()
+            (tmp_path / "step_best").symlink_to("step_2")
+        else:
+            (tmp_path / "step_3_old").mkdir()
+            (tmp_path / "step_3_old" / "keep.txt").write_text("backup")
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.config.keep_last_n = 3
+        warnings: list[str] = []
+        monkeypatch.setattr(mgr_mod.logger, "warning", lambda msg, *args: warnings.append(msg))
+        for step in range(1, 6):
+            mgr.save(step=step)
+
+        assert warnings == []
+        assert list(dict.fromkeys(pruned_dirs)) == [tmp_path / "step_1", tmp_path / "step_2"]
+        assert pruned_dirs.still_present() == []
+        assert os.readlink(tmp_path / "latest") == "step_5"
+        if stray == "step_best_directory":
+            assert (tmp_path / "step_best").is_dir()
+        elif stray == "step_best_link":
+            assert os.readlink(tmp_path / "step_best") == "step_2"
+        else:
+            assert (tmp_path / "step_3_old" / "keep.txt").read_text() == "backup"
+
 
 _PINNED_WITHOUT_GPU_CHILD = """
 import sys
@@ -399,6 +437,20 @@ dcp.load(loaded, checkpoint_id=sys.argv[1])
 equal = all(torch.equal(loaded[name], state[name]) for name in state)
 print(f"cuda={torch.cuda.is_available()} equal={equal}")
 """
+
+
+def _interrupt_first_result(monkeypatch, future: Future) -> None:
+    """Make the first ``future.result()`` raise ``KeyboardInterrupt``, as an interrupt that
+    lands in a wait does; every later call returns or raises how the write ended."""
+    result = future.result
+    interrupts = [KeyboardInterrupt()]
+
+    def interrupted(timeout: float | None = None) -> object:
+        if interrupts:
+            raise interrupts.pop()
+        return result(timeout)
+
+    monkeypatch.setattr(future, "result", interrupted)
 
 
 class TestAsyncCheckpointer:
@@ -448,6 +500,82 @@ class TestAsyncCheckpointer:
         ckpt.wait()
         mock_future.result.assert_called_once()
         assert not ckpt.is_pending
+
+    @pytest.mark.parametrize("found_by", ["wait", "save"])
+    def test_a_failed_write_raises_once_and_the_next_save_dispatches(
+        self, monkeypatch, tmp_path, found_by
+    ):
+        """The first ``wait()`` or ``save()`` after a failed write raises its error, and only
+        that one: the checkpointer holds no save afterwards, and the next save is written."""
+        from unittest.mock import MagicMock
+
+        failed: Future[None] = Future()
+        failed.set_exception(OSError(28, "No space left on device"))
+        mock_async = MagicMock(side_effect=[failed, MagicMock()])
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", mock_async)
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        with pytest.raises(OSError, match="No space left"):
+            if found_by == "wait":
+                ckpt.wait()
+            else:
+                ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        assert not ckpt.is_pending
+        ckpt.wait()
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_3"))
+        assert ckpt.is_pending
+        assert [call.kwargs["checkpoint_id"] for call in mock_async.call_args_list] == [
+            str(tmp_path / "step_1"),
+            str(tmp_path / "step_3"),
+        ]
+
+    def test_an_interrupted_wait_keeps_the_write_pending(self):
+        """A wait interrupted before the write ends, as by ``KeyboardInterrupt``, keeps the
+        save pending, so a write that is still running is not dropped."""
+        from unittest.mock import MagicMock
+
+        running = MagicMock()
+        running.result.side_effect = KeyboardInterrupt
+        running.done.return_value = False
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt._pending_future = running
+        with pytest.raises(KeyboardInterrupt):
+            ckpt.wait()
+        assert ckpt.is_pending
+
+    def test_a_wait_interrupted_after_the_write_failed_keeps_its_error(self, monkeypatch):
+        """An interrupt that lands in ``result()`` once the write has failed keeps the save
+        pending, so the next ``wait()`` raises the write's error, once."""
+        failed: Future[None] = Future()
+        failed.set_exception(OSError(28, "No space left on device"))
+        _interrupt_first_result(monkeypatch, failed)
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt._pending_future = failed
+        with pytest.raises(KeyboardInterrupt):
+            ckpt.wait()
+        assert ckpt.is_pending and not ckpt.is_flushing
+        with pytest.raises(OSError, match="No space left"):
+            ckpt.wait()
+        assert not ckpt.is_pending
+        ckpt.wait()
+
+    def test_a_wait_interrupted_on_a_cancelled_write_keeps_the_save(self, monkeypatch):
+        """An interrupt that lands in ``result()`` on a cancelled write keeps the save pending,
+        so the next ``wait()`` raises the ``CancelledError``, once."""
+        from concurrent.futures import CancelledError
+
+        cancelled: Future[None] = Future()
+        assert cancelled.cancel()
+        _interrupt_first_result(monkeypatch, cancelled)
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt._pending_future = cancelled
+        with pytest.raises(KeyboardInterrupt):
+            ckpt.wait()
+        assert ckpt.is_pending and not ckpt.is_flushing
+        with pytest.raises(CancelledError):
+            ckpt.wait()
+        assert not ckpt.is_pending
+        ckpt.wait()
 
     def test_save_waits_for_previous(self, monkeypatch, tmp_path):
         from unittest.mock import MagicMock
@@ -579,8 +707,8 @@ class TestAsyncCheckpointer:
         )
         monkeypatch.setattr("kempnerforge.checkpoint.async_save._reuses_stager", lambda: True)
         made = self._recording_stager(monkeypatch)
-        failed = MagicMock()
-        failed.result.side_effect = OSError("disk full")
+        failed: Future[None] = Future()
+        failed.set_exception(OSError("disk full"))
         mock_async = MagicMock(side_effect=[failed, MagicMock()])
         monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", mock_async)
         ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_pinned)
@@ -1120,6 +1248,28 @@ class TestHasPendingSave:
             mgr.wait()
             assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
             assert not mgr.has_pending_save
+
+    def test_a_drain_interrupted_after_a_good_write_keeps_the_save(self, tmp_path, monkeypatch):
+        """An interrupt that lands in ``wait()`` after this rank's write ended well keeps the
+        save pending and ``latest`` where it was; a later ``wait()`` commits it."""
+        from concurrent.futures import Future
+        from unittest.mock import MagicMock
+
+        written: Future = Future()
+        written.set_result(None)
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=written)
+        )
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        mgr.save(step=1)
+        _interrupt_first_result(monkeypatch, written)
+        with pytest.raises(KeyboardInterrupt):
+            mgr.wait()
+        assert mgr.has_pending_save and mgr._async_ckpt.is_pending and not mgr.flushing
+        assert not (tmp_path / "latest").exists()
+        mgr.wait()
+        assert not mgr.has_pending_save
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
 
 
 class TestSaveVLMFreezeMetadata:
@@ -1967,7 +2117,8 @@ class TestSaveCheckpointRegistration:
         replace, rmtree = os.replace, mgr_mod.shutil.rmtree
 
         def replaced(src, dst):
-            held.append((Path(dst).parent.name, lock.held))
+            if Path(dst).name == "metadata.json":
+                held.append((Path(dst).parent.name, lock.held))
             return replace(src, dst)
 
         def removed(path, *args, **kwargs):
@@ -2987,7 +3138,8 @@ class TestAFailedSaveCommitsNothing:
 
     @staticmethod
     def _flushes(monkeypatch, failure: BaseException | None = None) -> list[str]:
-        """Make each ``dcp.async_save`` a flush that has ended, failed with ``failure`` if given.
+        """Make each ``dcp.async_save`` a flush that has ended: the first failed with
+        ``failure`` if given, and every other one succeeded.
 
         Returns the checkpoint ids the saves were dispatched to.
         """
@@ -2996,7 +3148,7 @@ class TestAFailedSaveCommitsNothing:
         def async_save(state_dict, checkpoint_id, process_group=None):
             dispatched.append(checkpoint_id)
             flush: Future[None] = Future()
-            if failure is None:
+            if failure is None or len(dispatched) > 1:
                 flush.set_result(None)
             else:
                 flush.set_exception(failure)
@@ -3004,6 +3156,18 @@ class TestAFailedSaveCommitsNothing:
 
         monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", async_save)
         return dispatched
+
+    @staticmethod
+    def _no_space_for(monkeypatch, name: str) -> None:
+        """Make ``Path.mkdir`` of a directory called ``name`` fail as on a full disk."""
+        mkdir = Path.mkdir
+
+        def mkdir_but(path: Path, *args: object, **kwargs: object) -> None:
+            if path.name == name:
+                _no_space()
+            mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", mkdir_but)
 
     def test_a_failed_shard_write_skips_the_train_state(self, tmp_path, monkeypatch):
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.disabled)
@@ -3014,7 +3178,8 @@ class TestAFailedSaveCommitsNothing:
         assert not (tmp_path / "latest").exists()
 
     def test_a_dcp_failure_is_reported_to_the_other_ranks(self, tmp_path, monkeypatch):
-        """DCP's ``CheckpointException``, a ``BaseException``, still reaches the agreement."""
+        """DCP's ``CheckpointException``, a ``BaseException``, still reaches the agreement that
+        ends the save, after the one before the write found no failure."""
         failure = dcp.CheckpointException("write failed", {})
 
         def write(*args, **kwargs):
@@ -3022,7 +3187,7 @@ class TestAFailedSaveCommitsNothing:
 
         mgr = self._mgr(tmp_path, AsyncCheckpointMode.disabled)
         monkeypatch.setattr(mgr._async_ckpt, "save", write)
-        reported: list[list[int]] = []
+        reported: list[list] = []
         _fake_gather_of_one(monkeypatch)
         monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.is_initialized", lambda: True)
         monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.get_rank", lambda group=None: 0)
@@ -3036,7 +3201,7 @@ class TestAFailedSaveCommitsNothing:
         with pytest.raises(dcp.CheckpointException) as raised:
             mgr.save(step=1)
         assert raised.value is failure
-        assert reported == [[1]]
+        assert reported == [[[0], [0]], [1]]
 
     @pytest.mark.parametrize(
         "mode", [AsyncCheckpointMode.disabled, AsyncCheckpointMode.async_], ids=str
@@ -3095,6 +3260,183 @@ class TestAFailedSaveCommitsNothing:
         mgr.wait()
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
 
+    def test_a_failed_flush_raises_once_and_the_next_save_commits(self, tmp_path, monkeypatch):
+        """Step 1's flush fails: ``save(2)`` raises it and logs nothing, and step 3 is then
+        written and committed. ``latest`` never names step 1."""
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch, OSError(28, "No space left on device"))
+        mgr.save(step=1)
+
+        def save_step_2() -> None:
+            with pytest.raises(OSError, match="No space left"):
+                mgr.save(step=2)
+
+        _, warned = _manager_warnings(save_step_2)
+        assert warned == []
+        mgr.save(step=3)
+        assert not (tmp_path / "latest").exists()
+        mgr.wait()
+        assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_3")]
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_3").resolve()
+        assert not mgr.has_pending_save
+
+    def test_a_wait_interrupted_after_a_failed_flush_commits_nothing(self, tmp_path, monkeypatch):
+        """An interrupt lands in ``wait()`` once step 1's flush has failed: the save stays
+        pending, the next ``wait()`` raises the flush's error, and ``latest`` never names
+        step 1. Step 2 is then written and committed."""
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch, OSError(28, "No space left on device"))
+        mgr.save(step=1)
+        _interrupt_first_result(monkeypatch, mgr._async_ckpt._pending_future)
+        with pytest.raises(KeyboardInterrupt):
+            mgr.wait()
+        assert mgr.has_pending_save
+        with pytest.raises(OSError, match="No space left"):
+            mgr.wait()
+        assert not (tmp_path / "latest").exists()
+        assert not mgr.has_pending_save
+        mgr.save(step=2)
+        mgr.wait()
+        assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_2")]
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_2").resolve()
+
+    @pytest.mark.parametrize("failing", ["mkdir", "state"])
+    def test_a_save_that_fails_before_its_write_still_commits_the_one_before(
+        self, tmp_path, monkeypatch, failing
+    ):
+        """Step 2's directory or state cannot be made after step 1's flush ended: step 2 is
+        never dispatched, and step 1 is committed, with no warning, before the save raises."""
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch)
+        mgr.save(step=1)
+        if failing == "mkdir":
+            self._no_space_for(monkeypatch, "step_2")
+        else:
+            monkeypatch.setattr("kempnerforge.checkpoint.manager.get_model_state_dict", _no_space)
+
+        def save_step_2() -> None:
+            with pytest.raises(OSError, match="No space left"):
+                mgr.save(step=2)
+
+        _, warned = _manager_warnings(save_step_2)
+        assert warned == []
+        assert dispatched == [str(tmp_path / "step_1")]
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
+        assert not mgr.has_pending_save
+
+    @pytest.mark.parametrize("flush_failed", [False, True], ids=["its_part", "its_flush"])
+    def test_a_peer_that_fails_before_the_write_stops_this_rank_before_it(
+        self, tmp_path, monkeypatch, flush_failed
+    ):
+        """Rank 1 fails before step 2's write: rank 0 dispatches nothing and raises naming it.
+
+        The same agreement tells rank 0 whether rank 1's flush of step 1 failed too. Step 1
+        is committed when only rank 1's part of step 2 failed, and dropped when that flush
+        failed, though rank 0's own flush of it ended well.
+        """
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch)
+        _fake_world_of_two(mgr, monkeypatch)
+        mgr.save(step=1)
+
+        def rank_one_failed(flags: torch.Tensor, group: object = None) -> None:
+            """Rank 1 reports a failure at any agreement, and at the one before the write
+            whether its flush of step 1 failed too."""
+            if flags.dim() == 1:
+                flags[1] = 1
+            else:
+                flags[0, 1] = 1
+                flags[1, 1] = int(flush_failed)
+
+        monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.all_reduce", rank_one_failed)
+        with pytest.raises(RuntimeError, match=r"Checkpoint save failed on ranks \[1\]"):
+            mgr.save(step=2)
+        assert dispatched == [str(tmp_path / "step_1")]
+        if flush_failed:
+            assert not (tmp_path / "latest").exists()
+        else:
+            assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
+        assert not mgr.has_pending_save
+
+    def test_a_failed_part_after_a_failed_flush_raises_the_part_and_logs_the_flush(
+        self, tmp_path, monkeypatch
+    ):
+        """Step 1's flush and step 2's directory both fail on this rank: ``save(2)`` raises
+        the directory's error and logs the flush's, without the userinfo of its URI, so
+        neither is lost. Step 1 is dropped, and the flush's error is not raised again: step 3
+        is written and committed."""
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        flush_error = OSError(5, "Input/output error writing s3://ckpt:secret@bucket/step_1")
+        dispatched = self._flushes(monkeypatch, flush_error)
+        mgr.save(step=1)
+        self._no_space_for(monkeypatch, "step_2")
+
+        def save_step_2() -> None:
+            with pytest.raises(OSError, match="No space left"):
+                mgr.save(step=2)
+
+        _, warned = _manager_warnings(save_step_2)
+        assert warned == [
+            "The previous async checkpoint write also failed on this rank: "
+            "OSError: [Errno 5] Input/output error writing s3://bucket/step_1"
+        ]
+        assert dispatched == [str(tmp_path / "step_1")]
+        assert _listing(tmp_path) == ["step_1"]
+        assert not mgr.has_pending_save
+        mgr.save(step=3)
+        mgr.wait()
+        assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_3")]
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_3").resolve()
+
+    @pytest.mark.parametrize("failed", ["its_part", "a_peer"])
+    def test_a_commit_that_fails_after_a_save_failed_before_its_write_is_logged(
+        self, tmp_path, monkeypatch, failed
+    ):
+        """Step 2 fails before its write, on this rank or on rank 1, after step 1's flush
+        ended well, and rank 0's commit of step 1 fails: the save raises its own error and
+        logs the commit's, ``latest`` is not written, and no temporary link is left."""
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch)
+        if failed == "a_peer":
+            _fake_world_of_two(mgr, monkeypatch)
+        mgr.save(step=1)
+        if failed == "its_part":
+            self._no_space_for(monkeypatch, "step_2")
+            raised, match = OSError, "No space left"
+        else:
+
+            def rank_one_failed(flags: torch.Tensor, group: object = None) -> None:
+                flags[0, 1] = 1
+
+            monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.all_reduce", rank_one_failed)
+            raised, match = RuntimeError, r"Checkpoint save failed on ranks \[1\]"
+        rename = Path.rename
+
+        def rename_but_latest(path: Path, target: Path) -> Path:
+            if path.name.startswith("latest."):
+                raise OSError(116, "Stale file handle")
+            return rename(path, target)
+
+        monkeypatch.setattr(Path, "rename", rename_but_latest)
+
+        def save_step_2() -> None:
+            with pytest.raises(raised, match=match):
+                mgr.save(step=2)
+
+        _, warned = _manager_warnings(save_step_2)
+        assert warned == [
+            "Could not commit the previous checkpoint after a save failed before its write: "
+            "OSError: [Errno 116] Stale file handle"
+        ]
+        assert dispatched == [str(tmp_path / "step_1")]
+        assert _listing(tmp_path / "step_1") == ["metadata.json", "train_state.pt"]
+        if failed == "its_part":
+            assert _listing(tmp_path) == ["step_1"]
+        else:
+            assert _listing(tmp_path) == ["step_1", "step_2"]
+            assert _listing(tmp_path / "step_2") == []
+        assert not mgr.has_pending_save
+
     @pytest.mark.parametrize(
         "mode", [AsyncCheckpointMode.disabled, AsyncCheckpointMode.async_], ids=str
     )
@@ -3112,6 +3454,181 @@ class TestAFailedSaveCommitsNothing:
         mgr.wait()
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
         assert any("No space left" in message for message in warned), warned
+
+
+class TestDurableTrainState:
+    """``train_state.pt`` is replaced through a synced temp file, and the directories are synced.
+
+    A kill while ``train_state.pt`` is written leaves the file it replaces whole, and a crash
+    after a save keeps the names it renamed into place (#319).
+    """
+
+    def test_a_resave_killed_inside_torch_save_leaves_a_checkpoint_that_loads(
+        self, tmp_path, monkeypatch
+    ):
+        """A save of step 10 again is killed while it writes ``train_state.pt``.
+
+        The kill leaves the first half of the file it was writing. Written in place, that half
+        is what ``latest`` names, and every resume fails to unpickle it.
+        """
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        config = CheckpointConfig(dir=str(tmp_path))
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        model(torch.randn(2, 4)).sum().backward()
+        optimizer.step()
+        mgr = CheckpointManager(config, model, optimizer)
+        mgr.save(step=10, tokens_seen=40)
+        step_dir = tmp_path / "step_10"
+        saved = (step_dir / "train_state.pt").read_bytes()
+        save = torch.save
+
+        def killed_mid_write(obj, f, *args, **kwargs):
+            if not (isinstance(obj, dict) and "tokens_seen" in obj):
+                return save(obj, f, *args, **kwargs)
+            if isinstance(f, (str, os.PathLike)):
+                Path(f).write_bytes(saved[: len(saved) // 2])
+            else:
+                f.write(saved[: len(saved) // 2])
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as m:
+            m.setattr(torch, "save", killed_mid_write)
+            with pytest.raises(KeyboardInterrupt):
+                mgr.save(step=10, tokens_seen=40)
+
+        assert (step_dir / "train_state.pt").read_bytes() == saved
+        assert [name for name in _listing(step_dir) if name.endswith(".tmp")] == []
+        restored = torch.nn.Linear(4, 4)
+        loader = CheckpointManager(config, restored, torch.optim.AdamW(restored.parameters()))
+        step, tokens_seen, _ = loader.load()
+        assert (step, tokens_seen) == (10, 40)
+        assert torch.equal(restored.weight, model.weight)
+
+    @staticmethod
+    def _syncs_and_renames(monkeypatch) -> list[tuple[str, object]]:
+        """Record each fsync by the inode it syncs, and each replace and rename by the target."""
+        events: list[tuple[str, object]] = []
+        fsync, replace, rename = os.fsync, os.replace, os.rename
+
+        def synced(fd):
+            events.append(("fsync", os.fstat(fd).st_ino))
+            fsync(fd)
+
+        def replaced(src, dst):
+            replace(src, dst)
+            events.append(("replace", Path(dst).name))
+
+        def renamed(src, dst):
+            rename(src, dst)
+            events.append(("rename", Path(dst).name))
+
+        monkeypatch.setattr(os, "fsync", synced)
+        monkeypatch.setattr(os, "replace", replaced)
+        monkeypatch.setattr(os, "rename", renamed)
+        return events
+
+    def test_a_save_syncs_each_file_before_its_rename_and_the_step_before_latest_moves(
+        self, tmp_path, monkeypatch
+    ):
+        """The fsyncs, replaces and renames of a synchronous save, in order.
+
+        Each file is synced before it replaces the old one. The step directory is synced once
+        both are in place, before ``latest`` moves to it, and the checkpoint directory that holds
+        ``latest`` after.
+        """
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        events = self._syncs_and_renames(monkeypatch)
+        mgr.save(step=1)
+
+        step_dir = tmp_path / "step_1"
+        names = {
+            (step_dir / "train_state.pt").stat().st_ino: "train_state.pt",
+            (step_dir / "metadata.json").stat().st_ino: "metadata.json",
+            step_dir.stat().st_ino: "step_1",
+            tmp_path.stat().st_ino: "checkpoint.dir",
+        }
+        assert [(kind, names.get(what, what)) for kind, what in events] == [
+            ("fsync", "train_state.pt"),
+            ("replace", "train_state.pt"),
+            ("fsync", "metadata.json"),
+            ("replace", "metadata.json"),
+            ("fsync", "step_1"),
+            ("rename", "latest"),
+            ("fsync", "checkpoint.dir"),
+        ]
+
+    def test_a_save_syncs_each_stage_directory_before_latest_moves(self, tmp_path, monkeypatch):
+        """Under pipeline parallelism each stage's shards and ``.metadata`` are in a ``pp{k}``
+        of the step, and both stage directories are synced before ``latest`` names the step."""
+        for k in (0, 1):
+            (tmp_path / "step_1" / f"pp{k}").mkdir(parents=True)
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        events = self._syncs_and_renames(monkeypatch)
+        mgr.save(step=1)
+
+        stages = {(tmp_path / "step_1" / f"pp{k}").stat().st_ino for k in (0, 1)}
+        before = events[: events.index(("rename", "latest"))]
+        assert stages <= {what for kind, what in before if kind == "fsync"}
+
+    def test_an_amend_syncs_the_step_directory_after_its_rename(self, tmp_path, monkeypatch):
+        """A registrar's amend of a committed ``metadata.json`` survives a crash as well."""
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        registrar = _Registrar()
+        mgr.set_tracking_source(lambda: [dict(TestSaveTrackingSidecar.MLFLOW)])
+        mgr.set_checkpoint_registrar(registrar)
+        mgr.save(step=1)
+        events = self._syncs_and_renames(monkeypatch)
+        registrar.records[0]("mlflow", {"model_id": "m-1"})
+
+        step_dir = tmp_path / "step_1"
+        names = {
+            (step_dir / "metadata.json").stat().st_ino: "metadata.json",
+            step_dir.stat().st_ino: "step_1",
+        }
+        assert [(kind, names.get(what, what)) for kind, what in events] == [
+            ("fsync", "metadata.json"),
+            ("replace", "metadata.json"),
+            ("fsync", "step_1"),
+        ]
+        sidecar = json.loads((step_dir / "metadata.json").read_text())
+        assert sidecar["tracking"][0]["model_id"] == "m-1"
+
+    @pytest.mark.parametrize(("code", "level"), [("EINVAL", "debug"), ("EIO", "warning")])
+    def test_a_directory_that_cannot_be_synced_fails_no_save(
+        self, tmp_path, monkeypatch, code, level
+    ):
+        """A directory sync is best effort: a filesystem that refuses one, as some answer with
+        ``EINVAL``, is logged at debug level, any other error as a warning, and the save
+        commits either way. A save without pipeline parallelism syncs two directories: the
+        step's before ``latest`` moves, and the one that holds ``latest`` after."""
+        import errno
+
+        from kempnerforge.checkpoint import manager as mgr_mod
+
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        fsync = os.fsync
+        refused: list[str] = []
+
+        def no_directories(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                refused.append(code)
+                raise OSError(getattr(errno, code), os.strerror(getattr(errno, code)))
+            fsync(fd)
+
+        logged: dict[str, list[str]] = {"debug": [], "warning": []}
+        for name, seen in logged.items():
+            monkeypatch.setattr(mgr_mod.logger, name, lambda msg, *a, seen=seen: seen.append(msg))
+        monkeypatch.setattr(os, "fsync", no_directories)
+        mgr.save(step=1)
+
+        assert os.readlink(tmp_path / "latest") == "step_1"
+        assert len(refused) == 2
+        synced = [m for m in logged[level] if m.startswith("Could not fsync directory")]
+        assert len(synced) == 2, logged
+        other = "warning" if level == "debug" else "debug"
+        assert [m for m in logged[other] if "fsync" in m] == []
 
 
 class TestSyncBarrierGroup:
@@ -5894,3 +6411,64 @@ class TestRestoredExtra:
         manager._restored_extra = {"documents_seen": 3}
         assert manager.load() == (0, 0, {})
         assert manager.restored_extra == {}
+
+
+class TestResumedStep:
+    """The manager records the step an exact resume restored, for the loop to read (#319)."""
+
+    @staticmethod
+    def _manager(ckpt_dir: Path):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        return CheckpointManager(CheckpointConfig(dir=str(ckpt_dir)), model, optimizer)
+
+    def _run(self, run_dir: Path) -> None:
+        """Save step 0 before the first update, as a ``dyn_ckpt_window`` from 0 does, then
+        step 5 after one."""
+        saver = self._manager(run_dir)
+        saver.save(step=0)
+        saver.model(torch.ones(2, 4)).sum().backward()
+        saver.optimizer.step()
+        saver.save(step=5, tokens_seen=500)
+
+    @pytest.mark.parametrize("step", [0, 5])
+    def test_an_exact_resume_records_the_step_it_restored(self, tmp_path, step):
+        self._run(tmp_path)
+        manager = self._manager(tmp_path)
+        assert manager.resumed_step is None
+        assert manager.load(path=str(tmp_path / f"step_{step}"), exact_resume=True)[0] == step
+        assert manager.resumed_step == step
+
+    @pytest.mark.parametrize(
+        "second", ["warm_start", "weights_only", "no_train_state", "none", "raises"]
+    )
+    def test_a_load_that_resumes_no_step_records_none(self, tmp_path, second):
+        """Each load starts with no step recorded, so a load after an exact resume that
+        resumes no step leaves none: a warm start, the weights alone, a step_0 that lost its
+        train_state.pt, no checkpoint at all, or a load that raises. The step directories are
+        moved aside rather than removed, since NFS can refuse to remove a directory whose
+        files were written a moment before."""
+        self._run(tmp_path)
+        manager = self._manager(tmp_path)
+        assert manager.load(exact_resume=True)[0] == 5
+        assert manager.resumed_step == 5
+        step_0, step_5 = tmp_path / "step_0", tmp_path / "step_5"
+        if second == "warm_start":
+            assert manager.load(path=str(step_5), warm_start=True)[0] == 5
+        elif second == "weights_only":
+            weights_only = ["optimizer", "train_state"]
+            assert manager.load(path=str(step_5), exclude_keys=weights_only)[0] == 0
+        elif second == "no_train_state":
+            (step_0 / "train_state.pt").unlink()
+            assert manager.load(path=str(step_0), exact_resume=True)[0] == 0
+        elif second == "raises":
+            with pytest.raises(FileNotFoundError):
+                manager.load(path=str(tmp_path / "step_9"), exact_resume=True)
+        else:
+            (tmp_path / "latest").unlink()
+            step_0.rename(tmp_path / "moved_step_0")
+            step_5.rename(tmp_path / "moved_step_5")
+            assert manager.load(exact_resume=True) == (0, 0, {})
+        assert manager.resumed_step is None

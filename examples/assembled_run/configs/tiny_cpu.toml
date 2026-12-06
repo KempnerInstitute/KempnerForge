@@ -1,0 +1,38 @@
+# A model small enough to train on one CPU process, a few milliseconds a step.
+# Usage: python examples/assembled_run/train.py examples/assembled_run/configs/tiny_cpu.toml \
+#     --data.dataset_path=<directory of .npy token shards, every token below 256>
+
+[model]
+dim = 64
+n_layers = 2
+n_heads = 4
+vocab_size = 256
+max_seq_len = 64
+
+[train]
+batch_size = 4
+seq_len = 32
+max_steps = 2000
+seed = 42
+compile_model = false
+mixed_precision = "fp32"
+
+[optimizer]
+name = "adamw"
+lr = 1e-3
+
+[scheduler]
+name = "cosine"
+warmup_steps = 10
+
+[data]
+dataset_path = "/path/to/tokens"
+num_workers = 0
+pin_memory = false
+
+[checkpoint]
+dir = "checkpoints/assembled_run"
+interval = 500
+
+[metrics]
+log_interval = 100

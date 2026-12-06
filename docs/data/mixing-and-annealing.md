@@ -55,6 +55,13 @@ Only a text run builds the mixture. A VLM run reads its data from
 `[[data.datasets]]` there (see
 [Validation rules](../configuration/validation-rules.md#a-mixture-on-a-vlm-run)).
 
+A mixture loads each `hf_name` source whole into a map-style dataset, so
+`JobConfig.validate` refuses `data.hf_streaming = true` with
+`[[data.datasets]]`, and a mixture without a `path` source reads neither
+`data.file_pattern` nor `data.token_dtype`, which it refuses away from their
+defaults (see
+[Validation rules](../configuration/validation-rules.md#token-shard-fields-without-token-shards)).
+
 Every mmap source globs the same `data.file_pattern`, and each matched
 file is read by its own suffix, so one pattern can cover a `.bin` source
 and an `.npy` source. The `.bin` dtype is resolved per source: its own
@@ -137,6 +144,11 @@ This is standard practice for upsampling small curated sources
 alongside a large crawl; just know that the same physical sample
 will reappear within one epoch.
 
+The temperature acts on a mixture's weights and nothing else, so
+`JobConfig.validate` refuses a `mix_temperature` other than 1.0 on a run
+without `[[data.datasets]]` (see
+[Validation rules](../configuration/validation-rules.md#mixture-temperature-without-a-mixture)).
+
 ## Phase scheduling (annealing)
 
 Two equivalent ways to express step-triggered weight changes:
@@ -184,6 +196,12 @@ anneal_weights    = { books = 1.0 }    # everything else drops to its default
 This is just syntactic sugar that the training loop compiles into a
 single-phase list at startup. Using both `data.phases` and
 `data.anneal_start_step` is rejected.
+
+The phase needs both fields, so `JobConfig.validate` refuses
+`anneal_weights` without `anneal_start_step > 0`, `anneal_start_step > 0`
+without `anneal_weights`, and `anneal_weights` beside `data.phases`, which
+run instead of the shortcut (see
+[Validation rules](../configuration/validation-rules.md#one-annealing-shortcut-field-without-the-other)).
 
 ## How phases execute
 
@@ -252,9 +270,9 @@ for i, phase in enumerate(active_phases):
         current_phase_idx = i + 1
 ```
 
-`current_phase_idx` itself is saved in the checkpoint's `extra` dict
-so the resume logic matches what was live at save time — see
-[Checkpointing § Train state](../checkpointing/train-state.md).
+`current_phase_idx` is also saved in the checkpoint's `extra` dict as
+`phase_idx`, but nothing reads it on resume: the replay above re-derives
+it from the step. See [Checkpointing § Train state](../checkpointing/train-state.md).
 
 ### Phase changes inside an epoch
 
@@ -330,6 +348,6 @@ Exposed names come from `DatasetSource.name` (auto-derived from
   the sub-dataset types you can mix.
 - [Sampler](sampler.md) — `MixtureSampler` rank partitioning details.
 - [Checkpointing § Train state](../checkpointing/train-state.md) —
-  `phase_idx` in the `extra` dict and why it's saved.
+  `phase_idx` in the `extra` dict.
 - [Training § Schedulers](../training/schedulers.md) — the base LR
   that `phase_lr_scale` multiplies.

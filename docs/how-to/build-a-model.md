@@ -1,9 +1,10 @@
 # Build a model
 
 KempnerForge builds a `Transformer` from a `ModelConfig` via a
-component registry. Seven sub-component categories are swappable by
-name — `mlp`, `router`, `norm`, `model`, `optimizer`, `scheduler`,
-`loss`. This page walks through the common cases: choose the
+component registry. Its `mlp`, `router`, `norm` and `model` categories
+build the model and `optimizer`, `scheduler` and `loss` train it, each
+swappable by name; [Registry](../configuration/registry.md) lists every
+category. This page walks through the common cases: choose the
 activation, flip on MoE, toggle QK-norm, and register your own MLP
 variant.
 
@@ -23,7 +24,12 @@ model   = build_parallel_model(config.model, device="cuda", device_mesh=mesh)
 looks up `config.model.model_type` (default `"transformer"`) in the
 `model` registry, constructs a `Transformer`, and applies parallelism
 in the canonical
-[5-step order](../architecture/parallelism-order.md). The
+[5-step order](../architecture/parallelism-order.md). Only a text run
+without pipeline parallelism reads `model_type`: a VLM run builds core's
+`Transformer` inside its wrapper and a pipeline-parallel run builds each
+stage from its blocks, so `JobConfig` refuses another `model_type`
+there (see
+[Validation rules](../configuration/validation-rules.md#model-type)). The
 `Transformer` itself is composition:
 
 ```

@@ -42,13 +42,22 @@ the fallback of an exact resume apply, so code that reads a run's checkpoints wh
 saves them counts the same steps as saved:
 
 ```python
+import re
+
 from kempnerforge.checkpoint import is_complete_checkpoint
 
 num_stages = config.distributed.pp if config.distributed.pp > 1 else None
-for step_dir in sorted(run_dir.glob("step_*"), key=lambda d: int(d.name.split("_")[1])):
+step_dirs = sorted(
+    (d for d in run_dir.iterdir() if d.is_dir() and re.fullmatch(r"step_[0-9]+", d.name)),
+    key=lambda d: int(d.name.removeprefix("step_")),
+)
+for step_dir in step_dirs:
     if is_complete_checkpoint(step_dir, num_stages):
         evaluate(step_dir)
 ```
+
+Like auto-resume and retention, the example counts only directories named `step_` followed by
+digits, so a `step_best` link or a `step_3_old` copy beside the steps is skipped.
 
 To poll a live run, keep the default `require_train_state=True` and pass the run's
 `distributed.pp` as `num_stages`, as above. A step then counts only once its save has written

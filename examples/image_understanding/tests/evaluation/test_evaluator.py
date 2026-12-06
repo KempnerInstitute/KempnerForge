@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 import torch
-from _gloo_ranks import gloo_group, held_store
+from _gloo_ranks import exit_rank, gloo_group, held_store
 from evaluation import evaluator, readers
 from evaluation.checkpoint import load_model
 from evaluation.evaluator import (
@@ -1296,7 +1296,12 @@ def _evaluate_on_rank(
     broken_rank: int,
     broken: str,
 ) -> None:
-    """One rank of a launch that has no group yet; it notes how it ended and what it published."""
+    """One rank of a launch that has no group yet; it notes how it ended and what it published.
+
+    Once it has written its note and left the group, it ends with ``exit_rank``. An exit
+    handler leaves ``shutdown-{rank}`` among the notes if the interpreter shuts the rank down.
+    """
+    import atexit
     import os
     from datetime import timedelta
 
@@ -1305,6 +1310,7 @@ def _evaluate_on_rank(
     torch.cuda.is_available = lambda: False
 
     notes = Path(output).parent
+    atexit.register((notes / f"shutdown-{rank}").touch)
     group = ExitStack()
 
     def publish(checkpoint_dir: Path, metrics: dict[str, float]) -> Any:
@@ -1360,6 +1366,7 @@ def _evaluate_on_rank(
         ended = f"{type(exc).__name__}: {exc}"
     (notes / f"ended-{rank}").write_text(ended)
     group.close()
+    exit_rank()
 
 
 def _spawn_ranks(
@@ -1419,6 +1426,15 @@ class TestSeveralRanks:
             str(run.step_dir.resolve()),
             json.loads((output / "metrics.json").read_text()),
         ]
+
+    def test_a_finished_rank_skips_the_interpreter_shutdown(
+        self, run: Run, write_task: Callable[..., Path], tmp_path: Path
+    ) -> None:
+        """No exit handler runs, so no gloo thread is left to race the interpreter's shutdown."""
+        output = tmp_path / "ranks" / "results"
+        output.parent.mkdir()
+        assert _spawn_ranks(2, run, write_task(rows=3), output) == ["finished"] * 2
+        assert not list(output.parent.glob("shutdown-*"))
 
     def test_a_failure_on_one_rank_fails_every_rank(
         self, run: Run, write_task: Callable[..., Path], tmp_path: Path

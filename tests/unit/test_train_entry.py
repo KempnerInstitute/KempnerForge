@@ -83,6 +83,8 @@ class FakeCheckpointManager:
         self.write_ended = False
         self.restored_extra: dict = {}
         self.restored_optimizer = False
+        self.has_pending_dataloader_state = False
+        self.resumed_step: int | None = None
 
     @property
     def flushing(self) -> bool:
@@ -181,9 +183,13 @@ class FakeMixtureDataset:
 class FakeMixtureSampler:
     def __init__(self) -> None:
         self.calls: list[tuple[list[float], float]] = []
+        self.checked: list[list[float]] = []
 
     def update_weights(self, weights, temperature) -> None:
         self.calls.append((list(weights), temperature))
+
+    def check_weights(self, weights) -> None:
+        self.checked.append(list(weights))
 
 
 def make_config(**train_kwargs: Any) -> JobConfig:
@@ -477,6 +483,29 @@ class TestTextStep:
         result = session.step_fn(session, 0)
         assert result.loss > 0
 
+    def test_group_ids_reach_the_model_when_the_batch_has_them(self):
+        """A batch's ``attention_group_ids`` reach the model; a batch without them adds none."""
+        seen: list[dict[str, Any]] = []
+
+        class GroupAwareModel(TinyTextModel):
+            def forward(self, input_ids, doc_ids=None, **kwargs):
+                seen.append(kwargs)
+                return super().forward(input_ids, doc_ids)
+
+        plain = {
+            "input_ids": torch.zeros(2, 4, dtype=torch.long),
+            "labels": torch.zeros(2, 4, dtype=torch.long),
+        }
+        groups = torch.tensor([[0, 0, -1, -1], [-1, 1, 1, -1]])
+        session = make_session(
+            make_config(grad_accum_steps=2),
+            model=GroupAwareModel(),
+            data=DataPipeline(dataloader=[{**plain, "attention_group_ids": groups}, plain]),
+        )
+        session.step_fn(session, 0)
+        assert [set(kwargs) for kwargs in seen] == [{"attention_group_ids"}, set()]
+        assert torch.equal(seen[0]["attention_group_ids"], groups)
+
 
 class TestAutocastFallback:
     """``TrainingSession.autocast_dtype`` puts the step body's forward under ``torch.autocast``."""
@@ -661,6 +690,19 @@ class TestPhaseState:
         assert state.lr_scale == 0.5
         assert data.mixture_sampler.calls[-1][0] == [9.0, 3.0]  # type: ignore[union-attr]
 
+    def test_every_phase_is_checked_against_the_sampler(self):
+        """A resume at step 10 checks the phase it re-enters and the one after it."""
+        config = make_config()
+        config.data = DataConfig(
+            phases=[
+                TrainingPhase(start_step=5, dataset_weights={"a": 9.0}),
+                TrainingPhase(start_step=50, dataset_weights={"b": 0.0}),
+            ]
+        )
+        data = _mixture_pipeline()
+        build_phase_state(config, data, step=10)
+        assert data.mixture_sampler.checked == [[9.0, 3.0], [1.0, 0.0]]  # type: ignore[union-attr]
+
     def test_without_a_mixture_a_resume_re_derives_the_active_lr_scale(self):
         config = make_config()
         config.data = DataConfig(
@@ -757,6 +799,28 @@ class TestRunTrainingLoop:
         run_training_loop(session, step=2, tokens_seen=99)
         ckpt: FakeCheckpointManager = session.checkpointer  # type: ignore[assignment]
         assert 0 not in ckpt.saved_steps
+
+    def test_a_resume_from_step_0_does_not_save_it_again(self, monkeypatch, caplog):
+        """The run loaded step 0, which a second save would rewrite in place (#319); the
+        window's later steps are still saved, each with its hook."""
+        import logging
+
+        config = make_config(max_steps=2)
+        config.checkpoint.dyn_ckpt_window = DynamicCheckpointWindow(start=0, stop=8)
+        ckpt = FakeCheckpointManager()
+        ckpt.resumed_step = 0
+        hook = RecordingHook()
+        session = make_session(config, checkpointer=ckpt, hooks=HookRunner([hook]))
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with caplog.at_level(logging.INFO, logger="kempnerforge"):
+            run_training_loop(session, step=0)
+        assert ckpt.saved_steps == [1, 2]
+        assert hook.saves == [1, 2]
+        skips = [r.getMessage() for r in caplog.records if "step 0 again" in r.getMessage()]
+        assert skips == [
+            "Not saving step 0 again: the run resumed from step_0, and a second save would "
+            "rewrite its shards in place"
+        ]
 
     def test_resume_continues_the_token_count(self):
         config = make_config(max_steps=3)
@@ -1979,6 +2043,70 @@ class TestNanCountAcrossResume:
         assert _run_through_nans(monkeypatch, tmp_path, nan_steps) == [2, 3, 4]
 
 
+class TestResumeFromStepZero:
+    """A run resumed from the step-0 checkpoint of a ``dyn_ckpt_window`` leaves it as it was.
+
+    Both runs go through ``run_training`` on one CPU process, with the real distributed
+    setup, model, checkpoint manager and restore. The first run saves step 0, trains one
+    step and saves step 1; the second resumes from step 0, as after a kill between the two
+    saves (#319).
+    """
+
+    @staticmethod
+    def _train(monkeypatch, ckpt_dir: Path) -> None:
+        import kempnerforge.training.entry as entry
+
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        monkeypatch.setenv("WORLD_SIZE", "1")
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(entry, "ShutdownHandler", lambda **_kw: FakeShutdownHandler())
+        config = make_config(max_steps=1)
+        config.checkpoint.dir = str(ckpt_dir)
+        config.checkpoint.dyn_ckpt_window = DynamicCheckpointWindow(start=0, stop=0)
+        entry.run_training(config)
+
+    def test_the_resumed_run_leaves_the_step_0_checkpoint_untouched(
+        self, monkeypatch, caplog, tmp_path
+    ):
+        """No file of step_0 is written or replaced, and DCP warns of no overwrite. Every
+        file's time is set back first, so a rewrite shows even on coarse timestamps. Step 1
+        is moved out of the directory rather than removed, since NFS can refuse to remove a
+        directory whose files were written a moment before."""
+        import logging
+        import os
+        import warnings
+
+        ckpt = tmp_path / "ckpt"
+        self._train(monkeypatch, ckpt)
+        assert sorted(p.name for p in ckpt.glob("step_*")) == ["step_0", "step_1"]
+        (ckpt / "step_1").rename(tmp_path / "first_run_step_1")
+        (ckpt / "latest").unlink()
+        (ckpt / "latest").symlink_to("step_0")
+        step_0 = ckpt / "step_0"
+        stamp = 1_000_000_000 * 10**9
+        for path in step_0.iterdir():
+            os.utime(path, ns=(stamp, stamp))
+        before = {p.name: (p.stat().st_ino, p.stat().st_mtime_ns) for p in step_0.iterdir()}
+        assert {"__0_0.distcp", ".metadata", "train_state.pt"} <= set(before)
+
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with (
+            caplog.at_level(logging.INFO, logger="kempnerforge"),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            self._train(monkeypatch, ckpt)
+
+        after = {p.name: (p.stat().st_ino, p.stat().st_mtime_ns) for p in step_0.iterdir()}
+        assert after == before
+        assert not [w for w in caught if "Detected an existing checkpoint" in str(w.message)]
+        messages = [r.getMessage() for r in caplog.records]
+        assert "Resumed from step 0, 0 tokens seen" in messages
+        assert sum(m.startswith("Not saving step 0 again") for m in messages) == 1
+        assert (ckpt / "latest").resolve() == (ckpt / "step_1").resolve()
+
+
 class TestBuildPhaseHelpers:
     def test_checkpoint_manager_has_no_pp_scoping_without_pipeline(self, tmp_path):
         from kempnerforge.training.entry import build_checkpoint_manager
@@ -2202,7 +2330,8 @@ class TestBuildDataPipeline:
         """The 2-sample source has weight 0 from step 0; a phase at step 50 weights it again.
 
         A phase that does not list a source gives it its base weight, so either
-        phase is refused when the mixture is built, not when it starts.
+        phase is refused when the phase state is built, before training, not when
+        the phase starts.
         """
         import kempnerforge.training.data_pipeline as dp
 
@@ -2214,24 +2343,67 @@ class TestBuildDataPipeline:
             ],
         )
         monkeypatch.setattr(dp, "get_dp_info", lambda _mesh: (1, 3))
+        data = dp.build_data_pipeline(config, _runtime())
 
         with pytest.raises(
             ValueError,
             match=r"^Data phase at step 50: Sub-dataset 'tiny' has fewer samples \(2\) than "
             r"data-parallel ranks \(3\)",
         ):
-            dp.build_data_pipeline(config, _runtime())
+            dp.build_phase_state(config, data, 0)
+
+    def test_a_later_phase_is_checked_against_a_mixture_another_builder_made(self, tmp_path):
+        """A ``data_fn`` built the mixture itself, with the weights the step-0 phase sets.
+
+        A phase at step 50, after ``max_steps``, that weights the 2-sample source
+        again is refused when the phase state is built, on 3 data-parallel ranks.
+        """
+        from torch.utils.data import TensorDataset
+
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.data.dataset import MixtureDataset
+        from kempnerforge.data.sampler import MixtureSampler
+
+        config = self._small_source_mixture(
+            tmp_path,
+            phases=[
+                TrainingPhase(start_step=0, dataset_weights={"tiny": 0.0}),
+                TrainingPhase(start_step=50, dataset_weights={"tiny": 0.5}),
+            ],
+        )
+        assert config.train.max_steps < 50
+        mixture = MixtureDataset(
+            [TensorDataset(torch.arange(2)), TensorDataset(torch.arange(58))], ["tiny", "web"]
+        )
+        sampler = MixtureSampler(
+            mixture.cumulative_sizes, [0.0, 3.0], num_replicas=3, rank=1, names=["tiny", "web"]
+        )
+        data = DataPipeline(
+            dp_rank=1,
+            dp_size=3,
+            mixture_dataset=mixture,
+            mixture_sampler=sampler,
+            mixture_weights={"tiny": 1.0, "web": 3.0},
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=r"^Data phase at step 50: Sub-dataset 'tiny' has fewer samples \(2\) than "
+            r"data-parallel ranks \(3\)",
+        ):
+            dp.build_phase_state(config, data, 0)
 
     def test_the_anneal_weights_are_checked_before_training(self, tmp_path):
-        """``anneal_weights`` that zero every source fail when the mixture is built."""
+        """``anneal_weights`` that zero every source fail when the phase state is built."""
         import kempnerforge.training.data_pipeline as dp
 
         config = self._small_source_mixture(
             tmp_path, anneal_start_step=50, anneal_weights={"tiny": 0.0, "web": 0.0}
         )
+        data = dp.build_data_pipeline(config, _runtime())
 
         with pytest.raises(ValueError, match=r"^Data phase at step 50: .*must sum to > 0"):
-            dp.build_data_pipeline(config, _runtime())
+            dp.build_phase_state(config, data, 0)
 
 
 class TestTokenDtypeReachesTheDatasets:
@@ -4502,9 +4674,10 @@ class TestPipelineStep:
 
 
 class TestPipelineStepPacked:
-    """``doc_ids`` reaches the schedule as a kwarg, on every rank.
+    """``doc_ids``, and ``attention_group_ids`` with them, reach the schedule as kwargs, on
+    every rank.
 
-    Two reasons it cannot be positional. A schedule hands positional args to
+    Two reasons they cannot be positional. A schedule hands positional args to
     stage 0 only, so later stages would never see them; and a positional arg
     becomes an inter-stage activation, which ``PipelineStage`` marks as
     requiring grad without checking dtype -- so an integer tensor fails as soon
@@ -4512,7 +4685,12 @@ class TestPipelineStepPacked:
     still runs, it just attends across document boundaries.
     """
 
-    def _packed_session(self, monkeypatch, rank, size, sched, *, packed=True):
+    GROUPS = ((0, 0, -1, -1, 1, 1, -1, -1),) * 2
+    """Each document's first two tokens see each other."""
+
+    def _packed_session(
+        self, monkeypatch, rank, size, sched, *, packed=True, groups=False, **replaced
+    ):
         import kempnerforge.training.loop as loop
         from kempnerforge.training.runtime import PipelineBundle
 
@@ -4526,6 +4704,9 @@ class TestPipelineStepPacked:
         }
         if packed:
             batch["doc_ids"] = torch.tensor([[0] * 4 + [1] * 4] * 2)
+        if groups:
+            batch["attention_group_ids"] = torch.tensor(self.GROUPS)
+        batch.update(replaced)
 
         config = make_config()
         config.distributed.pp = size
@@ -4550,6 +4731,52 @@ class TestPipelineStepPacked:
             and torch.equal(a, call["kwargs"]["doc_ids"])
             for a in call["args"][1:]
         ), f"{label} stage passed doc_ids positionally"
+
+    @pytest.mark.parametrize("rank,size,label", [(0, 2, "first"), (1, 2, "last"), (1, 3, "middle")])
+    def test_group_ids_arrive_as_a_kwarg(self, monkeypatch, rank, size, label):
+        """A batch's ``attention_group_ids`` reach every stage as ``doc_ids`` do."""
+        sched = FakeSchedule()
+        session = self._packed_session(monkeypatch, rank, size, sched, groups=True)
+        session.step_fn(session, 0)
+
+        call = sched.calls[0]
+        assert set(call["kwargs"]) == {"doc_ids", "attention_group_ids"}, f"{label} stage"
+        assert torch.equal(call["kwargs"]["attention_group_ids"], torch.tensor(self.GROUPS))
+        assert len(call["args"]) == int(rank == 0), f"{label} stage passed ids positionally"
+
+    @pytest.mark.parametrize(
+        ("replaced", "match"),
+        [
+            (
+                {"attention_group_ids": torch.tensor(GROUPS, dtype=torch.int32)},
+                r"attention_group_ids.dtype must be torch.long, got torch.int32",
+            ),
+            (
+                {"doc_ids": torch.tensor([[0] * 4 + [1] * 3] * 2)},
+                r"doc_ids must have shape \(batch, seq_len\) = \(2, 8\), got \(2, 7\)",
+            ),
+            (
+                {"attention_group_ids": torch.tensor(((0, 0, -1, -1, 1, 1, -1),) * 2)},
+                r"attention_group_ids must have shape \(batch, seq_len\) = \(2, 8\), got \(2, 7\)",
+            ),
+        ],
+        ids=["int32-group-ids", "short-doc-ids", "short-group-ids"],
+    )
+    @pytest.mark.parametrize("rank,size,label", [(0, 2, "first"), (1, 2, "last"), (1, 3, "middle")])
+    def test_malformed_ids_are_refused_before_the_schedule(
+        self, monkeypatch, rank, size, label, replaced, match
+    ):
+        """Every stage refuses ids a stage's forward would refuse, before the schedule runs.
+
+        A stage after the first reaches its forward only once the previous stage's activations
+        arrive, so ids refused there alone fail the first stage and leave the others waiting
+        in their receive. ``TestPipelineStepRefusesMalformedIds`` runs the real stages.
+        """
+        sched = FakeSchedule()
+        session = self._packed_session(monkeypatch, rank, size, sched, groups=True, **replaced)
+        with pytest.raises(ValueError, match=match):
+            session.step_fn(session, 0)
+        assert sched.calls == [], f"{label} stage reached the schedule"
 
     def test_unpacked_batch_sends_no_doc_ids(self, monkeypatch):
         """An unpacked run must not grow a kwarg it never had."""
@@ -6175,16 +6402,26 @@ class TestEosFromTokenizer:
 
 class TestPpBuildFlags:
     def test_fp8_and_compile_are_applied_on_the_pp_path(self, monkeypatch):
+        """The stage is compiled in place, so the build returns the stage itself."""
         stage, calls = FakeStageModule(), {}
         entry = _stub_pp(monkeypatch, stage, calls)
         compiled: list = []
-        monkeypatch.setattr(torch, "compile", lambda m: compiled.append(m) or m)
+
+        def fake_compile(target):
+            """Like ``torch.compile``: a module comes back wrapped, a function as a new one."""
+            compiled.append(target)
+            if isinstance(target, nn.Module):
+                return nn.Sequential(target)
+            return lambda *args, **kwargs: target(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "compile", fake_compile)
 
         config = make_config()
         config.distributed.pp = 2
         config.train.mixed_precision = "fp8"
         config.train.compile_model = True
 
-        entry.build_model(config, _pp_runtime(), "LOSS")
+        model, _ = entry.build_model(config, _pp_runtime(), "LOSS")
         assert calls.get("apply_float8") is True
-        assert compiled and compiled[0] is stage
+        assert model is stage
+        assert [getattr(fn, "__self__", None) for fn in compiled] == [stage]

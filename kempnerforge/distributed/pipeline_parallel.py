@@ -45,7 +45,7 @@ from kempnerforge.model.init import init_weights
 from kempnerforge.model.masking import build_attention_mask
 from kempnerforge.model.norm import build_norm
 from kempnerforge.model.position import precompute_rope_frequencies
-from kempnerforge.model.transformer import TransformerBlock
+from kempnerforge.model.transformer import TransformerBlock, check_core_model_type
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +142,43 @@ def compute_layer_assignment(
     return assignments
 
 
+def check_stage_ids(
+    batch: int,
+    seq_len: int,
+    doc_ids: torch.Tensor | None = None,
+    attention_group_ids: torch.Tensor | None = None,
+) -> None:
+    """Refuse ids a pipeline stage cannot build its attention mask from.
+
+    ``PipelineStageModule.forward`` checks its ids with this, and ``pipeline_step`` checks
+    a step's ids with it on every rank before the schedule starts. A stage after the first
+    runs its forward only once the previous stage's activations arrive, so ids that only
+    the forward refused would fail the first stage and leave the others waiting in their
+    receive until the process-group timeout. The stages of one pipeline load the same
+    batch, so each reaches the same verdict.
+
+    Args:
+        batch: Rows each ids tensor must have.
+        seq_len: Positions each row must have.
+        doc_ids: Per-token document ids, or None.
+        attention_group_ids: Per-token visibility group ids, or None.
+
+    Raises:
+        ValueError: If ``attention_group_ids`` is not int64, or either tensor is not
+            shaped ``(batch, seq_len)``.
+    """
+    if attention_group_ids is not None and attention_group_ids.dtype != torch.long:
+        raise ValueError(
+            f"attention_group_ids.dtype must be torch.long, got {attention_group_ids.dtype}"
+        )
+    expected = (batch, seq_len)
+    for name, ids in (("doc_ids", doc_ids), ("attention_group_ids", attention_group_ids)):
+        if ids is not None and tuple(ids.shape) != expected:
+            raise ValueError(
+                f"{name} must have shape (batch, seq_len) = {expected}, got {tuple(ids.shape)}"
+            )
+
+
 class PipelineStageModule(nn.Module):
     """A model chunk for a single pipeline stage.
 
@@ -151,7 +188,9 @@ class PipelineStageModule(nn.Module):
       - Last stage: assigned transformer layers + final norm + output head
 
     Layer keys in self.layers match the full Transformer (e.g. "4", "5", "6")
-    to maintain DCP checkpoint compatibility.
+    to maintain DCP checkpoint compatibility. The blocks are core's, so a ``config``
+    whose ``model_type`` names another model is refused with a ``ValueError`` (see
+    ``check_core_model_type``).
     """
 
     def __init__(
@@ -161,6 +200,7 @@ class PipelineStageModule(nn.Module):
         num_stages: int,
         layer_range: tuple[int, int],
     ) -> None:
+        check_core_model_type(config, "PipelineStageModule")
         super().__init__()
         self.config = config
         self.stage_id = stage_id
@@ -210,7 +250,12 @@ class PipelineStageModule(nn.Module):
             )
         init_weights(self, self.config)
 
-    def forward(self, x: torch.Tensor, doc_ids: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        doc_ids: torch.Tensor | None = None,
+        attention_group_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Forward pass for this pipeline stage.
 
         Args:
@@ -223,25 +268,33 @@ class PipelineStageModule(nn.Module):
                 stages as an activation -- ``PipelineStage`` calls
                 ``requires_grad_(True)`` on every received buffer without
                 checking dtype, which an integer tensor cannot satisfy. Each
-                stage builds its own document mask from these ids, once per
+                stage builds its own mask from the ids it is given, once per
                 forward: a ``BlockMask`` is not a tensor and could not be
-                transmitted either. Document isolation is the only visibility
-                rule a stage applies; it takes no visibility group ids and no
-                key padding mask.
+                transmitted either.
+            attention_group_ids: Per-token visibility group ids, shape
+                (batch, seq_len), int64; negative means no group. Tokens of one
+                document that share a nonnegative id see each other
+                bidirectionally, as in ``Transformer.forward``. Supplied as a
+                schedule kwarg, like ``doc_ids`` and for the same reason. A
+                stage takes no key padding mask.
 
         Returns:
             For last stage: logits of shape (batch, seq_len, vocab_size).
             For other stages: hidden states of shape (batch, seq_len, dim).
 
         Raises:
-            ValueError: If ``doc_ids`` is not shaped ``(batch, seq_len)``.
+            ValueError: If ``doc_ids`` or ``attention_group_ids`` is not shaped
+                ``(batch, seq_len)``, or ``attention_group_ids`` is not int64
+                (``check_stage_ids``).
         """
+        check_stage_ids(x.shape[0], x.shape[1], doc_ids, attention_group_ids)
         attn_mask = build_attention_mask(
             backend=self.config.attention_backend,
             batch=x.shape[0],
             seq_len=x.shape[1],
             device=x.device,
             doc_ids=doc_ids,
+            group_ids=attention_group_ids,
         )
 
         if self.is_first and self.token_embedding is not None:
@@ -279,6 +332,10 @@ def build_stage_module(
 
     Returns:
         A PipelineStageModule containing only the parameters for this stage.
+
+    Raises:
+        ValueError: ``config.model_type`` names a model other than core's ``Transformer``
+            (see ``PipelineStageModule``).
     """
     assignments = compute_layer_assignment(config.n_layers, pp_size)
     layer_range = assignments[pp_rank]
