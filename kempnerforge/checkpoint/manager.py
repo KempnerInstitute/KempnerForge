@@ -3496,8 +3496,8 @@ class CheckpointManager:
         the group's timeout, a rank whose check failed, or refused where a refusal
         raises, still raises its own error, with that failure in a note (see
         ``run_keeping_own_error``). After a ``warm_start`` load, or on a carried
-        position, a rank whose check refused logs why as a warning, then raises
-        that failure, as a rank whose check passed does.
+        position, a rank whose check refused logs why as a warning in its own log,
+        then raises that failure, as a rank whose check passed does.
         """
         missing, self._pending_dataloader_missing = self._pending_dataloader_missing, False
         if self._pending_dataloader_state is None:
@@ -3580,7 +3580,7 @@ class CheckpointManager:
         still raises that error, with the gather's failure in a note, and any other
         rank raises the gather's failure, with a note naming the check (see
         ``run_keeping_own_error``). A rank whose check refused where ``refusal_raises``
-        is false logs why as a warning first.
+        is false logs why as a warning in its own log first.
 
         Returns:
             Global rank -> why its loader cannot place the position (empty when
@@ -3621,7 +3621,8 @@ class CheckpointManager:
                     logger.warning(
                         f"The saved data position does not carry over to this run on rank "
                         f"{self._rank}, and sharing the ranks' checks of it failed, so the run "
-                        f"stops: {verdict[1]}"
+                        f"stops: {verdict[1]}",
+                        extra={"every_rank": True},
                     )
                 raise
             verdicts = dict(enumerate(gathered))

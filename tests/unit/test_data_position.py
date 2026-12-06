@@ -31,6 +31,7 @@ import torch.distributed as dist
 from kempnerforge.config.schema import DataConfig
 from kempnerforge.data.dataloader import DataPositionError, StatefulDataLoader
 from kempnerforge.data.sampler import DistributedSampler, MixtureSampler
+from kempnerforge.metrics.logger import _RankFilter
 from kempnerforge.training.hooks import HookRunner, TrainingHook
 from tests.gloo_ranks import (
     gloo_group,
@@ -485,7 +486,8 @@ def test_a_failed_gather_keeps_a_ranks_own_error_and_logs_a_refusal_that_does_no
     ``checkpoint.ignore_rank_state_mismatch`` carried onto a changed topology, a refusal only
     restarts the data when the gather completes, so a rank whose check refused logs why as a
     warning that says the run stops, then raises the gather's failure, with a note naming the
-    check, as a rank whose check passed does.
+    check, as a rank whose check passed does. Only that rank knows why, so the warning must
+    pass the training log's rank-0 filter on the other ranks.
 
     The ``kempnerforge`` logger stops propagation once configured, so the test lets records
     reach ``caplog`` after the restore.
@@ -522,6 +524,8 @@ def test_a_failed_gather_keeps_a_ranks_own_error_and_logs_a_refusal_that_does_no
             "the ranks' checks of it failed, so the run stops: The data changed since the "
             "save: a data file changed size"
         ]
+        monkeypatch.setenv("RANK", "1")
+        assert _RankFilter(rank=0).filter(caplog.records[0]), "the training log would drop it"
     else:
         assert caught.value.__notes__ == [f"{CHECK_NOT_AGREED}RuntimeError: {failure}"]
         assert logged == []
