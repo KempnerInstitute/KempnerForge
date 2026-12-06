@@ -165,17 +165,30 @@ live model, optimizer and scheduler:
 - Change the weights in place, such as restoring a copy a hook kept at
   an earlier `on_step_end`. Each rank restores the shard, or under
   pipeline parallelism the stage, it holds.
-- Lower the learning rate through the scheduler's base rates:
+- Lower the learning rate through the scheduler's base rates, and set
+  each param group's `initial_lr` to its new base rate:
 
   ```python
   ctx.scheduler.base_lrs = [lr * 0.5 for lr in ctx.scheduler.base_lrs]
+  for group, lr in zip(ctx.optimizer.param_groups, ctx.scheduler.base_lrs, strict=True):
+      group["initial_lr"] = lr
   ```
 
   The schedule advances right after the hooks, so the next update
   already uses the lower rate, and a later checkpoint saves it with the
-  scheduler's state. Setting `ctx.optimizer.param_groups[i]["lr"]`
-  instead does not last: `scheduler.step()` rewrites it before the next
-  update.
+  scheduler's state. A resume sets each `initial_lr` to the restored
+  base rate, and with `optimizer.muon_adam_lr` set, Muon's AdamW
+  fallback takes its schedule's factor from the first group's
+  `initial_lr`: without the second line, the fallback runs at the cut
+  rate until a resume and at the full rate after it. With that line it
+  stays on `muon_adam_lr`'s schedule before and after a resume, so the
+  cut lowers Muon's own groups only; without `muon_adam_lr` the
+  fallback takes the cut with them. Setting
+  `ctx.optimizer.param_groups[i]["lr"]` instead does not last:
+  `scheduler.step()` rewrites it before the next update. With
+  `optimizer.lr_multipliers` set, a resume after a cut also logs a
+  warning that the restored peak rates differ from those the optimizer
+  was built with. That is expected: the resumed run keeps the cut.
 
 Every rank must make the same change, or the ranks' copies and shards
 drift apart. A hook cannot keep the run going once

@@ -2470,9 +2470,9 @@
           "TestTrainingHook(3)",
           "TestAllEvents(1)",
           "TestOnStepEndSeesTheStepsGradients(7)",
-          "TestOnNanStep(5)"
+          "TestOnNanStep(6)"
         ],
-        "count": 23
+        "count": 24
       },
       "tests/unit/test_modality_context.py": {
         "classes": [

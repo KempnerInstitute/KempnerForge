@@ -5,21 +5,26 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 import torch
 
 import kempnerforge.training.entry as entry
 import kempnerforge.training.loop as loop
+from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.job import JobConfig
+from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.vlm import FreezeSpec, FreezeStage
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.hooks import HookRunner, NaNStepContext, StepContext, TrainingHook
 from kempnerforge.training.loop import StepResult, TrainingSession, run_training_loop
+from kempnerforge.training.optimizer import build_optimizer
 from tests.unit.test_train_entry import (
     DIM,
     FakeCheckpointManager,
     FakeShutdownHandler,
+    TinyTextModel,
     _nan_on,
     _stub_entry,
     _vlm_config,
@@ -480,6 +485,69 @@ class TestOnStepEndSeesTheStepsGradients:
         assert _differing(copier.seen[4], left[4]) == []
 
 
+class HalveTheRate(TrainingHook):
+    """Halves the learning rate at each ``on_nan_step`` as the hooks page shows: through the
+    scheduler's base rates, with each param group's ``initial_lr`` set to its new base rate."""
+
+    def on_nan_step(self, ctx: NaNStepContext) -> None:
+        ctx.scheduler.base_lrs = [lr / 2 for lr in ctx.scheduler.base_lrs]
+        for group, lr in zip(ctx.optimizer.param_groups, ctx.scheduler.base_lrs, strict=True):
+            group["initial_lr"] = lr
+
+
+class RateRecorder(TrainingHook):
+    """Records, at each ``on_step_end``, the rate the step's update used in the optimizer's
+    first param group, then in each param group of its inner optimizers, such as Muon's AdamW
+    fallback."""
+
+    def __init__(self) -> None:
+        self.rates: dict[int, list[float]] = {}
+
+    def on_step_end(self, ctx: StepContext) -> None:
+        inner = getattr(ctx.optimizer, "inner_optimizers", ())
+        self.rates[ctx.step] = [ctx.lr, *(g["lr"] for opt in inner for g in opt.param_groups)]
+
+
+def _rates_across_a_resume(
+    ckpt_dir: Path,
+    optimizer: OptimizerConfig,
+    *,
+    cut: bool,
+    stop_at: int | None = None,
+    resume: bool = False,
+) -> dict[int, list[float]]:
+    """The rates ``RateRecorder`` records over 6 steps of the tiny text model on a decaying
+    schedule. The iteration that starts at step 1 reports a NaN loss, and with ``cut`` the
+    hooks start with ``HalveTheRate``.
+
+    The real checkpoint manager saves in ``ckpt_dir`` only on the shutdown that ``stop_at``
+    requests at that step, and with ``resume`` the run first loads the checkpoint there.
+    """
+    config = make_config(max_steps=6)
+    config.checkpoint.dir = str(ckpt_dir)
+    config.checkpoint.interval = 100
+    torch.manual_seed(0)
+    model = TinyTextModel()
+    built = build_optimizer(model, optimizer)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(built, lambda s: 1.0 / (1 + s))
+    recorder = RateRecorder()
+    session = make_session(
+        config,
+        model=model,
+        optimizer=built,
+        scheduler=scheduler,
+        step_fn=_nan_on({1}),
+        hooks=HookRunner([HalveTheRate(), recorder] if cut else [recorder]),
+        shutdown_handler=FakeShutdownHandler(after_steps=stop_at),
+    )
+    session.checkpointer = CheckpointManager(config.checkpoint, model, built)
+    step = tokens_seen = 0
+    if resume:
+        step, tokens_seen, _ = session.checkpointer.load(scheduler=scheduler)
+    run_training_loop(session, step=step, tokens_seen=tokens_seen)
+    return recorder.rates
+
+
 class TestOnNanStep:
     """``on_nan_step`` fires on each step skipped for a NaN/Inf loss, once the loop has cleared
     the step's gradients and before it stops on ``rollback_recommended``."""
@@ -532,14 +600,43 @@ class TestOnNanStep:
     def test_a_hook_that_cuts_the_base_rates_lowers_every_later_update(self, monkeypatch):
         """The hook runs before the schedule advances, so step 3's update already uses the
         halved rate, and so does every update after it."""
-
-        class HalveTheRate(TrainingHook):
-            def on_nan_step(self, ctx: NaNStepContext) -> None:
-                ctx.scheduler.base_lrs = [lr / 2 for lr in ctx.scheduler.base_lrs]
-
         recorder = NaNStepRecorder()
         _train(monkeypatch, [HalveTheRate(), recorder], nan_steps={1})
         assert recorder.lrs == pytest.approx([0.05, 0.025, 0.025])
+
+    @pytest.mark.parametrize(
+        ("optimizer", "fallback_scale"),
+        [
+            (OptimizerConfig(name="adamw", lr=0.05, weight_decay=0.0, fused=False), None),
+            (OptimizerConfig(name="muon", lr=0.02, weight_decay=0.0, fused=False), 0.5),
+            (
+                OptimizerConfig(
+                    name="muon", lr=0.02, muon_adam_lr=0.004, weight_decay=0.0, fused=False
+                ),
+                1.0,
+            ),
+        ],
+        ids=["adamw", "muon", "muon_adam_lr"],
+    )
+    def test_a_cut_through_the_base_rates_lasts_across_a_resume(
+        self, tmp_path, optimizer, fallback_scale
+    ):
+        """Skipped step 2 halves the rates. A run stopped at step 3 and resumed from its
+        checkpoint then sets every later rate as the uninterrupted run does, Muon's AdamW
+        fallback included. With ``muon_adam_lr`` the fallback stays on that rate's schedule:
+        it takes the schedule's factor from ``initial_lr``, which the hook sets with the base
+        rates and a resume sets to the restored base rate."""
+        plain = _rates_across_a_resume(tmp_path / "plain", optimizer, cut=False)
+        full = _rates_across_a_resume(tmp_path / "full", optimizer, cut=True)
+        stopped = _rates_across_a_resume(tmp_path / "split", optimizer, cut=True, stop_at=3)
+        resumed = _rates_across_a_resume(tmp_path / "split", optimizer, cut=True, resume=True)
+        assert (sorted(stopped), sorted(resumed)) == ([1, 3], [4, 5, 6])
+        for step in (4, 5, 6):
+            assert resumed[step] == pytest.approx(full[step]), f"step {step}"
+            (lr, *fallback), (plain_lr, *plain_fallback) = full[step], plain[step]
+            assert lr == pytest.approx(plain_lr / 2), f"step {step}"
+            expected = [rate * fallback_scale for rate in plain_fallback] if fallback_scale else []
+            assert fallback == pytest.approx(expected), f"step {step}"
 
     def test_a_hook_that_raises_ends_the_run_with_its_error(self):
         """As from any other hook, the error leaves the loop at once: no later step body runs,
