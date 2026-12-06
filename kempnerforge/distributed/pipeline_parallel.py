@@ -258,6 +258,9 @@ class PipelineStageModule(nn.Module):
     ) -> torch.Tensor:
         """Forward pass for this pipeline stage.
 
+        The stage builds its attention mask from the ids and from
+        ``model.sliding_window``, as ``Transformer.forward`` does.
+
         Args:
             x: For stage 0: token IDs of shape (batch, seq_len).
                For other stages: hidden states of shape (batch, seq_len, dim).
@@ -295,6 +298,7 @@ class PipelineStageModule(nn.Module):
             device=x.device,
             doc_ids=doc_ids,
             group_ids=attention_group_ids,
+            sliding_window=self.config.sliding_window,
         )
 
         if self.is_first and self.token_embedding is not None:

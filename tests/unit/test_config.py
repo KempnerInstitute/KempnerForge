@@ -1469,9 +1469,9 @@ class TestFlexSdpaBackendWarning:
     def test_warning_names_the_forwards_that_ignore_sdpa_backend(self, caplog):
         assert self._messages(caplog, attention_backend="flex", sdpa_backend="math") == [
             "With attention_backend='flex', only a forward given a BlockMask (document or "
-            "attention-group ids without a key padding mask) runs FlexAttention, which ignores "
-            "sdpa_backend='math'. Every other forward runs exactly as with "
-            "attention_backend='sdpa', and sdpa_backend applies to it as it does there."
+            "attention-group ids, or a sliding window, without a key padding mask) runs "
+            "FlexAttention, which ignores sdpa_backend='math'. Every other forward runs exactly "
+            "as with attention_backend='sdpa', and sdpa_backend applies to it as it does there."
         ]
 
     @pytest.mark.parametrize(

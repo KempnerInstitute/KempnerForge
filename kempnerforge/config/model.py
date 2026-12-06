@@ -45,6 +45,11 @@ class ModelConfig:
     parallelism looks it up; a VLM run and a pipeline-parallel run build core's
     ``Transformer``. ``JobConfig`` refuses a name nothing registers, and any name but
     ``CORE_MODEL_TYPE`` on those two runs.
+
+    ``sliding_window`` limits every layer's causal attention to the last
+    ``sliding_window`` positions, the query's own included; ``None`` attends to every
+    earlier position. ``JobConfig`` refuses it on a VLM run, and the MoT model refuses
+    it when it is built.
     """
 
     dim: int = 4096
@@ -66,6 +71,7 @@ class ModelConfig:
     model_type: str = CORE_MODEL_TYPE
     sdpa_backend: str = "auto"
     attention_backend: str = "sdpa"
+    sliding_window: int | None = None
 
     num_experts: int = 0
     moe_top_k: int = 2
@@ -154,11 +160,33 @@ class ModelConfig:
 
                 logging.getLogger(__name__).warning(
                     "With attention_backend='flex', only a forward given a BlockMask "
-                    "(document or attention-group ids without a key padding mask) runs "
-                    "FlexAttention, which ignores sdpa_backend=%r. Every other forward runs "
-                    "exactly as with attention_backend='sdpa', and sdpa_backend applies to "
-                    "it as it does there.",
+                    "(document or attention-group ids, or a sliding window, without a key "
+                    "padding mask) runs FlexAttention, which ignores sdpa_backend=%r. Every "
+                    "other forward runs exactly as with attention_backend='sdpa', and "
+                    "sdpa_backend applies to it as it does there.",
                     self.sdpa_backend,
+                )
+
+        if self.sliding_window is not None:
+            if (
+                isinstance(self.sliding_window, bool)
+                or not isinstance(self.sliding_window, int)
+                or self.sliding_window <= 0
+            ):
+                raise ValueError(
+                    "sliding_window must be a positive int, the number of positions each token "
+                    "attends to (its own included), or None to attend to every earlier position "
+                    f"(got {self.sliding_window!r})"
+                )
+            if self.attention_backend == "sdpa":
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "model.sliding_window = %d with attention_backend='sdpa' builds a dense "
+                    "seq_len x seq_len mask every forward, which costs O(seq_len^2) memory and "
+                    "keeps SDPA off its FlashAttention kernel. attention_backend='flex' applies "
+                    "the window inside the kernel and skips the blocks outside it.",
+                    self.sliding_window,
                 )
 
         if self.num_experts > 0:

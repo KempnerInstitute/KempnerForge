@@ -218,6 +218,29 @@ class JobConfig:
             )
 
         self._check_model_type()
+        self._check_sliding_window()
+
+    def _check_sliding_window(self) -> None:
+        """Refuse ``model.sliding_window`` on a VLM run.
+
+        The window is built and tested for text runs only. Under Joint-Decoder, MoT and
+        MoMa the image tokens sit in the residual stream before the text, so text more
+        than ``sliding_window`` positions past them would no longer see the image.
+        ``__post_init__`` runs this, and ``validate`` again for a config changed after it
+        was built.
+
+        Raises:
+            ValueError: ``model.sliding_window`` is set and ``[vlm]`` is present.
+        """
+        window = self.model.sliding_window
+        if window is not None and self.vlm is not None:
+            raise ValueError(
+                f"model.sliding_window = {window} is not supported with [vlm] "
+                f"(vlm.arch={self.vlm.arch!r}): the window is built and tested for text runs "
+                "only. Under Joint-Decoder, MoT and MoMa the image tokens sit in the residual "
+                f"stream before the text, so text more than {window} positions past them would "
+                "no longer see the image. Remove model.sliding_window or train without [vlm]."
+            )
 
     def _check_model_type(self) -> None:
         """Refuse a ``model.model_type`` the run could not build.
@@ -304,10 +327,11 @@ class JobConfig:
     def check_flash_attention_masks(self) -> None:
         """Refuse ``sdpa_backend="flash"`` for a training run whose batches carry a mask.
 
-        PyTorch's CUDA FlashAttention kernel takes no attention mask. Packed rows mask
-        their documents from each other under ``attention_backend="sdpa"``, where a run
-        reads them from a dataset (flex turns them into a block mask), and the padded
-        frames of a video run are masked under either backend where
+        PyTorch's CUDA FlashAttention kernel takes no attention mask. Under
+        ``attention_backend="sdpa"``, packed rows mask their documents from each other
+        where a run reads them from a dataset, and ``model.sliding_window`` masks the keys
+        outside the window; flex turns both into a block mask. The padded frames of a
+        video run are masked under either backend where
         ``masks_frames_in_backend_attention`` says so: Joint-Decoder and MoMa. The training
         setup calls this on CUDA, after the CLI overrides and before the process group
         starts. Evaluation and generation are not checked at setup: on CUDA, a forward
@@ -331,6 +355,11 @@ class JobConfig:
         elif self.video is not None and self.masks_frames_in_backend_attention():
             assert self.vlm is not None
             masked = f"[video] on vlm.arch={self.vlm.arch!r}, which masks padded frames"
+        elif self.model.sliding_window is not None and self.model.attention_backend == "sdpa":
+            masked = (
+                f"model.sliding_window = {self.model.sliding_window} under "
+                "attention_backend='sdpa', which masks the keys outside the window"
+            )
         if masked is not None:
             raise ValueError(
                 f"model.sdpa_backend='flash' is not supported with {masked}: PyTorch's "
@@ -347,6 +376,7 @@ class JobConfig:
         """
         self.distributed.validate_world_size(world_size)
         self._check_model_type()
+        self._check_sliding_window()
 
         if self.train.seq_len > self.model.max_seq_len:
             raise ValueError(

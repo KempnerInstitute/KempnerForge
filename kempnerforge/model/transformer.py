@@ -174,6 +174,15 @@ class Transformer(nn.Module):
         self._mot_n_image: int = 0
         self._moma_modalities: tuple[str, ...] = ()
         if isinstance(vlm_config, MoTConfig):
+            if config.sliding_window is not None:
+                raise ValueError(
+                    f"model.sliding_window = {config.sliding_window} is not supported for MoT: "
+                    "MoT attends over its modality streams joined in vlm.mot_modalities order, "
+                    "each with RoPE positions that restart at 0, so a window over residual "
+                    "positions would match neither the positional distance attention sees nor, "
+                    "under a text-first order, the order it attends in. Leave "
+                    "model.sliding_window unset for MoT."
+                )
             text_n_kv_heads = config.n_kv_heads if config.n_kv_heads is not None else config.n_heads
             img_n_heads, img_n_kv_heads = vlm_config.resolved_image_heads(
                 config.n_heads, text_n_kv_heads
@@ -512,7 +521,9 @@ class Transformer(nn.Module):
                 generation. The tokens of this forward are appended after
                 the cached ones; without caller positions or a rotation
                 their RoPE positions continue from the cache fill level.
-                Cross-arg invariant:
+                Under ``model.sliding_window`` each appended token attends to
+                the last ``sliding_window`` positions only, though the cache
+                keeps every position. Cross-arg invariant:
                 ``kv_caches`` forbids ``modality.prefix_embeds``,
                 ``modality.output_slice``, ``modality.image_features``,
                 ``modality.modality_ids``, ``modality.key_padding_mask`` and
@@ -699,11 +710,17 @@ class Transformer(nn.Module):
                 "order, so a mask over the residual would not line up with it."
             )
         self._validate_modality_ids(modality_ids, (batch, seq_len))
+        window = self.config.sliding_window
         if cached:
+            keys = valid_keys
+            if keys is None and window is not None:
+                keys = torch.ones(batch, cached + seq_len, dtype=torch.bool, device=text.device)
             attn_mask = (
                 None
-                if valid_keys is None
-                else build_cached_attention_mask(seq_len=seq_len, valid_keys=valid_keys)
+                if keys is None
+                else build_cached_attention_mask(
+                    seq_len=seq_len, valid_keys=keys, sliding_window=window
+                )
             )
         else:
             attn_mask = build_attention_mask(
@@ -714,6 +731,7 @@ class Transformer(nn.Module):
                 doc_ids=doc_ids,
                 group_ids=attention_group_ids,
                 key_padding_mask=key_padding_mask if valid_keys is None else valid_keys,
+                sliding_window=window,
             )
 
         h = (
