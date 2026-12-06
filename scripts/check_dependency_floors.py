@@ -27,7 +27,7 @@ Exit codes:
        or extra, or has a group that includes itself.
 
 Usage:
-    uv run --no-sync python scripts/check_dependency_floors.py --group video
+    uv run --no-sync python scripts/check_dependency_floors.py --extra video
 """
 
 from __future__ import annotations

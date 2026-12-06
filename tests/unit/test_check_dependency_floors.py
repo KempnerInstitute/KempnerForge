@@ -273,7 +273,7 @@ video = ["av>=17.1.0"]
 
 
 class TestThisRepo:
-    """The bounds the floor leg checks: the runtime dependencies and the ``video`` group."""
+    """The bounds the floor leg checks: the runtime dependencies and the ``video`` extra."""
 
     DISTRIBUTIONS = {
         "PIL": "pillow",
@@ -292,9 +292,11 @@ class TestThisRepo:
     }
 
     @staticmethod
-    def _bounds() -> dict[str, Version | None]:
+    def _bounds(
+        groups: tuple[str, ...] = (), extras: tuple[str, ...] = ("video",)
+    ) -> dict[str, Version | None]:
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        return floors_script.floors(floors_script.declared_requirements(pyproject, ["video"]))
+        return floors_script.floors(floors_script.declared_requirements(pyproject, groups, extras))
 
     @staticmethod
     def _imported() -> set[str]:
@@ -310,6 +312,11 @@ class TestThisRepo:
 
     def test_every_dependency_declares_a_lower_bound(self):
         assert [name for name, bound in self._bounds().items() if bound is None] == []
+
+    def test_the_video_group_checks_what_the_video_extra_does(self):
+        """``--group video`` still installs the extra, so the check reads it the same way."""
+        assert "av" in self._bounds()
+        assert self._bounds(groups=("video",), extras=()) == self._bounds()
 
     def test_every_library_kempnerforge_imports_is_declared(self):
         """numpy, pyarrow and pandas were imported but came in only as dependencies of datasets."""

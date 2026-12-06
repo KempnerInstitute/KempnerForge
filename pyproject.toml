@@ -29,6 +29,13 @@ dependencies = [
     "nvidia-ml-py>=11.470.66",
 ]
 
+[project.optional-dependencies]
+video = [
+    # PyAV bundles FFmpeg; optional so non-video installs stay lean. Required
+    # only to decode clips (lazy-imported in kempnerforge/data/video_io.py).
+    "av>=17.1.0",
+]
+
 [dependency-groups]
 dev = [
     "pyright[nodejs]>=1.1.408",
@@ -53,9 +60,8 @@ docs = [
     "sphinx-autobuild>=2024.4",
 ]
 video = [
-    # PyAV bundles FFmpeg; optional so non-video installs stay lean. Required
-    # only to decode clips (lazy-imported in kempnerforge/data/video_io.py).
-    "av>=17.1.0",
+    # The video extra under its old group name, so `uv sync --group video` still installs it.
+    "kempnerforge[video]",
 ]
 eval = [
     # MlflowClient.log_table needs it; the VLM eval harness's MLflow publishing is its direct user.

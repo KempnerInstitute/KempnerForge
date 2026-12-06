@@ -701,7 +701,7 @@ type that uses it may sit in different layers: a TOML with
 
 Video input for a VLM run: the job trains on clips, each decoded into frames
 that the vision encoder and adapter process like images. Requires `[vlm]`,
-and so `[vision_encoder]`. Decoding needs PyAV (`uv sync --group video`); see
+and so `[vision_encoder]`. Decoding needs PyAV (`uv sync --extra video`); see
 [Train on video](../how-to/train-on-video.md).
 [`kempnerforge/config/video.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/video.py).
 

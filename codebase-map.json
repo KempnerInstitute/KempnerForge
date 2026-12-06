@@ -2573,9 +2573,9 @@
           "TestFloors(4)",
           "TestCheck(3)",
           "TestMain(5)",
-          "TestThisRepo(2)"
+          "TestThisRepo(3)"
         ],
-        "count": 24
+        "count": 25
       },
       "tests/unit/test_checkpoint_numpy.py": {
         "classes": [
