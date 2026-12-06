@@ -151,11 +151,17 @@ of the projection's output in the backward. See
 
 The FSDP2 float8 all-gather stays off under tensor parallelism, and
 `apply_float8(model, enable_fsdp_float8_all_gather=True, tp=2)` raises a
-`ValueError`. In a gloo CPU check with torch 2.14 and torchao 0.18, a
-`dp_shard = 2, tp = 2` model with it on trained differently from the
-unsharded float8 model (losses about 0.01 apart from the second step),
-while with it off the two matched to within 1e-6, and without TP the
-float8 all-gather matched exactly.
+`ValueError`. Unless torchao's `precompute_float8_dynamic_scale_for_fsdp`
+runs after each optimizer step, which the training loop does not do,
+the float8 all-gather reduces a weight's amax over the FSDP mesh only,
+so under tensor parallelism each TP rank casts its shard with a scale
+of its own instead of the weight's tensorwise scale. In a gloo CPU
+check with torch 2.14 and torchao 0.18 (`dp_shard = 2, tp = 2`), that
+put the losses about 0.01 apart from the unsharded float8 model's by
+the second step; with the all-gather off, or on with that function
+called before each step, the two matched to within 1e-6, and without
+TP the float8 all-gather matched exactly. Calling it in the training
+loop would let the all-gather run under TP.
 
 Config validation refuses FP8 with tensor parallelism on pipeline
 stages, which has not been tested; FP8 with either alone passes (see

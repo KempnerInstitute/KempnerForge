@@ -337,10 +337,11 @@ def apply_float8(
             model over, 1 without tensor parallelism.
 
     Raises:
-        ValueError: If ``enable_fsdp_float8_all_gather`` is True with ``tp > 1``. On
-            gloo CPU ranks, torchao's float8 all-gather of a tensor-parallel weight
-            trained differently from the unsharded float8 model from the second
-            step, while without tensor parallelism it matched exactly.
+        ValueError: If ``enable_fsdp_float8_all_gather`` is True with ``tp > 1``.
+            Unless ``precompute_float8_dynamic_scale_for_fsdp`` runs after each
+            optimizer step, which the training loop does not do, torchao's float8
+            all-gather reduces a weight's amax over the FSDP mesh only, so each TP
+            rank would cast its shard with a scale of its own, not the weight's.
         ValueError: If the model has Linear layers but none of them converts, so an
             FP8 run would train entirely in high precision.
     """
@@ -357,9 +358,10 @@ def apply_float8(
     elif enable_fsdp_float8_all_gather and tp > 1:
         raise ValueError(
             f"enable_fsdp_float8_all_gather=True is not supported with tensor parallelism "
-            f"(tp={tp}): torchao's float8 all-gather of a tensor-parallel weight does not "
-            "train as the unsharded float8 model does. Leave it None, which turns it off "
-            "under tensor parallelism, or pass False."
+            f"(tp={tp}): without precompute_float8_dynamic_scale_for_fsdp after each "
+            "optimizer step, torchao's float8 all-gather casts each TP rank's shard of a "
+            "weight with that shard's own scale, not the weight's. Leave it None, which "
+            "turns it off under tensor parallelism, or pass False."
         )
     config = dataclasses.replace(
         Float8LinearConfig.from_recipe_name(Float8LinearRecipeName.TENSORWISE),
