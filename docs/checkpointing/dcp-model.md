@@ -112,8 +112,8 @@ metadata. Those go in `train_state.pt` alongside —
 `get_optimizer_state_dict` keeps only an optimizer's own `state` and
 `param_groups`; any other key its `state_dict()` returns is dropped.
 Muon hands every parameter it does not orthogonalize (the embedding and
-output head, conv kernels, packed expert weights unless
-`optimizer.muon_packed_experts` is set, MoE router gates unless
+output head, conv kernels, packed expert weights when
+`optimizer.muon_packed_experts` is off, MoE router gates unless
 `optimizer.muon_router` is set, norms and biases) to an inner
 `torch.optim.AdamW` that its own `param_groups` do not list, so
 passing Muon alone would leave that AdamW's moments out of the
@@ -392,7 +392,10 @@ weights when `optimizer.muon_packed_experts` changes, and for every
 parameter when `optimizer.name` changes. The load compares the template's state
 entries with the checkpoint's metadata before reading anything and fails
 naming those parameters, instead of leaving `dcp.load` to stop at the
-first missing key. Continuing from the weights takes the same warm start,
+first missing key. A packed-MoE Muon checkpoint saved before
+`optimizer.muon_packed_experts` existed holds AdamW state for the packed
+expert weights, so it resumes as it was saved with that option off.
+Continuing from the weights takes the same warm start,
 from a `checkpoint.dir` that holds no checkpoint yet. A parameter saved
 with only part of the state its optimizer keeps now fails the same way,
 before anything is read: a `schedule_free_adamw` checkpoint written

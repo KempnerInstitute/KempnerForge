@@ -395,6 +395,15 @@ class TestOptimizerConfig:
         with pytest.raises(ValueError, match="muon_orthogonalize must be one of"):
             OptimizerConfig(muon_orthogonalize="global")
 
+    def test_muon_packed_experts_is_on_by_default_and_a_toml_or_cli_turns_it_off(self, tmp_path):
+        assert OptimizerConfig().muon_packed_experts is True
+        assert load_config(None, cli_args=[]).optimizer.muon_packed_experts is True
+        toml = tmp_path / "job.toml"
+        toml.write_text('[optimizer]\nname = "muon"\nmuon_packed_experts = false\n')
+        assert load_config(str(toml), cli_args=[]).optimizer.muon_packed_experts is False
+        args = ["--optimizer.muon_packed_experts=false"]
+        assert load_config(None, cli_args=args).optimizer.muon_packed_experts is False
+
     def test_rejects_negative_schedule_free_warmup(self):
         with pytest.raises(ValueError, match="schedule_free_warmup_steps"):
             OptimizerConfig(schedule_free_warmup_steps=-1)

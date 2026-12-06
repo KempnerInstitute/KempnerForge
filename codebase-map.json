@@ -96,7 +96,7 @@
     "kempnerforge/config/optimizer.py": {
       "classes": {
         "OptimizerConfig": {
-          "purpose": "Optimizer settings (name, lr, betas, weight_decay, muon params incl. muon_packed_experts (packed MoE expert weights to Muon, one expert at a time; default False keeps them on AdamW), schedule_free_warmup_steps, weight_decay_scope, lr_multipliers per vlm.module_patterns module)"
+          "purpose": "Optimizer settings (name, lr, betas, weight_decay, muon params incl. muon_packed_experts (packed MoE expert weights to Muon, one expert at a time, by default; False keeps them on AdamW), schedule_free_warmup_steps, weight_decay_scope, lr_multipliers per vlm.module_patterns module)"
         }
       },
       "functions": [
@@ -1984,7 +1984,7 @@
         "classes": [
           "TestModelConfig(23)",
           "TestTrainConfig(24)",
-          "TestOptimizerConfig(6)",
+          "TestOptimizerConfig(7)",
           "TestDistributedConfig(6)",
           "TestCheckpointConfig(2)",
           "TestSchedulerConfig(3)",
@@ -2003,7 +2003,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 173
+        "count": 174
       },
       "tests/unit/test_training.py": {
         "classes": [
@@ -2101,7 +2101,7 @@
           "TestCheckpointManagerLoad(3)",
           "TestResumeWithUnsteppedParameters(18)",
           "TestFreshIfUnheld(9)",
-          "TestMuonResume(29)",
+          "TestMuonResume(30)",
           "TestSaveBeforeFirstStep(21)",
           "TestResumeWithoutTrainState(10)",
           "TestResumeWithoutTrainStateAcrossRanks(2)",
@@ -2115,7 +2115,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 384
+        "count": 385
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [

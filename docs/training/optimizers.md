@@ -266,7 +266,7 @@ muon_adjust_lr = "original"
 muon_orthogonalize = "local"
 muon_ns_dtype = "fp32"
 muon_router = false
-muon_packed_experts = false
+muon_packed_experts = true
 # muon_adam_lr omitted -> the internal AdamW uses Muon's LR
 weight_decay = 0.1
 betas = [0.9, 0.95]                     # used by the internal AdamW
@@ -291,9 +291,9 @@ the module that owns it rather than by its shape:
 - `nn.Embedding` tables (the token embedding, a vision tower's position
   embedding), conv kernels (a vision tower's patch embedding), norms and
   biases → internal AdamW fallback.
-- Packed 3-D expert weights (`model.moe_packed_experts = true`) → internal
-  AdamW fallback, or Muon one expert at a time with
-  `muon_packed_experts = true` (see [Packed experts](#packed-experts)).
+- Packed 3-D expert weights (`model.moe_packed_experts = true`) → Muon
+  one expert at a time, or the internal AdamW fallback with
+  `muon_packed_experts = false` (see [Packed experts](#packed-experts)).
 - Every parameter of a module that sets `muon_exempt = "always"`, as the
   output head (`OutputHead`) does → internal AdamW fallback.
 - Every parameter of a module that sets `muon_exempt = "router"`, as the
@@ -320,6 +320,8 @@ A resume needs the split its checkpoint was saved with. One saved before
 Muon routed by module, from a model whose embedding or head Muon then
 orthogonalized, or saved with the other `muon_router` or
 `muon_packed_experts`, fails to load and names the parameters that moved.
+A packed-MoE checkpoint saved before `muon_packed_experts` existed was
+saved with it off (see [Packed experts](#packed-experts)).
 A Muon checkpoint saved before the inner AdamW was checkpointed is the
 exception; see [DCP model § Loading](../checkpointing/dcp-model.md#loading).
 
@@ -413,13 +415,12 @@ test of all three features together.
 With `model.moe_packed_experts = true` an MoE layer keeps its experts'
 weights as `up_w`, `down_w` and, under SwiGLU, `gate_w`: one
 `(num_experts, in, out)` tensor per projection, each expert's slice the
-transpose of the `nn.Linear` weight it replaces. By default Muon leaves
-them to the internal AdamW, as it did before the option existed, while
-the same experts unpacked are `nn.Linear` weights and get Muon, so the
-flag meant for grouped-GEMM speed also changes the optimizer of most of
-an MoE model's parameters. The build logs a line saying so.
+transpose of the `nn.Linear` weight it replaces. The same experts
+unpacked are `nn.Linear` weights and get Muon, and so do the packed ones,
+so the flag meant for grouped-GEMM speed leaves the experts' optimizer
+as it is.
 
-`muon_packed_experts = true` gives them Muon. They go in param groups
+Under `muon_packed_experts = true`, the default, they go in param groups
 marked `batched`, after the other Muon groups, and each step runs
 Newton-Schulz on every expert's `in × out` slice and takes the update
 scale for the `out × in` weight that slice stands for. From the same seed,
@@ -431,13 +432,16 @@ every rank holds whole slices: `"local"` and `"exact"` give the same,
 full-matrix update, and neither gathers anything. `"exact"` refuses a
 layout that splits a slice.
 
-The default is `false` so that packed-MoE Muon checkpoints saved without
-the option still resume. Turning it on, or off, moves the packed weights
-to the other optimizer, and a resume across the change is refused,
-naming them. To switch a run, continue from its weights with a fresh
-optimizer: `checkpoint.load_path` set to the checkpoint and
-`checkpoint.exclude_from_loading = ["optimizer"]`, with a
-`checkpoint.dir` that holds no checkpoint yet.
+`muon_packed_experts = false` leaves the packed weights to the internal
+AdamW, as Muon did before the option existed, and the build logs a line
+saying so. Turning it off, or on, moves the packed weights to the other
+optimizer, and a resume across the change is refused, naming them. A
+packed-MoE Muon checkpoint saved before the option existed holds AdamW
+state for them, so it resumes as it was saved with
+`muon_packed_experts = false`. To switch a run to the other optimizer,
+continue from its weights with a fresh optimizer: `checkpoint.load_path`
+set to the checkpoint and `checkpoint.exclude_from_loading = ["optimizer"]`,
+with a `checkpoint.dir` that holds no checkpoint yet.
 
 ## Picking one
 

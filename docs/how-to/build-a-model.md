@@ -207,7 +207,8 @@ the top of your entry point before it calls `load_config`.
 ## Mark what Muon leaves to AdamW
 
 With `optimizer.name = "muon"`, Muon orthogonalizes the weight of every
-`nn.Linear` and leaves the other parameters to its AdamW fallback (see
+`nn.Linear` and, one expert at a time, the packed expert weights of every
+`MoEMLP`, and leaves the other parameters to its AdamW fallback (see
 [Optimizers § `muon`](../training/optimizers.md#muon)). A module keeps its
 parameters on the fallback by setting `muon_exempt`: `OutputHead` sets
 `"always"`, and the routers set `"router"`, which keeps a gate on AdamW

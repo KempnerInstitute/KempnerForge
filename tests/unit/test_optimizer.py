@@ -733,8 +733,8 @@ class TestMuon:
 
 
 class TestMuonRouting:
-    """Muon takes the hidden ``nn.Linear`` weights, and with ``muon_packed_experts`` the packed
-    expert weights; its inner AdamW takes the rest."""
+    """Muon takes the hidden ``nn.Linear`` weights, and unless ``muon_packed_experts`` is off
+    the packed expert weights; its inner AdamW takes the rest."""
 
     @staticmethod
     def _model(**overrides: Any) -> Transformer:
@@ -881,8 +881,8 @@ class TestMuonRouting:
 
     @pytest.mark.parametrize("muon_packed_experts", [None, False, True])
     def test_packed_experts_follow_muon_packed_experts(self, muon_packed_experts):
-        """Packed 3-D expert weights go to AdamW, or with muon_packed_experts to Muon in
-        batched groups after the others."""
+        """Packed 3-D expert weights go to Muon in batched groups after the others, by default
+        and with muon_packed_experts, and to AdamW with it off."""
         model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
         moe = model.layers["0"].mlp
         packed = {moe.up_w, moe.down_w, moe.gate_w}
@@ -892,7 +892,7 @@ class TestMuonRouting:
         optimizer = build_optimizer(model, OptimizerConfig(name="muon", **options))
         muon, adam = _split(optimizer)
         batched = [bool(group.get("batched")) for group in optimizer.param_groups]
-        if muon_packed_experts:
+        if muon_packed_experts is not False:
             stacks = {p for g in optimizer.param_groups if g.get("batched") for p in g["params"]}
             assert stacks == packed
             assert not packed & adam
