@@ -38,6 +38,22 @@ def orthogonalize_exact(
     return cast("list[torch.Tensor]", results)
 
 
+def holds_whole_matrices(param: torch.Tensor) -> bool:
+    """Whether every rank holds whole ``param[i]`` matrices of a 3-D stack ``param``.
+
+    So it does unless ``param`` is a DTensor that a mesh dim of size above one splits along
+    another dim than its first, the dim FSDP2's ``Shard(0)`` splits.
+    """
+    if not isinstance(param, DTensor):
+        return True
+    mesh = param.device_mesh
+    return all(
+        isinstance(placement, Replicate) or (isinstance(placement, Shard) and placement.dim == 0)
+        for dim, placement in enumerate(param.placements)
+        if mesh.size(dim) > 1
+    )
+
+
 def _matrix_shape(param: torch.Tensor) -> tuple[int, int]:
     """Rows and columns of ``param`` viewed as a 2D matrix."""
     return param.shape[0], param.shape[1:].numel()

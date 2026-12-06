@@ -340,6 +340,16 @@ applies the GPT-2 / Llama convention:
 - Parameters whose name ends in `o_proj.weight` or `down_proj.weight` get
   scaled by `1 / sqrt(2 * n_layers)`. Without this, the residual stream's
   variance grows linearly with depth.
+- Packed experts (`moe_packed_experts = true`) are drawn as the unpacked
+  experts they stack: after the layer's router and shared expert, one
+  expert at a time, each projection drawn in a linear layer's `(out, in)`
+  layout and stored transposed, with `down_w` at the same
+  `1 / sqrt(2 * n_layers)` scale as `down_proj`. From one seed, both
+  layouts start with the same weights. The exception is a build under
+  tensor parallelism: its device mesh always has a `dp_shard` dimension
+  (of size 1 without data parallelism), so FSDP2 shards the meta-device
+  model before init, and each packed weight is drawn whole, at the same
+  scales but with other values.
 - Biases and norm weights are left at their defaults (zeros and ones).
 - Meta-device parameters are skipped — `init_weights_and_freqs()` runs
   after materialization.
