@@ -3488,6 +3488,11 @@ class CheckpointManager:
         that holds no data position, such as a streaming checkpoint saved before
         streaming positions were recorded, leaves a stateful loader at its first
         sample, with a warning.
+
+        If sharing the verdicts itself fails, as on a rank that waited in it past
+        the group's timeout, a rank whose check failed, or refused where a refusal
+        raises, still raises its own error, with that failure in a note (see
+        ``run_keeping_own_error``).
         """
         missing, self._pending_dataloader_missing = self._pending_dataloader_missing, False
         if self._pending_dataloader_state is None:
@@ -3524,7 +3529,9 @@ class CheckpointManager:
                 return
             logger.info("Applied stashed dataloader state")
             return
-        refusals, world = self._position_refusals(dataloader, state)
+        refusals, world = self._position_refusals(
+            dataloader, state, refusal_raises=not (warm_start or carried)
+        )
         if refusals:
             mine = refusals.get(self._rank)
             first = min(refusals)
@@ -3550,7 +3557,7 @@ class CheckpointManager:
         logger.info("Applied stashed dataloader state")
 
     def _position_refusals(
-        self, dataloader: Any, state: dict[str, Any]
+        self, dataloader: Any, state: dict[str, Any], *, refusal_raises: bool
     ) -> tuple[dict[int, str], int]:
         """Why each rank's loader cannot place ``state``, gathered on every rank.
 
@@ -3561,7 +3568,13 @@ class CheckpointManager:
         too, so every rank raises together. Collective on the dedicated gloo group;
         ``apply_dataloader_state`` calls it whenever a position is pending for one of
         the loaders that check it, which the broadcast train state and the
-        configured loader decide alike on every rank.
+        configured loader decide alike on every rank. ``refusal_raises`` says whether
+        a refusal raises ``DataPositionError``, as on a resume, rather than restarting
+        the data. If the gather itself raises, as on a rank that waited in it past the
+        group's timeout, a rank whose check failed, or refused where ``refusal_raises``,
+        still raises that error, with the gather's failure in a note, and any other
+        rank raises the gather's failure, with a note naming the check (see
+        ``run_keeping_own_error``).
 
         Returns:
             Global rank -> why its loader cannot place the position (empty when
@@ -3570,20 +3583,29 @@ class CheckpointManager:
         Raises:
             Exception: On a rank whose check failed other than with
                 ``DataPositionError``, that error; ``RuntimeError`` on every other rank.
+            DataPositionError: If the gather itself raises, on a rank whose check
+                refused where ``refusal_raises``.
         """
         failure: Exception | None = None
+        refusal: DataPositionError | None = None
         verdict: tuple[str, str] | None = None
         try:
             dataloader.check_state(state)
         except DataPositionError as e:
             verdict = ("refused", str(e))
+            if refusal_raises:
+                refusal = DataPositionError(str(e))
         except Exception as e:
             failure = e
             verdict = ("failed", f"{type(e).__name__}: {_error_text(e)}")
         verdicts: dict[int, tuple[str, str] | None] = {self._rank: verdict}
         if dist.is_initialized():
             gathered: list[Any] = [None] * dist.get_world_size(self._sync_group)
-            dist.all_gather_object(gathered, verdict, group=self._sync_group)
+            run_keeping_own_error(
+                lambda: dist.all_gather_object(gathered, verdict, group=self._sync_group),
+                failure if failure is not None else refusal,
+                "Checking the saved data position",
+            )
             verdicts = dict(enumerate(gathered))
         if failure is not None:
             raise failure
