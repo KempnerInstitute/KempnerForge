@@ -10,12 +10,14 @@ every one that differs.
 
 It checks ``[project].dependencies``, plus the optional dependencies of each
 ``--extra`` and the dependency group of each ``--group`` (following
-``include-group`` entries). A requirement whose environment marker does not
-hold here is skipped, one with extras is looked up by its distribution name,
-and a local version label such as ``+cu130`` is ignored on either side. A
-dependency declared more than once takes the highest of its lower bounds. Only
-``>=``, ``~=`` and ``==`` give a lower bound: an exclusive ``>`` bound, or
-``===``, names no version the install could match exactly.
+``include-group`` entries). A requirement on the project itself, such as
+``kempnerforge[video]`` in a dependency group, stands for the requirements of
+the extras it names. A requirement whose environment marker does not hold
+here is skipped, one with extras is looked up by its distribution name, and a
+local version label such as ``+cu130`` is ignored on either side. A
+dependency declared more than once takes the highest of its lower bounds.
+Only ``>=``, ``~=`` and ``==`` give a lower bound: an exclusive ``>`` bound,
+or ``===``, names no version the install could match exactly.
 
 Exit codes:
     0: every dependency is installed at its lower bound.
@@ -75,22 +77,54 @@ def _group(groups: Mapping[str, Any], name: str, seen: tuple[str, ...] = ()) -> 
     return found
 
 
+def _extra(project: Mapping[str, Any], name: str) -> list[str]:
+    """One extra's requirement strings, found by its normalized name."""
+    optional = project.get("optional-dependencies", {})
+    key = {canonicalize_name(extra): extra for extra in optional}.get(canonicalize_name(name))
+    if key is None:
+        raise UsageError(f"pyproject.toml has no extra {name!r}")
+    return list(optional[key])
+
+
+def _expand_self_references(
+    project: Mapping[str, Any], requirements: Iterable[Requirement], expanded: set[str]
+) -> list[Requirement]:
+    """The requirements, each one on the project itself replaced by those of its extras.
+
+    A self-reference whose environment marker does not hold here adds nothing, and an
+    extra already in ``expanded`` is not read again, so extras that name each other end.
+    """
+    own = canonicalize_name(project.get("name", ""))
+    found: list[Requirement] = []
+    for requirement in requirements:
+        if not own or canonicalize_name(requirement.name) != own:
+            found.append(requirement)
+            continue
+        if requirement.marker is not None and not requirement.marker.evaluate():
+            continue
+        for extra in sorted(map(canonicalize_name, requirement.extras)):
+            if extra not in expanded:
+                expanded.add(extra)
+                nested = [Requirement(text) for text in _extra(project, extra)]
+                found.extend(_expand_self_references(project, nested, expanded))
+    return found
+
+
 def declared_requirements(
     pyproject: Mapping[str, Any], groups: Sequence[str] = (), extras: Sequence[str] = ()
 ) -> list[Requirement]:
-    """The runtime dependencies, then those of each named extra and dependency group."""
+    """The runtime dependencies, then those of each named extra and dependency group.
+
+    A requirement on the project itself, such as a group's ``kempnerforge[video]``, is
+    replaced by the requirements of the extras it names: it declares no bound of its own.
+    """
     project = pyproject.get("project", {})
     found = list(project.get("dependencies", []))
-    optional = project.get("optional-dependencies", {})
-    by_extra = {canonicalize_name(key): key for key in optional}
     for extra in extras:
-        key = by_extra.get(canonicalize_name(extra))
-        if key is None:
-            raise UsageError(f"pyproject.toml has no extra {extra!r}")
-        found.extend(optional[key])
+        found.extend(_extra(project, extra))
     for group in groups:
         found.extend(_group(pyproject.get("dependency-groups", {}), group))
-    return [Requirement(text) for text in found]
+    return _expand_self_references(project, [Requirement(text) for text in found], set())
 
 
 def lower_bound(requirement: Requirement) -> Version | None:

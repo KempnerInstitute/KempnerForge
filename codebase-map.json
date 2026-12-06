@@ -1924,7 +1924,7 @@
       ]
     },
     "scripts/check_dependency_floors.py": {
-      "purpose": "Floor-leg check that each dependency pyproject.toml declares ([project].dependencies plus each --group and --extra named) is installed at exactly its lower bound; names each one at another version, missing, or declaring no inclusive lower bound. Handles extras, environment markers, include-group and local version labels such as +cu130 on either side",
+      "purpose": "Floor-leg check that each dependency pyproject.toml declares ([project].dependencies plus each --group and --extra named) is installed at exactly its lower bound; names each one at another version, missing, or declaring no inclusive lower bound. Handles extras, environment markers, include-group, a requirement on the project itself (a group's kempnerforge[video] stands for that extra's requirements) and local version labels such as +cu130 on either side",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_check_dependency_floors.py"
@@ -2568,14 +2568,14 @@
       },
       "tests/unit/test_check_dependency_floors.py": {
         "classes": [
-          "TestDeclaredRequirements(5)",
+          "TestDeclaredRequirements(9)",
           "TestLowerBound(1)",
           "TestFloors(4)",
           "TestCheck(3)",
-          "TestMain(4)",
+          "TestMain(5)",
           "TestThisRepo(2)"
         ],
-        "count": 19
+        "count": 24
       },
       "tests/unit/test_checkpoint_numpy.py": {
         "classes": [
