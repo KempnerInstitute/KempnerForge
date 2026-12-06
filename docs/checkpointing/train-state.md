@@ -44,7 +44,7 @@ Entry points, both in
 
 ```python
 # manager.py, inside save() (abridged)
-per_rank, gather_error = self._gather_rank_states(dataloader)  # every rank
+per_rank, gather_error = self._gather_rank_states(dataloader, error)  # every rank
 if error is None:
     error = gather_error
 
