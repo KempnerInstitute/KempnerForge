@@ -58,7 +58,11 @@ class SoftmaxTopKRouter(nn.Module):
     Stores ``aux_loss`` and ``expert_counts`` as side effects of each forward
     call for collection by the training loop and metrics, except in the recompute
     of an activation-checkpointed block (see ``Recomputing``).
+
+    ``muon_exempt`` leaves the gate to Muon's AdamW fallback unless ``optimizer.muon_router``.
     """
+
+    muon_exempt = "router"
 
     def __init__(self, dim: int, num_experts: int, top_k: int) -> None:
         super().__init__()
@@ -123,7 +127,8 @@ class SigmoidTopKRouter(nn.Module):
     ``derived_buffers`` names the buffers a load derives from the other state
     when a checkpoint lacks them.
 
-    ``always_frozen`` names the parameters that ``freeze_params`` never unfreezes.
+    ``always_frozen`` names the parameters that ``freeze_params`` never unfreezes, and
+    ``muon_exempt`` leaves the gate to Muon's AdamW fallback unless ``optimizer.muon_router``.
 
     Optional enhancements (all disabled by default for backward compatibility):
 
@@ -135,6 +140,7 @@ class SigmoidTopKRouter(nn.Module):
     """
 
     always_frozen = ("expert_bias",)
+    muon_exempt = "router"
     derived_buffers = ("fp32_ema_bits", "fp32_bias_bits")
     expert_ema: torch.Tensor
     pending_counts: torch.Tensor
