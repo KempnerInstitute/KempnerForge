@@ -485,16 +485,17 @@ class TestOnNanStep:
     the step's gradients and before it stops on ``rollback_recommended``."""
 
     def test_each_skipped_step_fires_it_once_with_its_step_and_count(self, monkeypatch):
-        """The iterations that start at steps 1 and 2 are skipped, so steps 2 and 3 fire it and
-        the others fire ``on_step_end``: each step number reaches one of the two hooks."""
+        """The iterations that start at steps 1, 2 and 4 are skipped, so steps 2, 3 and 5 fire it
+        and the others fire ``on_step_end``: each step number reaches one of the two hooks, and
+        the good step 4 starts the count of NaN steps in a row again."""
         recorder = NaNStepRecorder()
-        run = _train(monkeypatch, [recorder], nan_steps={1, 2}, max_steps=6)
+        run = _train(monkeypatch, [recorder], nan_steps={1, 2, 4}, max_steps=6)
         assert recorder.events == [
             ("step_end", 1),
             ("nan_step", 2, 1, False),
             ("nan_step", 3, 2, False),
             ("step_end", 4),
-            ("step_end", 5),
+            ("nan_step", 5, 1, False),
             ("step_end", 6),
             ("train_end", 6),
         ]
