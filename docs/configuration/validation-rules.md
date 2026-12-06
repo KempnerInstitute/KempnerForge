@@ -653,14 +653,19 @@ When `distributed.tp > 1`:
   counts too (see
   [VLM architectures under tensor parallelism](#vlm-architectures-under-tensor-parallelism))
 
-### FP8 + TP
+### FP8 + TP + PP
 
 ```
-train.is_fp8 && distributed.tp > 1  →  ValueError
+train.is_fp8 && distributed.tp > 1 && distributed.pp > 1  →  ValueError
 ```
 
-Rationale in the error message: `torchao.Float8Linear` does not compose
-with DTensor sharding today.
+FP8 trains with tensor parallelism: the build converts the model to
+float8 before the TP plan, which gives each converted projection
+torchao's float8 styles (see
+[Tensor parallelism § FP8](../distributed/tensor-parallelism.md#fp8)).
+Pipeline stages with both have not been tested, so the combination is
+refused; FP8 with PP alone, or with TP alone, passes. The error names
+both degrees, such as `(distributed.tp=4, distributed.pp=2)`.
 
 ### FP8 geometry
 
@@ -675,8 +680,9 @@ head has `model.dim` on one side, so with any other `dim` no layer
 could run in FP8. Other unaligned layers are not errors: `k_proj` and
 `v_proj` with a small `n_kv_heads * head_dim`, an output head with a
 `vocab_size` such as 50257, or an explicit `ffn_hidden_dim` that is not
-a multiple of 16 stay in bf16, and `apply_float8` names them in a
-startup warning (see
+a multiple of 16 stay in bf16, as does, under tensor parallelism, a
+projection whose shard on each rank is not a multiple of 16, and
+`apply_float8` names them in a startup warning (see
 [FP8 § Exclusion rules](../distributed/fp8.md#exclusion-rules)).
 
 The second rule covers the weight gradient. torchao computes it as

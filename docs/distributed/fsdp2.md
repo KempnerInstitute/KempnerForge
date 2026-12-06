@@ -312,8 +312,8 @@ Non-PP path:
 
 ```
 model = build_model(...)                   # on device, not meta
+apply_float8(model)                         # optional: converts nn.Linear
 apply_expert_parallel(model, mesh)          # MoE only — partitions experts
-apply_float8(model)                         # optional — converts nn.Linear
 apply_ac(model, mode)                       # optional — wraps blocks / attention
 apply_fsdp2(model, mesh, mp_policy)         # shards remaining params
 ```
@@ -322,9 +322,9 @@ TP-enabled path:
 
 ```
 with torch.device("meta"): model = build_model(...)
+apply_float8(model, tp=tp)                  # optional: before TP, checks each rank's shard
 apply_tensor_parallel(model, mesh)          # shards Linears with DTensor
 apply_expert_parallel(model, mesh)
-apply_float8(model)
 apply_ac(model, mode)
 apply_fsdp2(model, mesh, mp_policy)
 model.to_empty(device=device)               # materialize on GPU
