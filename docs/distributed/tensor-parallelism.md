@@ -17,9 +17,9 @@ Per `TransformerBlock`:
 | `mlp.down_proj` | `RowwiseParallel` | Gather hidden, reduce-scatter |
 | `attention_norm`, `mlp_norm` | `SequenceParallel` | Norm computed on sequence-sharded input (see below) |
 
-MoE blocks omit the MLP entries: experts are replicated across TP
-(TP doesn't shard expert weights), EP handles that dimension
-separately.
+MoE blocks omit the MLP entries: an `MoEMLP`'s experts are replicated
+across TP, and EP handles that dimension separately (MoMa's experts are
+split, as described below).
 
 Per `CrossAttentionBlock` (the `cross_attention` VLM arch, in
 `model.cross_attention_layers`), always without SequenceParallel:

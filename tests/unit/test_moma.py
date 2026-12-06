@@ -887,6 +887,7 @@ def _tp_placement(param: torch.Tensor):
 
 
 def _check_tp_shards_attention_and_experts(rank: int, world: int, port: int, layout: str) -> None:
+    torch.set_num_threads(1)
     with gloo_group(rank, world, port):
         torch.manual_seed(0)
         model = _moma_tp_model(gumbel_noise=True)
@@ -943,6 +944,7 @@ def _check_tp_shards_attention_and_experts(rank: int, world: int, port: int, lay
 def _check_tp_ranks_share_the_routing_noise(
     rank: int, world: int, port: int, layout: str, ac: str
 ) -> None:
+    torch.set_num_threads(1)
     with gloo_group(rank, world, port):
         torch.manual_seed(0)
         model = _moma_tp_model(gumbel_noise=True)
@@ -981,6 +983,7 @@ def _check_tp_ranks_share_the_routing_noise(
 
 
 def _check_each_tp_group_takes_its_first_ranks_noise(rank: int, world: int, port: int) -> None:
+    torch.set_num_threads(1)
     with gloo_group(rank, world, port):
         sizes, names = TP_LAYOUTS["dp_shard2_tp2"]
         mesh = init_device_mesh("cpu", sizes, mesh_dim_names=names)["tp"]
@@ -1006,7 +1009,8 @@ class TestMoMaTensorParallel:
     every parameter's full gradient, a batch whose image positions are all padding included
     (its image experts get zero gradients). In training, every TP rank adds the routing
     noise of its group's first rank, so the ranks pick the same tokens even when their random
-    number streams differ."""
+    number streams differ. Each rank runs one intra-op thread, since the ranks share the CPU
+    and more threads per rank make the steps time out under load."""
 
     @pytest.mark.parametrize("layout", sorted(TP_LAYOUTS))
     def test_the_attention_and_every_expert_are_sharded(self, layout):
