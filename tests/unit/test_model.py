@@ -1541,10 +1541,13 @@ def _check_sharded_meta_build(rank: int, world: int, port: int) -> None:
         model.init_weights_and_freqs()
         residual = config.init_std / math.sqrt(2.0 * config.n_layers)
         for name, moe in _moe_layers(model):
-            assert isinstance(moe.down_w, DTensor), name
-            down, up = moe.down_w.full_tensor(), moe.up_w.full_tensor()
-            assert down.std().item() == pytest.approx(residual, rel=0.05), f"{name}.down_w"
-            assert up.std().item() == pytest.approx(config.init_std, rel=0.05), f"{name}.up_w"
+            assert moe._is_swiglu, name
+            for attr in _PACKED_PROJECTIONS:
+                weight = getattr(moe, attr)
+                assert isinstance(weight, DTensor), f"{name}.{attr}"
+                expected = residual if attr == "down_w" else config.init_std
+                std = weight.full_tensor().std().item()
+                assert std == pytest.approx(expected, rel=0.05), f"{name}.{attr}"
 
 
 class TestPackedExpertInit:
@@ -1591,7 +1594,8 @@ class TestPackedExpertInit:
 
     def test_a_sharded_meta_build_draws_down_w_at_the_residual_std(self):
         """FSDP2 shards a meta build before init, as the build under tensor parallelism does,
-        so each packed weight is a DTensor that init draws whole."""
+        so each packed weight is a DTensor that init draws whole: ``down_w`` at the residual
+        std, ``gate_w`` and ``up_w`` at ``init_std``."""
         spawn(_check_sharded_meta_build, 2)
 
 
