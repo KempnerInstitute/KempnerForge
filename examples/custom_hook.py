@@ -3,19 +3,32 @@
 Demonstrates how to extend the training loop without forking train.py.
 Subclass ``TrainingHook`` and override only the methods you need.
 
-Usage:
-    # In your training script or config setup:
-    from examples.custom_hook import GradNormHistogramHook, LearningDynamicsHook
+``on_step_end`` runs before the loop clears the step's gradients, so the
+gradient hooks below read each parameter's clipped gradient. Every rank must
+run them: under FSDP2 or tensor parallelism each value they read is reduced
+over the ranks, a collective, and only the rank with a WandB run logs it.
 
-    hooks = [GradNormHistogramHook(), LearningDynamicsHook()]
-    hook_runner = HookRunner(hooks)
+Usage:
+    from examples.custom_hook import GradNormHistogramHook, LearningDynamicsHook
+    from kempnerforge.training import run_training
+    from kempnerforge.training.hooks import HookRunner
+
+    run_training(config, hooks=HookRunner([GradNormHistogramHook(), LearningDynamicsHook()]))
 """
 
 from __future__ import annotations
 
+import math
+
 import torch
+from torch.distributed.tensor import DTensor
 
 from kempnerforge.training.hooks import StepContext, TrainingHook
+
+
+def _value(scalar: torch.Tensor) -> float:
+    """A scalar's value; one computed from a DTensor is first reduced over its ranks."""
+    return (scalar.full_tensor() if isinstance(scalar, DTensor) else scalar).item()
 
 
 class GradNormHistogramHook(TrainingHook):
@@ -35,7 +48,7 @@ class GradNormHistogramHook(TrainingHook):
         grad_norms: dict[str, float] = {}
         for name, param in ctx.model.named_parameters():
             if param.grad is not None:
-                grad_norms[f"grad_norm/{name}"] = param.grad.norm().item()
+                grad_norms[f"grad_norm/{name}"] = _value(param.grad.norm())
 
         try:
             import wandb
@@ -51,6 +64,8 @@ class LearningDynamicsHook(TrainingHook):
 
     Reports per-layer weight norms and gradient SNR (mean/std of gradients),
     which helps identify layers that are undertrained or have noisy gradients.
+    The mean comes from the gradient's sum and the std from the norm of the
+    gradient minus that mean, so a sharded gradient is never gathered whole.
     """
 
     def __init__(self, interval: int = 100) -> None:
@@ -62,11 +77,11 @@ class LearningDynamicsHook(TrainingHook):
 
         metrics: dict[str, float] = {}
         for name, param in ctx.model.named_parameters():
-            metrics[f"weight_norm/{name}"] = param.data.norm().item()
+            metrics[f"weight_norm/{name}"] = _value(param.data.norm())
             if param.grad is not None:
-                grad = param.grad
-                mean = grad.mean().item()
-                std = grad.std().item()
+                n = param.grad.numel()
+                mean = _value(param.grad.sum()) / n
+                std = _value((param.grad - mean).norm()) / math.sqrt(max(n - 1, 1))
                 metrics[f"grad_snr/{name}"] = abs(mean) / (std + 1e-8)
 
         try:
