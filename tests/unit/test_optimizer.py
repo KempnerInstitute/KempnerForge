@@ -879,6 +879,24 @@ class TestMuonRouting:
         assert "router" not in logged
         assert "output_head" not in logged
 
+    def test_build_skips_the_names_without_debug_logging(self, caplog, monkeypatch):
+        """Above debug level, the build neither computes nor logs the names it orthogonalizes,
+        whole or one expert at a time."""
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        looked_up = []
+
+        def name_patterns(model: nn.Module, params: list[torch.Tensor]) -> str:
+            looked_up.append(params)
+            return ""
+
+        monkeypatch.setattr("kempnerforge.training.optimizer._name_patterns", name_patterns)
+        model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        with caplog.at_level(logging.INFO, logger="kempnerforge.training.optimizer"):
+            build_optimizer(model, OptimizerConfig(name="muon"))
+        levels = [r.levelno for r in caplog.records if r.name == "kempnerforge.training.optimizer"]
+        assert levels and logging.DEBUG not in levels
+        assert looked_up == []
+
     @pytest.mark.parametrize("muon_packed_experts", [None, False, True])
     def test_packed_experts_follow_muon_packed_experts(self, muon_packed_experts):
         """Packed 3-D expert weights go to Muon in batched groups after the others, by default
