@@ -60,6 +60,21 @@ def window_oracle(
     return torch.tensor(rows, dtype=torch.bool)
 
 
+def cached_window_oracle(window: int, valid: list[bool], appended: int) -> torch.Tensor:
+    """The rows of the last ``appended`` positions, each seeing the last ``W`` valid keys up to it.
+
+    The window counts valid keys, not positions, so a skipped key uses none of it. A query
+    row left with nothing visible is unmasked.
+    """
+    keys = len(valid)
+    rows = []
+    for q in range(keys - appended, keys):
+        seen = [k for k in range(q + 1) if valid[k]][-window:]
+        row = [k in seen for k in range(keys)]
+        rows.append(row if any(row) else [True] * keys)
+    return torch.tensor(rows, dtype=torch.bool)
+
+
 def _from_visible(visible: list[set[int]]) -> torch.Tensor:
     return torch.tensor([[k in keys for k in range(len(visible))] for keys in visible])
 
@@ -245,6 +260,7 @@ class TestSdpaWarning:
 DOCS = [0, 0, 0, 1, 1, 1, 1, 2, 2, 2]
 GROUPS = [3, 3, 3, -1, 5, -1, 5, -1, -1, 3]
 PADDING = [True, False, True, True, True, False, True, True, True, True]
+RIGHT_PADDED = [True] * 6 + [False] * 3 + [True]
 
 
 class TestWindowMask:
@@ -269,6 +285,12 @@ class TestWindowMask:
     def test_the_oracle_matches_the_hand_table(self, name):
         ids, window, visible = self.HAND_TABLES[name]
         assert torch.equal(window_oracle(5, window, **ids), _from_visible(visible))
+
+    def test_the_cached_oracle_matches_the_hand_table(self):
+        """Three prompt keys, two skipped slots, then two appended tokens, at W = 3."""
+        valid = [True, True, True, False, False, True, True]
+        expected = torch.tensor([[k in keys for k in range(7)] for keys in ({1, 2, 5}, {2, 5, 6})])
+        assert torch.equal(cached_window_oracle(3, valid, 2), expected)
 
     @pytest.mark.parametrize("backend", ["sdpa", "flex"])
     @pytest.mark.parametrize("key_padding", [None, PADDING], ids=["all_keys", "padding"])
@@ -352,14 +374,23 @@ class TestWindowMask:
         assert int(blocks_read(causal).max()) == 8
 
     @pytest.mark.parametrize("appended", [1, 3, 10])
-    @pytest.mark.parametrize("key_padding", [None, PADDING], ids=["all_keys", "padding"])
-    def test_the_cached_mask_is_the_last_rows_of_the_full_mask(self, appended, key_padding):
-        valid = torch.tensor([key_padding or [True] * 10, key_padding or [True] * 10])
-        mask = build_cached_attention_mask(seq_len=appended, valid_keys=valid, sliding_window=4)
-        expected = window_oracle(10, 4, key_padding=key_padding)[10 - appended :]
+    @pytest.mark.parametrize(
+        "key_padding", [None, PADDING, RIGHT_PADDED], ids=["all_keys", "padding", "right_padded"]
+    )
+    def test_the_cached_mask_keeps_the_last_window_of_valid_keys(self, appended, key_padding):
+        """With every key valid, these are the last rows of the full mask.
+
+        The window counts valid keys, not cache slots, so a skipped key uses none of it,
+        and each row of the batch counts its own.
+        """
+        valid_rows = [key_padding or [True] * 10, [True] * 10]
+        mask = build_cached_attention_mask(
+            seq_len=appended, valid_keys=torch.tensor(valid_rows), sliding_window=4
+        )
         assert mask.shape == (2, 1, appended, 10)
-        assert torch.equal(mask[0, 0], expected)
-        assert torch.equal(mask[1, 0], expected)
+        for row, valid in enumerate(valid_rows):
+            assert torch.equal(mask[row, 0], cached_window_oracle(4, valid, appended))
+        assert torch.equal(mask[1, 0], window_oracle(10, 4)[10 - appended :])
 
     def test_a_window_below_one_is_refused(self):
         with pytest.raises(ValueError, match="sliding_window must be a positive number"):
@@ -473,7 +504,7 @@ class TestWindowedAttention:
 
 
 class TestKVCacheDecode:
-    """Decoding against a cache attends to the last ``W`` positions, as the full forward does."""
+    """Decoding against a cache attends to the last ``W`` keys, as the full forward does."""
 
     @staticmethod
     def _caches(model: Transformer, batch: int) -> list[KVCache]:
@@ -511,6 +542,54 @@ class TestKVCacheDecode:
             unwindowed = _model(None, backend, n_kv_heads=2)(tokens)
         torch.testing.assert_close(torch.cat(parts, dim=1), full, rtol=1e-5, atol=1e-5)
         assert not torch.allclose(full[:, 6:], unwindowed[:, 6:], rtol=1e-3, atol=1e-3)
+
+    @pytest.mark.parametrize("window", [3, 6])
+    @pytest.mark.parametrize("prompt_len", [2, 5, 7])
+    @pytest.mark.parametrize("side", ["right", "left"])
+    def test_a_padded_row_decodes_as_it_does_alone(self, side, prompt_len, window):
+        """A prompt padded to the batch's width of 10 matches the same row run alone.
+
+        ``valid_keys`` drops the padding and ``position_ids`` continue each row's own
+        positions. The window counts valid keys, so right padding uses none of it; left
+        padding sits before the prompt, outside every window.
+        """
+        model = _model(window, n_kv_heads=2)
+        width, steps = 10, 4
+        rows = [_tokens(1, width + steps, seed=3)[0], _tokens(1, prompt_len + steps, seed=4)[0]]
+        lengths = torch.tensor([width, prompt_len])
+        pad = width - prompt_len
+        prompt = torch.zeros(2, width, dtype=torch.long)
+        prompt[0] = rows[0][:width]
+        valid = torch.ones(2, width, dtype=torch.bool)
+        positions = torch.arange(width).repeat(2, 1)
+        if side == "right":
+            prompt[1, :prompt_len] = rows[1][:prompt_len]
+            valid[1, prompt_len:] = False
+            short = slice(0, prompt_len)
+        else:
+            prompt[1, pad:] = rows[1][:prompt_len]
+            valid[1, :pad] = False
+            positions[1] = (torch.arange(width) - pad).clamp(min=0)
+            short = slice(pad, width)
+        caches = self._caches(model, batch=2)
+        with torch.no_grad():
+            alone = [model(row.unsqueeze(0))[0] for row in rows]
+            logits = model(prompt, kv_caches=caches, valid_keys=valid, position_ids=positions)
+            torch.testing.assert_close(logits[0], alone[0][:width])
+            torch.testing.assert_close(logits[1, short], alone[1][:prompt_len])
+            for step in range(steps):
+                valid = torch.cat([valid, torch.ones(2, 1, dtype=torch.bool)], dim=1)
+                token = torch.stack(
+                    [row[n + step] for row, n in zip(rows, lengths.tolist(), strict=True)]
+                )
+                logits = model(
+                    token.unsqueeze(1),
+                    kv_caches=caches,
+                    valid_keys=valid,
+                    position_ids=(lengths + step).unsqueeze(1),
+                )
+                for index, n in enumerate(lengths.tolist()):
+                    torch.testing.assert_close(logits[index, 0], alone[index][n + step])
 
 
 class TestPipelineStage:

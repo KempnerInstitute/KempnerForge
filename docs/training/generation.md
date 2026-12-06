@@ -80,9 +80,13 @@ bf16` that's ~2 GB of KV cache — easily fits on a single H200 but
 watch the budget for larger batches or longer contexts.
 
 Under `model.sliding_window`, each new token attends to the last
-`sliding_window` positions only, so decoding matches the full forward, but
-the cache still holds all `total_len` positions: a cache of
-`sliding_window` slots is not implemented.
+`sliding_window` keys only, its own included, so decoding matches the full
+forward, but the cache still holds all `total_len` positions: a cache of
+`sliding_window` slots is not implemented. A decode loop of your own that
+passes `valid_keys` to `Transformer.forward`, to skip the padding of prompts
+of different lengths, gets a window that counts the keys `valid_keys` keeps
+rather than cache slots, so a row padded on the right decodes as it would
+alone.
 
 ## Stop criteria
 

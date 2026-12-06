@@ -556,7 +556,7 @@
       "functions": [
         "flex_attention_fn(compiled) -> Callable  # torch.compile'd on CUDA, eager on CPU",
         "build_attention_mask(*, backend, batch, seq_len, device, doc_ids, group_ids, key_padding_mask, sliding_window) -> Tensor | BlockMask | None  # the one mask per forward; never None while a window is set",
-        "build_cached_attention_mask(*, seq_len, valid_keys, sliding_window) -> Tensor  # tokens appended to a filled KVCache, within the window",
+        "build_cached_attention_mask(*, seq_len, valid_keys, sliding_window) -> Tensor  # tokens appended to a filled KVCache, each within the last sliding_window valid keys (counted in valid keys, not cache slots)",
         "build_dense_attention_mask(*, batch, seq_len, device, doc_ids, group_ids, key_padding_mask, sliding_window) -> Tensor | None  # the SDPA form",
         "build_doc_causal_block_mask(doc_ids, device, group_ids=None, *, sliding_window=None, seq_len=None) -> BlockMask  # block-diagonal causal, narrowed to the window, skipping the blocks outside it",
         "use_dynamic_flex_shapes(enabled) -> None  # select the flex pair compiled for a varying batch size (packed VLM runs) or the pinned-shape pair"
@@ -2189,13 +2189,13 @@
         "classes": [
           "TestConfig(9)",
           "TestSdpaWarning(2)",
-          "TestWindowMask(9)",
+          "TestWindowMask(10)",
           "TestWindowedAttention(7)",
-          "TestKVCacheDecode(1)",
+          "TestKVCacheDecode(2)",
           "TestPipelineStage(2)",
           "TestMFU(2)"
         ],
-        "count": 32
+        "count": 34
       },
       "tests/unit/test_loss.py": {
         "classes": [

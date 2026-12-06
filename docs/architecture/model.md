@@ -120,8 +120,8 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    instead. With `valid_keys` or a sliding window, a forward on a filled
    cache, of one token or several, uses the dense mask from
    `kempnerforge.model.masking.build_cached_attention_mask` instead: the same
-   end-aligned causal triangle, narrowed to each row's valid keys and to the
-   window.
+   end-aligned causal triangle, narrowed to each row's valid keys and then to
+   the last `W` of those.
 
 A further, slower path fires only when `capture_attention_weights=True`:
 `_attention_with_weights` computes `softmax(Q·Kᵀ / √d)` manually so
@@ -154,10 +154,12 @@ model does:
   the blocks outside the band are skipped: at `seq_len = 1024` and `W = 128`,
   each 128-query block reads at most 2 key blocks, where causal attention
   reads up to 8.
-- Decoding against a KV cache attends to the last `W` positions through
-  `build_cached_attention_mask`, so it matches the full forward. The cache
-  still holds every position up to its `max_seq_len`; a cache of `W` slots
-  is not implemented.
+- Decoding against a KV cache attends to the last `W` keys through
+  `build_cached_attention_mask`, so it matches the full forward. With
+  `valid_keys` the window counts the keys `valid_keys` keeps, not cache
+  slots, so a row of a batch padded on the right decodes as it would alone,
+  as one padded on the left does. The cache still holds every position up to
+  its `max_seq_len`; a cache of `W` slots is not implemented.
 - A window of at least `seq_len` attends as no window does, but still builds
   a mask.
 - MFU counts `min(seq_len, W)` positions in the attention term (see

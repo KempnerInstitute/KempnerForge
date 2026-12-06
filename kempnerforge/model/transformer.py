@@ -522,8 +522,9 @@ class Transformer(nn.Module):
                 the cached ones; without caller positions or a rotation
                 their RoPE positions continue from the cache fill level.
                 Under ``model.sliding_window`` each appended token attends to
-                the last ``sliding_window`` positions only, though the cache
-                keeps every position. Cross-arg invariant:
+                the last ``sliding_window`` keys only, its own included (see
+                ``valid_keys``), though the cache keeps every position.
+                Cross-arg invariant:
                 ``kv_caches`` forbids ``modality.prefix_embeds``,
                 ``modality.output_slice``, ``modality.image_features``,
                 ``modality.modality_ids``, ``modality.key_padding_mask`` and
@@ -535,7 +536,13 @@ class Transformer(nn.Module):
                 seq_len)`` over the keys the caches hold after this forward,
                 ``True`` = attend. Only with ``kv_caches``: it lets rows of
                 one batch skip keys of their own, e.g. the right padding of a
-                prefill whose prompts differ in length.
+                prefill whose prompts differ in length. Under
+                ``model.sliding_window`` a token appended to filled caches
+                counts its window in the keys ``valid_keys`` keeps, not in
+                cache slots, so the skipped keys use none of it and a
+                right-padded row decodes as it would alone. A prefill into
+                empty caches counts positions, which comes to the same for
+                prompts padded on the right or on the left.
             doc_ids: Optional per-token document IDs for packed sequences,
                 shape ``(batch, seq_len)`` over the residual stream. Enables
                 block-diagonal causal attention that isolates documents within

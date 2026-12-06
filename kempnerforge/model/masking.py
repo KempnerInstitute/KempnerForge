@@ -7,7 +7,9 @@ AND (causal(q, k) OR same_nonnegative_group(q, k)) AND valid_key(k)``
 
 where ``causal(q, k)`` is ``k <= q``, narrowed to ``q - k < W`` by a sliding
 window of ``W`` positions. The window narrows only the causal term, so tokens
-that share a group still see each other at any distance.
+that share a group still see each other at any distance. Tokens appended to a
+filled KV cache count their window in valid keys instead, so the keys a row
+skips use none of it (``build_cached_attention_mask``).
 
 ``build_attention_mask`` materializes it once per forward, in whichever form
 the configured backend consumes: a FlexAttention ``BlockMask`` under
@@ -201,16 +203,19 @@ def build_cached_attention_mask(
     """Dense mask for ``seq_len`` tokens appended to a filled ``KVCache``.
 
     Each appended token sees every cached key and the appended keys up to its
-    own position, or only the last ``sliding_window`` of those, narrowed to the
-    keys ``valid_keys`` marks, so a row of a batch can skip cached padding. A
-    query left with no key is unmasked, as in ``build_dense_attention_mask``.
+    own position, narrowed to the keys ``valid_keys`` marks, so a row of a
+    batch can skip cached padding. ``sliding_window`` then keeps only the last
+    ``sliding_window`` of the keys left, the token's own included. The window
+    counts valid keys, not cache slots, so the keys a row skips use none of it
+    and a right-padded row decodes as it would alone. A query left with no key
+    is unmasked, as in ``build_dense_attention_mask``.
 
     Args:
         seq_len: Number of tokens appended by this forward.
         valid_keys: Bool ``(batch, cached + seq_len)`` over the keys after the
             append; ``True`` = attend.
-        sliding_window: Optional number of positions each appended token sees,
-            its own included, as in ``build_attention_mask``.
+        sliding_window: Optional number of valid keys each appended token sees,
+            its own included.
 
     Returns:
         Bool tensor of shape ``(batch, 1, seq_len, cached + seq_len)``.
@@ -228,8 +233,12 @@ def build_cached_attention_mask(
     if keys < seq_len:
         raise ValueError(f"valid_keys covers {keys} keys, fewer than the {seq_len} appended")
     _validate_sliding_window(sliding_window)
-    causal = _causal_term(seq_len, keys, valid_keys.device, sliding_window)
+    causal = _causal_term(seq_len, keys, valid_keys.device, None)
     mask = causal.unsqueeze(0).unsqueeze(0) & valid_keys.unsqueeze(1).unsqueeze(1)
+    if sliding_window is not None:
+        ordinal = valid_keys.cumsum(dim=-1)
+        cutoff = ordinal[:, keys - seq_len :] - sliding_window
+        mask = mask & (ordinal.unsqueeze(1) > cutoff.unsqueeze(-1)).unsqueeze(1)
     return mask | ~mask.any(dim=-1, keepdim=True)
 
 
