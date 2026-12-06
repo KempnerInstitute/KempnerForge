@@ -204,6 +204,35 @@ registered `mlp` names. List the module in `plugins`, or import it at
 the top of your entry point before it calls `load_config`.
 ```
 
+## Mark what Muon leaves to AdamW
+
+With `optimizer.name = "muon"`, Muon orthogonalizes the weight of every
+`nn.Linear` and, one expert at a time, the packed expert weights of every
+`MoEMLP`, and leaves the other parameters to its AdamW fallback (see
+[Optimizers § `muon`](../training/optimizers.md#muon)). A module keeps its
+parameters on the fallback by setting `muon_exempt`: `OutputHead` sets
+`"always"`, and the routers set `"router"`, which keeps a gate on AdamW
+unless `optimizer.muon_router = true`. A model registered with
+`registry.register_model` whose head or MoE block is built from its own
+classes marks them the same way:
+
+```python
+import torch.nn as nn
+from kempnerforge.model.router import SoftmaxTopKRouter
+
+class MyModel(nn.Module):
+    def __init__(self, dim: int, vocab_size: int, num_experts: int) -> None:
+        super().__init__()
+        self.router = SoftmaxTopKRouter(dim, num_experts, top_k=2)
+        self.head = nn.Linear(dim, vocab_size, bias=False)
+        self.head.muon_exempt = "always"
+```
+
+The in-tree router needs nothing: its class sets `"router"`. A head
+class of your own can set `muon_exempt = "always"` as a class attribute
+instead. The marker covers the module's submodules, and an unmarked
+`nn.Linear` head is orthogonalized like any hidden matrix.
+
 ## What's *not* registered
 
 `TransformerBlock` itself is **hardcoded**, not registered. There's no
