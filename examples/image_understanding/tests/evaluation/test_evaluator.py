@@ -8,13 +8,13 @@ import os
 import statistics
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -35,6 +35,7 @@ from evaluation.evaluator import (
     evaluate_checkpoint,
     merge_records,
     read_row,
+    score_corpus,
     shard_batches,
     summarize,
     token_budgets,
@@ -46,7 +47,7 @@ from evaluation.inputs import (
     build_renderer,
     document_inputs,
 )
-from evaluation.scorers import SCORERS, Scorer, anls
+from evaluation.scorers import SCORERS, Scorer, anls, cider_d
 from evaluation.tasks import READERS, EvalTask, build_reader, load_tasks
 from image_text.document import Document, Turn
 from image_text.render import ChatRenderer, UnrenderableDocumentError
@@ -569,6 +570,163 @@ class TestSummarize:
             summarize(self.TASK, records)
 
 
+CAPTION_PROMPT = "what is shown in the image ?"
+OTHER_CAPTIONS = (
+    "a red square",
+    "a blue circle left of a green square",
+    "two big dogs and one small cat",
+    "it is a bird",
+    "a small blue square",
+)
+
+
+def _caption_task(
+    tmp_path: Path, captions: Sequence[Sequence[str]], name: str = "captions"
+) -> Path:
+    """Writes a split in the Karpathy val layout, image ``i`` with ``captions[i]``, and its task."""
+    root = tmp_path / name
+    root.mkdir()
+    rows = []
+    for row, texts in enumerate(captions):
+        Image.new("RGB", (8, 6), (40 * row % 256, 90, 25 * row % 256)).save(root / f"{row}.png")
+        rows.append({"image": f"{row}.png", "caption": list(texts)})
+    (root / "annotations.json").write_text(json.dumps(rows))
+    path = tmp_path / f"{name}.toml"
+    path.write_text(
+        f'[[tasks]]\nname = "{name}"\nreader = "coco_captions"\nscorer = "cider"\n'
+        f"max_new_tokens = 6\n\n[tasks.reader_args]\n"
+        f'annotation_file = "{root / "annotations.json"}"\nimage_root = "{root}"\n'
+        f'prompt = "{CAPTION_PROMPT}"\n'
+    )
+    return path
+
+
+def _captions_with_the_runs_own(run: Run, tmp_path: Path, rows: int) -> list[list[str]]:
+    """Five captions for each of ``rows`` images, one of them the run's own for every second image.
+
+    The run's caption of an image is what it decodes for it, so those rows share
+    n-grams with their references and score above 0.
+    """
+    first = _caption_task(tmp_path, [OTHER_CAPTIONS] * rows, name="first")
+    _evaluate(run, first, tmp_path / "first-results")
+    records = _predictions(tmp_path / "first-results", "first")
+    decoded = [record["prediction"].strip() for record in records]
+    own = [row for row in range(0, rows, 2) if decoded[row]]
+    assert own
+    return [
+        [decoded[row], *OTHER_CAPTIONS[1:]] if row in own else list(OTHER_CAPTIONS)
+        for row in range(rows)
+    ]
+
+
+class TestScoreCorpus:
+    CAPTIONS = EvalTask(
+        "captions",
+        "coco_captions",
+        "cider",
+        6,
+        {"annotation_file": "a", "image_root": "b", "prompt": CAPTION_PROMPT},
+    )
+    RECORDS = (
+        {
+            "row": 0,
+            "prediction": "a red square",
+            "answers": ["a red square", "a square"],
+            "score": 0.0,
+            "stopped": True,
+        },
+        {"row": 1, "skipped": UNREADABLE_ROW},
+        {
+            "row": 2,
+            "prediction": "a blue circle",
+            "answers": ["a blue circle"],
+            "score": 0.0,
+            "stopped": False,
+        },
+        {
+            "row": 3,
+            "prediction": "two dogs",
+            "answers": ["one cat", "two dogs"],
+            "score": 0.0,
+            "stopped": True,
+        },
+    )
+
+    def _with(self, monkeypatch: pytest.MonkeyPatch, scorer: Scorer) -> EvalTask:
+        monkeypatch.setitem(SCORERS, "together", scorer)
+        return dataclasses.replace(self.CAPTIONS, scorer="together")
+
+    def test_the_scored_rows_are_scored_together_and_the_skipped_ones_kept(self) -> None:
+        records = [dict(record) for record in self.RECORDS]
+        rescored = score_corpus(self.CAPTIONS, [], records)
+        scored = [records[0], records[2], records[3]]
+        expected = cider_d([r["prediction"] for r in scored], [r["answers"] for r in scored])
+        assert min(expected) > 0.0
+        assert [record.get("score") for record in rescored] == [
+            expected[0],
+            None,
+            expected[1],
+            expected[2],
+        ]
+        assert [{**r, "score": 0.0} if "score" in r else r for r in rescored] == records
+        assert records == list(self.RECORDS)
+
+    def test_a_scorer_without_a_corpus_leaves_the_records_as_they_are(self) -> None:
+        assert score_corpus(TestSummarize.TASK, [], self.RECORDS) == list(self.RECORDS)
+
+    def test_a_reader_with_references_is_scored_against_them(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Referenced(list):
+            def reference(self, row: int) -> list[str]:
+                return [f"reference {row}"]
+
+        seen: list[Any] = []
+
+        def corpus(predictions: Sequence[str], references: Sequence[Any]) -> list[float]:
+            seen.append((list(predictions), list(references)))
+            return [1.0] * len(predictions)
+
+        task = self._with(monkeypatch, Scorer(lambda prediction, reference: 0.0, corpus=corpus))
+        rescored = score_corpus(task, Referenced(), self.RECORDS)
+        assert seen == [
+            (
+                ["a red square", "a blue circle", "two dogs"],
+                [["reference 0"], ["reference 2"], ["reference 3"]],
+            )
+        ]
+        assert [record.get("score") for record in rescored] == [1.0, None, 1.0, 1.0]
+
+    def test_a_corpus_may_score_named_components(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def corpus(predictions: Sequence[str], references: Sequence[Any]) -> list[Any]:
+            return [MappingProxyType({"exact": 1.0, "close": 0.5})] * len(predictions)
+
+        task = self._with(monkeypatch, Scorer(lambda prediction, reference: {}, corpus=corpus))
+        rescored = score_corpus(task, [], self.RECORDS)
+        assert [record.get("score") for record in rescored] == [
+            {"exact": 1.0, "close": 0.5},
+            None,
+            {"exact": 1.0, "close": 0.5},
+            {"exact": 1.0, "close": 0.5},
+        ]
+        assert json.loads(json.dumps(rescored)) == rescored
+        assert summarize(task, rescored)["metrics"] == {"exact": 1.0, "close": 0.5}
+
+    def test_a_corpus_must_score_every_scored_row(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        task = self._with(
+            monkeypatch,
+            Scorer(lambda prediction, reference: 0.0, corpus=lambda predictions, references: [1.0]),
+        )
+        with pytest.raises(ValueError):
+            score_corpus(task, [], self.RECORDS)
+
+    def test_a_split_with_no_scored_row_is_left_for_summarize_to_refuse(self) -> None:
+        records = [{"row": 0, "skipped": UNREADABLE_ROW}]
+        assert score_corpus(self.CAPTIONS, [], records) == records
+        with pytest.raises(ValueError, match="task 'captions': none of its 1 rows was scored"):
+            summarize(self.CAPTIONS, records)
+
+
 class TestClearResults:
     def test_rank_zero_removes_the_marker_and_other_ranks_leave_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -872,6 +1030,46 @@ class TestEvaluateCheckpoint:
         assert merged == _predictions(tmp_path / "reference")
         summary = {**summarize(task, merged), "predictions": "predictions/docvqa.jsonl"}
         assert summary == reference["tasks"]["docvqa"]
+
+    def test_a_caption_task_scores_its_rows_with_the_weights_of_the_whole_split(
+        self, run: Run, tmp_path: Path
+    ) -> None:
+        captions = _captions_with_the_runs_own(run, tmp_path, rows=6)
+        output = tmp_path / "results"
+        results = _evaluate(run, _caption_task(tmp_path, captions), output, batch_size=4)
+        rows = _predictions(output, "captions")
+        scores = cider_d([row["prediction"] for row in rows], [row["answers"] for row in rows])
+        assert [(row["question"], row["answers"]) for row in rows] == [
+            (CAPTION_PROMPT, texts) for texts in captions
+        ]
+        assert [row["score"] for row in rows] == scores
+        assert max(scores) > 0.0
+        assert results["tasks"]["captions"]["metrics"] == {"score": statistics.fmean(scores)}
+        assert json.loads((output / "metrics.json").read_text()) == {
+            "captions/score": statistics.fmean(scores)
+        }
+
+    @pytest.mark.parametrize(("world_size", "batch_size"), [(2, 1), (3, 2)])
+    def test_the_shards_of_any_number_of_ranks_score_a_caption_task_as_one_rank(
+        self, run: Run, tmp_path: Path, world_size: int, batch_size: int
+    ) -> None:
+        tasks = _caption_task(tmp_path, _captions_with_the_runs_own(run, tmp_path, rows=7))
+        reference = _evaluate(run, tasks, tmp_path / "reference", batch_size=4)
+        (task,) = load_tasks(tasks)
+        per_rank = [
+            [
+                record
+                for batch in shard_batches(7, batch_size, rank, world_size)
+                for record in _batch_records(run, tasks, batch)
+            ]
+            for rank in range(world_size)
+        ]
+        merged = merge_records(per_rank, 7)
+        assert {record["score"] for record in merged} == {0.0}
+        rescored = score_corpus(task, build_reader(task), merged)
+        assert rescored == _predictions(tmp_path / "reference", "captions")
+        summary = {**summarize(task, rescored), "predictions": "predictions/captions.jsonl"}
+        assert summary == reference["tasks"]["captions"]
 
     def test_an_unsupported_config_is_refused_before_anything_is_read(
         self, write_config: Callable[..., Path], write_task: Callable[..., Path], tmp_path: Path
@@ -1306,6 +1504,19 @@ class TestSeveralRanks:
             str(run.step_dir.resolve()),
             json.loads((output / "metrics.json").read_text()),
         ]
+
+    def test_two_ranks_score_a_caption_task_as_one_process(self, run: Run, tmp_path: Path) -> None:
+        """Rank 0 scores the merged rows together, so the split's weights are one process's."""
+        tasks = _caption_task(tmp_path, _captions_with_the_runs_own(run, tmp_path, rows=7))
+        _evaluate(run, tasks, tmp_path / "one" / "results", batch_size=2)
+        output = tmp_path / "ranks" / "results"
+        output.parent.mkdir()
+        assert _spawn_ranks(2, run, tasks, output) == ["finished"] * 2
+        for name in ("results.json", "metrics.json", "predictions/captions.jsonl"):
+            assert (output / name).read_bytes() == (
+                tmp_path / "one" / "results" / name
+            ).read_bytes()
+        assert max(row["score"] for row in _predictions(output, "captions")) > 0.0
 
     def test_a_finished_rank_skips_the_interpreter_shutdown(
         self, run: Run, write_task: Callable[..., Path], tmp_path: Path
