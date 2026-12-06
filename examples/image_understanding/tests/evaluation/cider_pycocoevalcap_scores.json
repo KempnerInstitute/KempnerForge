@@ -1,0 +1,131 @@
+{
+  "source": "pycocoevalcap 1.2 from PyPI: pycocoevalcap.cider.cider.Cider() at its defaults (n=4, sigma=6.0), compute_score given each split's raw strings, no tokenizer; numpy 2.5.5, Python 3.12.11",
+  "splits": [
+    {
+      "name": "captions",
+      "score": 1.7992932825682304,
+      "rows": [
+        {
+          "case": "case and punctuation count",
+          "prediction": "A child pets a yak.",
+          "references": [
+            "a child pets a yak",
+            "A boy with an umbrella touches a yak.",
+            "a child petting a yak in a field"
+          ],
+          "score": 1.8455347787832244
+        },
+        {
+          "case": "a repeated n-gram is clipped",
+          "prediction": "a cat a cat a cat a cat",
+          "references": [
+            "a cat sits on a mat",
+            "a small cat on a mat",
+            "the cat is sitting on a red mat"
+          ],
+          "score": 0.41195350370521605
+        },
+        {
+          "case": "n-grams in no reference",
+          "prediction": "a horse grazing beside a purple tower",
+          "references": [
+            "a horse grazing in a green field",
+            "a brown horse eats grass in a field",
+            "horses grazing near a fence"
+          ],
+          "score": 1.1303179213722439
+        },
+        {
+          "case": "a one-word prediction",
+          "prediction": "horses",
+          "references": [
+            "two horses standing in a field next to a wooden fence",
+            "horses grazing on the grass of a large field",
+            "a pair of horses in a pasture"
+          ],
+          "score": 0.41276672590442703
+        },
+        {
+          "case": "a long prediction",
+          "prediction": "a man in a red shirt rides a bicycle down a long road past a row of trees while cars drive by on the other side",
+          "references": [
+            "a man rides a bicycle down the road",
+            "a cyclist in a red shirt on a road",
+            "a man riding a bike"
+          ],
+          "score": 0.019487915786761068
+        },
+        {
+          "case": "one reference",
+          "prediction": "two birds sit on a wire",
+          "references": [
+            "two birds sitting on a power line"
+          ],
+          "score": 1.612412004979675
+        },
+        {
+          "case": "five references",
+          "prediction": "a plate of food with rice and vegetables",
+          "references": [
+            "a plate of rice and vegetables",
+            "a white plate holding rice, broccoli and carrots",
+            "food on a plate with a fork",
+            "a meal of rice and steamed vegetables",
+            "a dinner plate with rice and some vegetables on it"
+          ],
+          "score": 2.3179590228407227
+        },
+        {
+          "case": "an empty prediction",
+          "prediction": "",
+          "references": [
+            "a red bus parked on a city street",
+            "a double decker bus by the road"
+          ],
+          "score": 0.0
+        },
+        {
+          "case": "runs of whitespace separate words",
+          "prediction": "  a red bus\tparked on\na city  street ",
+          "references": [
+            "a red bus parked on a city street",
+            "a bus at the curb of a busy street"
+          ],
+          "score": 5.340816464410532
+        },
+        {
+          "case": "a one-word reference",
+          "prediction": "a dog catches a frisbee",
+          "references": [
+            "frisbee",
+            "a dog jumps to catch a frisbee in the park"
+          ],
+          "score": 1.3115832868945807
+        },
+        {
+          "case": "the prediction is a reference",
+          "prediction": "a man holding an umbrella in the rain",
+          "references": [
+            "a man holding an umbrella in the rain",
+            "a person with an umbrella walks down a wet street"
+          ],
+          "score": 5.389394483573153
+        }
+      ]
+    },
+    {
+      "name": "one row",
+      "score": 0.0,
+      "rows": [
+        {
+          "case": "one reference",
+          "prediction": "two birds sit on a wire",
+          "references": [
+            "two birds sitting on a power line"
+          ],
+          "score": 0.0
+        }
+      ]
+    }
+  ]
+}

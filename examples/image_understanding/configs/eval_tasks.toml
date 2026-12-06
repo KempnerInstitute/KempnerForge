@@ -5,6 +5,28 @@
 # answer caps.
 
 [[tasks]]
+name = "coco-captions"
+reader = "coco_captions"
+scorer = "cider"
+max_new_tokens = 100
+
+[tasks.reader_args]
+annotation_file = "path-to-coco-karpathy-val-annotations"
+image_root = "path-to-coco-images"
+prompt = "Provide a short caption for the image."
+
+[[tasks]]
+name = "flickr30k"
+reader = "coco_captions"
+scorer = "cider"
+max_new_tokens = 100
+
+[tasks.reader_args]
+annotation_file = "path-to-flickr30k-val-annotations"
+image_root = "path-to-flickr30k-images"
+prompt = "Provide a short caption for the image."
+
+[[tasks]]
 name = "vqav2"
 reader = "vqav2"
 scorer = "vqa_accuracy"
