@@ -3495,7 +3495,9 @@ class CheckpointManager:
         If sharing the verdicts itself fails, as on a rank that waited in it past
         the group's timeout, a rank whose check failed, or refused where a refusal
         raises, still raises its own error, with that failure in a note (see
-        ``run_keeping_own_error``).
+        ``run_keeping_own_error``). After a ``warm_start`` load, or on a carried
+        position, a rank whose check refused logs why as a warning, then raises
+        that failure, as a rank whose check passed does.
         """
         missing, self._pending_dataloader_missing = self._pending_dataloader_missing, False
         if self._pending_dataloader_state is None:
@@ -3577,7 +3579,8 @@ class CheckpointManager:
         group's timeout, a rank whose check failed, or refused where ``refusal_raises``,
         still raises that error, with the gather's failure in a note, and any other
         rank raises the gather's failure, with a note naming the check (see
-        ``run_keeping_own_error``).
+        ``run_keeping_own_error``). A rank whose check refused where ``refusal_raises``
+        is false logs why as a warning first.
 
         Returns:
             Global rank -> why its loader cannot place the position (empty when
@@ -3588,6 +3591,9 @@ class CheckpointManager:
                 ``DataPositionError``, that error; ``RuntimeError`` on every other rank.
             DataPositionError: If the gather itself raises, on a rank whose check
                 refused where ``refusal_raises``.
+            BaseException: If the gather itself raises, on a rank whose check passed, or
+                refused where ``refusal_raises`` is false, what the gather raised, with a
+                note naming the check.
         """
         failure: Exception | None = None
         refusal: DataPositionError | None = None
@@ -3604,11 +3610,20 @@ class CheckpointManager:
         verdicts: dict[int, tuple[str, str] | None] = {self._rank: verdict}
         if dist.is_initialized():
             gathered: list[Any] = [None] * dist.get_world_size(self._sync_group)
-            run_keeping_own_error(
-                lambda: dist.all_gather_object(gathered, verdict, group=self._sync_group),
-                failure if failure is not None else refusal,
-                "Checking the saved data position",
-            )
+            try:
+                run_keeping_own_error(
+                    lambda: dist.all_gather_object(gathered, verdict, group=self._sync_group),
+                    failure if failure is not None else refusal,
+                    "Checking the saved data position",
+                )
+            except BaseException:
+                if not refusal_raises and verdict is not None and verdict[0] == "refused":
+                    logger.warning(
+                        f"The saved data position does not carry over to this run on rank "
+                        f"{self._rank}, and sharing the ranks' checks of it failed, so the run "
+                        f"stops: {verdict[1]}"
+                    )
+                raise
             verdicts = dict(enumerate(gathered))
         if failure is not None:
             raise failure
