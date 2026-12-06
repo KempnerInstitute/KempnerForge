@@ -24,6 +24,7 @@ from torch.distributed.fsdp import MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor
 
 from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.distributed.expert_parallel import (
     apply_expert_parallel,
     average_non_expert_grads_,
@@ -33,6 +34,7 @@ from kempnerforge.distributed.utils import clip_grad_norm_
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.grad import maybe_no_sync
 from kempnerforge.training.loop import add_moe_losses, clip_grads
+from kempnerforge.training.optimizer import build_optimizer
 from tests.gloo_ranks import gloo_group, spawn
 
 SEQ = 16
@@ -361,6 +363,49 @@ class TestClipUnderExpertParallelism:
     def test_moe_without_ep_matches_one_process(self):
         """Without ``ep`` the norm and gradients of an MoE model are those of one process."""
         _spawn(_check_without_ep, ("dp_shard",), (2,), {})
+
+
+def _check_muon_packed_experts(rank, world, port, names, sizes, orthogonalize) -> None:
+    """A Muon step with ``muon_packed_experts`` leaves every weight Muon steps as one process's
+    step does, the packed experts moved well past the tolerance."""
+    with _group(rank, world, port):
+        step = _step(names, sizes, {"moe_packed_experts": True})
+        config = OptimizerConfig(
+            name="muon",
+            lr=0.02,
+            fused=False,
+            muon_packed_experts=True,
+            muon_orthogonalize=orthogonalize,
+        )
+        start = {name: p.detach().clone() for name, p in step.reference.named_parameters()}
+        average_non_expert_grads_(step.model)
+        optimizers = [build_optimizer(model, config) for model in (step.model, step.reference)]
+        for optimizer in optimizers:
+            assert any(group.get("batched") for group in optimizer.param_groups)
+            optimizer.step()
+        on_muon = {p for group in optimizers[1].param_groups for p in group["params"]}
+        got = _unsharded(step.model, step.mesh, step.reference.config.num_experts, grads=False)
+        for name, p in step.reference.named_parameters():
+            if p not in on_muon:
+                continue
+            if name.endswith(PACKED_EXPERT):
+                assert (p.detach() - start[name]).abs().max() > 1e-3, name
+            torch.testing.assert_close(got[name], p.detach(), msg=lambda m, n=name: f"{n}: {m}")
+
+
+class TestMuonPackedExpertsUnderExpertParallelism:
+    @pytest.mark.parametrize(
+        ("sizes", "orthogonalize"),
+        [
+            pytest.param((1, 2), "local", id="ep2_local"),
+            pytest.param((1, 2), "exact", id="ep2_exact"),
+            pytest.param((2, 2), "exact", id="dp_shard2_ep2_exact"),
+        ],
+    )
+    def test_a_muon_step_matches_one_process(self, sizes, orthogonalize):
+        """Each EP rank, and each FSDP2 shard of its experts, holds whole experts, so Muon steps
+        them as one process does with no gather."""
+        _spawn(_check_muon_packed_experts, ("dp_shard", "ep"), sizes, orthogonalize)
 
 
 FROZEN = "norm.weight"

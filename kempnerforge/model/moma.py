@@ -106,7 +106,11 @@ class ExpertChoiceSigmoidRouter(nn.Module):
     ``N`` is the number of tokens of this modality in the current batch.
     The paper's default ``c_e = 1/|E^M|`` gives ``k_e ≈ N/|E^M|`` so each
     expert sees the average load (perfect balance under EC routing).
+
+    ``muon_exempt`` leaves the gate to Muon's AdamW fallback unless ``optimizer.muon_router``.
     """
+
+    muon_exempt = "router"
 
     def __init__(
         self,

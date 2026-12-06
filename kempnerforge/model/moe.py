@@ -162,6 +162,10 @@ class MoEMLP(nn.Module):
     registry). Drop-in replacement for dense MLP — same forward signature.
 
     Stores aux_loss after each forward for collection by the training loop.
+
+    A ``router`` that sets no ``muon_exempt`` gets ``"router"``, so Muon leaves its
+    parameters to the AdamW fallback unless ``optimizer.muon_router``, as it does the
+    in-tree routers'.
     """
 
     def __init__(
@@ -174,6 +178,8 @@ class MoEMLP(nn.Module):
         packed_experts: bool = False,
     ) -> None:
         super().__init__()
+        if not hasattr(router, "muon_exempt"):
+            vars(router)["muon_exempt"] = "router"
         self.router = router
         self.shared_expert = shared_expert
         self.num_experts = len(experts)

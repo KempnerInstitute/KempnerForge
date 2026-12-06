@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import os
 import random
@@ -4348,6 +4349,7 @@ class TestMuonResume:
 
     DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     MODEL_CONFIG = ModelConfig(dim=64, n_layers=2, n_heads=2, vocab_size=4096, max_seq_len=64)
+    PACKED_MOE = dataclasses.replace(MODEL_CONFIG, num_experts=4, moe_packed_experts=True)
 
     def _build(self, seed, **overrides):
         torch.manual_seed(seed)
@@ -4548,6 +4550,74 @@ class TestMuonResume:
         )
         with pytest.raises(RuntimeError, match=re.escape("['layers.0.mlp.router.gate.weight']")):
             manager.load()
+
+    @pytest.mark.parametrize(
+        ("saved_with", "resumed_with"),
+        [(False, None), (True, False)],
+        ids=["off_then_default", "on_then_off"],
+    )
+    def test_resume_with_muon_packed_experts_flipped_fails_naming_them(
+        self, tmp_path, saved_with, resumed_with
+    ):
+        """Flipping muon_packed_experts across a resume, as the default does for a checkpoint
+        saved with the packed experts on AdamW, fails naming them, the setting that resumes
+        such a checkpoint, and the warm start."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        def build(flag: bool | None) -> tuple[Transformer, torch.optim.Optimizer]:
+            model = Transformer(self.PACKED_MOE).to(self.DEVICE)
+            options = {} if flag is None else {"muon_packed_experts": flag}
+            config = OptimizerConfig(name="muon", lr=1e-3, fused=False, **options)
+            return model, build_optimizer(model, config)
+
+        self._save_stepped(*build(saved_with), tmp_path)
+        model, optimizer = build(resumed_with)
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, optimizer)
+        weights = ("up_w", "down_w", "gate_w")
+        packed = sorted(f"layers.{i}.mlp.{w}" for i in range(2) for w in weights)
+        moved = f"holds another optimizer's state for 6 parameters: {packed}"
+        with pytest.raises(RuntimeError, match=re.escape(moved)) as raised:
+            manager.load()
+        assert "set optimizer.muon_packed_experts = false to resume it" in str(raised.value)
+        assert 'checkpoint.exclude_from_loading = ["optimizer"]' in str(raised.value)
+
+    @pytest.mark.parametrize("muon_packed_experts", [True, False])
+    def test_resume_with_packed_experts_matches_an_uninterrupted_run(
+        self, tmp_path, muon_packed_experts
+    ):
+        """The packed experts resume on the optimizer they were saved on, Muon's batched groups
+        or, with muon_packed_experts off, the inner AdamW, and the run continues bit for bit."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        def build(seed: int) -> tuple[Transformer, Muon]:
+            torch.manual_seed(seed)
+            model = Transformer(self.PACKED_MOE).to(self.DEVICE)
+            options = OptimizerConfig(
+                name="muon", lr=1e-3, fused=False, muon_packed_experts=muon_packed_experts
+            )
+            optimizer = build_optimizer(model, options)
+            assert isinstance(optimizer, Muon)
+            return model, optimizer
+
+        batches = self._batches(5)
+        ref_model, ref_opt = build(seed=0)
+        self._train(ref_model, ref_opt, batches)
+
+        model, opt = build(seed=0)
+        self._train(model, opt, batches[:2])
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, opt).save(step=2)
+
+        model2, opt2 = build(seed=1)
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, opt2).load()
+        groups = [group.get("batched", False) for group in opt2.param_groups]
+        assert groups == [group.get("batched", False) for group in opt.param_groups]
+        assert (True in groups) is muon_packed_experts
+        self._assert_same_state(opt, opt2, "Muon")
+        self._assert_same_state(opt._adam, opt2._adam, "inner AdamW")
+
+        self._train(model2, opt2, batches[2:])
+        for (name, ref), p in zip(ref_model.named_parameters(), model2.parameters(), strict=True):
+            assert torch.equal(ref, p), f"{name} diverged from the uninterrupted run"
 
     def test_checkpoint_saved_before_orthogonalize_resumes_as_local(self, tmp_path):
         """A checkpoint saved before ``orthogonalize`` existed resumes with "local" and matches."""
