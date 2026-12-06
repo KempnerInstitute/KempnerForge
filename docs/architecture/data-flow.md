@@ -27,11 +27,11 @@ for micro_step in range(grad_accum_steps):       ── maybe_no_sync sets
 grad_norm = clip_grad_norm_(model, grad_clip_norm)
 if NaN: drop the routers' counts, zero_grad, maybe stop, skip the update;
         still run freeze stages / phases, scheduler.step() and the shutdown check
-optimizer.step() ; [MoE] model.balance_routers() ; optimizer.zero_grad()
+optimizer.step() ; [MoE] model.balance_routers()
 step += 1 ; freeze stages / phases due at step ; scheduler.step()
 
 tracker.end_step(step, loss, grad_norm, lr, tokens_in_step)
-hook_runner.on_step_end(StepContext(...))
+hook_runner.on_step_end(StepContext(...)) ; optimizer.zero_grad()
 [every N steps] eval, NCCL health, profiler.step, ckpt_mgr.save
 if should_shutdown() on any rank: save (unless saved above) + break
 ```
@@ -219,7 +219,6 @@ if not nan_detector.check_loss(avg_loss, step, grad_norm=grad_norm):
 
 optimizer.step()
 _route_balance(session, step_ran=True)       # sigmoid routers balance (MoE)
-optimizer.zero_grad()
 step += 1                                    # section 8
 _apply_step_transitions(session, step)       # freeze stages, then phases (section 9)
 scheduler.step()
@@ -236,7 +235,8 @@ parameters. Under pipeline parallelism `pipeline_step` also passes the PP
 group, so the norm covers every stage rather than this rank's own; under
 expert parallelism it reads the EP group from the model and covers every
 rank's experts. The NaN detector returns `False` on a NaN/Inf loss or
-gradient norm, and the loop zeroes the grads.
+gradient norm, and the loop zeroes the grads. A step that updates the
+model keeps its gradients until its hooks have run (section 10).
 After `max_consecutive` NaN steps in a row the detector sets
 `rollback_recommended` and the loop stops; rolling back to an earlier
 checkpoint is manual (see
@@ -289,6 +289,7 @@ step_metrics = tracker.end_step(step=step, loss=loss,
                                 tokens_in_step=tokens_in_step,
                                 seq_len=result.seq_len)
 hook_runner.on_step_end(StepContext(...))
+optimizer.zero_grad()
 ```
 
 `loss` is the step's loss averaged over the data-parallel ranks, the same
@@ -299,7 +300,9 @@ inside `step()`).
 `tracker.end_step` dispatches to WandB / TensorBoard at
 `metrics.log_interval`. `HookRunner` (from
 [`kempnerforge.training.hooks`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/hooks.py))
-runs user-defined `TrainingHook` callbacks each step.
+runs user-defined `TrainingHook` callbacks each step, before
+`optimizer.zero_grad()`, so a hook can read the step's clipped
+gradients (see [Hooks](../training/hooks.md)).
 
 MoE runs additionally log `moe/aux_loss` and `moe/expert_balance`
 (`min/max` of per-expert loads, each router's counts over its own

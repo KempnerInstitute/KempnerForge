@@ -19,6 +19,7 @@ from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
 from kempnerforge.distributed.setup import _detect_ib_interface, _set_nccl_env, get_world_info
 from kempnerforge.distributed.tensor_parallel import _build_block_tp_plan
 from kempnerforge.distributed.utils import agree_across_ranks, clip_grad_norm_
+from kempnerforge.model.moma import MoMaBlock
 from kempnerforge.model.transformer import Transformer, TransformerBlock
 
 
@@ -200,6 +201,28 @@ class TestBuildBlockTPPlan:
         block = _make_block(activation="silu")
         plan = _build_block_tp_plan(block, sequence_parallel=False)
         assert len(plan) == 7
+
+    def test_moma_block_plan_has_only_the_attention_projections(self):
+        """A MoMa block's plan has no ``mlp.*`` entry, so its expert groups stay whole on
+        every TP rank. MoMa runs tensor parallelism only without SequenceParallel, which
+        leaves the norms out too; with it on, the plan still has no ``mlp.*`` entry."""
+        block = MoMaBlock(
+            ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=128),
+            modalities=("image", "text"),
+            experts_per_modality={"image": 2, "text": 2},
+            capacity_factor_per_modality={"image": 0.5, "text": 0.5},
+            gumbel_noise=False,
+            layer_idx=0,
+        )
+        plan = _build_block_tp_plan(block, sequence_parallel=False)
+        assert set(plan) == {
+            "attention.q_proj",
+            "attention.k_proj",
+            "attention.v_proj",
+            "attention.o_proj",
+        }
+        with_sp = _build_block_tp_plan(block, sequence_parallel=True)
+        assert not [key for key in with_sp if key.startswith("mlp.")]
 
 
 class TestApplyTensorParallelSequenceParallel:

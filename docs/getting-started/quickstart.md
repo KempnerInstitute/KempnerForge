@@ -132,8 +132,9 @@ uv run python my_train.py configs/train/debug.toml \
   --checkpoint.dir=/tmp/kf_quickstart/step7
 ```
 
-{doc}`../training/hooks` lists every event and what it receives. Gradients
-are already zeroed when `on_step_end` fires.
+{doc}`../training/hooks` lists every event and what it receives.
+`on_step_end` fires before the loop clears the step's gradients, so a
+hook can read each parameter's `p.grad`.
 
 ## Next steps
 
