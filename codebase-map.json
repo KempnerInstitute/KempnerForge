@@ -161,7 +161,7 @@
       ],
       "classes": {
         "CheckpointConfig": {
-          "purpose": "Checkpointing (dir, interval, keep, async mode)"
+          "purpose": "Checkpointing (dir, interval, keep, async mode, wait_timeout_sec: the bound on each wait for an async write, a finite number of seconds > 0 or None for no bound, refused with async_mode='disabled')"
         }
       }
     },
@@ -1573,6 +1573,7 @@
         "tests/unit/test_checkpoint.py::TestFlushPendingSave",
         "tests/unit/test_checkpoint.py::TestHasPendingSave",
         "tests/unit/test_checkpoint.py::TestAFailedSaveCommitsNothing",
+        "tests/unit/test_checkpoint.py::TestWaitTimeout",
         "tests/unit/test_pipeline_checkpoint.py::TestAFailedSaveFailsEveryRank",
         "tests/unit/test_checkpoint.py::TestPeekSavedStep",
         "tests/unit/test_checkpoint.py::TestSaveVLMFreezeMetadata",
@@ -1632,21 +1633,25 @@
     },
     "kempnerforge/checkpoint/async_save.py": {
       "classes": {
+        "CheckpointWriteTimeout": {
+          "purpose": "TimeoutError raised when an async write is still running as the wait for it runs out of wait_timeout_sec; names the checkpoint being written and the timeout"
+        },
         "AsyncCheckpointer": {
-          "purpose": "Non-blocking checkpoint saver using dcp.async_save()",
+          "purpose": "Non-blocking checkpoint saver using dcp.async_save(); AsyncCheckpointer(mode, wait_timeout_sec=None)",
           "properties": [
             "is_pending",
             "is_flushing"
           ],
           "methods": [
             "save(state_dict, checkpoint_id, process_group, planner)",
-            "wait() (raises a failed save's error once: the save stops being pending only once a wait returns or raises the write's own error, so the next save writes; an interrupted wait keeps the save pending, a running write flushing and a failed write's error for the next wait)"
+            "wait() (raises a failed save's error once: the save stops being pending only once a wait returns or raises the write's own error, so the next save writes; an interrupted wait keeps the save pending, a running write flushing and a failed write's error for the next wait; with wait_timeout_sec, a write still running when it runs out raises CheckpointWriteTimeout and stays pending, while a TimeoutError the write raised is its own error)"
           ]
         }
       },
       "tested_by": [
         "tests/unit/test_checkpoint.py::TestAsyncCheckpointer",
-        "tests/unit/test_checkpoint.py::TestAFailedSaveCommitsNothing"
+        "tests/unit/test_checkpoint.py::TestAFailedSaveCommitsNothing",
+        "tests/unit/test_checkpoint.py::TestWaitTimeout"
       ]
     },
     "kempnerforge/checkpoint/expert_layout.py": {
@@ -1967,7 +1972,7 @@
           "TestTrainConfig(24)",
           "TestOptimizerConfig(6)",
           "TestDistributedConfig(6)",
-          "TestCheckpointConfig(2)",
+          "TestCheckpointConfig(40)",
           "TestSchedulerConfig(3)",
           "TestDataConfig(2)",
           "TestMetricsConfig(2)",
@@ -1984,7 +1989,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 173
+        "count": 211
       },
       "tests/unit/test_training.py": {
         "classes": [
@@ -2077,6 +2082,7 @@
           "TestLoadVLMFreezeCompare(9)",
           "TestAsyncLatestSymlinkSafety(32)",
           "TestAFailedSaveCommitsNothing(20)",
+          "TestWaitTimeout(13)",
           "TestDurableTrainState(6)",
           "TestSyncBarrierGroup(6)",
           "TestCheckpointManagerLoad(3)",
@@ -2096,7 +2102,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 381
+        "count": 394
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [
