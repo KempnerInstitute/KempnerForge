@@ -207,6 +207,7 @@
         "tests/unit/test_model_type.py::TestUnregisteredModelType",
         "tests/unit/test_model_type.py::TestBuiltInModelType",
         "tests/unit/test_model_type.py::TestPluginModelType",
+        "tests/unit/test_sliding_window.py::TestConfig",
         "tests/unit/test_config.py::TestEvalConfig",
         "tests/unit/test_mixing.py::TestDatasetSource",
         "tests/unit/test_mixing.py::TestDataConfigMixing",
@@ -225,8 +226,7 @@
         "tests/unit/test_vision_config.py::TestHFEncoderPath",
         "tests/unit/test_video_config.py::TestJobConfigVideoWiring",
         "tests/unit/test_config.py::TestCrossAttentionUnderTensorParallelism",
-        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn",
-        "tests/unit/test_sliding_window.py::TestConfig"
+        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn"
       ]
     },
     "kempnerforge/config/vlm.py": {
