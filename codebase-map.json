@@ -1342,6 +1342,7 @@
         "tests/unit/test_distributed.py::TestApplyFsdpVLMGuards",
         "tests/unit/test_distributed.py::TestBuildParallelModelVLM",
         "tests/unit/test_distributed.py::TestFsdpWrapTransformerBlocksHelper",
+        "tests/unit/test_distributed.py::TestApplyFsdp2GuardedAttributes",
         "tests/unit/test_activation_checkpointing.py::TestWhatGetsWrapped",
         "tests/unit/test_activation_checkpointing.py::TestCheckpointingTakesEffect",
         "tests/unit/test_activation_checkpointing.py::TestLogging",
@@ -1363,8 +1364,10 @@
       ],
       "tested_by": [
         "tests/unit/test_distributed.py::TestBuildBlockTPPlan",
+        "tests/unit/test_distributed.py::TestApplyTensorParallelSequenceParallel",
         "tests/unit/test_distributed.py::TestBuildCrossAttentionTPPlan",
         "tests/unit/test_cross_attention.py::TestCrossAttentionTensorParallel",
+        "tests/unit/test_moma.py::TestMoMaTensorParallel",
         "tests/distributed/test_tp.py"
       ]
     },
@@ -2008,7 +2011,8 @@
       "tests/unit/test_distributed.py": {
         "classes": [
           "TestClipGradNorm(4)",
-          "TestBuildBlockTPPlan(7)",
+          "TestBuildBlockTPPlan(8)",
+          "TestApplyTensorParallelSequenceParallel(3)",
           "TestBuildCrossAttentionTPPlan(3)",
           "TestDetectIBInterface(5)",
           "TestSetNcclEnv(3)",
@@ -2016,9 +2020,10 @@
           "TestDefaultMpPolicy(2)",
           "TestApplyFsdpVLMGuards(2)",
           "TestBuildParallelModelVLM(6)",
-          "TestFsdpWrapTransformerBlocksHelper(1)"
+          "TestFsdpWrapTransformerBlocksHelper(1)",
+          "TestApplyFsdp2GuardedAttributes(3)"
         ],
-        "count": 38
+        "count": 45
       },
       "tests/unit/test_resilience.py": {
         "classes": [
@@ -2439,6 +2444,20 @@
           "TestWarmStartHelper(8)"
         ],
         "count": 31
+      },
+      "tests/unit/test_moma.py": {
+        "classes": [
+          "TestMoMaConfig(14)",
+          "TestMoMaStrategy(3)",
+          "TestExpertChoiceSigmoidRouter(11)",
+          "TestExpertChoiceMoE(7)",
+          "TestMoMaFFN(12)",
+          "TestMoMaBlock(4)",
+          "TestTransformerWithMoMaConfig(8)",
+          "TestMoMaTensorParallel(1)"
+        ],
+        "note": "Also module-level functions: the experts honor moe_expert_ffn_multiplier, padded positions stay out of expert-choice routing, a fully masked modality's experts get zero rather than missing gradients, and k_e follows the paper's formula (4)",
+        "count": 64
       },
       "tests/unit/test_vlm.py": {
         "classes": [
