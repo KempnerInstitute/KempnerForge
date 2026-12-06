@@ -68,9 +68,11 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 default-groups = ["dev"]
-# The build backend and the packages it needs, at the versions `uv sync` and `uv pip install -e .`
-# build kempnerforge with; CONTRIBUTING.md (Dependencies) says how to move them.
+# The build backend, the packages it needs and the editables package it installs for an
+# editable build, at the versions `uv sync` and `uv pip install -e .` build kempnerforge with;
+# CONTRIBUTING.md (Dependencies) says how to move them.
 build-constraint-dependencies = [
+    "editables==0.6",
     "hatchling==1.33.0",
     "packaging==26.4",
     "pathspec==1.1.1",

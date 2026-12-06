@@ -15,6 +15,7 @@ resolution-markers = [
 
 [manifest]
 build-constraints = [
+    { name = "editables", specifier = "==0.6" },
     { name = "hatchling", specifier = "==1.33.0" },
     { name = "packaging", specifier = "==26.4" },
     { name = "pathspec", specifier = "==1.1.1" },
