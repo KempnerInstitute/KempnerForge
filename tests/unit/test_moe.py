@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import sys
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -23,6 +21,7 @@ from kempnerforge.model.mlp import StandardMLP, SwiGLUMLP, build_mlp
 from kempnerforge.model.moe import MoEMLP, build_moe
 from kempnerforge.model.router import SigmoidTopKRouter, SoftmaxTopKRouter
 from kempnerforge.model.transformer import Transformer, TransformerBlock
+from tests.gloo_ranks import exit_rank
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -1476,14 +1475,7 @@ def _assert_zero_grads(moe: MoEMLP) -> None:
 def _fsdp2_backward(
     rank: int, world: int, store: str, case: str, packed: bool, router: str
 ) -> None:
-    """One fp32 FSDP2 step on gloo where the ranks leave different weights without tokens.
-
-    A rank that finishes ends its process with ``os._exit(0)`` rather than returning. Gloo's
-    worker threads outlive ``destroy_process_group``, and on Python 3.12 one that releases a
-    finished collective while the interpreter shuts down aborts the rank with SIGABRT
-    (pytorch/pytorch#179238), so the rank skips that shutdown. A rank that raises returns its
-    error through ``mp.spawn`` as before.
-    """
+    """One fp32 FSDP2 step on gloo where the ranks leave different weights without tokens."""
     dist.init_process_group(
         "gloo",
         rank=rank,
@@ -1527,9 +1519,7 @@ def _fsdp2_backward(
             moe(x).sum().backward()
     finally:
         dist.destroy_process_group()
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0)
+    exit_rank()
 
 
 def _spawn_fsdp2(store: Path, case: str, packed: bool, router: str) -> None:

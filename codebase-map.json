@@ -933,7 +933,7 @@
           "purpose": "Per-step context dataclass passed to hooks (step, loss, grad_norm, lr, tokens_seen, model, optimizer)"
         },
         "TrainingHook": {
-          "purpose": "Base class for training loop hooks — override only the methods you need",
+          "purpose": "Base class for training loop hooks — override only the methods you need; on_step_end fires before the loop clears the step's gradients, so the model's parameters still hold them, clipped",
           "methods": [
             "on_train_begin(config)",
             "on_step_end(ctx)",
@@ -957,7 +957,8 @@
         "tests/unit/test_training_hooks.py::TestHookRunner",
         "tests/unit/test_training_hooks.py::TestStepContext",
         "tests/unit/test_training_hooks.py::TestTrainingHook",
-        "tests/unit/test_training_hooks.py::TestAllEvents"
+        "tests/unit/test_training_hooks.py::TestAllEvents",
+        "tests/unit/test_training_hooks.py::TestOnStepEndSeesTheStepsGradients"
       ]
     },
     "kempnerforge/training/runtime.py": {
@@ -1012,7 +1013,7 @@
         }
       },
       "functions": [
-        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied)",
+        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again)",
         "select_step_fn(config) -> StepFn",
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",
@@ -1039,6 +1040,7 @@
         "tests/unit/test_train_entry.py::TestTokensCountTheBatch",
         "tests/unit/test_train_entry.py::TestVlmDataMetrics",
         "tests/unit/test_train_entry.py::TestCheckpointTiming",
+        "tests/unit/test_training_hooks.py::TestOnStepEndSeesTheStepsGradients",
         "tests/unit/test_train_entry.py::TestPerDatasetMetrics",
         "tests/unit/test_train_entry.py::TestModuleLearningRateMetrics",
         "tests/unit/test_dp_info.py::TestLoggedMetricsOverDataParallel",
@@ -1047,7 +1049,8 @@
         "tests/unit/test_schedule_state.py",
         "tests/unit/test_train_entry.py::TestDrainAFinishedSave",
         "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished",
-        "tests/unit/test_data_position.py"
+        "tests/unit/test_data_position.py",
+        "tests/unit/test_train_entry.py::TestResumeFromStepZero"
       ]
     },
     "kempnerforge/training/entry.py": {
@@ -1068,6 +1071,7 @@
         "tests/unit/test_train_entry.py::TestResumeACheckpointThatLeftTheModuleOut",
         "tests/unit/test_train_entry.py::TestStageChangeWarmStart",
         "tests/unit/test_train_entry.py::TestNanCountAcrossResume",
+        "tests/unit/test_train_entry.py::TestResumeFromStepZero",
         "tests/unit/test_schedule_state.py",
         "tests/e2e/test_training_e2e.py",
         "tests/smoke/test_smoke.py",
@@ -1340,6 +1344,7 @@
         "tests/unit/test_distributed.py::TestApplyFsdpVLMGuards",
         "tests/unit/test_distributed.py::TestBuildParallelModelVLM",
         "tests/unit/test_distributed.py::TestFsdpWrapTransformerBlocksHelper",
+        "tests/unit/test_distributed.py::TestApplyFsdp2GuardedAttributes",
         "tests/unit/test_activation_checkpointing.py::TestWhatGetsWrapped",
         "tests/unit/test_activation_checkpointing.py::TestCheckpointingTakesEffect",
         "tests/unit/test_activation_checkpointing.py::TestLogging",
@@ -1361,8 +1366,10 @@
       ],
       "tested_by": [
         "tests/unit/test_distributed.py::TestBuildBlockTPPlan",
+        "tests/unit/test_distributed.py::TestApplyTensorParallelSequenceParallel",
         "tests/unit/test_distributed.py::TestBuildCrossAttentionTPPlan",
         "tests/unit/test_cross_attention.py::TestCrossAttentionTensorParallel",
+        "tests/unit/test_moma.py::TestMoMaTensorParallel",
         "tests/distributed/test_tp.py"
       ]
     },
@@ -1509,6 +1516,7 @@
             "release_dir() (marks the <dir>/.owner record this rank's claim_dir wrote released, at a clean exit)",
             "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts any other optimizer on its schedule)",
             "restored_extra (property: the extra keys the last load restored)",
+            "resumed_step (property: the step of the train state the last load restored on an exact resume, None before a load and after any other; every load first drops it; run_training_loop does not save step 0 again when it is 0)",
             "has_pending_dataloader_state (property: whether the last load kept a data position that apply_dataloader_state has not taken, since each load first drops one an earlier load kept; run_training_loop raises while it is and the session has a loader)",
             "_resolve_load_path(path)",
             "_agreed_load_dir(path, fall_back) -> (Path | None, SavedLayout | None, rank 0's metadata read | None) (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest complete step_N beside it when that one is not complete, reads its metadata.json once for the whole load and its saved layout, and broadcasts the directory and the layout or its error)",
@@ -1586,7 +1594,8 @@
         "tests/unit/test_pipeline_checkpoint_layouts.py",
         "tests/unit/test_pipeline_checkpoint.py::TestAFailedReadFailsEveryRank",
         "tests/unit/test_checkpoint_resharding.py",
-        "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished"
+        "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished",
+        "tests/unit/test_checkpoint.py::TestResumedStep"
       ]
     },
     "kempnerforge/checkpoint/layout.py": {
@@ -2011,7 +2020,8 @@
       "tests/unit/test_distributed.py": {
         "classes": [
           "TestClipGradNorm(4)",
-          "TestBuildBlockTPPlan(7)",
+          "TestBuildBlockTPPlan(8)",
+          "TestApplyTensorParallelSequenceParallel(3)",
           "TestBuildCrossAttentionTPPlan(3)",
           "TestDetectIBInterface(5)",
           "TestSetNcclEnv(3)",
@@ -2019,9 +2029,10 @@
           "TestDefaultMpPolicy(2)",
           "TestApplyFsdpVLMGuards(2)",
           "TestBuildParallelModelVLM(6)",
-          "TestFsdpWrapTransformerBlocksHelper(1)"
+          "TestFsdpWrapTransformerBlocksHelper(1)",
+          "TestApplyFsdp2GuardedAttributes(3)"
         ],
-        "count": 38
+        "count": 45
       },
       "tests/unit/test_resilience.py": {
         "classes": [
@@ -2086,11 +2097,12 @@
           "TestComponentSwapOnResume(1)",
           "TestWeightDecayScopeOnResume(46)",
           "TestRestoredExtra(2)",
+          "TestResumedStep(7)",
           "TestUnreadableTrainStateAcrossRanks(1)",
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 387
+        "count": 394
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [
@@ -2422,9 +2434,10 @@
           "TestHookRunner(4)",
           "TestStepContext(2)",
           "TestTrainingHook(2)",
-          "TestAllEvents(1)"
+          "TestAllEvents(1)",
+          "TestOnStepEndSeesTheStepsGradients(7)"
         ],
-        "count": 9
+        "count": 16
       },
       "tests/unit/test_modality_context.py": {
         "classes": [
@@ -2442,6 +2455,20 @@
           "TestWarmStartHelper(8)"
         ],
         "count": 31
+      },
+      "tests/unit/test_moma.py": {
+        "classes": [
+          "TestMoMaConfig(14)",
+          "TestMoMaStrategy(3)",
+          "TestExpertChoiceSigmoidRouter(11)",
+          "TestExpertChoiceMoE(7)",
+          "TestMoMaFFN(12)",
+          "TestMoMaBlock(4)",
+          "TestTransformerWithMoMaConfig(8)",
+          "TestMoMaTensorParallel(1)"
+        ],
+        "note": "Also module-level functions: the experts honor moe_expert_ffn_multiplier, padded positions stay out of expert-choice routing, a fully masked modality's experts get zero rather than missing gradients, and k_e follows the paper's formula (4)",
+        "count": 64
       },
       "tests/unit/test_vlm.py": {
         "classes": [

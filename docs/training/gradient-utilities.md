@@ -195,6 +195,8 @@ for micro_step in range(tc.grad_accum_steps):
 
 grad_norm = clip_grads(model, tc.grad_clip_norm)
 optimizer.step()
+...
+hook_runner.on_step_end(StepContext(...))   # hooks read the clipped gradients
 optimizer.zero_grad()
 ```
 

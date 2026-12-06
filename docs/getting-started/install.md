@@ -69,6 +69,16 @@ The floors are tested on Python 3.12 only: some of the oldest releases, such as
 Pillow 10.0.0, PyYAML 6.0.1 and NumPy 1.26.1, publish no wheels for Python 3.13
 or newer.
 
+The packages that no bound fixes, such as the dependencies of the dependencies,
+install at the newest release the other requirements allow among those uploaded
+before a fixed cutoff date, which the job passes to
+`uv pip install --exclude-newer`. A new release of one of those packages
+therefore cannot change what the job installs, or turn it red on its own. The
+cutoff applies to the bounds too: a change that raises a bound, or adds a
+dependency, to a release uploaded after the cutoff also moves the date forward
+in `ci.yml`, to a time already past at which the job passes, written as a UTC
+timestamp.
+
 ## Optional: docs dependencies
 
 If you plan to preview docs locally, add the `docs` dependency group:

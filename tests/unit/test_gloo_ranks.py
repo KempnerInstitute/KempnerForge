@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
 import errno
+import re
 import signal
 import socket
+import sys
 import threading
 import time
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -163,6 +167,43 @@ def _timed(rank: int, world: int, port: int, plan: dict, out_dir: str) -> None:
     time.sleep(after)
 
 
+def _note_the_shutdown(rank: int, world: int, port: int, out_dir: str) -> None:
+    """Register an exit handler that leaves ``shutdown{rank}`` in ``out_dir``, then return."""
+    atexit.register(Path(out_dir, f"shutdown{rank}").touch)
+
+
+def _note_the_shutdown_around_the_part(rank: int, world: int, port: int, out_dir: str) -> None:
+    """``_note_the_shutdown``, passing through the part that ``run_to_outcomes`` times."""
+    _note_the_shutdown(rank, world, port, out_dir)
+    mark(out_dir, rank)
+    write_outcome(out_dir, rank, "returned")
+
+
+def _write_without_a_newline(rank: int, world: int, port: int) -> None:
+    sys.stdout.write(f"<out{rank}>")
+    sys.stderr.write(f"<err{rank}>")
+
+
+class _Measuring:
+    """Stands in for a running ``coverage`` measurement; ``save`` records whether it stopped."""
+
+    def __init__(self, saved: Path) -> None:
+        self.saved = saved
+        self.stopped = False
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def save(self) -> None:
+        self.saved.write_text("stopped" if self.stopped else "running")
+
+
+def _measured(rank: int, world: int, port: int, out_dir: str) -> None:
+    """Return while a stand-in ``coverage`` measures this rank; its save leaves ``saved{rank}``."""
+    measuring = _Measuring(Path(out_dir, f"saved{rank}"))
+    sys.modules["coverage"] = SimpleNamespace(Coverage=SimpleNamespace(current=lambda: measuring))
+
+
 def _stuck(rank: int, world: int, port: int, out_dir: str) -> None:
     Path(out_dir, f"started{rank}").touch()
     time.sleep(600)
@@ -285,6 +326,26 @@ class TestSpawn:
         assert info.value.__notes__ == ["ranks [1] had not finished their gloo_group block"]
 
 
+class TestExitRank:
+    def test_a_rank_that_returns_skips_the_interpreter_shutdown(self, tmp_path):
+        """No exit handler runs, so no gloo thread is left to race the interpreter's shutdown."""
+        spawn(_note_the_shutdown, 2, str(tmp_path))
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_rank_that_returns_still_flushes_its_output(self, capfd):
+        """What each rank wrote without a newline reaches the test, as after a normal exit."""
+        spawn(_write_without_a_newline, 2)
+        out, err = capfd.readouterr()
+        assert sorted(re.findall(r"<out\d>", out)) == ["<out0>", "<out1>"]
+        assert sorted(re.findall(r"<err\d>", err)) == ["<err0>", "<err1>"]
+
+    def test_a_rank_that_returns_saves_what_coverage_measured_on_it(self, tmp_path):
+        """A running measurement is stopped and saved before the rank exits."""
+        spawn(_measured, 2, str(tmp_path))
+        saved = {p.name: p.read_text() for p in tmp_path.iterdir()}
+        assert saved == {"saved0": "stopped", "saved1": "stopped"}
+
+
 class TestGlooGroup:
     @pytest.mark.parametrize("joins", [1, 2])
     def test_ranks_join_through_the_held_store_and_reduce(self, joins):
@@ -340,6 +401,14 @@ class TestRunToOutcomes:
         plan = {1: (6.0, 1.0, 0.0)}
         outcomes = run_to_outcomes(_timed, 2, (plan,), tmp_path, part="save()", part_s=4.0)
         assert outcomes == {0: "returned", 1: "returned"}
+
+    def test_a_rank_that_returns_skips_the_interpreter_shutdown(self, tmp_path):
+        """The ranks end with ``exit_rank``, as under ``spawn``: no exit handler runs."""
+        outcomes = run_to_outcomes(
+            _note_the_shutdown_around_the_part, 2, (), tmp_path, part="save()", part_s=30.0
+        )
+        assert outcomes == {0: "returned", 1: "returned"}
+        assert list(tmp_path.glob("shutdown*")) == []
 
     @pytest.mark.parametrize(
         ("plan", "limits", "message"),

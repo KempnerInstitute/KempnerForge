@@ -323,7 +323,7 @@ dynamics at fine granularity.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
-| `start` | `int` | `0` | first step of the dense window; `0` captures the initial weights before any training step |
+| `start` | `int` | `0` | first step of the dense window; `0` captures the initial weights before any training step, and a run that resumes the train state of that `step_0` does not save it again |
 | `stop` | `int` | `512` | last step of the dense window |
 | `strategy` | `str` | `"power2"` | name of a registered strategy (see below) |
 

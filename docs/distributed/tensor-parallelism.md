@@ -168,8 +168,9 @@ and for every arch while SequenceParallel is on:
 
 `mot` keeps `supports_tensor_parallel` off; the other three turn it on.
 With SequenceParallel off the plan shards the transformer blocks and the
-cross-attention blocks, and MoMa's expert groups stay whole on every TP
-rank, as MoE experts do. See
+cross-attention blocks. A MoMa block's plan holds only its attention
+projections, so its expert groups stay whole on every TP rank, as MoE
+experts do. See
 [Validation rules § VLM architectures under tensor parallelism](../configuration/validation-rules.md#vlm-architectures-under-tensor-parallelism).
 
 ## TP across vs within nodes
