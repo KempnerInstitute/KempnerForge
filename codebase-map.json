@@ -444,7 +444,7 @@
     "kempnerforge/model/moma.py": {
       "classes": {
         "ExpertChoiceSigmoidRouter": {
-          "purpose": "Expert-choice + sigmoid router for one modality group (Lin et al. 2024): each expert picks its top-k_e tokens by sigmoid score, with optional Gumbel noise in training, added one sample at a time (logits + G' - G'', left to right). With noise_mesh set (apply_tensor_parallel sets the 1-D TP mesh), every rank adds the two samples of the mesh's first rank, received stacked in one functional broadcast, the same way",
+          "purpose": "Expert-choice + sigmoid router for one modality group (Lin et al. 2024): each expert picks its top-k_e tokens by sigmoid score, with optional Gumbel noise in training, added one sample at a time (logits + G' - G'', left to right). With noise_mesh set (apply_tensor_parallel sets the 1-D TP mesh), every rank adds the two samples of the mesh's first rank, received stacked in one functional broadcast, the same way; muon_exempt = 'router'",
           "properties": [
             "expert_counts",
             "noise_mesh"
