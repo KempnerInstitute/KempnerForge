@@ -768,6 +768,7 @@ def _check_tp_matches_unsharded(rank: int, world: int, port: int, layout: str, n
                 assert _tp_placement(module.weight) == expected, fqn
 
 
+@pytest.mark.timeout(120)
 class TestFloat8TensorParallelTraining:
     """On gloo CPU ranks, a float8 model built with tensor parallelism, alone or under FSDP2,
     converts the Linears an unsharded float8 copy converts, splits each as the TP plan says,
@@ -843,6 +844,7 @@ def _check_vlm_build(rank: int, world: int, port: int, arch: str) -> None:
             assert attention.o_proj.weight.grad.full_tensor().any()
 
 
+@pytest.mark.timeout(120)
 class TestFloat8TensorParallelVLM:
     """The VLM build converts the transformer to float8 before tensor parallelism too, for each
     arch that runs it: the attention projections are float8 and split, the float8 all-gather
