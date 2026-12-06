@@ -9,12 +9,14 @@ count on every rank, so every rank stops at the step the uninterrupted run stops
 Two gloo ranks run the real ``run_training_loop``, or ``run_training`` for the
 resume, and only one of them sees the event. The loop tests start the ranks with
 CUDA hidden, so ``NaNDetector.check_loss`` reduces its flag on the CPU and the NaN
-cases run the loop's real cross-rank check.
+cases run the loop's real cross-rank check, after which every rank runs its
+``on_nan_step`` hooks.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import signal
 from datetime import timedelta
@@ -98,6 +100,24 @@ def _signal_on(signaled_step: int):
     return step_fn
 
 
+def _nan_step_hooks(seen: list[tuple[int, int, bool, bool, int]]):
+    """A ``HookRunner`` whose hook appends to ``seen``, at each ``on_nan_step``, the step, the
+    NaN count, ``rollback_recommended``, whether this rank's own loss was finite, and the
+    number of ranks an all-reduce the hook runs there counts."""
+    from kempnerforge.training.hooks import HookRunner, TrainingHook
+
+    class NaNSteps(TrainingHook):
+        def on_nan_step(self, ctx) -> None:
+            ranks = torch.ones(1)
+            dist.all_reduce(ranks)
+            finite = math.isfinite(ctx.loss)
+            seen.append(
+                (ctx.step, ctx.consecutive_nans, ctx.rollback_recommended, finite, int(ranks))
+            )
+
+    return HookRunner([NaNSteps()])
+
+
 def _group_lifetime(loop, session) -> str:
     """Run the loop with no control group, then with the caller's own, and report on both."""
     from kempnerforge.distributed.utils import any_rank, new_control_group
@@ -132,7 +152,7 @@ def _run_loop(rank: int, world: int, port: int, case: str, root: str, out_dir: s
             config.distributed.nccl_timeout_sec = PG_TIMEOUT_S
             signaled = rank == 1 and case in ("shutdown", "shutdown-dcp")
             overrides: dict = {"shutdown_handler": FakeShutdownHandler(2 if signaled else None)}
-            if case == "nan" and rank == 0:
+            if case in ("nan", "nan-hook") and rank == 0:
                 overrides["step_fn"] = _nan_on({1})
             if case == "timer":
                 from kempnerforge.resilience.signal_handler import ShutdownHandler
@@ -141,6 +161,9 @@ def _run_loop(rank: int, world: int, port: int, case: str, root: str, out_dir: s
                 overrides["shutdown_handler"].register()
                 if rank == 1:
                     overrides["step_fn"] = _signal_on(1)
+            nan_steps: list[tuple[int, int, bool, bool, int]] = []
+            if case == "nan-hook":
+                overrides["hooks"] = _nan_step_hooks(nan_steps)
             session = make_session(config, **overrides)
             session.runtime = dataclasses.replace(
                 session.runtime, rank=rank, local_rank=rank, world_size=world
@@ -160,6 +183,8 @@ def _run_loop(rank: int, world: int, port: int, case: str, root: str, out_dir: s
                 ckpt = session.checkpointer
                 saves = ckpt.saved_steps if isinstance(ckpt, FakeCheckpointManager) else None
                 outcome = f"step={step} saves={saves} nans={session.nan_detector.state.total_nans}"
+                if case == "nan-hook":
+                    outcome += f" hook={nan_steps}"
             if case == "timer":
                 outcome += f" armed={session.shutdown_handler._timer is not None}"
                 session.shutdown_handler.finish()
@@ -318,6 +343,15 @@ class TestLoopStopsOnEveryRank:
         """Rank 0's NaN loss makes both ranks skip step 1, and both still finish (#375)."""
         outcomes = _outcomes(tmp_path, "nan")
         assert outcomes == {r: "step=6 saves=[6] nans=1" for r in range(WORLD)}
+
+    def test_a_nan_on_one_rank_runs_the_nan_step_hooks_on_every_rank(self, tmp_path):
+        """Both ranks' hooks see skipped step 2 with a count of 1, rank 1's with its own loss
+        finite, and an all-reduce the hook runs there counts both ranks."""
+        outcomes = _outcomes(tmp_path, "nan-hook")
+        assert outcomes == {
+            0: "step=6 saves=[6] nans=1 hook=[(2, 1, False, False, 2)]",
+            1: "step=6 saves=[6] nans=1 hook=[(2, 1, False, True, 2)]",
+        }
 
     @pytest.mark.timeout(720)
     def test_a_resume_in_a_nan_run_stops_every_rank_where_the_run_would(self, tmp_path):

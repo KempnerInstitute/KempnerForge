@@ -14,15 +14,17 @@ import kempnerforge.training.loop as loop
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.vlm import FreezeSpec, FreezeStage
 from kempnerforge.model.transformer import Transformer
-from kempnerforge.training.hooks import HookRunner, StepContext, TrainingHook
-from kempnerforge.training.loop import StepResult, TrainingSession
+from kempnerforge.training.hooks import HookRunner, NaNStepContext, StepContext, TrainingHook
+from kempnerforge.training.loop import StepResult, TrainingSession, run_training_loop
 from tests.unit.test_train_entry import (
     DIM,
+    FakeCheckpointManager,
     FakeShutdownHandler,
     _nan_on,
     _stub_entry,
     _vlm_config,
     make_config,
+    make_session,
 )
 
 
@@ -40,12 +42,28 @@ def _make_ctx(step: int = 1, loss: float = 1.0) -> StepContext:
     )
 
 
+def _make_nan_ctx() -> NaNStepContext:
+    model = torch.nn.Linear(4, 4)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    return NaNStepContext(
+        step=2,
+        consecutive_nans=1,
+        rollback_recommended=False,
+        loss=float("nan"),
+        grad_norm=0.5,
+        model=model,
+        optimizer=optimizer,
+        scheduler=torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _s: 1.0),
+    )
+
+
 class TestHookRunner:
     def test_empty_runner_no_error(self):
         runner = HookRunner()
         config = JobConfig()
         runner.on_train_begin(config)
         runner.on_step_end(_make_ctx())
+        runner.on_nan_step(_make_nan_ctx())
         runner.on_eval_end({"eval/loss": 1.0}, step=1)
         runner.on_checkpoint_save(step=1, path="/tmp/ckpt")
         runner.on_train_end(step=100, tokens_seen=10000)
@@ -77,6 +95,21 @@ class TestHookRunner:
         runner = HookRunner([OrderHook(3), OrderHook(1), OrderHook(2)])
         runner.on_train_begin(JobConfig())
         assert order == [3, 1, 2]
+
+    def test_on_nan_step_runs_every_hook_in_list_order_with_the_same_context(self):
+        seen: list[tuple[int, NaNStepContext]] = []
+
+        class NaNOrderHook(TrainingHook):
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+
+            def on_nan_step(self, ctx: NaNStepContext) -> None:
+                seen.append((self.idx, ctx))
+
+        ctx = _make_nan_ctx()
+        HookRunner([NaNOrderHook(3), NaNOrderHook(1), NaNOrderHook(2)]).on_nan_step(ctx)
+        assert [idx for idx, _ in seen] == [3, 1, 2]
+        assert all(passed is ctx for _, passed in seen)
 
     def test_none_hooks_defaults_to_empty(self):
         runner = HookRunner(None)
@@ -110,6 +143,15 @@ class TestTrainingHook:
         hook.on_checkpoint_save(step=1, path="/tmp")
         hook.on_train_end(step=100, tokens_seen=10000)
 
+    def test_base_on_nan_step_changes_nothing(self):
+        ctx = _make_nan_ctx()
+        weights = [p.detach().clone() for p in ctx.model.parameters()]
+        assert TrainingHook().on_nan_step(ctx) is None
+        assert all(torch.equal(w, p) for w, p in zip(weights, ctx.model.parameters(), strict=True))
+        assert ctx.optimizer.param_groups[0]["lr"] == 0.01
+        assert ctx.scheduler.base_lrs == [0.01]
+        assert not ctx.optimizer.state
+
     def test_partial_override(self):
         call_log: list[str] = []
 
@@ -120,6 +162,7 @@ class TestTrainingHook:
         runner = HookRunner([StepOnlyHook()])
         runner.on_train_begin(JobConfig())
         runner.on_step_end(_make_ctx())
+        runner.on_nan_step(_make_nan_ctx())
         runner.on_eval_end({}, step=1)
         assert call_log == ["step"]
 
@@ -135,6 +178,9 @@ class TestAllEvents:
             def on_step_end(self, ctx: StepContext) -> None:
                 events.append("step_end")
 
+            def on_nan_step(self, ctx: NaNStepContext) -> None:
+                events.append("nan_step")
+
             def on_eval_end(self, metrics: dict[str, float], step: int) -> None:
                 events.append("eval_end")
 
@@ -147,11 +193,19 @@ class TestAllEvents:
         runner = HookRunner([AllEventsHook()])
         runner.on_train_begin(JobConfig())
         runner.on_step_end(_make_ctx())
+        runner.on_nan_step(_make_nan_ctx())
         runner.on_eval_end({"eval/loss": 1.0}, step=1)
         runner.on_checkpoint_save(step=1, path="/tmp/ckpt")
         runner.on_train_end(step=100, tokens_seen=10000)
 
-        assert events == ["train_begin", "step_end", "eval_end", "checkpoint_save", "train_end"]
+        assert events == [
+            "train_begin",
+            "step_end",
+            "nan_step",
+            "eval_end",
+            "checkpoint_save",
+            "train_end",
+        ]
 
 
 def _grads(model: torch.nn.Module) -> dict[str, torch.Tensor]:
@@ -167,6 +221,11 @@ def _trainable(model: torch.nn.Module) -> set[str]:
 def _differing(seen: dict[str, torch.Tensor], left: dict[str, torch.Tensor]) -> list[str]:
     """The parameters whose gradient in ``seen`` is not the one ``left`` holds."""
     return [name for name, grad in seen.items() if not torch.equal(grad, left[name])]
+
+
+def _weights(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """A copy of each of the model's parameters, by name."""
+    return {name: p.detach().clone() for name, p in model.named_parameters()}
 
 
 class GradientCopier(TrainingHook):
@@ -206,6 +265,33 @@ class GradientNormReader(TrainingHook):
     def on_step_end(self, ctx: StepContext) -> None:
         norms = [p.grad.norm().item() for p in ctx.model.parameters() if p.grad is not None]
         self.read.append(len(norms))
+
+
+class NaNStepRecorder(TrainingHook):
+    """Records each ``on_step_end``, ``on_nan_step`` and ``on_train_end`` call in order, the
+    weights the model holds at each step, each step-end ``lr``, and each ``on_nan_step``'s
+    context and the gradients the model held then."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+        self.weights: dict[int, dict[str, torch.Tensor]] = {}
+        self.lrs: list[float] = []
+        self.contexts: list[NaNStepContext] = []
+        self.grads: list[dict[str, torch.Tensor]] = []
+
+    def on_step_end(self, ctx: StepContext) -> None:
+        self.events.append(("step_end", ctx.step))
+        self.weights[ctx.step] = _weights(ctx.model)
+        self.lrs.append(ctx.lr)
+
+    def on_nan_step(self, ctx: NaNStepContext) -> None:
+        self.events.append(("nan_step", ctx.step, ctx.consecutive_nans, ctx.rollback_recommended))
+        self.weights[ctx.step] = _weights(ctx.model)
+        self.contexts.append(ctx)
+        self.grads.append(_grads(ctx.model))
+
+    def on_train_end(self, step: int, tokens_seen: int) -> None:
+        self.events.append(("train_end", step))
 
 
 @dataclass
@@ -303,9 +389,12 @@ class TestOnStepEndSeesTheStepsGradients:
         for a, b in zip(plain.model.parameters(), read.model.parameters(), strict=True):
             assert torch.equal(a, b)
 
-    def test_a_nan_skipped_step_fires_no_hook_and_its_gradients_are_cleared(self, monkeypatch):
+    def test_a_nan_skipped_step_fires_no_step_end_hook_and_its_gradients_are_cleared(
+        self, monkeypatch
+    ):
         """The iteration that starts at step 1 is skipped: its body left gradients, the next
-        body starts without them, and the next hook sees that step's gradients only."""
+        body starts without them, and the next hook sees that step's gradients only. The
+        copier has no ``on_nan_step`` of its own, so the skipped step runs the base no-op."""
         copier = GradientCopier()
         run = _train(monkeypatch, [copier], nan_steps={1})
         names = _trainable(run.model)
@@ -389,3 +478,91 @@ class TestOnStepEndSeesTheStepsGradients:
         assert [step for step, was_cleared in cleared.items() if not was_cleared] == []
         assert adapter <= copier.seen[4].keys()
         assert _differing(copier.seen[4], left[4]) == []
+
+
+class TestOnNanStep:
+    """``on_nan_step`` fires on each step skipped for a NaN/Inf loss, once the loop has cleared
+    the step's gradients and before it stops on ``rollback_recommended``."""
+
+    def test_each_skipped_step_fires_it_once_with_its_step_and_count(self, monkeypatch):
+        """The iterations that start at steps 1 and 2 are skipped, so steps 2 and 3 fire it and
+        the others fire ``on_step_end``: each step number reaches one of the two hooks."""
+        recorder = NaNStepRecorder()
+        run = _train(monkeypatch, [recorder], nan_steps={1, 2}, max_steps=6)
+        assert recorder.events == [
+            ("step_end", 1),
+            ("nan_step", 2, 1, False),
+            ("nan_step", 3, 2, False),
+            ("step_end", 4),
+            ("step_end", 5),
+            ("step_end", 6),
+            ("train_end", 6),
+        ]
+        params = {id(p) for p in run.model.parameters()}
+        for ctx in recorder.contexts:
+            assert math.isnan(ctx.loss)
+            assert math.isfinite(ctx.grad_norm)
+            assert ctx.model is run.model
+            assert {id(p) for p in ctx.optimizer.param_groups[0]["params"]} == params
+            assert ctx.scheduler.optimizer is ctx.optimizer
+
+    def test_the_step_that_trips_the_stop_fires_it_first(self, monkeypatch):
+        """With ``nan_max_consecutive = 2`` the second skipped step stops the run: its hook sees
+        ``rollback_recommended``, and the loop then ends at step 2, saving nothing."""
+        recorder = NaNStepRecorder()
+        run = _train(monkeypatch, [recorder], nan_steps={1, 2}, max_steps=6, nan_max_consecutive=2)
+        assert recorder.events == [
+            ("step_end", 1),
+            ("nan_step", 2, 1, False),
+            ("nan_step", 3, 2, True),
+            ("train_end", 2),
+        ]
+        assert run.saved_cleared == {}
+
+    def test_the_hook_sees_no_gradients_and_the_weights_of_the_last_update(self, monkeypatch):
+        """The iteration that starts at step 1 left gradients, which the loop clears before the
+        hook, and made no update, so the hook sees the weights step 1's update wrote."""
+        recorder = NaNStepRecorder()
+        run = _train(monkeypatch, [recorder], nan_steps={1})
+        assert run.left[2].keys() == _trainable(run.model)
+        assert recorder.grads == [{}]
+        assert _differing(recorder.weights[2], recorder.weights[1]) == []
+
+    def test_a_hook_that_cuts_the_base_rates_lowers_every_later_update(self, monkeypatch):
+        """The hook runs before the schedule advances, so step 3's update already uses the
+        halved rate, and so does every update after it."""
+
+        class HalveTheRate(TrainingHook):
+            def on_nan_step(self, ctx: NaNStepContext) -> None:
+                ctx.scheduler.base_lrs = [lr / 2 for lr in ctx.scheduler.base_lrs]
+
+        recorder = NaNStepRecorder()
+        _train(monkeypatch, [HalveTheRate(), recorder], nan_steps={1})
+        assert recorder.lrs == pytest.approx([0.05, 0.025, 0.025])
+
+    def test_a_hook_that_raises_ends_the_run_with_its_error(self):
+        """As from any other hook, the error leaves the loop at once: no later step body runs,
+        and nothing is saved or waited on."""
+
+        class FailFast(TrainingHook):
+            def on_nan_step(self, ctx: NaNStepContext) -> None:
+                raise RuntimeError(f"NaN at step {ctx.step}")
+
+        bodies: list[int] = []
+        nan_body = _nan_on({1})
+
+        def step_fn(session: TrainingSession, step: int) -> StepResult:
+            bodies.append(step)
+            return nan_body(session, step)
+
+        ckpt = FakeCheckpointManager()
+        session = make_session(
+            make_config(max_steps=4),
+            checkpointer=ckpt,
+            step_fn=step_fn,
+            hooks=HookRunner([FailFast()]),
+        )
+        with pytest.raises(RuntimeError, match="NaN at step 2"):
+            run_training_loop(session)
+        assert bodies == [0, 1]
+        assert (ckpt.saves, ckpt.waits) == ([], 0)

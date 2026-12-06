@@ -932,11 +932,15 @@
         "StepContext": {
           "purpose": "Per-step context dataclass passed to hooks (step, loss, grad_norm, lr, tokens_seen, model, optimizer)"
         },
+        "NaNStepContext": {
+          "purpose": "Context dataclass passed to on_nan_step on each step skipped for a NaN/Inf loss (step as StepContext would number it, consecutive_nans, rollback_recommended, this rank's loss and grad_norm, model, optimizer, scheduler)"
+        },
         "TrainingHook": {
-          "purpose": "Base class for training loop hooks — override only the methods you need; on_step_end fires before the loop clears the step's gradients, so the model's parameters still hold them, clipped",
+          "purpose": "Base class for training loop hooks: override only the methods you need; on_step_end fires before the loop clears the step's gradients, so the model's parameters still hold them, clipped; on_nan_step fires on every rank on each NaN-skipped step, after its gradients are cleared and before the stop on rollback_recommended, and may change the optimizer, the weights or the scheduler's base rates",
           "methods": [
             "on_train_begin(config)",
             "on_step_end(ctx)",
+            "on_nan_step(ctx)",
             "on_eval_end(metrics, step)",
             "on_checkpoint_save(step, path)",
             "on_train_end(step, tokens_seen)"
@@ -947,6 +951,7 @@
           "methods": [
             "on_train_begin(config)",
             "on_step_end(ctx)",
+            "on_nan_step(ctx)",
             "on_eval_end(metrics, step)",
             "on_checkpoint_save(step, path)",
             "on_train_end(step, tokens_seen)"
@@ -958,7 +963,9 @@
         "tests/unit/test_training_hooks.py::TestStepContext",
         "tests/unit/test_training_hooks.py::TestTrainingHook",
         "tests/unit/test_training_hooks.py::TestAllEvents",
-        "tests/unit/test_training_hooks.py::TestOnStepEndSeesTheStepsGradients"
+        "tests/unit/test_training_hooks.py::TestOnStepEndSeesTheStepsGradients",
+        "tests/unit/test_training_hooks.py::TestOnNanStep",
+        "tests/unit/test_shutdown_agreement.py::TestLoopStopsOnEveryRank"
       ]
     },
     "kempnerforge/training/runtime.py": {
@@ -1013,7 +1020,7 @@
         }
       },
       "functions": [
-        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again)",
+        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended)",
         "select_step_fn(config) -> StepFn",
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",
@@ -1041,6 +1048,7 @@
         "tests/unit/test_train_entry.py::TestVlmDataMetrics",
         "tests/unit/test_train_entry.py::TestCheckpointTiming",
         "tests/unit/test_training_hooks.py::TestOnStepEndSeesTheStepsGradients",
+        "tests/unit/test_training_hooks.py::TestOnNanStep",
         "tests/unit/test_train_entry.py::TestPerDatasetMetrics",
         "tests/unit/test_train_entry.py::TestModuleLearningRateMetrics",
         "tests/unit/test_dp_info.py::TestLoggedMetricsOverDataParallel",
@@ -2044,9 +2052,9 @@
       "tests/unit/test_shutdown_agreement.py": {
         "classes": [
           "TestAnyRank(6)",
-          "TestLoopStopsOnEveryRank(7)"
+          "TestLoopStopsOnEveryRank(8)"
         ],
-        "count": 13
+        "count": 14
       },
       "tests/unit/test_schedule_state.py": {
         "classes": [
@@ -2425,13 +2433,14 @@
       },
       "tests/unit/test_training_hooks.py": {
         "classes": [
-          "TestHookRunner(4)",
+          "TestHookRunner(5)",
           "TestStepContext(2)",
-          "TestTrainingHook(2)",
+          "TestTrainingHook(3)",
           "TestAllEvents(1)",
-          "TestOnStepEndSeesTheStepsGradients(7)"
+          "TestOnStepEndSeesTheStepsGradients(7)",
+          "TestOnNanStep(5)"
         ],
-        "count": 16
+        "count": 23
       },
       "tests/unit/test_modality_context.py": {
         "classes": [
