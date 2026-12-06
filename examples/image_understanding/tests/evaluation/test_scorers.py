@@ -611,9 +611,13 @@ class TestCIDEr:
         }
 
     def test_case_and_punctuation_count(self) -> None:
-        scores = cider_d(["a yak", "a yak.", "two dogs"], [["a yak"], ["a yak"], ["two dogs"]])
-        assert scores[0] == pytest.approx(5.0) == scores[2]
+        scores = cider_d(
+            ["a yak", "A yak", "a yak.", "two dogs"],
+            [["a yak"], ["a yak"], ["a yak"], ["two dogs"]],
+        )
+        assert scores[0] == pytest.approx(5.0) == scores[3]
         assert 0.0 < scores[1] < scores[0]
+        assert 0.0 < scores[2] < scores[0]
 
     def test_the_order_of_the_rows_does_not_matter(self) -> None:
         rows = self.SPLITS[0]["rows"]
