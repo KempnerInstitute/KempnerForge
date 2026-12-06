@@ -302,7 +302,7 @@ def decode_video_frames(
     except ImportError as e:  # pragma: no cover
         raise ImportError(
             "Video decoding requires PyAV, an optional dependency. "
-            "Install the video extra: `uv sync --group video`."
+            "Install the video extra: `uv sync --extra video`."
         ) from e
 
     sample = registry.get_sampling_policy(sampling_policy)
