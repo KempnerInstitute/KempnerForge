@@ -283,7 +283,11 @@ emergency or final) logs the time the loop waited for it as
 saved, the wait at the first step at which no rank is still writing a
 pending save, a freeze stage's flush) logs `checkpoint/wait_sec`; a drain with
 nothing pending logs nothing. A freeze stage's flush runs inside its
-step, so it is also in that step's `step_time`.
+step, so it is also in that step's `step_time`. The shutdown vote's
+all-reduce is timed too: after the vote of each logged step, a
+distributed run logs the mean of the votes since the last logged step
+as `distributed/shutdown_vote_ms` (see
+[Metrics tracker § Eval path](../metrics-and-profiling/metrics-tracker.md#eval-path)).
 
 ## Entry-point setup
 
