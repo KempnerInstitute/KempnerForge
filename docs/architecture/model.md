@@ -359,10 +359,11 @@ applies the GPT-2 / Llama convention:
   them gets the values of the same build without EP. Unpacked experts
   get that build's values as well. Packed weights there are DTensors,
   drawn whole once per EP rank, in rank order, each rank keeping the draw
-  in its own place: on a CPU that is the matching slice of the build
-  without EP, and on a GPU it holds other values, still different on
-  each EP rank. Without tensor parallelism the whole model is initialized
-  before the slicing, so the ranks hold slices of one draw.
+  in its own place: on a CPU with a `dp_shard` of 1 that is the matching
+  slice of the build without EP; on a GPU, or with a larger `dp_shard`,
+  it holds other values, still different on each EP rank. Without tensor
+  parallelism the whole model is initialized before the slicing, so the
+  ranks hold slices of one draw.
 - Biases and norm weights are left at their defaults (zeros and ones).
 - Meta-device parameters are skipped — `init_weights_and_freqs()` runs
   after materialization.

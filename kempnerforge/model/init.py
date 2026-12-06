@@ -55,6 +55,7 @@ def _init_packed_experts(moe: MoEMLP, std: float, residual_std: float) -> None:
             spare = weight if count == moe.num_experts else torch.empty_like(weight)
             for first in range(0, moe.num_experts, count):
                 nn.init.normal_(weight if first == start else spare, mean=0.0, std=weight_std)
+            del spare
         return
     draws = [weight.new_empty(weight.shape[2], weight.shape[1]) for weight in weights]
     with torch.no_grad():

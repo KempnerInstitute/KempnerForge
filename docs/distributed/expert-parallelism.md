@@ -112,8 +112,8 @@ every EP rank.
 
 ## Initialization
 
-Without tensor parallelism, `build_parallel_model` initializes the
-whole model on the device before the apply step, so each EP rank keeps
+Without tensor parallelism, `build_parallel_model` builds and
+initializes the whole model before the apply step, so each EP rank keeps
 its slice of one draw. Under tensor parallelism the model is built on
 the meta device and initialized after the apply step, when each rank
 holds only its own experts. `init_weights` then draws every expert of
