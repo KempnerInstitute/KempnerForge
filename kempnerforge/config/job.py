@@ -226,21 +226,32 @@ class JobConfig:
         The window is built and tested for text runs only. Under Joint-Decoder, MoT and
         MoMa the image tokens sit in the residual stream before the text, so text more
         than ``sliding_window`` positions past them would no longer see the image.
-        ``__post_init__`` runs this, and ``validate`` again for a config changed after it
-        was built.
+        Cross-Attention keeps the image tokens out of the residual stream, so the window
+        would narrow only its text self-attention, which is untested. ``__post_init__``
+        runs this, and ``validate`` again for a config changed after it was built.
 
         Raises:
             ValueError: ``model.sliding_window`` is set and ``[vlm]`` is present.
         """
         window = self.model.sliding_window
-        if window is not None and self.vlm is not None:
-            raise ValueError(
-                f"model.sliding_window = {window} is not supported with [vlm] "
-                f"(vlm.arch={self.vlm.arch!r}): the window is built and tested for text runs "
-                "only. Under Joint-Decoder, MoT and MoMa the image tokens sit in the residual "
-                f"stream before the text, so text more than {window} positions past them would "
-                "no longer see the image. Remove model.sliding_window or train without [vlm]."
+        if window is None or self.vlm is None:
+            return
+        if self.vlm.arch == "cross_attention":
+            reason = (
+                "Cross-Attention keeps the image tokens out of the residual stream, so the "
+                "window would narrow only its text self-attention, which is untested."
             )
+        else:
+            reason = (
+                "Under Joint-Decoder, MoT and MoMa the image tokens sit in the residual stream "
+                f"before the text, so text more than {window} positions past them would no "
+                "longer see the image."
+            )
+        raise ValueError(
+            f"model.sliding_window = {window} is not supported with [vlm] "
+            f"(vlm.arch={self.vlm.arch!r}): the window is built and tested for text runs "
+            f"only. {reason} Remove model.sliding_window or train without [vlm]."
+        )
 
     def _check_model_type(self) -> None:
         """Refuse a ``model.model_type`` the run could not build.

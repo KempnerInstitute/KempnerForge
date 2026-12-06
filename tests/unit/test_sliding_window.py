@@ -170,13 +170,20 @@ class TestConfig:
 
     @pytest.mark.parametrize("arch", ["joint_decoder", "cross_attention", "mot", "moma"])
     def test_a_vlm_run_is_refused_and_told_why(self, arch):
+        """Cross-Attention keeps the image out of the residual stream, so its reason differs."""
         with pytest.raises(ValueError) as caught:
             self._vlm_job(arch, sliding_window=64)
         message = str(caught.value)
         assert f"model.sliding_window = 64 is not supported with [vlm] (vlm.arch='{arch}')" in (
             message
         )
-        assert "would no longer see the image" in message
+        in_residual = "text more than 64 positions past them would no longer see the image"
+        out_of_residual = (
+            "Cross-Attention keeps the image tokens out of the residual stream, so the window "
+            "would narrow only its text self-attention, which is untested."
+        )
+        reasons = (in_residual in message, out_of_residual in message)
+        assert reasons == ((False, True) if arch == "cross_attention" else (True, False))
 
     def test_validate_refuses_a_window_set_after_the_build(self):
         job = self._vlm_job("joint_decoder")

@@ -391,8 +391,11 @@ Checked when `JobConfig` is built, and again by `validate` for a config
 changed after it was built. The window is built and tested for text runs
 only: under Joint-Decoder, MoT and MoMa the image tokens sit in the residual
 stream before the text, so text more than `sliding_window` positions past
-them would no longer see the image. Remove `model.sliding_window` or train
-without `[vlm]`. A MoT model built in code refuses the window too:
+them would no longer see the image. Cross-Attention keeps the image tokens
+out of the residual stream, so there the window would narrow only the text
+self-attention, which is untested, and the error says so instead. Remove
+`model.sliding_window` or train without `[vlm]`. A MoT model built in code
+refuses the window too:
 `Transformer` raises before it builds the MoT blocks, since MoT attends over
 its modality streams with RoPE positions that restart at 0 in each.
 
