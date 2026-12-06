@@ -96,7 +96,7 @@
     "kempnerforge/config/optimizer.py": {
       "classes": {
         "OptimizerConfig": {
-          "purpose": "Optimizer settings (name, lr, betas, weight_decay, muon params, schedule_free_warmup_steps, weight_decay_scope, lr_multipliers per vlm.module_patterns module)"
+          "purpose": "Optimizer settings (name, lr, betas, weight_decay, muon params incl. muon_packed_experts (packed MoE expert weights to Muon, one expert at a time, by default; False keeps them on AdamW), schedule_free_warmup_steps, weight_decay_scope, lr_multipliers per vlm.module_patterns module)"
         }
       },
       "functions": [
@@ -618,7 +618,7 @@
           ]
         },
         "OutputHead": {
-          "purpose": "Linear output projection (hidden -> vocab logits)",
+          "purpose": "Linear output projection (hidden -> vocab logits); muon_exempt = 'always' keeps its weight on Muon's AdamW fallback",
           "methods": [
             "forward(x)",
             "tie_weights(embedding)"
@@ -653,7 +653,7 @@
     "kempnerforge/model/moe.py": {
       "classes": {
         "MoEMLP": {
-          "purpose": "Mixture-of-Experts feed-forward layer with router dispatch",
+          "purpose": "Mixture-of-Experts feed-forward layer with router dispatch; gives a router that sets no muon_exempt 'router'",
           "properties": [
             "aux_loss",
             "expert_counts"
@@ -692,7 +692,7 @@
     "kempnerforge/model/router.py": {
       "classes": {
         "SoftmaxTopKRouter": {
-          "purpose": "Mixtral-style softmax top-k router with aux load-balancing loss",
+          "purpose": "Mixtral-style softmax top-k router with aux load-balancing loss; muon_exempt = 'router'",
           "properties": [
             "aux_loss",
             "expert_counts"
@@ -709,7 +709,7 @@
           ]
         },
         "SigmoidTopKRouter": {
-          "purpose": "DeepSeek-V3 style sigmoid router: expert_bias frozen to the optimizer (always_frozen), balanced once per optimizer step from pending_counts; adaptive scheduling, sequence aux loss",
+          "purpose": "DeepSeek-V3 style sigmoid router: expert_bias frozen to the optimizer (always_frozen), balanced once per optimizer step from pending_counts; adaptive scheduling, sequence aux loss; muon_exempt = 'router'",
           "properties": [
             "aux_loss",
             "expert_counts",
@@ -821,7 +821,7 @@
           ]
         },
         "Muon": {
-          "purpose": "Momentum with Orthogonalized Updates optimizer (Newton-Schulz)",
+          "purpose": "Momentum with Orthogonalized Updates optimizer (Newton-Schulz); a param group marked batched holds 3-D (E, in, out) stacks, orthogonalized one (in, out) slice at a time and scaled as the out x in Linear weight, with no gather under exact, which refuses a layout that splits a slice",
           "methods": [
             "step(closure)",
             "state_dict()",
@@ -836,8 +836,13 @@
         "_split_by_module(model, param_groups, config, module_patterns) -> list[dict]",
         "_module_owners(model, modules, module_patterns) -> (owners, enclosing) (over every parameter name; a parameter several listed modules match goes to the one whose matches the others strictly contain; identical or partly overlapping matches are refused)",
         "_newton_schulz(G, steps) -> Tensor",
-        "_muon_matrices(model, *, routers) -> set[Tensor]",
+        "_orthogonalize_slices(stack, newton_schulz) -> Tensor (Newton-Schulz of each matrix of a 3-D stack)",
+        "_muon_matrices(model, *, routers) -> (set[Tensor], set[Tensor]) (the nn.Linear weights, and the packed expert weights of every packed MoEMLP, which optimizer.muon_packed_experts gives Muon in batched groups; both less every parameter of a module whose muon_exempt is 'always', or 'router' unless routers; refuses other values)",
+        "_name_patterns(model, params) -> str (the names without the activation-checkpoint and torch.compile wrappers, each index as *, and each pattern's count; Muon's build logs them at debug level)",
         "_should_decay(name, param, scope) -> bool"
+      ],
+      "globals": [
+        "MUON_EXEMPT: the muon_exempt values Muon reads ('always', 'router')"
       ],
       "registry": [
         "@registry.register_optimizer('adamw')",
@@ -855,6 +860,20 @@
         "tests/unit/test_optimizer.py::TestAdamW",
         "tests/unit/test_additional_optimizers.py::TestLion",
         "tests/unit/test_additional_optimizers.py::TestScheduleFreeAdamW"
+      ]
+    },
+    "kempnerforge/training/orthogonalize.py": {
+      "purpose": "Exact Newton-Schulz orthogonalization of sharded matrices for Muon",
+      "functions": [
+        "orthogonalize_exact(params, updates, newton_schulz) -> list[Tensor] (each update as its full matrix: row-sharded ones gathered onto one rank of their group by all-to-all, other layouts all-gathered; a collective over every rank)",
+        "holds_whole_matrices(param) -> bool (every rank holds whole param[i] matrices of a 3-D stack: not a DTensor, or split only along its first dim)"
+      ],
+      "tested_by": [
+        "tests/unit/test_orthogonalize.py::TestRowChunks",
+        "tests/unit/test_orthogonalize.py::TestOrthogonalizeExact",
+        "tests/unit/test_orthogonalize.py::TestMuonOnRowShards",
+        "tests/unit/test_orthogonalize.py::TestMuonOnPackedExperts",
+        "tests/unit/test_ep_gradients.py::TestMuonPackedExpertsUnderExpertParallelism"
       ]
     },
     "kempnerforge/training/scheduler.py": {
@@ -1969,7 +1988,7 @@
         "classes": [
           "TestModelConfig(23)",
           "TestTrainConfig(24)",
-          "TestOptimizerConfig(6)",
+          "TestOptimizerConfig(7)",
           "TestDistributedConfig(6)",
           "TestCheckpointConfig(2)",
           "TestSchedulerConfig(3)",
@@ -1988,7 +2007,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 173
+        "count": 174
       },
       "tests/unit/test_training.py": {
         "classes": [
@@ -2086,7 +2105,7 @@
           "TestCheckpointManagerLoad(3)",
           "TestResumeWithUnsteppedParameters(18)",
           "TestFreshIfUnheld(9)",
-          "TestMuonResume(26)",
+          "TestMuonResume(30)",
           "TestSaveBeforeFirstStep(21)",
           "TestResumeWithoutTrainState(10)",
           "TestResumeWithoutTrainStateAcrossRanks(2)",
@@ -2100,7 +2119,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 381
+        "count": 385
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [
@@ -2234,12 +2253,21 @@
       "tests/unit/test_optimizer.py": {
         "classes": [
           "TestNewtonSchulz(5)",
-          "TestMuon(35)",
-          "TestMuonRouting(6)",
+          "TestMuon(38)",
+          "TestMuonRouting(17)",
           "TestAdamW(2)",
           "TestWeightDecayScope(8)"
         ],
-        "count": 56
+        "count": 70
+      },
+      "tests/unit/test_orthogonalize.py": {
+        "classes": [
+          "TestRowChunks(1)",
+          "TestOrthogonalizeExact(2)",
+          "TestMuonOnRowShards(2)",
+          "TestMuonOnPackedExperts(3)"
+        ],
+        "count": 8
       },
       "tests/unit/test_muon_ns_dtype.py": {
         "note": "Module-level pytest functions (no Test* classes): optimizer.muon_ns_dtype defaults to fp32, takes bf16 and refuses other values; Muon refuses other ns_dtype values too; build_optimizer passes it to every Muon param group; _orthogonalize_matrix iterates Newton-Schulz in the dtype it is given (fp32 and bf16) and returns fp32; the bf16 path casts before normalizing and back to fp32 at the end; bf16 Newton-Schulz stays within accumulated bf16 rounding of fp32 and orthogonalizes alike; the default step is bitwise the fp32 formula and the fp32 setting's step; a bf16 step iterates in bf16, keeps the parameter and momentum buffer in fp32 and tracks the fp32 step; a resume keeps the saved dtype, and a state saved before the option resumes as fp32",
