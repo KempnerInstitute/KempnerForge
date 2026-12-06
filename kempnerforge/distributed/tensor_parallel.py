@@ -17,6 +17,12 @@ SequenceParallel keeps activations sharded along the sequence dimension
 between blocks, reducing activation memory at norm layers by 1/tp and
 replacing all-reduce with reduce-scatter in RowwiseParallel.
 
+A projection that ``apply_float8`` converted to ``Float8Linear`` gets torchao's
+``Float8ColwiseParallel`` or ``Float8RowwiseParallel`` with the same layouts: it
+casts its input to float8 before the redistribution, so a sequence-sharded input
+is all-gathered in float8, and casts the gradient of its output in the backward.
+A projection left in high precision keeps the plain style.
+
 The token embedding stays replicated because RowwiseParallel on nn.Embedding
 doesn't correctly redistribute output to Shard(1) — it relabels without
 scattering, inflating the global sequence dimension. The first block's
@@ -101,7 +107,7 @@ def _build_block_tp_plan(block, *, sequence_parallel: bool = True) -> dict:
     plan["attention.o_proj"] = RowwiseParallel(**row_kw)
 
     plan.update(_build_mlp_tp_plan(block.mlp, sequence_parallel=sequence_parallel))
-    return plan
+    return _with_float8_styles(block, plan)
 
 
 def _build_cross_attention_tp_plan(block) -> dict:
@@ -119,7 +125,7 @@ def _build_cross_attention_tp_plan(block) -> dict:
         "attn.o_proj": RowwiseParallel(),
     }
     plan.update(_build_mlp_tp_plan(block.mlp, sequence_parallel=False))
-    return plan
+    return _with_float8_styles(block, plan)
 
 
 def get_tp_mesh(device_mesh: DeviceMesh) -> DeviceMesh | None:
@@ -132,6 +138,62 @@ def get_tp_mesh(device_mesh: DeviceMesh) -> DeviceMesh | None:
     return device_mesh["tp"]
 
 
+def _with_float8_styles(module: nn.Module, plan: dict) -> dict:
+    """``plan`` with torchao's float8 style for each entry whose Linear ``apply_float8`` converted.
+
+    ``Float8ColwiseParallel`` takes the place of ``ColwiseParallel`` and
+    ``Float8RowwiseParallel`` of ``RowwiseParallel``, with the same layouts, for a
+    ``Float8Linear`` only: the float8 styles refuse any other module. No module is a
+    ``Float8Linear`` before torchao's float8 module is imported, so a model that
+    ``apply_float8`` never touched does not import torchao here.
+    """
+    import sys
+
+    if "torchao.float8.float8_linear" not in sys.modules:
+        return plan
+    from torchao.float8.float8_linear import Float8Linear
+    from torchao.float8.float8_tensor_parallel import Float8ColwiseParallel, Float8RowwiseParallel
+
+    float8_style = {ColwiseParallel: Float8ColwiseParallel, RowwiseParallel: Float8RowwiseParallel}
+    modules = dict(module.named_modules())
+    styled = {}
+    for fqn, style in plan.items():
+        cls = float8_style.get(type(style))
+        if cls is not None and isinstance(modules.get(fqn), Float8Linear):
+            style = cls(
+                input_layouts=style.input_layouts[0],
+                output_layouts=style.output_layouts[0],
+                use_local_output=style.use_local_output,
+            )
+        styled[fqn] = style
+    return styled
+
+
+def _sequence_parallel(model: nn.Module) -> bool:
+    """Whether ``apply_tensor_parallel`` runs ``model`` with ``SequenceParallel``.
+
+    A pipeline stage never does. Otherwise ``ModelConfig.tp_sequence_parallel`` decides, and
+    a config without that property gets its rule: on unless the embeddings are tied or the
+    model is MoE.
+    """
+    config = getattr(model, "config", None)
+    tie = getattr(config, "tie_embeddings", False)
+    is_moe = getattr(config, "is_moe", False)
+    return not hasattr(model, "stage_id") and getattr(
+        config, "tp_sequence_parallel", not tie and not is_moe
+    )
+
+
+def _splits_output_head(model: nn.Module, sequence_parallel: bool) -> bool:
+    """Whether ``apply_tensor_parallel`` splits the output head's columns across the TP ranks.
+
+    It does only under ``SequenceParallel``, for a model that holds the head with untied
+    embeddings; otherwise the head stays whole on every rank.
+    """
+    tie = getattr(getattr(model, "config", None), "tie_embeddings", False)
+    return sequence_parallel and not tie and getattr(model, "output_head", None) is not None
+
+
 def apply_tensor_parallel(
     model: nn.Module,
     device_mesh: DeviceMesh,
@@ -140,7 +202,8 @@ def apply_tensor_parallel(
 
     Parallelizes attention/MLP projections, norm layers (SequenceParallel),
     and output head. Token embedding stays replicated. Should be called
-    BEFORE apply_ac and apply_fsdp2.
+    BEFORE apply_ac and apply_fsdp2, and AFTER apply_float8, whose
+    ``Float8Linear``s get torchao's float8 styles (``_with_float8_styles``).
 
     PP stages use basic TP without SequenceParallel to avoid DTensors at
     stage boundaries. SequenceParallel is also disabled when weights are
@@ -182,12 +245,7 @@ def apply_tensor_parallel(
         logger.warning("No 'tp' dimension in DeviceMesh; skipping tensor parallelism")
         return
 
-    config = getattr(model, "config", None)
-    tie = getattr(config, "tie_embeddings", False)
-    is_moe = getattr(config, "is_moe", False)
-    seq_parallel = not is_pp_stage and getattr(
-        config, "tp_sequence_parallel", not tie and not is_moe
-    )
+    seq_parallel = _sequence_parallel(model)
     cross_attention_blocks = list(getattr(model, "cross_attention_layers", {}).values())
     if seq_parallel and cross_attention_blocks:
         raise ValueError(
@@ -226,11 +284,12 @@ def apply_tensor_parallel(
     if seq_parallel and getattr(model, "norm", None) is not None:
         parallelize_module(model, tp_mesh, {"norm": SequenceParallel()})
 
-    if seq_parallel and not tie and getattr(model, "output_head", None) is not None:
+    if _splits_output_head(model, seq_parallel):
+        head_plan = {"proj": ColwiseParallel(input_layouts=Shard(1), output_layouts=Replicate())}
         parallelize_module(
             model.output_head,  # type: ignore[reportArgumentType]
             tp_mesh,
-            {"proj": ColwiseParallel(input_layouts=Shard(1), output_layouts=Replicate())},
+            _with_float8_styles(model.output_head, head_plan),  # type: ignore[reportArgumentType]
         )
 
     cross = (
@@ -240,3 +299,31 @@ def apply_tensor_parallel(
         f"Applied tensor parallelism: tp_degree={tp_mesh.size()}, "
         f"layers={len(model.layers)}{cross}, sequence_parallel={seq_parallel}"  # type: ignore[reportArgumentType]
     )
+
+
+def tp_shard_dims(model: nn.Module) -> dict[str, int]:
+    """The weight dimension tensor parallelism splits, by the name of each Linear it shards.
+
+    ``0`` for a column-parallel Linear, whose ``out_features`` split across the TP ranks,
+    and ``1`` for a row-parallel one, whose ``in_features`` do. The entries come from the
+    plans ``apply_tensor_parallel`` applies, so a Linear it leaves whole, such as an MoE
+    expert, a router or an output head without SequenceParallel, has none. ``apply_float8``
+    reads them to check each converted weight's shard on a TP rank.
+    """
+    seq_parallel = _sequence_parallel(model)
+    plans = [
+        (f"layers.{name}", _build_block_tp_plan(block, sequence_parallel=seq_parallel))
+        for name, block in model.layers.items()  # type: ignore[reportCallIssue,reportAttributeAccessIssue]
+    ]
+    plans += [
+        (f"cross_attention_layers.{name}", _build_cross_attention_tp_plan(block))
+        for name, block in getattr(model, "cross_attention_layers", {}).items()
+    ]
+    if _splits_output_head(model, seq_parallel):
+        plans.append(("output_head", {"proj": ColwiseParallel()}))
+    return {
+        f"{prefix}.{fqn}": 0 if isinstance(style, ColwiseParallel) else 1
+        for prefix, plan in plans
+        for fqn, style in plan.items()
+        if isinstance(style, (ColwiseParallel, RowwiseParallel))
+    }
