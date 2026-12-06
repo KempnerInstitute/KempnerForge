@@ -83,6 +83,17 @@ def test_no_script_exports_nccl_timeout(path):
     assert "NCCL_TIMEOUT" not in path.read_text()
 
 
+TRAINING_SCRIPTS = (*SRUN_SCRIPTS, "singlenode.sh", "interactive.sh", "_run_training.sh")
+
+
+@pytest.mark.parametrize("name", TRAINING_SCRIPTS)
+def test_training_launchers_export_the_malloc_thresholds(name):
+    """glibc reads them at process start, so the forked loader workers return large frees."""
+    lines = (SLURM / name).read_text().splitlines()
+    assert "export MALLOC_MMAP_THRESHOLD_=1048576" in lines
+    assert "export MALLOC_TRIM_THRESHOLD_=4194304" in lines
+
+
 LEAD_ENV = "KEMPNERFORGE_SHUTDOWN_LEAD_SEC"
 TORCHRUN_CLOSE_TIMEOUT_S = 30
 SIGNALED = (*SRUN_SCRIPTS, "singlenode.sh")
