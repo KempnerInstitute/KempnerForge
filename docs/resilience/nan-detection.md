@@ -8,7 +8,10 @@ run instead (see [Three actions](#three-actions)). The skipped step still
 counts as a step (see
 [What a skipped step still does](#what-a-skipped-step-still-does)). If
 too many consecutive NaNs pile up, the loop stops so a human can roll
-back to an earlier checkpoint.
+back to an earlier checkpoint. Every skipped step first runs the
+`on_nan_step` training hooks, the step that trips that stop included,
+so a hook can alert or try a recovery policy of its own (see
+[Hooks § `NaNStepContext`](../training/hooks.md#nanstepcontext)).
 
 ## Wiring
 
@@ -23,7 +26,9 @@ nan_detector.state.consecutive_nans = ckpt_mgr.restored_extra.get("consecutive_n
 # Inside the training loop, after backward:
 if not nan_detector.check_loss(result.loss, step, grad_norm=result.grad_norm):
     optimizer.zero_grad()
-    if nan_detector.rollback_recommended:    # stops without a checkpoint; no rollback
+    stop = nan_detector.rollback_recommended
+    hook_runner.on_nan_step(NaNStepContext(step=step + 1, ...))   # on every skipped step
+    if stop:                                 # stops without a checkpoint; no rollback
         logger.error(f"Too many consecutive NaNs at step {step}: stopping ...")
         break
     step += 1
@@ -71,6 +76,7 @@ tick except the shutdown check are dropped:
 |------|-------------------|
 | Optimizer update | Skipped. Gradients are zeroed and the sigmoid routers' expert counts dropped; weights, optimizer state and the routers' balancing state stay as they were. |
 | `tokens_seen`, metrics, `on_step_end` hooks | Skipped. |
+| `on_nan_step` hooks | Run on every rank, once the gradients are zeroed and before everything below (see [Hooks § `NaNStepContext`](../training/hooks.md#nanstepcontext)). |
 | `FreezeStage` and data phases due at the new step | Applied. A `FreezeStage` waits behind the same async-save fence as on a finite step. |
 | LR schedule | Advanced: `scheduler.step()`, then the `lr_scale` of the phase active at the new step, so warmup and decay stay on the step counter. |
 | Shutdown check | Run. A pending SIGTERM / SIGUSR1 writes the emergency checkpoint at the new step, unless the weights are not finite (see [A shutdown after a bad update](#a-shutdown-after-a-bad-update)), then the loop stops. |
@@ -90,8 +96,9 @@ schedule sets for the step, times the active phase's `lr_scale`.
 
 Two edge cases:
 
-- **The NaN that trips the stop.** `rollback_recommended` is checked first,
-  so that step ends the run without a checkpoint, even with a shutdown
+- **The NaN that trips the stop.** Its `on_nan_step` hooks run, with
+  `rollback_recommended` True, and then the step ends the run before
+  anything else, so it writes no checkpoint, even with a shutdown
   pending (see [Rollback recommendation](#rollback-recommendation)).
 - **A fresh run whose first step is skipped.** PyTorch warns
   "Detected call of `lr_scheduler.step()` before `optimizer.step()`".
@@ -257,7 +264,9 @@ automatically:
 
 ```python
 # training/loop.py::run_training_loop
-if nan_detector.rollback_recommended:
+stop = nan_detector.rollback_recommended
+hook_runner.on_nan_step(NaNStepContext(..., rollback_recommended=stop))
+if stop:
     logger.error(
         f"Too many consecutive NaNs at step {step}: stopping without a "
         "checkpoint. Nothing rolls back on its own; to roll back, resubmit "
@@ -266,6 +275,10 @@ if nan_detector.rollback_recommended:
     )
     break
 ```
+
+The `on_nan_step` hooks run before the stop and see
+`rollback_recommended` True, so a hook can alert or record what it
+needs, but it cannot keep the run going.
 
 Rolling back is manual: resubmit with a new, empty `checkpoint.dir` and
 `checkpoint.load_path` pointing at an earlier `step_N` directory; with
@@ -337,6 +350,11 @@ every rank must call it.
 
 ## Limitations
 
+- **No automatic recovery.** On `rollback_recommended` the loop stops;
+  it neither rolls back to a checkpoint nor lowers the LR on its own.
+  An `on_nan_step` hook can try a policy of its own, such as lowering
+  the LR or restoring weights it kept (see
+  [Hooks § What the hook may change](../training/hooks.md#what-the-hook-may-change)).
 - **No gradient scan in the hot path.** `check_gradients` exists but
   isn't wired in. Add it if you're hunting a specific gradient
   pathology, on every rank; expect a small per-step cost (one
@@ -356,3 +374,5 @@ every rank must call it.
   startup and after any NCCL failure.
 - [Checkpointing § Auto-resume](../checkpointing/auto-resume.md#loading-a-specific-step) —
   how to roll back to an earlier checkpoint.
+- [Hooks § `NaNStepContext`](../training/hooks.md#nanstepcontext): the
+  hook every skipped step runs, and what it may change.

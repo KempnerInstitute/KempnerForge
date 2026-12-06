@@ -92,7 +92,9 @@ grad_norm = clip_grad_norm_(model, tc.grad_clip_norm)
 if not nan_detector.check_loss(avg_loss, step, grad_norm=grad_norm):
     _route_balance(session, step_ran=False)
     optimizer.zero_grad()
-    if nan_detector.rollback_recommended:
+    stop = nan_detector.rollback_recommended
+    hook_runner.on_nan_step(NaNStepContext(step=step + 1, ...))
+    if stop:
         break
     step += 1
     _apply_step_transitions(session, step)
@@ -129,13 +131,16 @@ The gradient norm is checked because a finite loss can come with
 non-finite gradients: a micro-batch whose labels are all `-100` has an exact
 zero cross-entropy loss whatever its activations.
 
-A skipped step still counts as a step. It drops the optimizer update,
-the token count, metrics, hooks and every periodic tick below except the
-shutdown check, but the LR schedule advances, the freeze stages and data
-phases due at the new step are applied, and a pending shutdown writes
-the emergency checkpoint, if every rank's weights are finite, and stops
-the loop. The step that trips `rollback_recommended` stops before any of
-that. See
+A skipped step still counts as a step. Once its gradients are zeroed
+it runs the `on_nan_step` hooks (see
+[Hooks § `NaNStepContext`](hooks.md#nanstepcontext)). It drops the
+optimizer update, the token count, metrics, the `on_step_end` hooks and
+every periodic tick below except the shutdown check, but the LR
+schedule advances, the freeze stages and data phases due at the new
+step are applied, and a pending shutdown writes the emergency
+checkpoint, if every rank's weights are finite, and stops the loop. The
+step that trips `rollback_recommended` runs its `on_nan_step` hooks,
+then stops before any of that. See
 [NaN detection § What a skipped step still does](../resilience/nan-detection.md#what-a-skipped-step-still-does).
 
 ## Optimizer and scheduler step

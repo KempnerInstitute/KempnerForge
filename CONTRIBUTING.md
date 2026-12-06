@@ -395,7 +395,7 @@ class MyHook(TrainingHook):
             do_something(ctx.model)
 ```
 
-Available hook points: `on_train_begin`, `on_step_end`, `on_eval_end`, `on_checkpoint_save`, `on_train_end`.
+Available hook points: `on_train_begin`, `on_step_end`, `on_nan_step`, `on_eval_end`, `on_checkpoint_save`, `on_train_end`.
 
 ## Configuration System
 

@@ -8,11 +8,12 @@ forking the [training loop](training-loop.md).
 ## Interface
 
 ```python
-from kempnerforge.training.hooks import TrainingHook, StepContext, HookRunner
+from kempnerforge.training.hooks import TrainingHook, StepContext, NaNStepContext, HookRunner
 
 class MyHook(TrainingHook):
     def on_train_begin(self, config): ...
     def on_step_end(self, ctx: StepContext): ...
+    def on_nan_step(self, ctx: NaNStepContext): ...
     def on_eval_end(self, metrics: dict[str, float], step: int): ...
     def on_checkpoint_save(self, step: int, path: str): ...
     def on_train_end(self, step: int, tokens_seen: int): ...
@@ -27,7 +28,8 @@ runner costs one branch per call site.
 ## `StepContext`
 
 Passed to `on_step_end`, every step that updates the model (a step
-skipped for a NaN / Inf loss fires no hooks):
+skipped for a NaN / Inf loss fires [`on_nan_step`](#nanstepcontext)
+instead):
 
 ```python
 @dataclass
@@ -70,8 +72,9 @@ clipping scales every gradient by the same factor,
 `min(1, grad_clip_norm / (grad_norm + 1e-6))`. A freeze stage due at
 the new step has already run, so a parameter it froze still holds its
 gradient but no longer requires grad. A step skipped for a NaN / Inf
-loss fires no hook and clears its gradients itself, so the next
-`on_step_end` sees only the next step's gradients.
+loss fires `on_nan_step`, not `on_step_end`, and clears its gradients
+before it does, so the next `on_step_end` sees only the next step's
+gradients.
 
 ### Gradients under FSDP2, TP, PP and EP
 
@@ -90,15 +93,107 @@ that stage's parameters only. Under expert parallelism a routed expert
 parameter holds this rank's experts only, so its norm covers those
 experts, not every expert.
 
+## `NaNStepContext`
+
+Passed to `on_nan_step`, every step skipped for a NaN / Inf loss or
+gradient norm (see [NaN detection](../resilience/nan-detection.md)):
+
+```python
+@dataclass
+class NaNStepContext:
+    step: int
+    consecutive_nans: int
+    rollback_recommended: bool
+    loss: float
+    grad_norm: float
+    model: torch.nn.Module
+    optimizer: torch.optim.Optimizer
+    scheduler: torch.optim.lr_scheduler.LRScheduler
+```
+
+`step` is the number `StepContext.step` would have given the step, so
+each step reaches one of the two hooks under its own number: with a NaN
+in the second step, `on_step_end` gets 1, `on_nan_step` 2 and
+`on_step_end` 3. The NaN detector's warning names the same step one
+lower, by the count of steps done before it. `consecutive_nans` counts
+the skipped steps in a row, this one included; a resumed run carries on
+the count its checkpoint saved. `loss` and `grad_norm` are this rank's,
+as the step body reported them, not averaged over the ranks as
+`StepContext.loss` is: at least one of them is NaN / Inf on some rank,
+and when both are finite here, the bad value came from another rank.
+
+The hooks run once the loop has cleared the skipped step's gradients,
+before anything else happens to the step:
+
+```python
+if not nan_detector.check_loss(result.loss, step, grad_norm=result.grad_norm):
+    _route_balance(session, step_ran=False)
+    optimizer.zero_grad()                    # p.grad is None from here on
+    stop = nan_detector.rollback_recommended
+    hook_runner.on_nan_step(NaNStepContext(step=step + 1, ..., rollback_recommended=stop))
+    if stop:
+        break                                # no checkpoint; the step is not counted
+    step += 1
+    _apply_step_transitions(session, step)
+    _advance_lr_schedule(session)            # scheduler.step(), then the phase lr_scale
+    ...                                      # the shutdown check
+```
+
+A hook therefore sees no gradients, the weights and optimizer state the
+last update left, and the learning rate the skipped step would have
+applied: the step counter, the schedule, the freeze stages and the data
+phases have not moved yet. When `rollback_recommended` is True, the
+loop stops as soon as the hooks return, with no checkpoint and without
+counting the step, so `on_train_end` then gets `ctx.step - 1`.
+
+Every rank fires `on_nan_step` at the same step, a rank whose own loss
+is finite included, since the NaN flag is reduced over the ranks. A
+hook may run collectives there under the rule `on_step_end` follows:
+every rank runs the same hooks and makes the same calls in the same
+order.
+
+### What the hook may change
+
+The other events observe. `on_nan_step` is also the place to try a
+recovery policy without forking the loop, since its context holds the
+live model, optimizer and scheduler:
+
+- Log, alert or record the event, for example why each step was
+  skipped: this rank's `loss` or `grad_norm`, or another rank's.
+- Change optimizer state, or hyperparameters the schedule does not set,
+  such as zeroing AdamW's moments in place or lowering `weight_decay`.
+- Change the weights in place, such as restoring a copy a hook kept at
+  an earlier `on_step_end`. Each rank restores the shard, or under
+  pipeline parallelism the stage, it holds.
+- Lower the learning rate through the scheduler's base rates:
+
+  ```python
+  ctx.scheduler.base_lrs = [lr * 0.5 for lr in ctx.scheduler.base_lrs]
+  ```
+
+  The schedule advances right after the hooks, so the next update
+  already uses the lower rate, and a later checkpoint saves it with the
+  scheduler's state. Setting `ctx.optimizer.param_groups[i]["lr"]`
+  instead does not last: `scheduler.step()` rewrites it before the next
+  update.
+
+Every rank must make the same change, or the ranks' copies and shards
+drift apart. A hook cannot keep the run going once
+`rollback_recommended` is True, and it must not call `optimizer.step()`
+or `scheduler.step()`: the loop steps the schedule once per step itself.
+A hook that raises ends the run with its error, as a hook in any other
+event does, and the loop saves nothing on the way out.
+
 ## Lifecycle events
 
 | Event | Fires at | What you get |
 |-------|----------|--------------|
 | `on_train_begin(config)` | Once, after setup, before the loop | Full `JobConfig` |
 | `on_step_end(ctx)` | Every training step that updates the model, after metrics and before its gradients are cleared; not a NaN-skipped step | `StepContext` |
+| `on_nan_step(ctx)` | Every step skipped for a NaN / Inf loss, after its gradients are cleared and before the loop stops on `rollback_recommended` | `NaNStepContext` |
 | `on_eval_end(metrics, step)` | After every eval round | `{"eval/loss": ..., "eval/perplexity": ...}` |
 | `on_checkpoint_save(step, path)` | After a DCP checkpoint is written | `path` is `config.checkpoint.dir` |
-| `on_train_end(step, tokens_seen)` | Once, after the loop exits (normal or shutdown) | Final counters |
+| `on_train_end(step, tokens_seen)` | Once, after the loop exits (normal, shutdown or NaN stop) | Final counters |
 
 Ordering at step boundaries:
 
@@ -114,7 +209,10 @@ optimizer.zero_grad()                   # the step's gradients cleared
 `on_step_end` fires **after** the metrics tracker — logging from a
 hook into WandB happens on the same step number, not a step off. At
 the end of a checkpoint-save step, the order is `on_step_end` first,
-then `on_checkpoint_save`.
+then `on_checkpoint_save`. A NaN-skipped step fires no metrics and no
+`on_step_end`: its gradients are cleared, `on_nan_step` fires, and the
+loop stops or moves on to the next step (see
+[`NaNStepContext`](#nanstepcontext)).
 
 ## Registering hooks
 
@@ -139,13 +237,17 @@ them. A config-driven hook registry is not yet wired up.
 | External heartbeat / health ping | **Hook** (`on_step_end`) |
 | Upload checkpoint to S3 after save | **Hook** (`on_checkpoint_save`) |
 | Inspect gradients | **Hook** (`on_step_end`; `p.grad` holds the step's clipped gradients) |
+| Alert on, or recover from, a NaN / Inf step (reset optimizer state, lower the LR) | **Hook** (`on_nan_step`) |
 | Inject a custom optimizer step | **Fork** (no `on_pre_optimizer_step` event) |
 | Change the loss function mid-run | **Fork** (`loss_fn` is closed over once at setup) |
 | Custom learning-rate schedule not in the registry | Register a new scheduler, not a hook |
 
-The guiding principle: hooks observe, they don't intervene. Anything
-that needs to modify the step (not just log about it) belongs in a
-fork or a new registry entry.
+The guiding principle: hooks observe, they don't intervene, except
+`on_nan_step`, where a recovery policy may change the optimizer, the
+weights or the schedule (see
+[What the hook may change](#what-the-hook-may-change)). Anything else
+that needs to modify the step (not just log about it) belongs in a fork
+or a new registry entry.
 
 ## Example: per-parameter gradient norms
 
@@ -195,3 +297,6 @@ its norm before clipping.
   `on_eval_end` fires.
 - [Checkpointing](../checkpointing/index.md) — where
   `on_checkpoint_save` fires.
+- [NaN detection](../resilience/nan-detection.md): when a step is
+  skipped, where `on_nan_step` fires, and the stop on
+  `rollback_recommended`.
