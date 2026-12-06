@@ -47,9 +47,12 @@ Field summary:
 - ``drop_pooling_head`` removes a SigLIP tower's attention-pooling head, which
   HF runs for a pooled output the encoder never returns. Only an encoder whose
   builder declares a ``drop_pooling_head`` parameter takes it (``siglip2``);
-  any other type is refused here. A checkpoint saved with the head loads into
-  a model built without it, since the head's tensors are not requested; one
-  saved without the head does not load into a model that has it.
+  any other type is refused here. A run built without the head refuses to
+  resume or warm start from a checkpoint saved with it unless
+  ``checkpoint.ignore_extra_model_tensors`` is set, which leaves the head's
+  tensors, and any other tensor the model does not have, unread with a warning.
+  A checkpoint saved without the head does not load into a model that has it,
+  even with that flag.
 """
 
 from __future__ import annotations

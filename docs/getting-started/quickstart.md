@@ -32,6 +32,10 @@ You should see per-step loss / MFU / step_time logs. The run takes under a
 minute. It uses synthetic data (no dataset download) — useful for
 sanity-checking the install before pointing at real data.
 
+On a machine without a GPU the same command trains on CPU, slowly. Only a
+single process runs without CUDA: the multi-GPU runs below need a GPU for
+each process, and stop at startup without one.
+
 For a slower walkthrough of what this run does, what the log line means, and
 what ends up in the checkpoint directory, see {doc}`first-training-run`.
 
@@ -128,8 +132,9 @@ uv run python my_train.py configs/train/debug.toml \
   --checkpoint.dir=/tmp/kf_quickstart/step7
 ```
 
-{doc}`../training/hooks` lists every event and what it receives. Gradients
-are already zeroed when `on_step_end` fires.
+{doc}`../training/hooks` lists every event and what it receives.
+`on_step_end` fires before the loop clears the step's gradients, so a
+hook can read each parameter's `p.grad`.
 
 ## Next steps
 

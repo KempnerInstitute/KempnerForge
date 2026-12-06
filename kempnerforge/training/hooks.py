@@ -4,17 +4,33 @@ Researchers subclass ``TrainingHook`` and override only the methods they need.
 Hooks run at defined points in the training loop; when no hooks are registered,
 the overhead is a single empty-list check per call site.
 
-Usage:
-    from kempnerforge.training.hooks import TrainingHook, StepContext
+``on_step_end`` runs after the optimizer step and before the loop clears the
+gradients, so each parameter's ``grad`` holds the gradient the step applied,
+clipped. Under FSDP2 or tensor parallelism it is a DTensor of this rank's shard,
+and a reduction of it, such as ``norm()``, stays partial: ``item()`` reads this
+rank's share until ``full_tensor()`` reduces it over the ranks. That call is a
+collective, so every rank must run the same hooks.
 
-    class GradHistogramHook(TrainingHook):
+Usage::
+
+    import wandb
+    from torch.distributed.tensor import DTensor
+
+    from kempnerforge.training.hooks import HookRunner, StepContext, TrainingHook
+
+    class GradNormHook(TrainingHook):
         def on_step_end(self, ctx: StepContext) -> None:
+            norms = {}
             for name, p in ctx.model.named_parameters():
                 if p.grad is not None:
-                    wandb.log({f"grad_norm/{name}": p.grad.norm().item()}, step=ctx.step)
+                    norm = p.grad.norm()
+                    if isinstance(norm, DTensor):
+                        norm = norm.full_tensor()
+                    norms[f"grad_norm/{name}"] = norm.item()
+            if wandb.run is not None:
+                wandb.log(norms, step=ctx.step)
 
-    hooks = [GradHistogramHook()]
-    runner = HookRunner(hooks)
+    runner = HookRunner([GradNormHook()])
 """
 
 from __future__ import annotations
@@ -48,7 +64,7 @@ class TrainingHook:
         """Called once after setup, before the training loop starts."""
 
     def on_step_end(self, ctx: StepContext) -> None:
-        """Called after each optimizer step + metrics logging."""
+        """Called after each optimizer step and its metrics, before its gradients are cleared."""
 
     def on_eval_end(self, metrics: dict[str, float], step: int) -> None:
         """Called after each evaluation round completes."""

@@ -1671,6 +1671,7 @@ class CheckpointManager:
         self._pending_dataloader_missing = False
         self._restored_extra: dict[str, Any] = {}
         self._restored_optimizer = False
+        self._resumed_step: int | None = None
         self._pending_finalize: tuple[int, Path] | None = None
         self._inflight_dir: Path | None = None
         self._tracking_source: TrackingSource | None = None
@@ -1782,7 +1783,10 @@ class CheckpointManager:
             self._claim = None
 
     def _drain_pending_finalize(
-        self, overwriting: Path | None = None, error: BaseException | None = None
+        self,
+        overwriting: Path | None = None,
+        error: BaseException | None = None,
+        agreed: bool = False,
     ) -> BaseException | None:
         """Commit a deferred async checkpoint once its flush is durable.
 
@@ -1796,6 +1800,10 @@ class CheckpointManager:
         save's flush is rewriting, is dropped uncommitted and unregistered;
         that save's own deferred commit points `latest` at it and registers it.
 
+        With ``agreed`` the ranks have already agreed that every rank's flush
+        ended well, as ``save()`` does before its own write (see
+        ``_agree_to_write``), so no stage agreement runs.
+
         Returns the error this rank still has to report: ``error``, or the one
         rank 0's commit raised.
         """
@@ -1803,7 +1811,8 @@ class CheckpointManager:
             return error
         step, ckpt_dir = self._pending_finalize
         self._pending_finalize = None
-        self._await_every_stage(error)
+        if not agreed:
+            self._await_every_stage(error)
         if self._rank == 0 and error is None and ckpt_dir != overwriting:
             return _attempt(self._commit_latest, step, ckpt_dir)
         return error
@@ -1828,10 +1837,81 @@ class CheckpointManager:
         """
         agree_across_ranks(error, what, group=self._sync_group)
 
+    def _agree_to_write(
+        self, error: BaseException | None, flush_error: BaseException | None
+    ) -> None:
+        """Agree, before any rank dispatches a save's DCP write, that every rank can make it.
+
+        Every rank passes what its part of the save raised so far: ``error`` from creating
+        the checkpoint's directories or building the state DCP writes (see
+        ``_prepare_save``), and ``flush_error`` from the wait for its previous async write.
+        One all-reduce on the manager's gloo group tells every rank which ranks failed, and
+        whether any rank's previous write did, so a failure on one rank stops every rank
+        before DCP's collectives, which that rank would never join.
+
+        On a failure every rank first settles the checkpoint still waiting for its
+        ``latest`` commit: rank 0 commits it when every rank's write of it ended well, and
+        it is dropped when any rank's failed. Then a rank with an error re-raises its own,
+        and every other rank raises a ``RuntimeError`` naming the ranks that failed (see
+        ``agree``).
+        """
+        own = error if error is not None else flush_error
+        if error is not None and flush_error is not None:
+            logger.warning(
+                f"The previous async checkpoint write also failed on this rank: "
+                f"{type(flush_error).__name__}: {_error_text(flush_error)}"
+            )
+        failed: list[int] = []
+        flush_failed = flush_error is not None
+        if dist.is_initialized():
+            flags = torch.zeros(2, dist.get_world_size(self._sync_group), dtype=torch.int32)
+            rank = dist.get_rank(self._sync_group)
+            flags[0, rank] = int(own is not None)
+            flags[1, rank] = int(flush_failed)
+            dist.all_reduce(flags, group=self._sync_group)
+            failed = flags[0].nonzero().flatten().tolist()
+            flush_failed = bool(flags[1].any())
+        if own is None and not failed:
+            return
+        if flush_failed:
+            self._pending_finalize = None
+        else:
+            commit_error = self._drain_pending_finalize(agreed=True)
+            if commit_error is not None:
+                logger.warning(
+                    f"Could not commit the previous checkpoint after a save failed before its "
+                    f"write: {type(commit_error).__name__}: {_error_text(commit_error)}"
+                )
+        if own is not None:
+            raise own
+        raise RuntimeError(f"Checkpoint save failed on ranks {failed}")
+
+    def _prepare_save(
+        self, ckpt_dir: Path, dcp_dir: Path
+    ) -> tuple[dict[str, Any], ExpertLayout | None]:
+        """Create ``ckpt_dir`` and ``dcp_dir``; return the state DCP writes there, and its layout.
+
+        This rank's part of ``save()`` before the write. It makes no collective call, so the
+        ranks agree on its outcome once (see ``_agree_to_write``). Under expert parallelism
+        each rank's experts are placed among all of them (see ``ExpertLayout``), and the
+        layout that placed them comes back with the state; otherwise the layout is ``None``.
+        """
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        dcp_dir.mkdir(parents=True, exist_ok=True)
+        dcp_state: dict[str, Any] = {"model": get_model_state_dict(self.model)}
+        if any(optimizer.state for optimizer in self.checkpointed_optimizers):
+            optim_state = get_optimizer_state_dict(self.model, self.checkpointed_optimizers)
+            dcp_state["optimizer"] = optim_state
+            dcp_state[_NEVER_STEPPED_KEY] = _never_stepped_record(optim_state)
+        layout = expert_layout(self.model)
+        if layout is not None:
+            dcp_state = layout.to_global(dcp_state)
+        return dcp_state, layout
+
     def _present_experts(
         self,
         dcp_state: dict[str, Any],
-        load_from: Path | None = None,
+        load_from: Path,
         saved_keys: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], ExpertLayout | None]:
         """``dcp_state`` as the checkpoint holds it, and the layout that translated it.
@@ -1845,20 +1925,18 @@ class CheckpointManager:
         that fails raises on every rank.
         """
         layout = expert_layout(self.model)
-        check = load_from is not None and any(True for _ in moe_layers(self.model))
+        check = any(True for _ in moe_layers(self.model))
         if layout is None and not check:
             return dcp_state, None
 
         def present() -> dict[str, Any]:
             if check:
-                assert load_from is not None
                 saved = saved_keys or _dcp_keys(load_from)
                 check_saved_experts(self.model, saved, load_from)
             return layout.to_global(dcp_state) if layout is not None else dcp_state
 
         presented: list[dict[str, Any]] = []
-        what = "Checkpoint save" if load_from is None else "Checkpoint load"
-        self.agree(_attempt(lambda: presented.append(present())), what)
+        self.agree(_attempt(lambda: presented.append(present())), "Checkpoint load")
         return presented[0], layout
 
     def _check_model_fits(
@@ -2341,6 +2419,13 @@ class CheckpointManager:
     ) -> None:
         """Save a checkpoint at the given step.
 
+        A save of a step that is already saved writes into the same ``step_N``. Its
+        ``train_state.pt`` and ``metadata.json`` are replaced atomically, but DCP rewrites the
+        shard files in place, so a save killed during that write can leave a checkpoint that
+        does not load, under a ``latest`` that may name it. The training loop saves each step
+        at most once per run, and a run whose load resumed step 0 (see ``resumed_step``) does
+        not save step 0 again.
+
         An optimizer that evaluates at another point than it trains at, as schedule-free
         AdamW does, has the model saved at its evaluation point, the averaged weights ``x``,
         so every reader of the model entry alone gets them; the parameters are back at the
@@ -2363,6 +2448,12 @@ class CheckpointManager:
         copies into one tensor. An EP save writes each such chunk from its lowest rank
         instead, so the checkpoint holds one EP rank's copy whole.
 
+        Before any rank dispatches the write, every rank creates the checkpoint's directories,
+        builds the state DCP writes and waits for its previous async write, and the ranks
+        agree on the outcome (see ``_agree_to_write``). A failure on one rank, such as a full
+        disk at ``mkdir``, then raises on every rank at once: no rank writes this step, and
+        ``latest`` never names it.
+
         Args:
             step: Current training step.
             tokens_seen: Total tokens processed.
@@ -2371,36 +2462,28 @@ class CheckpointManager:
             extra: Additional metadata.
         """
         ckpt_dir = self._checkpoint_dir(step)
-
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        self._inflight_dir = ckpt_dir
-
-        dcp_dir = ckpt_dir / f"pp{self._pp_rank}" if self._pp_rank is not None else ckpt_dir
-        dcp_dir.mkdir(parents=True, exist_ok=True)
+        dcp_dir = self._dcp_dir(ckpt_dir)
 
         with _evaluation_point(self.optimizer):
-            dcp_state: dict[str, Any] = {"model": get_model_state_dict(self.model)}
-            if any(optimizer.state for optimizer in self.checkpointed_optimizers):
-                optim_state = get_optimizer_state_dict(self.model, self.checkpointed_optimizers)
-                dcp_state["optimizer"] = optim_state
-                dcp_state[_NEVER_STEPPED_KEY] = _never_stepped_record(optim_state)
-            dcp_state, layout = self._present_experts(dcp_state)
+            prepared: list[tuple[dict[str, Any], ExpertLayout | None]] = []
+            error = _attempt(lambda: prepared.append(self._prepare_save(ckpt_dir, dcp_dir)))
+            flush_error = _attempt(self._async_ckpt.wait)
+            self._agree_to_write(error, flush_error)
+            dcp_state, layout = prepared[0]
+            self._inflight_dir = ckpt_dir
             save = self._async_ckpt.save
             if layout is not None:
                 save = partial(save, planner=DefaultSavePlanner(dedup_save_to_lowest_rank=True))
-            flush_error = _attempt(self._async_ckpt.wait)
-            error = flush_error
-            if flush_error is None:
-                error = _attempt(
-                    save,
-                    dcp_state,
-                    checkpoint_id=str(dcp_dir),
-                    process_group=self._process_group,
-                )
+            error = _attempt(
+                save,
+                dcp_state,
+                checkpoint_id=str(dcp_dir),
+                process_group=self._process_group,
+            )
 
         sync_mode = self.config.async_mode == AsyncCheckpointMode.disabled
 
-        drain_error = self._drain_pending_finalize(overwriting=ckpt_dir, error=flush_error)
+        drain_error = self._drain_pending_finalize(overwriting=ckpt_dir, agreed=True)
         if drain_error is not None:
             error = drain_error
 
@@ -2557,7 +2640,10 @@ class CheckpointManager:
             path: Checkpoint path. If None, loads from ``config.load_path``
                 or the ``latest`` symlink.
             scheduler: LR scheduler to restore.
-            dataloader: Stateful dataloader to restore.
+            dataloader: Stateful dataloader to restore. Without one, the saved data
+                position is kept until ``apply_dataloader_state`` takes it (see
+                ``has_pending_dataloader_state``). Each load first drops a position an
+                earlier load kept.
             exclude_keys: State to skip: the DCP keys ``"model"`` and
                 ``"optimizer"`` (e.g. ``["optimizer"]`` for fine-tuning), or
                 ``["optimizer", "train_state"]`` for a weights-only warm start
@@ -2600,7 +2686,8 @@ class CheckpointManager:
                 topology, or a checkpoint with no per-rank state, then keeps
                 the saved data position where the loader can place it and
                 restarts the random streams. Every
-                rank must pass the same value. False (a ``load_path`` warm
+                rank must pass the same value. Such a load that restores a train
+                state records its step as ``resumed_step``. False (a ``load_path`` warm
                 start, evaluation, any other load) restores the single-copy
                 ``rng``/``dataloader`` keys (rank 0's) on every rank with no
                 topology check. The weights-only ``exclude_keys`` pair reads no
@@ -2687,6 +2774,11 @@ class CheckpointManager:
         more such all-reduce (see ``_agreed_dcp_keys``).
         """
         self._restored_optimizer = False
+        self._resumed_step = None
+        self._pending_dataloader_state = None
+        self._pending_dataloader_warm_start = False
+        self._pending_dataloader_carried = False
+        self._pending_dataloader_missing = False
         if exclude_keys is not None:
             validate_exclude_keys(exclude_keys, "exclude_keys")
         if exact_resume and is_weights_only(exclude_keys):
@@ -2951,6 +3043,8 @@ class CheckpointManager:
             )
             if scheduler is not None and "scheduler" in train_state and taken_scheduled:
                 _rate_taken_groups(self.optimizer, scheduler, taken_scheduled)
+            if exact_resume:
+                self._resumed_step = step
             logger.info(f"Resumed from step {step}, {tokens_seen:,} tokens seen")
         else:
             step, tokens_seen, extra = 0, 0, {}
@@ -3311,12 +3405,41 @@ class CheckpointManager:
         """
         return self._restored_optimizer
 
+    @property
+    def resumed_step(self) -> int | None:
+        """The step of the train state the last ``load()`` restored on an exact resume.
+
+        None before a load, and after a load that resumed no step: a warm start or any other
+        load without ``exact_resume``, a weights-only load, a load of a checkpoint without
+        ``train_state.pt``, and one that found no checkpoint. Every rank reads the same value,
+        since every rank loads the checkpoint rank 0 resolves and takes the step from the train
+        state rank 0 broadcasts. ``run_training_loop`` does not save step 0 again when it is 0.
+        """
+        return self._resumed_step
+
+    @property
+    def has_pending_dataloader_state(self) -> bool:
+        """Whether ``load()`` kept a data position that ``apply_dataloader_state`` has not taken.
+
+        A load given no ``dataloader`` keeps the position its train state holds, and
+        ``apply_dataloader_state`` takes it whatever loader it is given, even one that cannot
+        hold a position. Each load first drops a position an earlier load kept, so a load that
+        restores none, such as a weights-only warm start or a load of a step without
+        ``train_state.pt``, leaves none pending. ``run_training_loop`` raises while a position
+        is pending and the session has a data loader, since that loader would start at its
+        first sample.
+        """
+        return self._pending_dataloader_state is not None
+
     def apply_dataloader_state(self, dataloader: Any) -> None:
         """Apply any dataloader state stashed during load().
 
-        Training loops call load() before constructing the dataloader (since
-        the dataloader depends on phase/annealing state that load() restores).
-        This method applies the stashed state once the loader exists.
+        A load given no ``dataloader`` keeps the saved position (see
+        ``has_pending_dataloader_state``), since a run can build its loader after the
+        restore, as ``run_training`` does: it builds the data after the model, whose
+        ``tokens_per_image`` a VLM run's data reads, and after the restore. Call this after
+        ``load()`` and before the loader's first batch; ``run_training_loop`` raises if a
+        position is still pending when it starts and the session has a data loader.
 
         No-op if no state is pending, or if the loader does not support
         ``load_state_dict`` (e.g., a plain torch DataLoader). A
@@ -3598,9 +3721,9 @@ class CheckpointManager:
         (``CheckpointConfig.is_dynamic_milestone``), so the dense early-dynamics
         checkpoints survive even with a finite ``keep_last_n``. A save drains
         ``_pending_finalize``, which runs this cleanup, only after its own
-        flush is dispatched, so ``_inflight_dir`` is what keeps a checkpoint
-        that is not among the newest, as after a rewind, from being deleted
-        while it is written.
+        flush is dispatched, or when it fails before writing anything, so
+        ``_inflight_dir`` is what keeps a checkpoint that is not among the
+        newest, as after a rewind, from being deleted while it is written.
 
         A directory that NFS briefly keeps non-empty is retried after 0.05, 0.1,
         0.2 and 0.4 s, waits that all the removals of one cleanup share, so a

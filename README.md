@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/ci.yml"><img src="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
   <a href="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/docs.yml"><img src="https://github.com/KempnerInstitute/KempnerForge/actions/workflows/docs.yml/badge.svg" alt="Docs"/></a>
-  <a href="https://codecov.io/gh/KempnerInstitute/KempnerForge"><img src="https://codecov.io/gh/KempnerInstitute/KempnerForge/graph/badge.svg?token=JvU079LEsl" alt="codecov"/></a>
+  <a href="https://codecov.io/gh/KempnerInstitute/KempnerForge"><img src="https://codecov.io/gh/KempnerInstitute/KempnerForge/graph/badge.svg?token=JvU079LEsl" alt="codecov: unit tests only" title="Coverage of the unit tests (tests/unit/) alone: CI runs no GPU tests"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"/></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.12+-blue.svg" alt="Python 3.12+"/></a>
   <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/pytorch-2.12+-ee4c2c.svg" alt="PyTorch 2.12+"/></a>
@@ -126,7 +126,7 @@ sbatch --partition=<partition> --account=<account> scripts/slurm/singlenode.sh \
     configs/train/debug.toml --checkpoint.dir=checkpoints/debug_slurm
 ```
 
-`debug.toml` trains a 20M-parameter model on synthetic tokens, so these commands need no dataset, but they do need CUDA GPUs: one for the debug run, four for the other two. A run resumes from the latest checkpoint in its `checkpoint.dir`, so each command writes to its own. Most other configs in `configs/train/` set `dataset_path = "/path/to/tokenized/dataset"`, a placeholder: pass `--data.dataset_path=<your shards>` or edit the config before running them (see [available configs](docs/reference/available-configs.md)). The sbatch scripts in `scripts/slurm/` carry placeholder `--partition` and `--account` values in their `#SBATCH` headers; the `sbatch` flags above override them, or you can edit the headers. The scripts write their output to `logs/`; Slurm 23.02 and later create it, and older versions fail the job silently without it.
+`debug.toml` trains a 20M-parameter model on synthetic tokens, so these commands need no dataset. The debug run takes one CUDA GPU, or runs on CPU, slowly, on a machine without one; the other two need four GPUs, since several processes need a GPU each. A run resumes from the latest checkpoint in its `checkpoint.dir`, so each command writes to its own. Most other configs in `configs/train/` set `dataset_path = "/path/to/tokenized/dataset"`, a placeholder: pass `--data.dataset_path=<your shards>` or edit the config before running them (see [available configs](docs/reference/available-configs.md)). The sbatch scripts in `scripts/slurm/` carry placeholder `--partition` and `--account` values in their `#SBATCH` headers; the `sbatch` flags above override them, or you can edit the headers. The scripts write their output to `logs/`; Slurm 23.02 and later create it, and older versions fail the job silently without it.
 
 Further reading:
 - [`docs/getting-started/quickstart.md`](docs/getting-started/quickstart.md): 5-minute walkthrough (install → debug → multi-GPU → custom data → optimizer swap → MoE → hooks)
@@ -175,7 +175,7 @@ To compute the vision encoder in its own dtype, independent of `train.mixed_prec
 
 To reduce the vision encoder's gradients in bf16 under FSDP2, set `[vision_encoder] grad_reduce_dtype = "bf16"`; `[train] grad_reduce_dtype` does the same for the transformer and adapter. Both default to `"fp32"` and set the reduce-scatter and all-reduce dtype, not the dtype gradients are accumulated and stepped in: with `"bf16"` and `grad_accum_steps > 1` every micro-step is reduced, so the running sum stays in that dtype. Both are refused where FSDP2 does not wrap that part of the model.
 
-To remove a SigLIP tower's attention-pooling head, which the encoder runs but never returns, set `[vision_encoder] drop_pooling_head = true`. Only an encoder whose builder declares the option takes it (`siglip2`); any other type is refused when the config loads. A checkpoint saved with the head loads into a model built without it, since the head's tensors are not requested; one saved without the head does not load into a model that has it.
+To remove a SigLIP tower's attention-pooling head, which the encoder runs but never returns, set `[vision_encoder] drop_pooling_head = true`. Only an encoder whose builder declares the option takes it (`siglip2`); any other type is refused when the config loads. A run built without the head refuses to resume or warm start from a checkpoint saved with it unless you set `[checkpoint] ignore_extra_model_tensors = true`, which leaves the head's tensors, and any other tensor the model does not have, unread with a warning. A checkpoint saved without the head does not load into a model that has it, even with that flag.
 
 **Adding a new VLM arch.** The discriminated-union dispatch is registry-driven, so a new arch is three small additions, with no edits to existing call sites (for tensor and expert parallelism, see the `JobConfig.validate` note below):
 
@@ -260,7 +260,7 @@ tests/         # unit, integration, distributed, and end-to-end tests
 
 ## Contributing
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the editor loop, build commands, and style conventions.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the editor loop, build commands, and style conventions. CI runs on CPU runners only: the coverage badge counts the unit tests (`tests/unit/`) alone, and the GPU tests run by hand.
 
 ## License
 

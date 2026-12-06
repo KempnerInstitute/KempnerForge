@@ -119,7 +119,10 @@ def _check_save_and_resume(
     ckpt_dir: str,
     async_mode: AsyncCheckpointMode,
 ) -> None:
-    """Save every stage through ``build_checkpoint_manager``, then resume a fresh model from it."""
+    """Save every stage through ``build_checkpoint_manager``, then resume a fresh model from it.
+
+    Every rank records the step it resumed, which the loop reads to skip saving step 0 again.
+    """
     with gloo_group(rank, world, port):
         mesh = init_device_mesh("cpu", shape, mesh_dim_names=names)
         pp_size = mesh["pp"].size()
@@ -150,6 +153,7 @@ def _check_save_and_resume(
             config, runtime, resumed, resumed_optimizer, pipeline
         )
         assert restore_checkpoint(config, resumed, None, resume_manager) == (STEP, TOKENS)
+        assert resume_manager.resumed_step == STEP
         _assert_same(resumed.state_dict(), saved.state_dict())
         _assert_same(resumed_optimizer.state_dict()["state"], saved_optimizer.state_dict()["state"])
 
@@ -232,7 +236,20 @@ def _fail_part(rank: int, world: int, failing: str) -> None:
     ``"shards"`` is the DCP write of the last rank, ``"staging"`` the copy of its state that an
     async save takes before that write starts, ``"metadata"`` the ``metadata.json`` that rank 0
     alone writes, and ``"pruning"`` rank 0's removal of old checkpoints once ``latest`` has moved.
+    ``"mkdir"`` is the last rank's creation of the step directory, and ``"state_dict"`` its build
+    of the model state, both before any rank writes.
     """
+    if failing == "mkdir" and rank == world - 1:
+        mkdir = Path.mkdir
+
+        def mkdir_but_the_step(path: Path, *args: Any, **kwargs: Any) -> None:
+            if path.name.startswith("step_"):
+                _no_space_left()
+            mkdir(path, *args, **kwargs)
+
+        Path.mkdir = mkdir_but_the_step
+    if failing == "state_dict" and rank == world - 1:
+        manager_module.get_model_state_dict = _no_space_left
     if failing == "shards" and rank == world - 1:
         FileSystemWriter.write_data = _no_space_left
     if failing == "staging" and rank == world - 1:
@@ -444,6 +461,40 @@ class TestAFailedSaveFailsEveryRank:
         )
         _assert_every_rank_raised(outcomes, [3])
         assert (tmp_path / "ckpt" / "latest").resolve().name == "step_1"
+
+    @pytest.mark.parametrize(
+        ("shape", "names", "async_mode", "failing", "failed"),
+        [
+            ((2,), ("dp_shard",), AsyncCheckpointMode.disabled, "mkdir", [1]),
+            ((2,), ("dp_shard",), AsyncCheckpointMode.async_, "mkdir", [1]),
+            ((2,), ("dp_shard",), AsyncCheckpointMode.disabled, "state_dict", [1]),
+            ((2,), ("dp_shard",), AsyncCheckpointMode.async_, "state_dict", [1]),
+            ((2,), ("pp",), AsyncCheckpointMode.async_, "mkdir", [1]),
+            ((2, 2), ("pp", "dp_shard"), AsyncCheckpointMode.disabled, "state_dict", [3]),
+        ],
+        ids=[
+            "fsdp2-mkdir",
+            "fsdp2-async-mkdir",
+            "fsdp2-state-dict",
+            "fsdp2-async-state-dict",
+            "pp2-async-mkdir",
+            "pp2-fsdp2-state-dict",
+        ],
+    )
+    def test_a_failure_before_the_write_stops_every_rank_before_it(
+        self, tmp_path, shape, names, async_mode, failing, failed
+    ):
+        """The last rank cannot create the step directory or build its state.
+
+        Every rank raises at the agreement before the write, well within the 45 s the case
+        gets, though the failed rank stays alive and in the group until every rank has left
+        the save: it raises its own error, every other rank one naming it. No rank writes a
+        file, so ``latest`` stays unset.
+        """
+        outcomes = _outcomes(tmp_path, shape, names, async_mode, failing)
+        _assert_every_rank_raised(outcomes, failed)
+        assert [p for p in (tmp_path / "ckpt").rglob("*") if p.is_file()] == []
+        assert not (tmp_path / "ckpt" / "latest").is_symlink()
 
     @pytest.mark.parametrize(
         ("shape", "names", "async_mode"),

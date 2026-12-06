@@ -11,9 +11,10 @@ The [training loop](../../docs/training/training-loop.md#entry-point-setup)
 page describes the same phases from the core's side.
 
 The order is not evident from the pieces, and getting it wrong rarely crashes.
-The clearest case is the data position. The restore runs before the dataloader
-exists, so the checkpoint manager keeps the saved position, and a separate call
-applies it once the loader is built:
+The data position shows what such a mistake costs, and it is one the training
+loop does stop. The restore runs before the dataloader exists, so the
+checkpoint manager keeps the saved position, and a separate call applies it
+once the loader is built:
 
 ```python
 data = build_data_pipeline(config, runtime)
@@ -21,10 +22,10 @@ if data.dataloader is not None:
     ckpt_mgr.apply_dataloader_state(data.dataloader)
 ```
 
-Leave that call out and the model, optimizer and scheduler still resume, the
-run still logs that it resumed from step N and still exits 0, but the loader
-starts over and the run trains again on batches it has already seen. The only
-sign is a log line that is missing, `Applied stashed dataloader state`.
+Leave that call out and the model, optimizer and scheduler would resume while
+the loader started over, so the run would train again on batches it has
+already seen. `run_training_loop` refuses such a run: before its first step it
+raises a `RuntimeError` that names `apply_dataloader_state`.
 
 ## Layout
 
@@ -116,9 +117,10 @@ code; the names after it are the core pieces it orders.
     loader's first batch** (`build_data`;
     `CheckpointManager.apply_dataloader_state`). The case above: the data is
     built after the restore, as `run_training` builds it, so the load keeps the
-    position and this call applies it. Called before the restore it finds
-    nothing to apply. Every rank calls it, since the ranks check the position
-    together before any of them applies it.
+    position and this call applies it; left out, `run_training_loop` raises
+    before its first step. Called before the restore it finds nothing to apply,
+    and the loop then raises as if it were left out. Every rank calls it, since
+    the ranks check the position together before any of them applies it.
 11. **The phases after the restore and the data** (`build_data`;
     `build_phase_state`). It applies each data phase that starts at or before
     the restored step, so the run starts in the phase it stopped in, at that
@@ -150,11 +152,6 @@ code; the names after it are the core pieces it orders.
   `get_dp_info(runtime.device_mesh)`, which `run_training` checks of a
   `data_fn`.
 
-`setup_distributed` needs a GPU even for one process, since it selects CUDA
-device 0. On a machine without one, `start_runtime` sets the single process up
-itself, as its docstring describes; with a GPU it calls `setup_distributed`, as
-`run_training` does.
-
 ## Tests
 
 ```bash
@@ -169,8 +166,8 @@ it in the same `checkpoint.dir`:
 - The resumed run reads the batches an uninterrupted run reads after step 3,
   and the step losses of the two runs together equal the uninterrupted run's.
   Without `apply_dataloader_state` this test fails.
-- With `apply_dataloader_state` made a no-op, the resumed run still goes on from
-  step 3 and finishes, but reads the first batches again: the failure above.
+- With `apply_dataloader_state` made a no-op, the resumed run stops before its
+  first step with the error that names the call, and saves no checkpoint.
 - On a mixture of two sources that a phase reweights at step 2, the resumed run
   reads the uninterrupted run's batches too, which it does not when
   `build_phase_state` gets step 0 instead of the restored step.

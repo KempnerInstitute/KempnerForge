@@ -85,10 +85,11 @@ OOMs.
 `gpu/peak_gb`, `gpu/reserved_gb`, `gpu/mem_utilization` to WandB /
 TensorBoard. Start there, and plot `gpu/allocated_gb` over step count:
 it is the memory held by live tensors when the step is logged, after
-the step's activations are freed, so anything a step leaves behind
-adds to it. Don't hunt a leak in `gpu/peak_gb`: it is the run's
-high-water mark, so it never falls, and a leak stays hidden in it until
-it climbs past the run's earlier maximum.
+the step's activations are freed and before its gradients are, so it
+includes the gradients, and anything a step leaves behind adds to it.
+Don't hunt a leak in `gpu/peak_gb`: it is the run's high-water mark, so
+it never falls, and a leak stays hidden in it until it climbs past the
+run's earlier maximum.
 
 ```
 [step   50] gpu/allocated_gb=41.2 | ...

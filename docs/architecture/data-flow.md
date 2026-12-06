@@ -27,11 +27,11 @@ for micro_step in range(grad_accum_steps):       ── maybe_no_sync sets
 grad_norm = clip_grad_norm_(model, grad_clip_norm)
 if NaN: drop the routers' counts, zero_grad, maybe stop, skip the update;
         still run freeze stages / phases, scheduler.step() and the shutdown check
-optimizer.step() ; [MoE] model.balance_routers() ; optimizer.zero_grad()
+optimizer.step() ; [MoE] model.balance_routers()
 step += 1 ; freeze stages / phases due at step ; scheduler.step()
 
 tracker.end_step(step, loss, grad_norm, lr, tokens_in_step)
-hook_runner.on_step_end(StepContext(...))
+hook_runner.on_step_end(StepContext(...)) ; optimizer.zero_grad()
 [every N steps] eval, NCCL health, profiler.step, ckpt_mgr.save
 if should_shutdown() on any rank: save (unless saved above) + break
 ```
@@ -45,8 +45,10 @@ initializes the collaborators:
 - **`init_distributed(config.distributed, seed=...)`** from
   [`kempnerforge.distributed.setup`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/setup.py)
   — reads `RANK` / `LOCAL_RANK` / `WORLD_SIZE` (torchrun) or
-  `SLURM_PROCID` / `SLURM_NTASKS` (multi-node srun), calls
-  `dist.init_process_group`, builds the `DeviceMesh`, seeds torch.
+  `SLURM_PROCID` / `SLURM_NTASKS` (multi-node srun); for several
+  processes, each on a GPU of its own, calls `dist.init_process_group`
+  and builds the `DeviceMesh`, which one process, on a GPU or on CPU,
+  does without; seeds torch.
 - **`ShutdownHandler`** from
   [`kempnerforge.resilience.signal_handler`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/signal_handler.py)
   — installs SIGTERM / SIGUSR1 handlers for cooperative SLURM
@@ -73,8 +75,8 @@ initializes the collaborators:
   [`kempnerforge.resilience.elastic`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py)
   — follows the `latest` symlink or picks the newest `step_N` whose
   save completed. If non-`None`, `ckpt_mgr.load(resume_path)` restores
-  model, optimizer, scheduler, dataloader position, and RNG state
-  before the loop starts.
+  model, optimizer, scheduler and RNG state before the loop starts, and
+  keeps the dataloader position for the data pipeline below.
 - **`MetricsTracker`** from
   [`kempnerforge.metrics.tracker`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/metrics/tracker.py)
   — per-step metrics + EMA smoothing + WandB / TensorBoard backends.
@@ -84,6 +86,9 @@ initializes the collaborators:
   streaming dataset, wrapped by `StreamingDataLoader` with no sampler.
   Both loaders are in
   [`kempnerforge.data`](https://github.com/KempnerInstitute/KempnerForge/tree/main/kempnerforge/data).
+  `ckpt_mgr.apply_dataloader_state` then hands the loader the position the
+  load kept; without that call `run_training_loop` stops before its first
+  step.
 - **Eval dataloader and `torch.profiler`** (optional).
 - **Phase schedule** (optional): for curriculum training, rebalances
   a `[[data.datasets]]` mixture and scales the LR, on any run, from
@@ -113,6 +118,14 @@ useful for smoke-testing the parallelism stack without any corpus.
 `doc_ids` is optional: non-`None` only when the dataset packs multiple
 documents into one sequence. It triggers the block-diagonal attention
 mask path (see [Model § Attention paths](model.md#attention-paths)).
+
+A collator of your own may add `attention_group_ids`, `(batch,
+seq_len)` int64 ids: tokens of one document that share a nonnegative id
+see each other in both directions (negative means no group). The step
+passes them to the model only when the batch has them, and under PP
+hands them to every stage with `doc_ids`. Each stage loads the batch
+itself and seeds its RNGs with `seed + pp_rank`, so ids a collator
+draws at random differ from stage to stage.
 
 ### 2 · `maybe_no_sync`
 
@@ -200,7 +213,6 @@ if not nan_detector.check_loss(avg_loss, step, grad_norm=grad_norm):
 
 optimizer.step()
 _route_balance(session, step_ran=True)       # sigmoid routers balance (MoE)
-optimizer.zero_grad()
 step += 1                                    # section 8
 _apply_step_transitions(session, step)       # freeze stages, then phases (section 9)
 scheduler.step()
@@ -217,7 +229,8 @@ parameters. Under pipeline parallelism `pipeline_step` also passes the PP
 group, so the norm covers every stage rather than this rank's own; under
 expert parallelism it reads the EP group from the model and covers every
 rank's experts. The NaN detector returns `False` on a NaN/Inf loss or
-gradient norm, and the loop zeroes the grads.
+gradient norm, and the loop zeroes the grads. A step that updates the
+model keeps its gradients until its hooks have run (section 10).
 After `max_consecutive` NaN steps in a row the detector sets
 `rollback_recommended` and the loop stops; rolling back to an earlier
 checkpoint is manual (see
@@ -270,6 +283,7 @@ step_metrics = tracker.end_step(step=step, loss=loss,
                                 tokens_in_step=tokens_in_step,
                                 seq_len=result.seq_len)
 hook_runner.on_step_end(StepContext(...))
+optimizer.zero_grad()
 ```
 
 `loss` is the step's loss averaged over the data-parallel ranks, the same
@@ -280,7 +294,9 @@ inside `step()`).
 `tracker.end_step` dispatches to WandB / TensorBoard at
 `metrics.log_interval`. `HookRunner` (from
 [`kempnerforge.training.hooks`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/hooks.py))
-runs user-defined `TrainingHook` callbacks each step.
+runs user-defined `TrainingHook` callbacks each step, before
+`optimizer.zero_grad()`, so a hook can read the step's clipped
+gradients (see [Hooks](../training/hooks.md)).
 
 MoE runs additionally log `moe/aux_loss` and `moe/expert_balance`
 (`min/max` of per-expert loads, each router's counts over its own

@@ -21,21 +21,29 @@ dcp_state = {
     "optimizer":               optim_state,
     "optimizer_never_stepped": _never_stepped_record(optim_state),
 }
-dcp_state, layout = self._present_experts(dcp_state)
+layout = expert_layout(self.model)
+if layout is not None:
+    dcp_state = layout.to_global(dcp_state)
 save = self._async_ckpt.save
 if layout is not None:
     save = partial(save, planner=DefaultSavePlanner(dedup_save_to_lowest_rank=True))
 save(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
 ```
 
-`_present_experts` returns the state as it is unless a layer splits its
-experts with expert parallelism. Then it places each rank's experts,
-and their optimizer state, among all of the layer's experts, so the
-checkpoint holds every expert; `load` does the same before DCP and
-undoes it after. Such a save also writes each chunk that several ranks
-hold from its lowest rank, so the EP ranks' copies of the other weights
-are not mixed. See
+`expert_layout` is `None` unless a layer splits its experts with expert
+parallelism. Then `to_global` places each rank's experts, and their
+optimizer state, among all of the layer's experts, so the checkpoint
+holds every expert; `load` does the same before DCP and undoes it
+after. Such a save also writes each chunk that several ranks hold from
+its lowest rank, so the EP ranks' copies of the other weights are not
+mixed. See
 [Expert parallelism § Checkpoints](../distributed/expert-parallelism.md#checkpoints).
+
+Every rank creates the step's directory and builds this state before
+any rank calls `save`, and the ranks first agree that every one of them
+did, so a rank that fails here fails the save on every rank before
+DCP's collectives (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)).
 
 `checkpointed_optimizers` is the optimizer plus any inner optimizers it
 hands parameters to — see [Inner optimizers](#inner-optimizers).
@@ -214,7 +222,14 @@ wraps DCP's `save` / `async_save` behind a mode flag:
 Every `save()` call first does `self.wait()` — the previous async
 save must fully complete before starting a new one. This avoids
 holding two CPU snapshots at once and avoids racing on the same
-directory.
+directory. `wait()` lets go of a save only once it returns or raises
+the write's own error, so a save whose write failed raises its error
+once, from the first `wait()` or `save()` that finds it, and the next
+`save()` writes again. A wait interrupted, as by `KeyboardInterrupt`,
+keeps the save pending, also when the write has already ended: a write
+that is still running is not dropped and still reads as flushing (see
+below), and the next `wait()` raises the error of a write that failed,
+so `latest` never names its step.
 
 With `"async_with_pinned_mem"`, the first save allocates and pins a CPU
 copy of the rank's state. Later saves refill the copy of every tensor whose

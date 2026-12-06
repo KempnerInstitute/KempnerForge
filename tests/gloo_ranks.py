@@ -10,7 +10,9 @@ as an async checkpoint save's; leaving still tears the group down, so a block mu
 collectives before it returns. The wait gives up after a bounded time, naming the ranks still in
 their block, and a failure that reaches the test notes them as well. ``run_to_outcomes`` times
 one part of the ranks' work from the moment every rank has entered it, so start-up and exit
-never count against that part.
+never count against that part. A rank whose work returns ends with ``exit_rank``, without the
+interpreter's shutdown, where gloo's worker threads can abort it; a rank that raises still
+reports its error to the test.
 """
 
 from __future__ import annotations
@@ -18,13 +20,15 @@ from __future__ import annotations
 import contextlib
 import itertools
 import multiprocessing
+import os
+import sys
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from datetime import timedelta
 from multiprocessing.process import BaseProcess
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 import torch.distributed as dist
@@ -106,18 +110,49 @@ def _started(context: mp.ProcessContext | None, before: set[BaseProcess]) -> lis
     return [p for p in multiprocessing.active_children() if p not in before]
 
 
+def exit_rank() -> NoReturn:
+    """End this spawned rank as finished: exit code 0, without the interpreter's shutdown.
+
+    Gloo's worker threads outlive ``destroy_process_group``, and on Python 3.12 one that releases
+    a finished collective while the interpreter shuts down aborts the process with SIGABRT
+    (pytorch/pytorch#179238). This saves what a running ``coverage`` measured in the process,
+    flushes ``sys.stdout`` and ``sys.stderr``, and leaves with ``os._exit(0)``, so exit handlers
+    and finalizers never run, and no thread or child process is joined. Call it only once the
+    rank's function has returned without raising, its process groups are destroyed and every
+    output the test reads is written and closed. A rank that raises must instead let its error
+    reach ``mp.spawn``, which reports it to the test.
+    """
+    coverage = sys.modules.get("coverage")
+    measuring = coverage.Coverage.current() if coverage is not None else None
+    if measuring is not None:
+        measuring.stop()
+        measuring.save()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
+def _run_then_exit(rank: int, fn: Callable[..., Any], *args: Any) -> NoReturn:
+    """Run ``fn(rank, *args)`` on a spawned rank, then end it with ``exit_rank``."""
+    fn(rank, *args)
+    exit_rank()
+
+
 def spawn(fn: Callable[..., Any], world: int, *args: Any) -> None:
     """Run ``fn(rank, world, port, *args)`` on ``world`` spawned ranks; raise what a rank raised.
 
-    When the start or the wait is interrupted, for example by a test timeout, the ranks already
-    started are stopped first. A failure notes the ranks that had not finished their
-    ``gloo_group`` block.
+    A rank whose ``fn`` returns ends with ``exit_rank``, so ``fn`` must write and close what the
+    test reads before it returns. When the start or the wait is interrupted, for example by a
+    test timeout, the ranks already started are stopped first. A failure notes the ranks that had
+    not finished their ``gloo_group`` block.
     """
     with held_store(world) as port:
         before = set(multiprocessing.active_children())
         context = None
         try:
-            context = mp.spawn(fn, args=(world, port, *args), nprocs=world, join=False)
+            context = mp.spawn(
+                _run_then_exit, args=(fn, world, port, *args), nprocs=world, join=False
+            )
             while not context.join():
                 pass
         except BaseException:
@@ -199,12 +234,13 @@ def run_to_outcomes(
     """Run ``fn(rank, world, port, *args, out_dir)`` on ``world`` ranks; return each outcome.
 
     Each rank calls ``mark`` when it enters the timed part and ``write_outcome`` when it leaves
-    it. ``part_s`` starts once every rank has entered, so start-up never counts against it, and
-    a rank still inside then fails the test as still in ``part``. The ranks get ``start_s`` from
-    the spawn to enter, and ``exit_s`` to exit once every outcome is written, each failing with
-    its own message. The ranks are stopped before the test fails, and when the start or the wait
-    is interrupted. Under pytest-timeout, give the test a timeout above the three limits and the
-    stop's grace period combined, or the test timeout fires before a phase limit can.
+    it, and ends with ``exit_rank`` once ``fn`` returns, as under ``spawn``. ``part_s`` starts
+    once every rank has entered, so start-up never counts against it, and a rank still inside
+    then fails the test as still in ``part``. The ranks get ``start_s`` from the spawn to enter,
+    and ``exit_s`` to exit once every outcome is written, each failing with its own message. The
+    ranks are stopped before the test fails, and when the start or the wait is interrupted.
+    Under pytest-timeout, give the test a timeout above the three limits and the stop's grace
+    period combined, or the test timeout fires before a phase limit can.
     """
     for sub in ("reached", "outcome"):
         (out_dir / sub).mkdir(parents=True)
@@ -214,7 +250,10 @@ def run_to_outcomes(
         context = None
         try:
             context = mp.spawn(
-                fn, args=(world, port, *args, str(out_dir)), nprocs=world, join=False
+                _run_then_exit,
+                args=(fn, world, port, *args, str(out_dir)),
+                nprocs=world,
+                join=False,
             )
             phase, deadline = "start", time.monotonic() + start_s
             while not context.join(timeout=0.5):
