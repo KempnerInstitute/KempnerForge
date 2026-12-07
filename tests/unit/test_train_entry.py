@@ -2639,7 +2639,10 @@ class TestBuildDataPipeline:
         import kempnerforge.training.data_pipeline as dp
 
         config = self._small_source_mixture(
-            tmp_path, anneal_start_step=50, anneal_weights={"tiny": 0.0, "web": 0.0}
+            tmp_path,
+            tiny_tokens=2 * 17,
+            anneal_start_step=50,
+            anneal_weights={"tiny": 0.0, "web": 0.0},
         )
         data = dp.build_data_pipeline(config, _runtime())
 
