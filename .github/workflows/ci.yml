@@ -113,11 +113,11 @@ jobs:
       # test_streaming_resume.py checks.
       # --exclude-newer installs only releases uploaded before the cutoff, so the packages no bound
       # fixes, such as the dependencies' own dependencies, stay the same from run to run, and a new
-      # release of one of them alone cannot turn this leg red. A PR that raises a bound, or adds a
-      # dependency, to a release uploaded after the cutoff moves the date forward in the same PR,
-      # to a time already past at which this leg passes, in the same UTC form (uv reads a bare
-      # date in the runner's time zone, through the end of that day); the PR's own run of the leg
-      # tests it.
+      # release of one of them alone cannot turn this leg red. A PR that raises a bound, adds a
+      # dependency, or moves a build pin in [tool.uv] build-constraint-dependencies to a release
+      # uploaded after the cutoff moves the date forward in the same PR, to a time already past at
+      # which this leg passes, in the same UTC form (uv reads a bare date in the runner's time
+      # zone, through the end of that day); the PR's own run of the leg tests it.
       - name: Install every runtime dependency at its lower bound
         run: >-
           uv pip install --resolution lowest-direct -e ".[video]"

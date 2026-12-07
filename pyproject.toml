@@ -74,6 +74,18 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 default-groups = ["dev"]
+# The build backend, the packages it needs and the editables package it installs for an
+# editable build, at the versions `uv sync` and `uv pip install -e .` build kempnerforge with;
+# CONTRIBUTING.md (Dependencies) says how to move them.
+build-constraint-dependencies = [
+    "editables==0.6",
+    "hatchling==1.33.0",
+    "packaging==26.4",
+    "pathspec==1.1.1",
+    "pluggy==1.7.0",
+    "tomlkit==0.15.3",
+    "trove-classifiers==2026.9.21.13",
+]
 
 [[tool.uv.index]]
 name = "pytorch-cu130"
