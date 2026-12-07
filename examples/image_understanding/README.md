@@ -358,8 +358,8 @@ uv run python examples/vlm/scripts/convert_hf_backbone.py \
 ```
 
 The run takes 4 nodes of 4 GPUs. Launch it the way `scripts/slurm/multinode.sh`
-does, with one task per GPU and that script's `MASTER_ADDR`, `MASTER_PORT` and
-NCCL settings, running the example's entry point:
+does, with one task per GPU and that script's `MASTER_ADDR`, `MASTER_PORT`,
+NCCL and glibc malloc settings, running the example's entry point:
 
 ```bash
 srun --kill-on-bad-exit=1 uv run python examples/image_understanding/train.py \
@@ -424,6 +424,12 @@ srun --kill-on-bad-exit=1 uv run python examples/image_understanding/train.py \
 ```
 
 From a converted `.pt`, pass `--checkpoint.load_path=/your/init/checkpoint` instead.
+
+Keep the launch scripts' malloc settings (`MALLOC_MMAP_THRESHOLD_=1048576`,
+`MALLOC_TRIM_THRESHOLD_=4194304`) in this run's environment: without them each loader
+worker keeps the heap its tiling temporaries grew, and its memory rises with every sample
+until the node runs out of host memory hours into the run
+([Environment variables](../../docs/reference/environment-variables.md#glibc-malloc-loader-worker-memory)).
 
 The mixture file and the run's settings for it (`[vlm]`, `data.pack_sequences`,
 `train.batch_size = 1`) are checked before training starts. The run saves every
