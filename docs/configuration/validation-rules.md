@@ -53,8 +53,8 @@ File:
   so it is documented rather than guarded.
 - `attention_backend = "flex"` with an `sdpa_backend` other than `"auto"` logs a
   warning: only a forward given a `BlockMask` (document or attention-group ids,
-  or a sliding window shorter than the sequence, without a key padding mask)
-  runs FlexAttention, which ignores `sdpa_backend`.
+  or a sliding window shorter than a sequence of at least 128 tokens, without a
+  key padding mask) runs FlexAttention, which ignores `sdpa_backend`.
   Every other forward runs exactly as with `attention_backend = "sdpa"`, and
   `sdpa_backend` applies to it as it does there.
 - `attention_backend = "flex"` requires `train.seq_len ≥ 128`, checked by
@@ -845,7 +845,8 @@ before the process group starts
 (`JobConfig.check_flash_attention_masks`). Evaluation and generation
 are not checked at setup; on CUDA, a forward there that passes a dense
 mask to `Attention`, such as video evaluation's frame mask under
-Joint-Decoder or MoMa, raises the `ValueError` from
+Joint-Decoder or MoMa, or a sliding window over fewer than 128 tokens
+under `attention_backend = "flex"`, raises the `ValueError` from
 `Attention.forward`. PyTorch's CUDA FlashAttention
 kernel takes no attention mask, and these runs build one: packed rows
 read from a dataset mask their documents from each other, a sliding window
@@ -853,7 +854,7 @@ shorter than `model.max_seq_len` under `attention_backend = "sdpa"` masks the
 keys outside it (one at least that long never binds and builds no mask), and the padded
 frames of a video run are masked in self-attention, under
 `attention_backend = "flex"` too, which turns only document and group
-masks and a sliding window into a block mask. The modality strategy, which `vlm.arch` picks,
+masks and a sliding window over at least 128 tokens into a block mask. The modality strategy, which `vlm.arch` picks,
 masks frames in self-attention under Joint-Decoder, MoT and MoMa, while
 Cross-Attention masks them in its cross-attention layers only, and the
 attention the model builds, which the section's class picks, runs under

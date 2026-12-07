@@ -15,11 +15,13 @@ import torch.nn.functional as F
 from torch.nn.attention.flex_attention import BlockMask, create_mask
 
 from kempnerforge.config import JobConfig, ModelConfig, load_config
+from kempnerforge.config.model import FLEX_BLOCK_SIZE
 from kempnerforge.config.schema import AdapterConfig, TrainConfig, VisionEncoderConfig, VLMConfig
 from kempnerforge.config.vlm import MoMaConfig, MoTConfig
 from kempnerforge.distributed import pipeline_parallel
 from kempnerforge.distributed.pipeline_parallel import build_stage_module
 from kempnerforge.metrics.mfu import estimate_model_flops_per_token
+from kempnerforge.model import attention as attention_module
 from kempnerforge.model import transformer as transformer_module
 from kempnerforge.model.attention import KVCache
 from kempnerforge.model.masking import (
@@ -370,17 +372,37 @@ class TestWindowMask:
         for row in range(2):
             assert torch.equal(dense[row], window_oracle(8, 3, doc_ids[row].tolist()))
 
-    def test_a_window_alone_builds_a_mask_on_either_backend(self):
+    @pytest.mark.parametrize("seq_len", [8, 48, 127, 128, 200])
+    def test_a_window_alone_is_a_block_mask_under_flex_from_one_block_on(self, seq_len):
+        """Below one 128-token block flex has nothing to skip, so it takes the dense mask.
+
+        Under sdpa a window alone is always the ``(1, 1, S, S)`` tensor. Document ids keep
+        the ``BlockMask`` below one block, as they did before the window.
+        """
         dense = build_attention_mask(
-            backend="sdpa", batch=2, seq_len=8, device=CPU, sliding_window=3
+            backend="sdpa", batch=2, seq_len=seq_len, device=CPU, sliding_window=4
         )
         flex = build_attention_mask(
-            backend="flex", batch=2, seq_len=8, device=CPU, sliding_window=3
+            backend="flex", batch=2, seq_len=seq_len, device=CPU, sliding_window=4
         )
         assert isinstance(dense, torch.Tensor)
-        assert dense.shape == (1, 1, 8, 8)
-        assert isinstance(flex, BlockMask)
-        assert flex.shape[0] == 1
+        assert dense.shape == (1, 1, seq_len, seq_len)
+        if seq_len < FLEX_BLOCK_SIZE:
+            assert isinstance(flex, torch.Tensor)
+            assert torch.equal(flex, dense)
+        else:
+            assert isinstance(flex, BlockMask)
+            assert flex.shape[0] == 1
+        assert torch.equal(_elementwise(flex, 2, seq_len)[0], window_oracle(seq_len, 4))
+        with_docs = build_attention_mask(
+            backend="flex",
+            batch=2,
+            seq_len=seq_len,
+            device=CPU,
+            doc_ids=torch.zeros(2, seq_len, dtype=torch.long),
+            sliding_window=4,
+        )
+        assert isinstance(with_docs, BlockMask)
 
     @pytest.mark.parametrize("backend", ["sdpa", "flex"])
     @pytest.mark.parametrize("window", [8, 9, 100])
@@ -571,17 +593,37 @@ class TestWindowedAttention:
         torch.testing.assert_close(out["flex"], out["sdpa"], rtol=1e-5, atol=1e-5)
         assert not torch.allclose(out["sdpa"], full, rtol=1e-3, atol=1e-3)
 
-    def test_a_window_alone_runs_flex_attention_under_flex(self, monkeypatch):
-        calls: list[None] = []
-        real = F.scaled_dot_product_attention
-        monkeypatch.setattr(
-            F,
-            "scaled_dot_product_attention",
-            lambda *a, **kw: (calls.append(None), real(*a, **kw))[1],
-        )
+    @pytest.mark.parametrize("seq_len", [8, 100, 128, 160])
+    def test_under_flex_a_window_alone_runs_flex_attention_from_one_block_on(
+        self, seq_len, monkeypatch
+    ):
+        """A shorter forward runs SDPA with the dense mask; either way it matches sdpa."""
+        flex_calls: list[bool] = []
+        sdpa_masks: list[torch.Tensor | None] = []
+        real_sdpa, real_flex = F.scaled_dot_product_attention, attention_module.flex_attention_fn
+
+        def record_sdpa(*args, **kwargs):
+            sdpa_masks.append(kwargs.get("attn_mask"))
+            return real_sdpa(*args, **kwargs)
+
+        def record_flex(compiled: bool):
+            flex_calls.append(compiled)
+            return real_flex(compiled)
+
+        tokens = _tokens(2, seq_len)
         with torch.no_grad():
-            _model(3, "flex")(_tokens(1, 8))
-        assert calls == []
+            expected = _model(4, "sdpa", n_layers=1, max_seq_len=256)(tokens)
+            monkeypatch.setattr(F, "scaled_dot_product_attention", record_sdpa)
+            monkeypatch.setattr(attention_module, "flex_attention_fn", record_flex)
+            out = _model(4, "flex", n_layers=1, max_seq_len=256)(tokens)
+        shapes = [None if mask is None else tuple(mask.shape) for mask in sdpa_masks]
+        if seq_len < FLEX_BLOCK_SIZE:
+            assert flex_calls == []
+            assert shapes == [(1, 1, seq_len, seq_len)]
+        else:
+            assert flex_calls == [False]
+            assert shapes == []
+        torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
 
     def test_moma_attention_keeps_to_the_window(self):
         """MoMa runs the shared ``Attention`` over one residual, so the window applies as is."""
@@ -612,9 +654,10 @@ class TestKVCacheDecode:
     """Decoding against a cache attends to the last ``W`` keys, as the full forward does."""
 
     @staticmethod
-    def _caches(model: Transformer, batch: int) -> list[KVCache]:
+    def _caches(model: Transformer, batch: int, slots: int = 32) -> list[KVCache]:
+        config = model.config
         return [
-            KVCache(batch, 32, model.config.n_kv_heads, model.config.head_dim, torch.float32, CPU)
+            KVCache(batch, slots, config.n_kv_heads, config.head_dim, torch.float32, CPU)
             for _ in range(len(model.layers))
         ]
 
@@ -647,6 +690,27 @@ class TestKVCacheDecode:
             unwindowed = _model(None, backend, n_kv_heads=2)(tokens)
         torch.testing.assert_close(torch.cat(parts, dim=1), full, rtol=1e-5, atol=1e-5)
         assert not torch.allclose(full[:, 6:], unwindowed[:, 6:], rtol=1e-3, atol=1e-3)
+
+    def test_a_flex_prefill_of_a_full_block_runs_flex_attention_then_decodes(self, monkeypatch):
+        """At W = 16 a 130-token prefill runs FlexAttention, and decoding after it matches."""
+        flex_calls: list[bool] = []
+        real_flex = attention_module.flex_attention_fn
+
+        def record_flex(compiled: bool):
+            flex_calls.append(compiled)
+            return real_flex(compiled)
+
+        model = _model(16, "flex", n_kv_heads=2, max_seq_len=160)
+        tokens = _tokens(2, 133, seed=6)
+        caches = self._caches(model, batch=2, slots=160)
+        with torch.no_grad():
+            full = model(tokens)
+            monkeypatch.setattr(attention_module, "flex_attention_fn", record_flex)
+            parts = [model(tokens[:, :130], kv_caches=caches)]
+            for step in range(130, 133):
+                parts.append(model(tokens[:, step : step + 1], kv_caches=caches))
+        assert flex_calls == [False, False]
+        torch.testing.assert_close(torch.cat(parts, dim=1), full, rtol=1e-5, atol=1e-5)
 
     @pytest.mark.parametrize("backend", ["sdpa", "flex"])
     def test_a_step_builds_a_mask_only_once_its_keys_outnumber_the_window(

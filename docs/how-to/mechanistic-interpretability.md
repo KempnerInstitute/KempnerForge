@@ -194,8 +194,8 @@ matrix, so turn it on for analysis, not for training. It applies the
 same masks as SDPA, packed documents included. With
 `model.attention_backend = "flex"`, a forward that builds a
 FlexAttention block mask (packed documents, attention groups or a sliding
-window) raises `NotImplementedError`, because the fused kernel never forms
-the weight matrix.
+window over at least 128 tokens) raises `NotImplementedError`, because the
+fused kernel never forms the weight matrix.
 
 On a tensor-parallel model each rank computes only its own block of
 heads. `last_attention_weights` still holds every head, in the model's

@@ -30,7 +30,10 @@ mostly zeros, and a sliding window keeps only a band of blocks along the
 diagonal, so that is the difference between paying for the full S x S
 attention and paying only for the blocks a token can see. Key validity is
 deliberately not folded into the ``BlockMask``; those batches take the dense
-form instead.
+form instead. So does a sliding window alone over fewer than
+``FLEX_BLOCK_SIZE`` tokens: one block leaves nothing to skip, and Inductor
+compiles FlexAttention below one block into its decode kernel, which fails for
+such a window (see ``build_attention_mask``).
 """
 
 from __future__ import annotations
@@ -40,6 +43,8 @@ from typing import Any
 
 import torch
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
+
+from kempnerforge.config.model import FLEX_BLOCK_SIZE
 
 _FLEX_STATIC = torch.compile(flex_attention, dynamic=False)
 _CREATE_BLOCK_MASK_STATIC = torch.compile(create_block_mask, dynamic=False)
@@ -145,7 +150,17 @@ def build_attention_mask(
     validated: it owns which backend form the semantics are expressed in, so
     callers pass ids and attention consumes one mask. ``backend="flex"`` returns
     a ``BlockMask`` whenever the predicate is expressible in it, which is every
-    case except key validity; everything else returns the dense form.
+    case except key validity and a sliding window alone over fewer than
+    ``FLEX_BLOCK_SIZE`` tokens; everything else returns the dense form.
+
+    A window alone below one block takes the dense form for two reasons. One
+    block leaves flex nothing to skip, so the dense mask costs at most
+    ``FLEX_BLOCK_SIZE**2`` bools and SDPA computes the same attention. And
+    Inductor compiles FlexAttention with fewer than 128 queries into its decode
+    kernel, which on CUDA fails to compile such a window over 48 to 127 tokens
+    ("Invalid FlexAttention decode kernel options", torch 2.14.1); training
+    never runs flex that short, but evaluation and generation can. Document and
+    group ids keep the ``BlockMask`` at those lengths, as before the window.
 
     The returned mask is square over the residual stream, so it is valid only
     for a forward whose keys are exactly its queries, such as the first forward
@@ -180,8 +195,9 @@ def build_attention_mask(
         A ``BlockMask``, a dense ``(batch, 1, seq_len, seq_len)`` bool tensor,
         or ``None`` when no term applies and attention is plain causal. A
         window shorter than ``seq_len`` always builds a mask; alone, it builds
-        a ``BlockMask`` or a ``(1, 1, seq_len, seq_len)`` tensor, either
-        broadcast over the batch.
+        a ``BlockMask`` under flex over at least ``FLEX_BLOCK_SIZE`` tokens and
+        a ``(1, 1, seq_len, seq_len)`` tensor otherwise, either broadcast over
+        the batch.
 
     Raises:
         ValueError: If any input's shape is not exactly ``(batch, seq_len)``, or
@@ -195,8 +211,9 @@ def build_attention_mask(
         key_padding_mask=key_padding_mask,
     )
     window = _binding_window(sliding_window, seq_len)
-    has_terms = doc_ids is not None or group_ids is not None or window is not None
-    if backend == "flex" and key_padding_mask is None and has_terms:
+    has_ids = doc_ids is not None or group_ids is not None
+    blockwise = has_ids or (window is not None and seq_len >= FLEX_BLOCK_SIZE)
+    if backend == "flex" and key_padding_mask is None and blockwise:
         return build_doc_causal_block_mask(
             doc_ids, device, group_ids, sliding_window=window, seq_len=seq_len
         )

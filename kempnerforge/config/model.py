@@ -161,10 +161,12 @@ class ModelConfig:
 
                 logging.getLogger(__name__).warning(
                     "With attention_backend='flex', only a forward given a BlockMask "
-                    "(document or attention-group ids, or a sliding window shorter than the "
-                    "sequence, without a key padding mask) runs FlexAttention, which ignores "
-                    "sdpa_backend=%r. Every other forward runs exactly as with "
-                    "attention_backend='sdpa', and sdpa_backend applies to it as it does there.",
+                    "(document or attention-group ids, or a sliding window shorter than a "
+                    "sequence of at least %d tokens, without a key padding mask) runs "
+                    "FlexAttention, which ignores sdpa_backend=%r. Every other forward runs "
+                    "exactly as with attention_backend='sdpa', and sdpa_backend applies to it "
+                    "as it does there.",
+                    FLEX_BLOCK_SIZE,
                     self.sdpa_backend,
                 )
 

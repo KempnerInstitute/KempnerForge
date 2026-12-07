@@ -103,7 +103,8 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    validity into one mask, built once per forward at the Transformer or
    pipeline-stage boundary in the form the configured backend consumes (a
    dense boolean mask for SDPA; for flex a `BlockMask`, or the dense mask when
-   a key padding mask applies). Every block receives it as `attn_mask`.
+   a key padding mask applies or a sliding window alone narrows a forward of
+   fewer than 128 tokens). Every block receives it as `attn_mask`.
 2. **Standard causal** (training and prefill into an empty cache, no mask
    inputs and no sliding window shorter than the sequence): SDPA with
    `is_causal=True`.
@@ -160,6 +161,14 @@ model does:
   the blocks outside the band are skipped: at `seq_len = 1024` and `W = 128`,
   each 128-query block reads at most 2 key blocks, where causal attention
   reads up to 8.
+- Under `"flex"`, a window alone on a forward of fewer than 128 tokens, one
+  flex block, takes the dense mask and SDPA instead. One block leaves nothing
+  to skip, and Inductor compiles FlexAttention with fewer than 128 queries
+  into its decode kernel, which fails on CUDA for such a window of 48 to 127
+  tokens (torch 2.14.1). Training never takes this path, since flex needs
+  `train.seq_len ≥ 128`; a short evaluation, scoring or generation forward
+  does, so on CUDA it needs an `sdpa_backend` other than `"flash"`. Documents
+  and attention groups keep the `BlockMask` at those lengths.
 - Decoding against a KV cache attends to the last `W` keys through
   `build_cached_attention_mask`, so it matches the full forward. With
   `valid_keys` the window counts the keys `valid_keys` keeps, not positions
@@ -228,7 +237,8 @@ exactly as under `"sdpa"`, and `sdpa_backend` applies to it as it does there.
 Under `"sdpa"` it is a dense `(B, 1, S, S)` bool mask, which is not a
 FlashAttention-2 shape, so SDPA runs the mem-efficient kernel. Under
 `"flex"` it is a FlexAttention `BlockMask`, unless a key padding mask
-applies: the mask predicate compiles into
+applies or a sliding window alone narrows a forward of fewer than 128 tokens
+(see [Sliding window](#sliding-window)): the mask predicate compiles into
 the attention kernel, fully-masked blocks are skipped rather than computed,
 and GQA goes through `enable_gqa`, so repeated K/V heads are never
 materialized. The setting only matters for a masked forward; an unpacked

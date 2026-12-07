@@ -2189,13 +2189,13 @@
         "classes": [
           "TestConfig(10)",
           "TestSdpaWarning(2)",
-          "TestWindowMask(10)",
+          "TestWindowMask(13)",
           "TestWindowedAttention(8)",
-          "TestKVCacheDecode(3)",
+          "TestKVCacheDecode(5)",
           "TestPipelineStage(2)",
           "TestMFU(2)"
         ],
-        "count": 37
+        "count": 42
       },
       "tests/unit/test_loss.py": {
         "classes": [

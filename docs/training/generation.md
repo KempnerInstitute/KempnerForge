@@ -94,9 +94,11 @@ Each decoding step whose keys, the cached ones and its own, outnumber
 attention backend, so on CUDA, decoding past the first `sliding_window`
 positions needs an `sdpa_backend` other than `"flash"`. Under
 `attention_backend = "sdpa"` a prompt longer than the window needs it from
-the prefill on; under `"flex"` the prefill takes a block mask instead. A
-window of at least `model.max_seq_len`, which `total_len` never exceeds,
-builds no mask at any step.
+the prefill on. Under `"flex"` a prefill of at least 128 tokens takes a block
+mask instead, while a shorter prompt longer than the window takes the dense
+mask too, as one prefilled with `valid_keys` does. A window of at least
+`model.max_seq_len`, which `total_len` never exceeds, builds no mask at any
+step.
 
 ## Stop criteria
 

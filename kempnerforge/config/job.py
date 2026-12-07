@@ -342,13 +342,15 @@ class JobConfig:
         ``attention_backend="sdpa"``, packed rows mask their documents from each other
         where a run reads them from a dataset, and ``model.sliding_window`` masks the keys
         outside the window, unless it is at least ``model.max_seq_len`` and so never binds;
-        flex turns both into a block mask. The padded frames of a video run are masked
+        flex turns both into a block mask, since it trains on at least ``FLEX_BLOCK_SIZE``
+        tokens. The padded frames of a video run are masked
         under either backend where ``masks_frames_in_backend_attention`` says so:
         Joint-Decoder and MoMa. The training
         setup calls this on CUDA, after the CLI overrides and before the process group
         starts. Evaluation and generation are not checked at setup: on CUDA, a forward
         there that passes a dense mask to ``Attention``, such as video evaluation's frame
-        mask under Joint-Decoder or MoMa, raises the ``ValueError`` from
+        mask under Joint-Decoder or MoMa, or a sliding window over fewer than
+        ``FLEX_BLOCK_SIZE`` tokens under flex, raises the ``ValueError`` from
         ``Attention.forward``.
 
         Raises:
