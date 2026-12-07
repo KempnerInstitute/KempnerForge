@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch.distributed.tensor import Replicate
 from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, SequenceParallel
 
@@ -17,7 +18,7 @@ from kempnerforge.distributed import tensor_parallel
 from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
 from kempnerforge.distributed.setup import _detect_ib_interface, _set_nccl_env, get_world_info
 from kempnerforge.distributed.tensor_parallel import _build_block_tp_plan
-from kempnerforge.distributed.utils import clip_grad_norm_
+from kempnerforge.distributed.utils import agree_across_ranks, clip_grad_norm_
 from kempnerforge.model.moma import MoMaBlock
 from kempnerforge.model.transformer import Transformer, TransformerBlock
 
@@ -57,6 +58,88 @@ class TestClipGradNorm:
         model = torch.nn.Linear(4, 4, bias=False)
         norm = clip_grad_norm_(model, max_norm=1.0)
         assert norm.item() == 0.0
+
+
+class TestAgreeAcrossRanks:
+    """``agree_across_ranks`` when its all-reduce raises, as it does on a rank that waited in it
+    past the group's timeout."""
+
+    TIMED_OUT = "Timed out waiting 5000ms for send operation to complete"
+
+    @staticmethod
+    def _all_reduce_raises(monkeypatch, failure: BaseException) -> None:
+        """Make this rank 0 of 2 in a process group whose all-reduce raises ``failure``."""
+
+        def all_reduce(tensor, group=None):
+            raise failure
+
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+        monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+        monkeypatch.setattr(dist, "all_reduce", all_reduce)
+
+    @pytest.fixture
+    def collective_error(self, monkeypatch) -> RuntimeError:
+        """Make this rank 0 of 2 in a process group whose all-reduce raises the returned error."""
+        error = RuntimeError(self.TIMED_OUT)
+        self._all_reduce_raises(monkeypatch, error)
+        return error
+
+    def test_a_rank_with_an_error_raises_it_noting_the_failure(self, collective_error):
+        error = OSError(28, "No space left on device")
+        with pytest.raises(OSError) as raised:
+            agree_across_ranks(error, "Checkpoint save")
+        assert raised.value is error
+        assert error.__notes__ == [
+            f"Checkpoint save could not be agreed across ranks: RuntimeError: {self.TIMED_OUT}"
+        ]
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_a_rank_without_an_error_raises_the_failure_naming_what(self, collective_error):
+        with pytest.raises(RuntimeError) as raised:
+            agree_across_ranks(None, "Checkpoint save")
+        assert raised.value is collective_error
+        assert collective_error.__notes__ == [
+            "Checkpoint save succeeded on this rank but could not be agreed across ranks"
+        ]
+
+    def test_an_error_keeps_the_cause_it_already_has(self, collective_error):
+        cause = ValueError("weights must sum to > 0")
+        error = ValueError("Data phase at step 0: weights must sum to > 0")
+        error.__cause__ = cause
+        with pytest.raises(ValueError) as raised:
+            agree_across_ranks(error, "Data pipeline build")
+        assert raised.value is error
+        assert error.__cause__ is cause
+        assert error.__notes__ == [
+            f"Data pipeline build could not be agreed across ranks: RuntimeError: {self.TIMED_OUT}"
+        ]
+
+    def test_an_interrupt_still_raises_the_ranks_own_error(self, monkeypatch):
+        self._all_reduce_raises(monkeypatch, KeyboardInterrupt())
+        cause = ValueError("weights must sum to > 0")
+        error = ValueError("Data phase at step 0: weights must sum to > 0")
+        error.__cause__ = cause
+        with pytest.raises((ValueError, KeyboardInterrupt)) as raised:
+            agree_across_ranks(error, "Data pipeline build")
+        assert raised.value is error
+        assert error.__cause__ is cause
+        assert error.__notes__ == [
+            "Data pipeline build could not be agreed across ranks: KeyboardInterrupt"
+        ]
+
+    def test_a_failure_python_prints_on_several_lines_is_noted_whole(self, monkeypatch):
+        failure = SyntaxError("bad syntax", ("generated.py", 3, 1, "x =\n"))
+        self._all_reduce_raises(monkeypatch, failure)
+        error = OSError(28, "No space left on device")
+        with pytest.raises(OSError) as raised:
+            agree_across_ranks(error, "Checkpoint save")
+        assert raised.value is error
+        (note,) = error.__notes__
+        assert note.startswith("Checkpoint save could not be agreed across ranks: ")
+        assert 'File "generated.py", line 3' in note
+        assert note.endswith("\nSyntaxError: bad syntax")
 
 
 class TestBuildBlockTPPlan:
