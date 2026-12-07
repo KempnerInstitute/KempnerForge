@@ -211,6 +211,12 @@ File:
 [`kempnerforge/config/checkpoint.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/checkpoint.py).
 
 - `interval > 0`.
+- If `wait_timeout_sec` is set:
+  - it is a finite number of seconds `> 0`;
+  - `async_mode` is `"async"` or `"async_with_pinned_mem"`, since with
+    `"disabled"` every save is written synchronously and nothing would
+    read it. `--checkpoint.wait_timeout_sec=None` unsets it on the
+    command line.
 - If `dyn_ckpt_window` is set:
   - `dyn_ckpt_window.start >= 0`.
   - `dyn_ckpt_window.stop >= dyn_ckpt_window.start`.

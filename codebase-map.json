@@ -161,7 +161,7 @@
       ],
       "classes": {
         "CheckpointConfig": {
-          "purpose": "Checkpointing (dir, interval, keep, async mode)"
+          "purpose": "Checkpointing (dir, interval, keep, async mode, wait_timeout_sec: the bound on each wait for an async write, a finite number of seconds > 0 or None for no bound, refused with async_mode='disabled')"
         }
       }
     },
@@ -1009,11 +1009,15 @@
         "StepContext": {
           "purpose": "Per-step context dataclass passed to hooks (step, loss, grad_norm, lr, tokens_seen, model, optimizer)"
         },
+        "NaNStepContext": {
+          "purpose": "Context dataclass passed to on_nan_step on each step skipped for a NaN/Inf loss or gradient norm (step as StepContext would number it, consecutive_nans, rollback_recommended, this rank's loss and grad_norm, model, optimizer, scheduler)"
+        },
         "TrainingHook": {
-          "purpose": "Base class for training loop hooks — override only the methods you need; on_step_end fires before the loop clears the step's gradients, so the model's parameters still hold them, clipped",
+          "purpose": "Base class for training loop hooks: override only the methods you need; on_step_end fires before the loop clears the step's gradients, so the model's parameters still hold them, clipped; on_nan_step fires on every rank on each NaN-skipped step, after its gradients are cleared and before the stop on rollback_recommended, and may change the optimizer, the weights or the scheduler's base rates",
           "methods": [
             "on_train_begin(config)",
             "on_step_end(ctx)",
+            "on_nan_step(ctx)",
             "on_eval_end(metrics, step)",
             "on_checkpoint_save(step, path)",
             "on_train_end(step, tokens_seen)"
@@ -1024,6 +1028,7 @@
           "methods": [
             "on_train_begin(config)",
             "on_step_end(ctx)",
+            "on_nan_step(ctx)",
             "on_eval_end(metrics, step)",
             "on_checkpoint_save(step, path)",
             "on_train_end(step, tokens_seen)"
@@ -1035,7 +1040,9 @@
         "tests/unit/test_training_hooks.py::TestStepContext",
         "tests/unit/test_training_hooks.py::TestTrainingHook",
         "tests/unit/test_training_hooks.py::TestAllEvents",
-        "tests/unit/test_training_hooks.py::TestOnStepEndSeesTheStepsGradients"
+        "tests/unit/test_training_hooks.py::TestOnStepEndSeesTheStepsGradients",
+        "tests/unit/test_training_hooks.py::TestOnNanStep",
+        "tests/unit/test_shutdown_agreement.py::TestLoopStopsOnEveryRank"
       ]
     },
     "kempnerforge/training/runtime.py": {
@@ -1091,7 +1098,7 @@
         }
       },
       "functions": [
-        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again)",
+        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended)",
         "select_step_fn(config) -> StepFn",
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",
@@ -1120,6 +1127,7 @@
         "tests/unit/test_train_entry.py::TestVlmDataMetrics",
         "tests/unit/test_train_entry.py::TestCheckpointTiming",
         "tests/unit/test_training_hooks.py::TestOnStepEndSeesTheStepsGradients",
+        "tests/unit/test_training_hooks.py::TestOnNanStep",
         "tests/unit/test_train_entry.py::TestPerDatasetMetrics",
         "tests/unit/test_train_entry.py::TestModuleLearningRateMetrics",
         "tests/unit/test_dp_info.py::TestLoggedMetricsOverDataParallel",
@@ -1599,7 +1607,7 @@
             "_check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys, planner) (before any tensor is read: every rank sends rank 0 its index and its model entries' global shapes, keyed as DCP's load planner reads the state the load's _NeverSteppedStatePlanner leaves it from that index, with every EP rank's expert names; rank 0 reads each index once and refuses, for every rank alike, model tensors no rank loads, of another size, or that a rank loads and the index lacks; a rank that cannot list its entries sends why, as rank 0 does when comparing fails, and every rank raises; if the gather or the broadcast itself fails, a rank with an error, rank 0's refusal included, still raises it, with that failure in a note; checkpoint.ignore_extra_model_tensors leaves the extra ones unread with a warning, and a refusal names it only when the indexes hold every tensor the ranks load at its size)",
             "_model_misfit_error(gathered, known, lone_stage) -> Exception | None (rank 0's verdict for _check_model_fits)",
             "apply_dataloader_state(dataloader) (every rank checks the position and the ranks share their verdicts before any rank applies it; a position some rank cannot place raises DataPositionError on every rank on a resume and starts the data fresh on every rank, with a warning, on a warm start or a carried position; a carried position goes only to a StatefulDataLoader or StreamingDataLoader)",
-            "_position_refusals(dataloader, state) -> (refusals, world) (each rank's check_state verdict, gathered on every rank on the gloo group; a check that fails another way raises on every rank)",
+            "_position_refusals(dataloader, state, *, refusal_raises) -> (refusals, world) (each rank's check_state verdict, gathered on every rank on the gloo group; a check that fails another way raises on every rank; if the gather itself fails, a rank whose check failed, or refused where refusal_raises (a resume, not a warm start or a carried position), still raises that error, with that failure in a note; after a warm start or on a carried position, a rank whose check refused logs why as a warning in its own log (every_rank), then raises that failure)",
             "claim_dir() (rank 0 claims <dir>/.owner through claim_checkpoint_dir, then removes the temp files of saves killed mid-write (_remove_stale_temp_files); every rank agrees on the outcome)",
             "release_dir() (marks the <dir>/.owner record this rank's claim_dir wrote released, at a clean exit)",
             "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts any other optimizer on its schedule)",
@@ -1661,6 +1669,7 @@
         "tests/unit/test_checkpoint.py::TestFlushPendingSave",
         "tests/unit/test_checkpoint.py::TestHasPendingSave",
         "tests/unit/test_checkpoint.py::TestAFailedSaveCommitsNothing",
+        "tests/unit/test_checkpoint.py::TestWaitTimeout",
         "tests/unit/test_pipeline_checkpoint.py::TestAFailedSaveFailsEveryRank",
         "tests/unit/test_checkpoint.py::TestPeekSavedStep",
         "tests/unit/test_checkpoint.py::TestSaveVLMFreezeMetadata",
@@ -1720,21 +1729,25 @@
     },
     "kempnerforge/checkpoint/async_save.py": {
       "classes": {
+        "CheckpointWriteTimeout": {
+          "purpose": "TimeoutError raised when an async write is still running as the wait for it runs out of wait_timeout_sec; names the checkpoint being written and the timeout"
+        },
         "AsyncCheckpointer": {
-          "purpose": "Non-blocking checkpoint saver using dcp.async_save()",
+          "purpose": "Non-blocking checkpoint saver using dcp.async_save(); AsyncCheckpointer(mode, wait_timeout_sec=None)",
           "properties": [
             "is_pending",
             "is_flushing"
           ],
           "methods": [
             "save(state_dict, checkpoint_id, process_group, planner)",
-            "wait() (raises a failed save's error once: the save stops being pending only once a wait returns or raises the write's own error, so the next save writes; an interrupted wait keeps the save pending, a running write flushing and a failed write's error for the next wait)"
+            "wait() (raises a failed save's error once: the save stops being pending only once a wait returns or raises the write's own error, so the next save writes; an interrupted wait keeps the save pending, a running write flushing and a failed write's error for the next wait; with wait_timeout_sec, a write still running when it runs out raises CheckpointWriteTimeout and stays pending, while a TimeoutError the write raised is its own error)"
           ]
         }
       },
       "tested_by": [
         "tests/unit/test_checkpoint.py::TestAsyncCheckpointer",
-        "tests/unit/test_checkpoint.py::TestAFailedSaveCommitsNothing"
+        "tests/unit/test_checkpoint.py::TestAFailedSaveCommitsNothing",
+        "tests/unit/test_checkpoint.py::TestWaitTimeout"
       ]
     },
     "kempnerforge/checkpoint/expert_layout.py": {
@@ -2012,7 +2025,7 @@
       ]
     },
     "scripts/check_dependency_floors.py": {
-      "purpose": "Floor-leg check that each dependency pyproject.toml declares ([project].dependencies plus each --group and --extra named) is installed at exactly its lower bound; names each one at another version, missing, or declaring no inclusive lower bound. Handles extras, environment markers, include-group and local version labels such as +cu130 on either side",
+      "purpose": "Floor-leg check that each dependency pyproject.toml declares ([project].dependencies plus each --group and --extra named) is installed at exactly its lower bound; names each one at another version, missing, or declaring no inclusive lower bound. Handles extras, environment markers, include-group, a requirement on the project itself (a group's kempnerforge[video] stands for that extra's requirements) and local version labels such as +cu130 on either side",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_check_dependency_floors.py"
@@ -2056,7 +2069,7 @@
           "TestTrainConfig(24)",
           "TestOptimizerConfig(7)",
           "TestDistributedConfig(6)",
-          "TestCheckpointConfig(2)",
+          "TestCheckpointConfig(40)",
           "TestSchedulerConfig(3)",
           "TestDataConfig(2)",
           "TestMetricsConfig(2)",
@@ -2074,7 +2087,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 176
+        "count": 214
       },
       "tests/unit/test_training.py": {
         "classes": [
@@ -2135,10 +2148,10 @@
       "tests/unit/test_shutdown_agreement.py": {
         "classes": [
           "TestAnyRank(6)",
-          "TestLoopStopsOnEveryRank(7)",
+          "TestLoopStopsOnEveryRank(8)",
           "TestShutdownVoteTime(1)"
         ],
-        "count": 14
+        "count": 15
       },
       "tests/unit/test_schedule_state.py": {
         "classes": [
@@ -2169,6 +2182,7 @@
           "TestLoadVLMFreezeCompare(9)",
           "TestAsyncLatestSymlinkSafety(32)",
           "TestAFailedSaveCommitsNothing(23)",
+          "TestWaitTimeout(13)",
           "TestDurableTrainState(6)",
           "TestSyncBarrierGroup(6)",
           "TestCheckpointManagerLoad(3)",
@@ -2188,7 +2202,7 @@
           "TestTornStageAcrossRanks(1)",
           "TestOptimizerTypeChangeOnResume(6)"
         ],
-        "count": 390
+        "count": 403
       },
       "tests/unit/test_checkpoint_publish.py": {
         "classes": [
@@ -2526,13 +2540,14 @@
       },
       "tests/unit/test_training_hooks.py": {
         "classes": [
-          "TestHookRunner(4)",
+          "TestHookRunner(5)",
           "TestStepContext(2)",
-          "TestTrainingHook(2)",
+          "TestTrainingHook(3)",
           "TestAllEvents(1)",
-          "TestOnStepEndSeesTheStepsGradients(7)"
+          "TestOnStepEndSeesTheStepsGradients(7)",
+          "TestOnNanStep(6)"
         ],
-        "count": 16
+        "count": 24
       },
       "tests/unit/test_modality_context.py": {
         "classes": [
@@ -2669,14 +2684,14 @@
       },
       "tests/unit/test_check_dependency_floors.py": {
         "classes": [
-          "TestDeclaredRequirements(5)",
+          "TestDeclaredRequirements(10)",
           "TestLowerBound(1)",
           "TestFloors(4)",
           "TestCheck(3)",
-          "TestMain(4)",
-          "TestThisRepo(2)"
+          "TestMain(5)",
+          "TestThisRepo(3)"
         ],
-        "count": 19
+        "count": 26
       },
       "tests/unit/test_checkpoint_numpy.py": {
         "classes": [
@@ -2726,8 +2741,8 @@
         "count": 7
       },
       "tests/unit/test_data_position.py": {
-        "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; a load that restores no position (weights only, a step without train_state.pt, a train state without one) after one that kept a position leaves none pending, and a loader applied after it starts at its first sample; a resume through run_training_loop and a real CheckpointManager: without apply_dataloader_state it raises before its hooks and its first step, with it the data continues, and a run without a loader starts with the position pending; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture restarting with a warning, and the saved layout restoring each rank's own state; check_state's verdicts",
-        "count": 28
+        "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; a load that restores no position (weights only, a step without train_state.pt, a train state without one) after one that kept a position leaves none pending, and a loader applied after it starts at its first sample; a resume through run_training_loop and a real CheckpointManager: without apply_dataloader_state it raises before its hooks and its first step, with it the data continues, and a run without a loader starts with the position pending; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture restarting with a warning, and the saved layout restoring each rank's own state; check_state's verdicts; a gather of the checks that fails: on 2 gloo ranks with rank 0 late past the group timeout, rank 1's failed or refused check raised as its own error with the gather's failure in a note, and in one process after a resume, a warm start and a carried position (ignore_rank_state_mismatch on a changed world size): a failed check kept after each, a refusal kept on the resume, and after the other two a refusal logged as a warning that the rank-0 log filter passes on rank 1, then the gather's failure raised",
+        "count": 30
       },
       "tests/unit/test_mixture_phase_change.py": {
         "note": "Module-level pytest functions (no Test* classes): a data phase that changes the mixture weights inside an epoch draws the rest of the epoch from the undrawn samples, with no repeat for a dataset no weighting oversamples (pipeline, loop-style reset); resumes before, at and after two changes in one epoch and in the next epoch match the uninterrupted run; resume at another batch size; weights that differ at a resume (an added anneal or phase, an edited base weight or temperature) apply from the saved position; a run without a change records only the epoch's starting weights; fixed-weight lists against a reference of the sampler's draw; undrawn-first order, caps and overflow, several changes, a dataset entering mid-epoch split the same way on every rank, also beside a one-sample dataset padded across three ranks; the epoch_weights record (pending, applied, restarted in the next epoch), its replay with and without a temperature, a state without it, and one for another dataset count; the change and a resume with dataloader workers; a change at the largest seed",

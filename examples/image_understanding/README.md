@@ -514,8 +514,10 @@ skipped and nothing else cleaned up; the scorers normalize their own input. The
 predictions file keeps the raw `generation` beside it.
 
 A task's metrics are over its scored rows, with the counts beside them. A
-missing image file, a task whose cap leaves no room for any prompt, or a task
-with no scored row fails the run.
+scorer that rates a split's rows together, as `cider` does, rates them on
+rank 0 once they are merged, and each row's record then holds the score it got
+among them. A missing image file, a task whose cap leaves no room for any
+prompt, or a task with no scored row fails the run.
 
 ```
 /your/results/dir/
@@ -713,6 +715,23 @@ scorer.
   a non-empty sequence of `str`; anything else raises before any scoring, naming
   the argument. `get_scorer` returns one by name; its `score` rates a sample and its
   `aggregate` turns a task's sample scores into the task's metrics.
+  - `cider` (COCO Captions, Flickr30k): CIDEr-D (Vedantam, Zitnick and Parikh,
+    CVPR 2015) with n-grams of one to four words and sigma 6: n-gram counts
+    weighted by inverse document frequency over the references of the split's
+    scored rows, compared for each n as a cosine with the prediction's counts
+    clipped to the reference's, a Gaussian penalty on the difference in length,
+    averaged over the references and the four n, times 10. The weights need
+    every row, so the rows are scored together on rank 0 once they are merged
+    (the scorer's `corpus`): each row's record holds its own CIDEr-D under the
+    split's weights, and the task's score, the mean of the rows', is the
+    split's CIDEr-D. It can exceed 1, and a split of one row scores 0. As in
+    the recipe, the prediction and the references are split on whitespace as
+    written, so case and punctuation count (`yak.` is not `yak`); the standard
+    COCO caption evaluation first lowercases them and drops punctuation with
+    its PTB tokenizer, so these numbers differ from its. On the same raw
+    strings they match pycocoevalcap's `Cider`. The `coco_captions` reader asks
+    each image the task's `prompt` and keeps all of its captions as the
+    references.
   - `vqa_accuracy` (VQAv2, TextVQA): each annotator is left out in turn, the
     prediction scores `min(1, m / 3)` against the `m` remaining annotators who
     gave the same answer, and the score is the mean over those rounds, after the
@@ -808,7 +827,10 @@ scorer.
     order rows are scored in; and a reply of only whitespace gives no answer,
     where the recipe's pipeline finds none and the recipe stops the evaluation.
 
-`configs/eval_tasks.toml` is a sample with VQAv2 (10), the nine tasks of the
+`configs/eval_tasks.toml` is a sample with COCO Captions (Karpathy val, 5,000
+images) and Flickr30k (val, 1,014 images), each capped at the recipe's 100 and
+asked "Provide a short caption for the image.", as the training mixtures ask
+for a caption, VQAv2 (10), the nine tasks of the
 board, with its caps: A-OKVQA 10, DocVQA 50, TextVQA 75, ChartQA human and
 machine 50, PixMo pointing 75 and counting 20, GSM8K 256 and MMLU 10,
 RealWorldQA (16), and MathVista testmini (the recipe's 100). The
@@ -854,7 +876,9 @@ the pinned revision.
 
 A reader is an entry of `READERS` and a scorer an entry of `SCORERS`, so a new
 one is added there. A scorer may report several named components per sample and
-aggregate them its own way; the default is the mean of each component.
+aggregate them its own way; the default is the mean of each component. A scorer
+whose sample scores depend on the whole split, as CIDEr-D's do, sets `corpus`,
+which rates the split's scored rows together on rank 0.
 
 ## Roadmap
 

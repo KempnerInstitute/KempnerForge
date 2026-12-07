@@ -8,8 +8,11 @@ The text scorers take the prediction as a ``str`` and the references as a non-em
 ``str``; anything else raises before any scoring (``TypeError``, or
 ``ValueError`` for no reference). A sample's score
 is one value in [0, 1], or a mapping of named components for a scorer that
-reports several (an error component may exceed 1). A task's metrics are the
-scorer's aggregate of its samples' scores, by default the mean of each component.
+reports several (an error component may exceed 1), but for ``cider``: CIDEr-D
+weighs n-grams over the whole split, so a split's samples are scored together
+(``Scorer.corpus``), and a sample's CIDEr-D may exceed 1. A task's metrics are
+the scorer's aggregate of its samples' scores, by default the mean of each
+component.
 
 ``extract_mcq_answer`` and the code it calls (``_Choice``, ``_word_character``,
 ``_starts_with_alternative``, ``_read_choice``, ``_has_alternative``,
@@ -44,9 +47,11 @@ unchanged.
 
 from __future__ import annotations
 
+import math
 import re
 import statistics
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -62,6 +67,9 @@ ANLS_THRESHOLD = 0.5
 RELAXED_TOLERANCE = 0.05
 ZERO_TARGET_GUARD = 1e-10
 REALWORLDQA_CHOICES: tuple[str, ...] = ("A", "B", "C", "D")
+CIDER_MAX_N = 4
+CIDER_SIGMA = 6.0
+CIDER_SCALE = 10.0
 
 
 def _references(prediction: str, answers: Sequence[str]) -> Sequence[str]:
@@ -335,6 +343,120 @@ def choice_letter(prediction: str, answers: Sequence[str]) -> float:
     reference = _references(prediction, answers)[0]
     letter = _LETTER.search(prediction)
     return float(letter is not None and letter.group(1) == reference)
+
+
+_NGram = tuple[str, ...]
+
+
+class _Caption(NamedTuple):
+    """A text as CIDEr-D compares it: weighted n-gram counts, their norm for each n, length."""
+
+    vector: dict[_NGram, float]
+    norms: tuple[float, ...]
+    length: int
+
+
+def _ngram_counts(text: str) -> Counter[_NGram]:
+    """How often each run of 1 to ``CIDER_MAX_N`` whitespace-separated words of ``text`` occurs."""
+    words = text.split()
+    return Counter(
+        tuple(words[start : start + n])
+        for n in range(1, CIDER_MAX_N + 1)
+        for start in range(len(words) - n + 1)
+    )
+
+
+def _caption(counts: Counter[_NGram], weights: Mapping[_NGram, float], rarest: float) -> _Caption:
+    """``counts`` times the weight of each n-gram, ``rarest`` for one ``weights`` does not hold."""
+    vector = {ngram: count * weights.get(ngram, rarest) for ngram, count in counts.items()}
+    squares = [0.0] * CIDER_MAX_N
+    for ngram, value in vector.items():
+        squares[len(ngram) - 1] += value * value
+    length = sum(count for ngram, count in counts.items() if len(ngram) == 1)
+    return _Caption(vector, tuple(math.sqrt(square) for square in squares), length)
+
+
+def _cider_similarity(candidate: _Caption, reference: _Caption) -> float:
+    """The mean over n of the clipped similarity to ``reference``, times the length penalty."""
+    shared = [0.0] * CIDER_MAX_N
+    for ngram, value in candidate.vector.items():
+        in_reference = reference.vector.get(ngram, 0.0)
+        shared[len(ngram) - 1] += min(value, in_reference) * in_reference
+    per_n = [
+        overlap / (norm * other) if norm and other else 0.0
+        for overlap, norm, other in zip(shared, candidate.norms, reference.norms, strict=True)
+    ]
+    penalty = math.exp(-((candidate.length - reference.length) ** 2) / (2 * CIDER_SIGMA**2))
+    return penalty * statistics.fmean(per_n)
+
+
+def cider_d(predictions: Sequence[str], references: Sequence[Sequence[str]]) -> list[float]:
+    """CIDEr-D of each prediction against its references, with the n-gram weights of the split.
+
+    Prediction ``i`` is scored against ``references[i]``. The samples are a
+    split's, and the weights come from all of them, so a sample's score
+    depends on the others but not on their order. This is the CIDEr-D of
+    Vedantam, Zitnick and Parikh ("CIDEr: Consensus-based Image Description
+    Evaluation", CVPR 2015, equations 4 and 5) as pycocoevalcap's ``Cider``
+    computes it from the raw strings: a text is split on whitespace as written,
+    as the recipe scores captions, so case and punctuation count (``yak.`` is
+    not ``yak``). The standard COCO caption evaluation first lowercases the
+    texts and drops their punctuation with the PTB tokenizer, so these numbers
+    differ from its.
+
+    For n from 1 to 4, a text's vector holds the count of each of its n-grams
+    (the paper's equation 1 divides it by the text's count of all n-grams)
+    times the n-gram's weight ``log(N / df)``, where ``N`` is the number of
+    samples and ``df`` the number whose references hold the n-gram, or 1 for
+    an n-gram in no reference. Against one reference, the similarity for n is
+    the sum over the prediction's n-grams of the smaller of the two weighted
+    counts times the reference's, so a repeated n-gram counts at most as often
+    as the reference holds it, over the product of the two vectors' norms, or
+    0 when either is 0; it is scaled by ``exp(-d**2 / (2 * 6**2))``, where
+    ``d`` is the difference of the two lengths in words. A sample's CIDEr-D is
+    10 times the mean of these over n and over its references, and a split's
+    is the mean of its samples'. In a split of one sample every weight is
+    ``log 1``, so it scores 0, as does an empty prediction in any split. An
+    empty split has no scores.
+
+    Raises:
+        TypeError: a prediction is not a ``str``, or its references are not a
+            sequence of ``str``.
+        ValueError: a prediction has no reference, or ``predictions`` and
+            ``references`` differ in length.
+    """
+    samples = []
+    for prediction, answers in zip(predictions, references, strict=True):
+        texts = _references(prediction, answers)
+        samples.append((_ngram_counts(prediction), [_ngram_counts(text) for text in texts]))
+    if not samples:
+        return []
+    frequency: Counter[_NGram] = Counter()
+    for _, reference_counts in samples:
+        frequency.update({ngram for counts in reference_counts for ngram in counts})
+    rarest = math.log(len(samples))
+    weights = {ngram: rarest - math.log(df) for ngram, df in frequency.items()}
+    scores = []
+    for prediction_counts, reference_counts in samples:
+        candidate = _caption(prediction_counts, weights, rarest)
+        similarities = [
+            _cider_similarity(candidate, _caption(counts, weights, rarest))
+            for counts in reference_counts
+        ]
+        scores.append(CIDER_SCALE * statistics.fmean(similarities))
+    return scores
+
+
+def cider(prediction: str, answers: Sequence[str]) -> float:
+    """CIDEr-D of one sample scored alone, as a split of its own: always 0.
+
+    Every weight of a split of one sample is ``log 1`` (see ``cider_d``). The
+    rows of a ``cider`` task are scored together once they are all decoded, by
+    ``cider_d`` as the scorer's ``corpus``; this checks a row's inputs as it is
+    decoded, as the other text scorers do, raising ``TypeError`` or
+    ``ValueError``.
+    """
+    return cider_d([prediction], [answers])[0]
 
 
 _DEFAULT_CHOICES = list("ABCDEFGH")
@@ -871,16 +993,22 @@ class Scorer:
     ``score(prediction, reference)`` rates one sample from its decoded text and
     its reference, and returns one value or a mapping of named components.
     ``aggregate`` reduces the sequence of a task's sample scores to its metrics by
-    name, by default the mean of each component.
+    name, by default the mean of each component. ``corpus``, when set, rates a
+    split's samples together, for a metric whose sample scores depend on the
+    whole split: ``corpus(predictions, references)`` takes the split's scored
+    samples in row order and returns their scores, in that order, which the
+    evaluator puts in place of those ``score`` gave before it aggregates them.
     """
 
     score: Callable[[str, Any], SampleScore]
     aggregate: Callable[[Sequence[Any]], dict[str, float]] = field(default=mean_scores)
+    corpus: Callable[[Sequence[str], Sequence[Any]], Sequence[SampleScore]] | None = None
 
 
 SCORERS: dict[str, Scorer] = {
     "anls": Scorer(anls),
     "choice_letter": Scorer(choice_letter),
+    "cider": Scorer(cider, corpus=cider_d),
     "count_accuracy": Scorer(count_accuracy),
     "exact_vqa_accuracy": Scorer(exact_vqa_accuracy),
     "final_number": Scorer(final_number),

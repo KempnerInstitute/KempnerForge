@@ -303,6 +303,7 @@ DCP-based checkpointing.
 | `interval` | `int` | `1000` | save every N steps (outside any `dyn_ckpt_window`) |
 | `dyn_ckpt_window` | `DynamicCheckpointWindow \| None` | `None` | optional dense save phase; see [`[checkpoint.dyn_ckpt_window]`](#checkpointdyn_ckpt_window-dynamiccheckpointwindow) |
 | `async_mode` | `"disabled" \| "async" \| "async_with_pinned_mem"` | `"disabled"` | DCP async-save mode |
+| `wait_timeout_sec` | `float \| None` | `None` | seconds each wait for an async save's background write may take; a write still running then raises `CheckpointWriteTimeout`, naming its checkpoint, the save fails on every rank, and `latest` never names a step whose write did not finish. Keep it below `distributed.nccl_timeout_sec`. `None` waits as long as the write takes. Needs an async `async_mode` (see [DCP model § A bounded wait](../checkpointing/dcp-model.md#a-bounded-wait)) |
 | `keep_last_n` | `int` | `3` | retain the most recent N checkpoints (`<= 0` keeps all); steps saved by `dyn_ckpt_window` are always kept |
 | `load_path` | `str \| None` | `None` | checkpoint for training to start from while `dir` holds none (a warm start); once `dir` has a checkpoint, auto-resume loads that instead and rank 0 warns that `load_path` is not used, unless it names that checkpoint. `scripts/eval.py` and `scripts/generate.py` load `load_path` first |
 | `export_dtype` | `"float32" \| "bfloat16"` | `"bfloat16"` | dtype for HF exports via `scripts/convert_checkpoint.py dcp-to-hf` when its `--dtype` flag is not given; the flag wins and also takes `float16` (see [HuggingFace conversion](../checkpointing/hf-conversion.md#dtypes)) |
@@ -704,7 +705,7 @@ type that uses it may sit in different layers: a TOML with
 
 Video input for a VLM run: the job trains on clips, each decoded into frames
 that the vision encoder and adapter process like images. Requires `[vlm]`,
-and so `[vision_encoder]`. Decoding needs PyAV (`uv sync --group video`); see
+and so `[vision_encoder]`. Decoding needs PyAV (`uv sync --extra video`); see
 [Train on video](../how-to/train-on-video.md).
 [`kempnerforge/config/video.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/video.py).
 

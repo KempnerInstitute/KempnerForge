@@ -232,6 +232,16 @@ save that needs more than three quarters of the lead is cut short by the
 timer; give it more time by raising the script's `--signal` lead and its
 export together.
 
+The timer's `Graceful shutdown timed out` line does not say whether an
+async checkpoint write was slow or hung. With
+`checkpoint.wait_timeout_sec` set below the forced-exit timeout, a wait
+for a write still running when it runs out raises
+`CheckpointWriteTimeout` first, naming the checkpoint being written,
+and every rank fails together (see
+[DCP model § A bounded wait](../checkpointing/dcp-model.md#a-bounded-wait)).
+The write's thread keeps running, and Python waits for it when the
+process exits, so the timer still ends a rank whose write never does.
+
 ## SLURM side
 
 ```bash

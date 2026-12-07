@@ -257,6 +257,49 @@ the write (see
 loop calls `ckpt_mgr.wait()` once more before shutdown
 (`training/loop.py::run_training_loop`) to flush a save still pending.
 
+### A bounded wait
+
+The waits that can block on a write are the next `save()`'s, a freeze
+stage's `flush_pending_save()`, the loop's final `wait()` and a
+shutdown's. Each lasts as long as the write takes, so a write that hangs,
+as on a stalled filesystem, stops the run with no error.
+`checkpoint.wait_timeout_sec` bounds each of them. On a rank whose write
+is still running when it runs out, the wait raises
+`CheckpointWriteTimeout`, a `TimeoutError` whose message names the
+checkpoint being written (its `step_N` directory, or `step_N/ppK` under
+pipeline parallelism) and the timeout. The agreement that already
+follows each wait (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)) then
+raises a `RuntimeError` naming those ranks on every other rank, so the
+ranks fail together. That agreement runs on the manager's gloo group,
+whose collectives time out after `distributed.nccl_timeout_sec`, so a
+rank that never reaches it cannot hold the others longer, and the
+timeout adds no collective. Keep `checkpoint.wait_timeout_sec` below
+`distributed.nccl_timeout_sec`. A rank whose own wait has ended, such as
+one on a pipeline stage whose write did not hang, waits in that
+agreement for the ranks still waiting, so a longer timeout lets the
+agreement time out first, and the ranks fail with gloo timeout errors
+instead of `CheckpointWriteTimeout`.
+
+The write's thread cannot be stopped. It keeps running, and its save
+stays pending: the next wait or save waits for the same write again
+instead of starting a second one beside it. `save()`, and every wait
+under pipeline parallelism, agree on the timeout before rank 0 commits,
+so `latest` never moves to that step, even if the write ends later.
+Without pipeline parallelism, `wait()` and `flush_pending_save()` let
+rank 0 commit before their agreement, as for any flush, so rank 0 still
+moves `latest` there when its own wait ended well. DCP's write is then
+one collective that ends on rank 0 only once every rank's write has
+ended, so `latest` never names a step whose write did not finish.
+
+A process that gets the error should exit. Python waits for the write's
+thread when the process exits, so a write that never ends still holds
+the process until a shutdown's forced-exit timer (see
+[SLURM preemption § Forced-exit timer](../resilience/slurm-preemption.md#forced-exit-timer))
+or the launcher ends it. Set the timeout above the longest write you
+expect, since a write that is only slow fails the run the same way once
+it passes. Left unset, every wait lasts as long as the write.
+
 ## Process groups
 
 The `process_group=` kwarg on `dcp.save` and `dcp.load` scopes the

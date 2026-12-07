@@ -29,6 +29,13 @@ dependencies = [
     "nvidia-ml-py>=11.470.66",
 ]
 
+[project.optional-dependencies]
+video = [
+    # PyAV bundles FFmpeg; optional so non-video installs stay lean. Required
+    # only to decode clips (lazy-imported in kempnerforge/data/video_io.py).
+    "av>=17.1.0",
+]
+
 [dependency-groups]
 dev = [
     "pyright[nodejs]>=1.1.408",
@@ -53,9 +60,8 @@ docs = [
     "sphinx-autobuild>=2024.4",
 ]
 video = [
-    # PyAV bundles FFmpeg; optional so non-video installs stay lean. Required
-    # only to decode clips (lazy-imported in kempnerforge/data/video_io.py).
-    "av>=17.1.0",
+    # The video extra under its old group name, so `uv sync --group video` still installs it.
+    "kempnerforge[video]",
 ]
 eval = [
     # MlflowClient.log_table needs it; the VLM eval harness's MLflow publishing is its direct user.
@@ -68,6 +74,18 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 default-groups = ["dev"]
+# The build backend, the packages it needs and the editables package it installs for an
+# editable build, at the versions `uv sync` and `uv pip install -e .` build kempnerforge with;
+# CONTRIBUTING.md (Dependencies) says how to move them.
+build-constraint-dependencies = [
+    "editables==0.6",
+    "hatchling==1.33.0",
+    "packaging==26.4",
+    "pathspec==1.1.1",
+    "pluggy==1.7.0",
+    "tomlkit==0.15.3",
+    "trove-classifiers==2026.9.21.13",
+]
 
 [[tool.uv.index]]
 name = "pytorch-cu130"
