@@ -46,6 +46,7 @@ STEP = 3
 TOKENS = 96
 GROUP_TIMEOUT_S = 30
 COMPARISON_FAILURE = "cannot compare the saved sizes"
+TIMED_OUT = "Timed out waiting 5000ms for recv operation to complete"
 EXTRA = r"holds \d+ model tensors this run's model does not have, such as \['model\.layers\.2\."
 OVERRIDE = r"checkpoint\.ignore_extra_model_tensors = true"
 
@@ -245,6 +246,94 @@ class _FalsyError(TypeError):
 
 def _failing_comparison(_held, _saved):
     raise TypeError(COMPARISON_FAILURE)
+
+
+def _as_rank_0_of_two(monkeypatch, manager: CheckpointManager, failing: str) -> RuntimeError:
+    """Run ``manager`` as rank 0 of two, whose ``failing`` collective of the model check raises
+    the returned error, as on a rank that waited in it past the group's timeout.
+
+    ``failing`` is ``"gather"``, the gather of every rank's model entries, or ``"broadcast"``,
+    rank 0's broadcast of its verdict; before that broadcast the gather hands rank 0 its own
+    entries for both ranks. Every other collective finds nothing amiss.
+    """
+    failure = RuntimeError(TIMED_OUT)
+
+    def gather_object(obj, object_gather_list=None, dst=0, group=None):
+        if failing == "gather":
+            raise failure
+        object_gather_list[:] = [obj, obj]
+
+    def broadcast_object_list(objects, src, group=None):
+        if failing == "broadcast" and group is not None:
+            raise failure
+
+    monkeypatch.setattr(manager_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(manager_module.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(manager_module.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(manager_module.dist, "all_reduce", lambda flags, group=None: None)
+    monkeypatch.setattr(manager_module.dist, "gather_object", gather_object)
+    monkeypatch.setattr(manager_module.dist, "broadcast_object_list", broadcast_object_list)
+    manager._sync_group = "GLOO_GROUP"
+    return failure
+
+
+class TestACollectiveOfTheModelCheckThatFails:
+    """A collective of the model check raises: a rank with an error of its own, rank 0's
+    refusal of the checkpoint among them, still raises it, with the collective's failure in a
+    note, and a rank without one raises that failure, with a note naming the load."""
+
+    NOTE = f"Checkpoint load could not be agreed across ranks: RuntimeError: {TIMED_OUT}"
+
+    def test_a_rank_that_cannot_list_its_entries_keeps_its_error_when_the_gather_fails(
+        self, tmp_path, monkeypatch
+    ):
+        _save(tmp_path)
+        _, _, manager = _run(tmp_path)
+        _as_rank_0_of_two(monkeypatch, manager, "gather")
+        listing = ValueError("duplicated flatten key model.a.b")
+
+        def fail(*_args):
+            raise listing
+
+        monkeypatch.setattr(manager_module, "_held_model_entries", fail)
+        with pytest.raises(ValueError) as caught:
+            manager.load()
+        assert caught.value is listing
+        assert listing.__notes__ == [self.NOTE]
+
+    def test_a_comparison_that_fails_keeps_its_error_when_the_broadcast_fails(
+        self, tmp_path, monkeypatch
+    ):
+        _save(tmp_path)
+        _, _, manager = _run(tmp_path)
+        _as_rank_0_of_two(monkeypatch, manager, "broadcast")
+        monkeypatch.setattr(manager_module, "_model_misfit", _failing_comparison)
+        with pytest.raises(TypeError, match=COMPARISON_FAILURE) as caught:
+            manager.load()
+        assert caught.value.__notes__ == [self.NOTE]
+
+    def test_rank_0_keeps_its_refusal_when_the_broadcast_fails(self, tmp_path, monkeypatch):
+        _save(tmp_path)
+        model, _, manager = _run(tmp_path, replace(MODEL, n_layers=2))
+        before = _snapshot(model)
+        _as_rank_0_of_two(monkeypatch, manager, "broadcast")
+        with pytest.raises(ValueError, match=rf"step_{STEP} {EXTRA}") as caught:
+            manager.load()
+        assert caught.value.__notes__ == [self.NOTE]
+        assert _holds(model, before)
+
+    def test_a_check_that_found_nothing_names_the_load_when_the_broadcast_fails(
+        self, tmp_path, monkeypatch
+    ):
+        _save(tmp_path)
+        _, _, manager = _run(tmp_path)
+        failure = _as_rank_0_of_two(monkeypatch, manager, "broadcast")
+        with pytest.raises(RuntimeError) as caught:
+            manager.load()
+        assert caught.value is failure
+        assert failure.__notes__ == [
+            "Checkpoint load succeeded on this rank but could not be agreed across ranks"
+        ]
 
 
 class _ExtraState(torch.nn.Module):

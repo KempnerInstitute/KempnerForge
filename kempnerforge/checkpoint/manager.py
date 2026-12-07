@@ -112,7 +112,7 @@ from kempnerforge.data.dataloader import (
     StatefulDataLoader,
     StreamingDataLoader,
 )
-from kempnerforge.distributed.utils import agree_across_ranks
+from kempnerforge.distributed.utils import agree_across_ranks, run_keeping_own_error
 
 logger = logging.getLogger(__name__)
 
@@ -1861,7 +1861,9 @@ class CheckpointManager:
         it is dropped when any rank's failed, or was still running when the wait for it ran
         out of ``checkpoint.wait_timeout_sec`` (``CheckpointWriteTimeout``). Then a rank with
         an error re-raises its own, and every other rank raises a ``RuntimeError`` naming the
-        ranks that failed (see ``agree``).
+        ranks that failed (see ``agree``). If the all-reduce itself raises, that checkpoint
+        stays pending, and a rank with an error still raises its own, with the all-reduce's
+        failure in a note (see ``run_keeping_own_error``).
         """
         own = error if error is not None else flush_error
         if error is not None and flush_error is not None:
@@ -1876,7 +1878,9 @@ class CheckpointManager:
             rank = dist.get_rank(self._sync_group)
             flags[0, rank] = int(own is not None)
             flags[1, rank] = int(flush_failed)
-            dist.all_reduce(flags, group=self._sync_group)
+            run_keeping_own_error(
+                lambda: dist.all_reduce(flags, group=self._sync_group), own, "Checkpoint save"
+            )
             failed = flags[0].nonzero().flatten().tolist()
             flush_failed = bool(flags[1].any())
         if own is None and not failed:
@@ -1983,7 +1987,9 @@ class CheckpointManager:
         A rank that cannot list its entries still enters every collective, sending why in
         their place, and rank 0 still broadcasts a verdict when comparing them fails, with why
         in its place: the rank that failed raises its own error and every other rank a
-        ``RuntimeError`` naming it.
+        ``RuntimeError`` naming it. If one of these collectives itself raises, a rank with an
+        error still raises its own, as rank 0 does its refusal, with the collective's failure
+        in a note (see ``run_keeping_own_error``).
 
         Raises:
             ValueError: The checkpoint does not fit the model.
@@ -2008,7 +2014,11 @@ class CheckpointManager:
         gathered: list[Any] | None = [mine]
         if distributed:
             gathered = [None] * dist.get_world_size(self._sync_group) if self._rank == 0 else None
-            dist.gather_object(mine, gathered, dst=0, group=self._sync_group)
+            run_keeping_own_error(
+                lambda: dist.gather_object(mine, gathered, dst=0, group=self._sync_group),
+                local_error,
+                "Checkpoint load",
+            )
         outcome: list[Exception | None] = [None]
         comparison_error: Exception | None = None
         if gathered is not None:
@@ -2022,7 +2032,12 @@ class CheckpointManager:
                     f"{type(e).__name__}: {_error_text(e)}"
                 )
         if distributed:
-            dist.broadcast_object_list(outcome, src=0, group=self._sync_group)
+            own = local_error if local_error is not None else comparison_error
+            run_keeping_own_error(
+                lambda: dist.broadcast_object_list(outcome, src=0, group=self._sync_group),
+                own if own is not None else outcome[0],
+                "Checkpoint load",
+            )
         for error in (local_error, comparison_error, outcome[0]):
             if error is not None:
                 raise error
@@ -2228,19 +2243,22 @@ class CheckpointManager:
             )
 
     def _gather_rank_states(
-        self, dataloader: Any | None
+        self, dataloader: Any | None, error: BaseException | None
     ) -> tuple[dict[str, Any] | None, BaseException | None]:
         """Collect every rank's own loader/RNG payload into a versioned envelope.
 
         Collective: every rank calls it once per ``save()``, whatever its own part of
-        the save has raised so far. Uses the dedicated gloo group so the gather cannot
-        interleave with DCP collectives an in-flight async flush is issuing on the
-        default group from its background thread. Each rank captures and serializes
-        its payload before the gather, and a rank whose capture raises enters the
-        gather with no payload, so no rank is left waiting in it. Entries are keyed by
-        each payload's own global rank rather than by gather position, so the envelope
-        is correct under any group ordering. Each rank's ``dp_info`` rides along to
-        record the data-parallel layout.
+        the save has raised so far, which it passes as ``error``. Uses the dedicated gloo
+        group so the gather cannot interleave with DCP collectives an in-flight async
+        flush is issuing on the default group from its background thread. Each rank
+        captures and serializes its payload before the gather, and a rank whose capture
+        raises enters the gather with no payload, so no rank is left waiting in it.
+        Entries are keyed by each payload's own global rank rather than by gather
+        position, so the envelope is correct under any group ordering. Each rank's
+        ``dp_info`` rides along to record the data-parallel layout. If the gather itself
+        raises, a rank with ``error``, or else with an error from its own capture, still
+        raises that error, with the gather's failure in a note (see
+        ``run_keeping_own_error``).
 
         Returns:
             The envelope and ``None``; or ``None`` and the error this rank reports:
@@ -2258,7 +2276,11 @@ class CheckpointManager:
         gathered: list[Any] = [mine]
         if dist.is_initialized():
             gathered = [None] * self._world_size
-            dist.all_gather_object(gathered, mine, group=self._sync_group)
+            run_keeping_own_error(
+                lambda: dist.all_gather_object(gathered, mine, group=self._sync_group),
+                error if error is not None else capture_error,
+                "Checkpoint save",
+            )
         if capture_error is not None:
             return None, capture_error
         failed = sorted(int(rank) for rank, _, data in gathered if data is None)
@@ -2498,7 +2520,7 @@ class CheckpointManager:
         if drain_error is not None:
             error = drain_error
 
-        per_rank, gather_error = self._gather_rank_states(dataloader)
+        per_rank, gather_error = self._gather_rank_states(dataloader, error)
         if error is None:
             error = gather_error
 
@@ -3146,7 +3168,9 @@ class CheckpointManager:
         Every rank passes the error its read of its index raised, or ``None``, and whether its
         index holds optimizer state. After one all-reduce on the manager's gloo group a rank
         with an error re-raises it, and every other rank raises a ``RuntimeError`` naming the
-        ranks that failed. Without an initialized process group, ``error`` is raised if set.
+        ranks that failed. If the all-reduce itself raises, a rank with an error still raises
+        it, with the all-reduce's failure in a note (see ``run_keeping_own_error``). Without an
+        initialized process group, ``error`` is raised if set.
         """
         if not dist.is_initialized():
             if error is not None:
@@ -3156,7 +3180,9 @@ class CheckpointManager:
         rank = dist.get_rank(self._sync_group)
         flags[0, rank] = int(error is not None)
         flags[1, rank] = int(holds)
-        dist.all_reduce(flags, group=self._sync_group)
+        run_keeping_own_error(
+            lambda: dist.all_reduce(flags, group=self._sync_group), error, "Checkpoint load"
+        )
         if error is not None:
             raise error
         failed = flags[0].nonzero().flatten().tolist()

@@ -145,7 +145,7 @@ class TestLoadTasks:
 
 
 class TestSampleFile:
-    def test_it_holds_vqav2_and_the_boards_tasks_with_their_caps(self) -> None:
+    def test_it_holds_vqav2_the_boards_tasks_realworldqa_and_mathvista_with_caps(self) -> None:
         assert [
             (task.name, task.reader, task.scorer, task.max_new_tokens)
             for task in load_tasks(SAMPLE)
@@ -161,10 +161,11 @@ class TestSampleFile:
             ("gsm8k", "gsm8k", "final_number", 256),
             ("mmlu", "mmlu", "choice_letter", 10),
             ("realworldqa", "realworldqa", "realworldqa_accuracy", 16),
+            ("mathvista-testmini", "mathvista", "mathvista_accuracy", 100),
         ]
 
     def test_its_paths_are_placeholders(self) -> None:
-        own = {"realworldqa": {"dataset_dir"}}
+        own = {"mathvista": {"annotation_file"}, "realworldqa": {"dataset_dir"}}
         for task in load_tasks(SAMPLE):
             text_only = task.reader in ("gsm8k", "mmlu")
             default = {"annotation_file"} if text_only else {"annotation_file", "image_root"}
