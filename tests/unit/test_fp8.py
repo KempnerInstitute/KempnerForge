@@ -683,6 +683,13 @@ class TestFloat8LocalShapes:
         (warning,) = self._warnings(caplog)
         assert "output_head.proj (272x96, split unevenly over 3 TP ranks) x1" in warning
 
+    def test_the_tp_degree_is_one_without_a_tp_dimension(self):
+        """No mesh, or a mesh without ``tp``, gives a TP degree of 1, so no shard is split."""
+        from kempnerforge.distributed.parallel import _tp_size
+
+        assert _tp_size(None) == 1
+        assert _tp_size(SimpleNamespace(mesh_dim_names=("dp_shard",))) == 1
+
 
 class TestFloat8AllGatherUnderTensorParallelism:
     """The FSDP2 float8 all-gather is on by default without TP and off with it (#565)."""

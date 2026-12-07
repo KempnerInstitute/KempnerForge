@@ -2390,12 +2390,12 @@
           "TestFloat8Alignment(4)",
           "TestFloat8TensorParallelPlan(4)",
           "TestTPShardDims(5)",
-          "TestFloat8LocalShapes(3)",
+          "TestFloat8LocalShapes(4)",
           "TestFloat8AllGatherUnderTensorParallelism(2)",
           "TestFloat8TensorParallelTraining(1)",
           "TestFloat8TensorParallelVLM(1)"
         ],
-        "count": 37
+        "count": 38
       },
       "tests/unit/test_packing.py": {
         "classes": [

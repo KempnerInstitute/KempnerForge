@@ -3096,6 +3096,20 @@ class TestBuildModel:
         assert stage.inited is True
         assert stage.emptied_to is not None
 
+    def test_pp_with_tp_converts_to_float8_before_tensor_parallelism(self, monkeypatch):
+        """A stage under TP takes Float8 first, sized by the TP degree, as the other builds do."""
+        stage, calls = FakeStageModule(), {}
+        entry = _stub_pp(monkeypatch, stage, calls)
+        order: list = []
+        for name in ("apply_float8", "apply_tensor_parallel"):
+            monkeypatch.setattr(entry, name, lambda *a, _n=name, **k: order.append((_n, k)))
+        config = make_config()
+        config.distributed.pp = 2
+        config.train.mixed_precision = "fp8"
+        mesh = FakeMesh(("pp", "tp"), coords={"tp": (0, 2)})
+        entry.build_model(config, _pp_runtime(mesh), "LOSS")
+        assert order == [("apply_float8", {"tp": 2}), ("apply_tensor_parallel", {})]
+
     @pytest.mark.parametrize(
         ("fp32_master_weights", "dtype"), [(False, torch.bfloat16), (True, torch.float32)]
     )
