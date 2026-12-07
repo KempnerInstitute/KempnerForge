@@ -67,7 +67,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.14"
-      - run: uv sync --group video
+      - run: uv sync --extra video
       # Example tests are outside the root `testpaths`, so they are named here by path.
       # The eval integration tier needs the real, undeclared lmms-eval and must not
       # share a session with the unit tier's injected fake `lmms_eval`; manual only.
