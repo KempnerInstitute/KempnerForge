@@ -86,7 +86,13 @@ initializes the collaborators:
   streaming dataset, wrapped by `StreamingDataLoader` with no sampler.
   Both loaders are in
   [`kempnerforge.data`](https://github.com/KempnerInstitute/KempnerForge/tree/main/kempnerforge/data).
-  `ckpt_mgr.apply_dataloader_state` then hands the loader the position the
+- **Data-build agreement**: every rank reports, over the checkpoint
+  manager's gloo group (`ckpt_mgr.agree`), whether its pipeline built
+  with the data-parallel partition `get_dp_info` gives it and a sampler
+  that takes every data phase's weights (`check_phase_weights`), before
+  any rank goes on, so a build that fails on one rank stops every rank,
+  the others with an error naming it. Right after that agreement,
+  `ckpt_mgr.apply_dataloader_state` hands the loader the position the
   load kept; without that call `run_training_loop` stops before its first
   step.
 - **Eval dataloader and `torch.profiler`** (optional).

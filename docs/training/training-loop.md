@@ -295,7 +295,11 @@ emergency or final) logs the time the loop waited for it as
 saved, the wait at the first step at which no rank is still writing a
 pending save, a freeze stage's flush) logs `checkpoint/wait_sec`; a drain with
 nothing pending logs nothing. A freeze stage's flush runs inside its
-step, so it is also in that step's `step_time`.
+step, so it is also in that step's `step_time`. The shutdown vote's
+all-reduce is timed too: after the vote of each logged step, a
+distributed run logs the mean of the votes since the last logged step
+as `distributed/shutdown_vote_ms` (see
+[Metrics tracker § Eval path](../metrics-and-profiling/metrics-tracker.md#eval-path)).
 
 ## Entry-point setup
 
@@ -327,10 +331,14 @@ in order, then hands a `TrainingSession` to `run_training_loop`:
    `run_training(config, data_fn=...)` builds the training pipeline with
    `data_fn` in place of `build_data_pipeline`, following the `DataFn`
    contract in `kempnerforge/training/data_pipeline.py`; the eval loader
-   still comes from `build_eval_dataloader`. Right after the training
-   pipeline, `ckpt_mgr.apply_dataloader_state` hands its loader the data
-   position the restore kept; `run_training_loop` raises before its first
-   step while that position is unapplied and the run has a loader.
+   still comes from `build_eval_dataloader`. Every rank reports, over the
+   checkpoint manager's gloo group, whether its training pipeline built with
+   a sampler that takes every data phase's weights (`check_phase_weights`)
+   before any rank goes on, so a build that fails on one rank stops every
+   rank, the others with an error naming it. Right after that agreement,
+   `ckpt_mgr.apply_dataloader_state` hands its loader the data position the
+   restore kept; `run_training_loop` raises before its first step while that
+   position is unapplied and the run has a loader.
 
 The full list with links lives in
 [Data flow § Startup, once](../architecture/data-flow.md#startup-once).

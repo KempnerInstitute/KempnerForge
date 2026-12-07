@@ -716,6 +716,60 @@ class TestAFailedCaptureFailsEveryRank:
         assert not (tmp_path / "step_1" / "train_state.pt").exists()
         assert not (tmp_path / "latest").exists()
 
+    @staticmethod
+    def _gather_fails(m) -> RuntimeError:
+        """Make the gather raise the returned error, as on a rank that waited in it past the
+        group's timeout."""
+        failure = RuntimeError("Timed out waiting 5000ms for recv operation to complete")
+
+        def fake_all_gather(obj_list, obj, group=None):
+            raise failure
+
+        m.setattr(mgr_mod.dist, "all_gather_object", fake_all_gather)
+        return failure
+
+    @pytest.mark.parametrize(
+        ("failed", "own"),
+        [("its_capture", "cursor unavailable"), ("its_write", "No space left on device")],
+    )
+    def test_a_rank_whose_part_failed_keeps_its_error_when_the_gather_fails(
+        self, tmp_path, monkeypatch, failed, own
+    ):
+        """The gather itself raises. A rank whose loader raised, or whose write of the shards
+        did before the gather, still raises that error, with the gather's failure in a note,
+        and no ``train_state.pt`` is written."""
+        with monkeypatch.context() as m:
+            _install_capture_world(m, 0, failing=set(), events=[])
+            failure = self._gather_fails(m)
+            mgr = _mock_mgr(tmp_path, m)
+            if failed == "its_write":
+                mgr._async_ckpt.save.side_effect = OSError(28, own)
+            loader = _BrokenLoader() if failed == "its_capture" else None
+            with pytest.raises(OSError, match=own) as raised:
+                mgr.save(step=1, dataloader=loader)
+
+        assert raised.value.__notes__ == [
+            f"Checkpoint save could not be agreed across ranks: RuntimeError: {failure}"
+        ]
+        assert not (tmp_path / "step_1" / "train_state.pt").exists()
+
+    def test_a_rank_whose_part_succeeded_names_the_save_when_the_gather_fails(
+        self, tmp_path, monkeypatch
+    ):
+        """The gather itself raises on a rank whose part of the save succeeded: it raises that
+        failure, with a note naming the save."""
+        with monkeypatch.context() as m:
+            _install_capture_world(m, 0, failing=set(), events=[])
+            failure = self._gather_fails(m)
+            mgr = _mock_mgr(tmp_path, m)
+            with pytest.raises(RuntimeError) as raised:
+                mgr.save(step=1)
+
+        assert raised.value is failure
+        assert failure.__notes__ == [
+            "Checkpoint save succeeded on this rank but could not be agreed across ranks"
+        ]
+
 
 class TestFourRankSaveLoad:
     def test_each_rank_restores_its_own_loader_and_rng(self, tmp_path, monkeypatch):

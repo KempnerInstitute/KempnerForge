@@ -5,6 +5,7 @@ that the vote stops arms its own forced-exit timer, the loop destroys only the
 control group it made, and a NaN loss on one rank skips the step on every rank
 (#375). A run resumed partway through a run of NaN steps restores the same NaN
 count on every rank, so every rank stops at the step the uninterrupted run stops at.
+Every rank times the shutdown vote and logs its mean on each logged step (#564).
 
 Two gloo ranks run the real ``run_training_loop``, or ``run_training`` for the
 resume, and only one of them sees the event. The loop tests start the ranks with
@@ -175,6 +176,10 @@ def _run_loop(rank: int, world: int, port: int, case: str, root: str, out_dir: s
             if case == "health":
                 config.train.nccl_health_check_interval = 2
                 loop.check_nccl_health = lambda: rank != 1
+            logged: list[tuple[int, dict]] = []
+            if case == "vote-time":
+                config.metrics.log_interval = 3
+                session.tracker.log_eval = lambda m, s: logged.append((s, dict(m)))
             mark(out_dir, rank)
             if case == "groups":
                 outcome = _group_lifetime(loop, session)
@@ -188,6 +193,10 @@ def _run_loop(rank: int, world: int, port: int, case: str, root: str, out_dir: s
             if case == "timer":
                 outcome += f" armed={session.shutdown_handler._timer is not None}"
                 session.shutdown_handler.finish()
+            if case == "vote-time":
+                key = "distributed/shutdown_vote_ms"
+                ms = {s: m[key] for s, m in logged if key in m}
+                outcome += f" vote_ms_at={list(ms)} positive={all(v > 0 for v in ms.values())}"
         except BaseException as e:
             outcome = f"{type(e).__name__}: {e}"
         write_outcome(out_dir, rank, outcome)
@@ -377,3 +386,17 @@ class TestLoopStopsOnEveryRank:
             "save": {r: "steps=[0, 1] counts=[0, 1]" for r in range(WORLD)},
             "resume": {r: "steps=[2] counts=[2]" for r in range(WORLD)},
         }
+
+
+@pytest.mark.timeout(360)
+class TestShutdownVoteTime:
+    @pytest.fixture(autouse=True)
+    def _hide_cuda(self, monkeypatch):
+        """Start the ranks with CUDA hidden, so the loop's NaN check reduces a CPU flag."""
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+
+    def test_every_rank_times_the_vote_on_the_loops_control_group(self, tmp_path):
+        """With a metrics interval of 3, steps 1, 3 and 6 log a positive mean on both ranks."""
+        outcomes = _outcomes(tmp_path, "vote-time")
+        expected = "step=6 saves=[6] nans=0 vote_ms_at=[1, 3, 6] positive=True"
+        assert outcomes == {r: expected for r in range(WORLD)}
