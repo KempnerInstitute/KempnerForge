@@ -225,7 +225,8 @@ def test_a_resumed_run_on_a_mixture_continues_in_the_phase_it_stopped_in(
 
 def _nan_from(first: int, signal_at: int | None = None) -> StepFn:
     """``text_step`` reporting a NaN loss from step ``first`` on, which skips the update, and
-    sending ``SIGUSR1`` in step ``signal_at``. A skipped step reaches no training hook."""
+    sending ``SIGUSR1`` in step ``signal_at``. A skipped step runs no ``on_step_end``, and
+    ``StepRecorder`` leaves ``on_nan_step`` as the base no-op."""
 
     def step_fn(session: TrainingSession, step: int) -> StepResult:
         result = text_step(session, step)

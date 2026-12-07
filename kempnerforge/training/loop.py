@@ -49,7 +49,7 @@ from kempnerforge.training.data_pipeline import DataPipeline, PhaseState, advanc
 from kempnerforge.training.eval import run_eval
 from kempnerforge.training.freeze import apply_freeze_specs, freeze_meta_at_step
 from kempnerforge.training.grad import maybe_no_sync
-from kempnerforge.training.hooks import HookRunner, StepContext
+from kempnerforge.training.hooks import HookRunner, NaNStepContext, StepContext
 from kempnerforge.training.optimizer import evaluation_point, module_learning_rates
 from kempnerforge.training.runtime import PipelineBundle, RuntimeContext, pp_group
 
@@ -1062,6 +1062,9 @@ def run_training_loop(
     than ending as if it completed. The NaN stop, once
     ``nan_detector.rollback_recommended``, saves nothing either and returns:
     nothing rolls back, and the rollback to an earlier checkpoint is manual.
+    Every step skipped for a NaN/Inf loss or gradient norm runs the
+    ``on_nan_step`` hooks once its gradients are cleared, the step that trips
+    that stop included.
 
     Before anything else it raises ``RuntimeError`` when ``session.data`` has
     a loader and ``session.checkpointer`` still holds a data position that
@@ -1165,7 +1168,20 @@ def run_training_loop(
             if not session.nan_detector.check_loss(result.loss, step, grad_norm=result.grad_norm):
                 _route_balance(session, step_ran=False)
                 optimizer.zero_grad()
-                if session.nan_detector.rollback_recommended:
+                stop = session.nan_detector.rollback_recommended
+                hooks.on_nan_step(
+                    NaNStepContext(
+                        step=step + 1,
+                        consecutive_nans=session.nan_detector.state.consecutive_nans,
+                        rollback_recommended=stop,
+                        loss=result.loss,
+                        grad_norm=result.grad_norm,
+                        model=model,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                    )
+                )
+                if stop:
                     logger.error(
                         f"Too many consecutive NaNs at step {step}: stopping without a "
                         "checkpoint. Nothing rolls back on its own; to roll back, resubmit "
