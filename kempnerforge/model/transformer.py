@@ -537,12 +537,13 @@ class Transformer(nn.Module):
                 ``True`` = attend. Only with ``kv_caches``: it lets rows of
                 one batch skip keys of their own, e.g. the right padding of a
                 prefill whose prompts differ in length. Under
-                ``model.sliding_window`` a token appended to filled caches
-                counts its window in the keys ``valid_keys`` keeps, not in
-                cache slots, so the skipped keys use none of it and a
-                right-padded row decodes as it would alone. A prefill into
-                empty caches counts positions, which comes to the same for
-                prompts padded on the right or on the left.
+                ``model.sliding_window`` every token of a forward given
+                ``valid_keys``, a prefill into empty caches included, counts
+                its window in the keys ``valid_keys`` keeps, not in positions
+                or cache slots, so the skipped keys use none of it: a
+                right-padded row decodes as it would alone, and a prompt
+                prefilled in one forward or in chunks gives the same logits at
+                the positions ``valid_keys`` keeps, wherever it skips keys.
             doc_ids: Optional per-token document IDs for packed sequences,
                 shape ``(batch, seq_len)`` over the residual stream. Enables
                 block-diagonal causal attention that isolates documents within
@@ -718,7 +719,7 @@ class Transformer(nn.Module):
             )
         self._validate_modality_ids(modality_ids, (batch, seq_len))
         window = self.config.sliding_window
-        if cached:
+        if cached or (valid_keys is not None and window is not None):
             keys = valid_keys
             if keys is None and window is not None and window < cached + seq_len:
                 keys = torch.ones(batch, cached + seq_len, dtype=torch.bool, device=text.device)
@@ -726,7 +727,10 @@ class Transformer(nn.Module):
                 None
                 if keys is None
                 else build_cached_attention_mask(
-                    seq_len=seq_len, valid_keys=keys, sliding_window=window
+                    seq_len=seq_len,
+                    valid_keys=keys,
+                    sliding_window=window,
+                    group_ids=attention_group_ids,
                 )
             )
         else:

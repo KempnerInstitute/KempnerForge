@@ -60,16 +60,21 @@ def window_oracle(
     return torch.tensor(rows, dtype=torch.bool)
 
 
-def cached_window_oracle(window: int, valid: list[bool], appended: int) -> torch.Tensor:
+def cached_window_oracle(
+    window: int, valid: list[bool], appended: int, group_ids: list[int] | None = None
+) -> torch.Tensor:
     """The rows of the last ``appended`` positions, each seeing the last ``W`` valid keys up to it.
 
-    The window counts valid keys, not positions, so a skipped key uses none of it. A query
-    row left with nothing visible is unmasked.
+    The window counts valid keys, not positions, so a skipped key uses none of it. With
+    ``group_ids``, over an empty cache, a query also sees the valid keys of its nonnegative
+    group at any distance. A query row left with nothing visible is unmasked.
     """
     keys = len(valid)
     rows = []
     for q in range(keys - appended, keys):
-        seen = [k for k in range(q + 1) if valid[k]][-window:]
+        seen = set([k for k in range(q + 1) if valid[k]][-window:])
+        if group_ids is not None and group_ids[q] >= 0:
+            seen |= {k for k in range(keys) if valid[k] and group_ids[k] == group_ids[q]}
         row = [k in seen for k in range(keys)]
         rows.append(row if any(row) else [True] * keys)
     return torch.tensor(rows, dtype=torch.bool)
@@ -321,6 +326,14 @@ class TestWindowMask:
         expected = torch.tensor([[k in keys for k in range(7)] for keys in ({1, 2, 5}, {2, 5, 6})])
         assert torch.equal(cached_window_oracle(3, valid, 2), expected)
 
+    def test_the_cached_oracle_with_groups_matches_the_hand_table(self):
+        """Five keys on an empty cache at W = 1, key 2 skipped, group 0 everywhere but key 3."""
+        valid = [True, True, False, True, True]
+        visible = [{0, 1, 4}, {0, 1, 4}, {0, 1, 4}, {3}, {0, 1, 4}]
+        assert torch.equal(
+            cached_window_oracle(1, valid, 5, [0, 0, 0, -1, 0]), _from_visible(visible)
+        )
+
     @pytest.mark.parametrize("backend", ["sdpa", "flex"])
     @pytest.mark.parametrize("key_padding", [None, PADDING], ids=["all_keys", "padding"])
     @pytest.mark.parametrize("group_ids", [None, GROUPS], ids=["no_groups", "groups"])
@@ -430,6 +443,41 @@ class TestWindowMask:
         for row, valid in enumerate(valid_rows):
             assert torch.equal(mask[row, 0], cached_window_oracle(4, valid, appended))
         assert torch.equal(mask[1, 0], window_oracle(10, 4)[10 - appended :])
+
+    @pytest.mark.parametrize("key_padding", [None, PADDING], ids=["all_keys", "padding"])
+    @pytest.mark.parametrize("window", [1, 2, 4, 10])
+    def test_an_empty_cache_takes_groups_that_reach_past_the_window(self, window, key_padding):
+        """A prefill's groups reach past its window of valid keys.
+
+        With every key valid, the mask equals the uncached one.
+        """
+        valid = key_padding or [True] * 10
+        mask = build_cached_attention_mask(
+            seq_len=10, valid_keys=_bool(valid), sliding_window=window, group_ids=_long(GROUPS)
+        )
+        assert torch.equal(mask[0, 0], cached_window_oracle(window, valid, 10, GROUPS))
+        if key_padding is None:
+            uncached = build_attention_mask(
+                backend="sdpa",
+                batch=1,
+                seq_len=10,
+                device=CPU,
+                group_ids=_long(GROUPS),
+                sliding_window=window,
+            )
+            assert uncached is not None
+            assert torch.equal(mask, uncached)
+
+    def test_groups_need_an_empty_cache_and_their_own_shape(self):
+        keys = torch.ones(1, 4, dtype=torch.bool)
+        with pytest.raises(ValueError, match="over an empty cache; got \\(1, 2\\) with 2 cached"):
+            build_cached_attention_mask(
+                seq_len=2, valid_keys=keys, group_ids=torch.zeros(1, 2, dtype=torch.long)
+            )
+        with pytest.raises(ValueError, match="over an empty cache; got \\(2, 4\\) with 0 cached"):
+            build_cached_attention_mask(
+                seq_len=4, valid_keys=keys, group_ids=torch.zeros(2, 4, dtype=torch.long)
+            )
 
     def test_a_window_below_one_is_refused(self):
         with pytest.raises(ValueError, match="sliding_window must be a positive number"):
@@ -669,6 +717,60 @@ class TestKVCacheDecode:
                 )
                 for index, n in enumerate(lengths.tolist()):
                     torch.testing.assert_close(logits[index, 0], alone[index][n + step])
+
+    @pytest.mark.parametrize("backend", ["sdpa", "flex"])
+    @pytest.mark.parametrize(
+        ("window", "valid", "groups", "chunks"),
+        [
+            (2, "1011", None, (2, 2)),
+            (3, "1100101111", None, (4, 6)),
+            (3, "1100101111", None, (1,) * 10),
+            (4, "011000110111", None, (5, 3, 4)),
+            (2, "1101101111", [0, 0, 0, 0] + [-1] * 6, (4, 6)),
+        ],
+        ids=["w2_2+2", "w3_4+6", "w3_steps", "w4_leading_gap", "w2_groups"],
+    )
+    def test_a_prompt_that_skips_keys_gives_the_same_logits_in_one_forward_or_in_chunks(
+        self, backend, window, valid, groups, chunks
+    ):
+        """The prefill counts the window in the keys ``valid_keys`` keeps, as later chunks do.
+
+        Both match the prompt with the skipped keys taken out and every other token at its
+        own position, which is what counting the window in valid keys means. At W = 2 and
+        keys 1011 split 2 + 2, position 2 sees key 0 and itself either way. Groups come
+        with the first chunk, the only one that may carry them, and reach past the window.
+        """
+        model = _model(window, backend, n_kv_heads=2)
+        keys = torch.tensor([[bit == "1" for bit in valid]])
+        kept = keys[0].nonzero().squeeze(1)
+        tokens = _tokens(1, keys.shape[1], seed=5)
+        ids = None if groups is None else torch.tensor([groups])
+        compact_ids = None if ids is None else ids[:, kept]
+        with torch.no_grad():
+            compact = model(
+                tokens[:, kept], position_ids=kept.unsqueeze(0), attention_group_ids=compact_ids
+            )
+            whole = model(
+                tokens, kv_caches=self._caches(model, 1), valid_keys=keys, attention_group_ids=ids
+            )
+            caches, parts, end = self._caches(model, 1), [], 0
+            for length in chunks:
+                chunk_ids = None if ids is None or end else ids[:, :length]
+                parts.append(
+                    model(
+                        tokens[:, end : end + length],
+                        kv_caches=caches,
+                        valid_keys=keys[:, : end + length],
+                        attention_group_ids=chunk_ids,
+                    )
+                )
+                end += length
+            unwindowed = _model(None, backend, n_kv_heads=2)(
+                tokens[:, kept], position_ids=kept.unsqueeze(0), attention_group_ids=compact_ids
+            )
+        torch.testing.assert_close(whole[0, kept], compact[0])
+        torch.testing.assert_close(torch.cat(parts, dim=1)[0, kept], compact[0])
+        assert not torch.allclose(compact, unwindowed, rtol=1e-3, atol=1e-3)
 
 
 class TestPipelineStage:

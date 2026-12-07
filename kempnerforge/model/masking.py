@@ -8,9 +8,11 @@ AND (causal(q, k) OR same_nonnegative_group(q, k)) AND valid_key(k)``
 where ``causal(q, k)`` is ``k <= q``, narrowed to ``q - k < W`` by a sliding
 window of ``W`` positions. The window narrows only the causal term, so tokens
 that share a group still see each other at any distance. Tokens appended to a
-filled KV cache count their window in valid keys instead, so the keys a row
-skips use none of it (``build_cached_attention_mask``). A window at least as
-long as the keys narrows nothing, so both builders drop it.
+filled KV cache, and a prefill into empty caches given per-row valid keys,
+count their window in valid keys instead, so the keys a row skips use none of
+it and a prompt sees the same keys in one forward or in chunks
+(``build_cached_attention_mask``). A window at least as long as the keys
+narrows nothing, so both builders drop it.
 
 ``build_attention_mask`` materializes it once per forward, in whichever form
 the configured backend consumes: a FlexAttention ``BlockMask`` under
@@ -148,7 +150,9 @@ def build_attention_mask(
     The returned mask is square over the residual stream, so it is valid only
     for a forward whose keys are exactly its queries, such as the first forward
     into an empty ``KVCache``. Appending to a filled cache takes
-    ``build_cached_attention_mask`` instead.
+    ``build_cached_attention_mask`` instead, and so does a prefill into empty
+    caches given per-row valid keys and a sliding window, which counts those
+    keys.
 
     Args:
         backend: ``ModelConfig.attention_backend``, ``"sdpa"`` or ``"flex"``.
@@ -208,18 +212,23 @@ def build_attention_mask(
 
 
 def build_cached_attention_mask(
-    *, seq_len: int, valid_keys: torch.Tensor, sliding_window: int | None = None
+    *,
+    seq_len: int,
+    valid_keys: torch.Tensor,
+    sliding_window: int | None = None,
+    group_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Dense mask for ``seq_len`` tokens appended to a filled ``KVCache``.
+    """Dense mask for ``seq_len`` tokens appended to a ``KVCache``, filled or empty.
 
     Each appended token sees every cached key and the appended keys up to its
     own position, narrowed to the keys ``valid_keys`` marks, so a row of a
-    batch can skip cached padding. ``sliding_window`` then keeps only the last
-    ``sliding_window`` of the keys left, the token's own included. The window
-    counts valid keys, not cache slots, so the keys a row skips use none of it
-    and a right-padded row decodes as it would alone. A window of at least
-    ``cached + seq_len`` narrows nothing and is dropped. A query left with no
-    key is unmasked, as in ``build_dense_attention_mask``.
+    batch can skip keys of its own, such as cached padding. ``sliding_window``
+    then keeps only the last ``sliding_window`` of the keys left, the token's
+    own included. The window counts valid keys, not positions, so the keys a
+    row skips use none of it: a right-padded row decodes as it would alone, and
+    a prompt appended in one forward or in several gets the same rows. A window
+    of at least ``cached + seq_len`` narrows nothing and is dropped. A query
+    left with no key is unmasked, as in ``build_dense_attention_mask``.
 
     Args:
         seq_len: Number of tokens appended by this forward.
@@ -227,13 +236,19 @@ def build_cached_attention_mask(
             append; ``True`` = attend.
         sliding_window: Optional number of valid keys each appended token sees,
             its own included.
+        group_ids: Optional per-token bidirectional-visibility group ids of the
+            appended tokens, shape ``(batch, seq_len)``; negative means no
+            group. Tokens sharing a nonnegative id see each other regardless of
+            order and of the window, as in ``build_attention_mask``. Only for an
+            empty cache, where the appended tokens are all the keys.
 
     Returns:
         Bool tensor of shape ``(batch, 1, seq_len, cached + seq_len)``.
 
     Raises:
         ValueError: If ``valid_keys`` is not a 2-D bool tensor covering at least
-            ``seq_len`` keys, or ``sliding_window`` is below 1.
+            ``seq_len`` keys, ``sliding_window`` is below 1, or ``group_ids`` is
+            not ``(batch, seq_len)`` over an empty cache.
     """
     if valid_keys.dtype != torch.bool or valid_keys.dim() != 2:
         raise ValueError(
@@ -243,13 +258,20 @@ def build_cached_attention_mask(
     keys = valid_keys.shape[1]
     if keys < seq_len:
         raise ValueError(f"valid_keys covers {keys} keys, fewer than the {seq_len} appended")
+    if group_ids is not None and (keys != seq_len or group_ids.shape != valid_keys.shape):
+        raise ValueError(
+            f"group_ids must be shaped (batch, seq_len) = {(valid_keys.shape[0], seq_len)} over "
+            f"an empty cache; got {tuple(group_ids.shape)} with {keys - seq_len} cached keys"
+        )
     window = _binding_window(sliding_window, keys)
-    causal = _causal_term(seq_len, keys, valid_keys.device, None)
-    mask = causal.unsqueeze(0).unsqueeze(0) & valid_keys.unsqueeze(1).unsqueeze(1)
+    seen = _causal_term(seq_len, keys, valid_keys.device, None).unsqueeze(0).unsqueeze(0)
     if window is not None:
         ordinal = valid_keys.cumsum(dim=-1)
         cutoff = ordinal[:, keys - seq_len :] - window
-        mask = mask & (ordinal.unsqueeze(1) > cutoff.unsqueeze(-1)).unsqueeze(1)
+        seen = seen & (ordinal.unsqueeze(1) > cutoff.unsqueeze(-1)).unsqueeze(1)
+    if group_ids is not None:
+        seen = seen | same_group_mask(group_ids)
+    mask = seen & valid_keys.unsqueeze(1).unsqueeze(1)
     return mask | ~mask.any(dim=-1, keepdim=True)
 
 

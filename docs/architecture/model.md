@@ -113,7 +113,9 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    `is_causal=True` here would incorrectly restrict attention to only the
    first key. A prefill into an
    empty cache accepts attention groups (as an argument or on the
-   `ModalityContext`) and `valid_keys`, and builds its mask as path 1 does.
+   `ModalityContext`) and `valid_keys`, and builds its mask as path 1 does,
+   except that a prefill given both `valid_keys` and a sliding window builds
+   it as path 4 does, groups included, so its window counts valid keys too.
    `doc_ids` and a key padding mask are still refused with a KV cache.
 4. **Several tokens appended to a filled cache** (`seq_len > 1` with cached
    keys): SDPA with `torch.nn.attention.bias.causal_lower_right`, so each new
@@ -160,10 +162,12 @@ model does:
   reads up to 8.
 - Decoding against a KV cache attends to the last `W` keys through
   `build_cached_attention_mask`, so it matches the full forward. With
-  `valid_keys` the window counts the keys `valid_keys` keeps, not cache
-  slots, so a row of a batch padded on the right decodes as it would alone,
-  as one padded on the left does. The cache still holds every position up to
-  its `max_seq_len`; a cache of `W` slots is not implemented.
+  `valid_keys` the window counts the keys `valid_keys` keeps, not positions
+  or cache slots, from the prefill into empty caches on. So a row of a batch
+  padded on the right decodes as it would alone, as one padded on the left
+  does, and a prompt whose `valid_keys` skip keys inside it gives the same
+  logits prefilled in one forward or in chunks. The cache still holds every
+  position up to its `max_seq_len`; a cache of `W` slots is not implemented.
 - A window that covers every key, at least `seq_len` in a forward or at
   least the cached and appended keys in a decoding step, narrows nothing and
   builds no mask, so attention takes path 2, 3 or 4 as it does without a
