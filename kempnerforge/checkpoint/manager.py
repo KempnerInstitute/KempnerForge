@@ -1618,7 +1618,9 @@ class CheckpointManager:
             Required for every module ``lr_multipliers`` lists.
         group_timeout_sec: Collective timeout of the gloo group the manager creates to order
             its saves across ranks, ``distributed.nccl_timeout_sec`` in training. None leaves
-            PyTorch's default.
+            PyTorch's default. It also bounds the agreement that follows each wait for an
+            async write, so with ``checkpoint.wait_timeout_sec`` a rank that never reaches it
+            cannot hold the others there longer.
     """
 
     def __init__(
@@ -1656,7 +1658,9 @@ class CheckpointManager:
         self.base_dir = Path(config.dir)
         self._rank = dist.get_rank() if dist.is_initialized() else 0
         self._world_size = dist.get_world_size() if dist.is_initialized() else 1
-        self._async_ckpt = AsyncCheckpointer(mode=config.async_mode)
+        self._async_ckpt = AsyncCheckpointer(
+            mode=config.async_mode, wait_timeout_sec=config.wait_timeout_sec
+        )
         self._process_group = process_group
         self._pp_rank = pp_rank
         self._pp_size = pp_size
@@ -1854,11 +1858,12 @@ class CheckpointManager:
 
         On a failure every rank first settles the checkpoint still waiting for its
         ``latest`` commit: rank 0 commits it when every rank's write of it ended well, and
-        it is dropped when any rank's failed. Then a rank with an error re-raises its own,
-        and every other rank raises a ``RuntimeError`` naming the ranks that failed (see
-        ``agree``). If the all-reduce itself raises, that checkpoint stays pending, and a
-        rank with an error still raises its own, with the all-reduce's failure in a note
-        (see ``run_keeping_own_error``).
+        it is dropped when any rank's failed, or was still running when the wait for it ran
+        out of ``checkpoint.wait_timeout_sec`` (``CheckpointWriteTimeout``). Then a rank with
+        an error re-raises its own, and every other rank raises a ``RuntimeError`` naming the
+        ranks that failed (see ``agree``). If the all-reduce itself raises, that checkpoint
+        stays pending, and a rank with an error still raises its own, with the all-reduce's
+        failure in a note (see ``run_keeping_own_error``).
         """
         own = error if error is not None else flush_error
         if error is not None and flush_error is not None:
@@ -2477,7 +2482,10 @@ class CheckpointManager:
         builds the state DCP writes and waits for its previous async write, and the ranks
         agree on the outcome (see ``_agree_to_write``). A failure on one rank, such as a full
         disk at ``mkdir``, then raises on every rank at once: no rank writes this step, and
-        ``latest`` never names it.
+        ``latest`` never names it. With ``checkpoint.wait_timeout_sec``, a previous write
+        still running when the wait for it runs out is such a failure: that rank raises
+        ``CheckpointWriteTimeout``, the previous checkpoint is never committed, and its
+        write stays pending.
 
         Args:
             step: Current training step.
@@ -2608,6 +2616,16 @@ class CheckpointManager:
         the loop exits, so the final checkpoint's `latest` is committed before
         process teardown. A flush that failed on any rank raises on every
         rank, and nothing is committed.
+
+        With ``checkpoint.wait_timeout_sec``, a write still running when the
+        wait for it runs out raises ``CheckpointWriteTimeout`` on that rank,
+        and the agreement that follows on the manager's gloo group, whose
+        timeout is ``group_timeout_sec``, raises on every other rank. Under PP
+        that checkpoint is not committed. Without PP rank 0 commits it before
+        the agreement when its own wait saw the write end, as for any flush,
+        which one DCP write over every rank allows only once every rank's
+        write has ended. The write stays pending on a rank that timed out, so
+        its next wait or save waits for it again.
         """
         error = _attempt(self._async_ckpt.wait)
         self.agree(self._drain_pending_finalize(error=error))
@@ -2625,7 +2643,9 @@ class CheckpointManager:
         Also commits the deferred `latest` symlink for that save, so a
         transition (or any caller draining the queue) leaves `latest`
         pointed at the now-durable checkpoint. A flush that failed on any
-        rank raises on every rank, and nothing is committed.
+        rank raises on every rank, and nothing is committed. One still
+        running when ``checkpoint.wait_timeout_sec`` runs out raises on every
+        rank too (see ``wait``).
         """
         error = _attempt(self._async_ckpt.wait)
         self.agree(self._drain_pending_finalize(error=error))

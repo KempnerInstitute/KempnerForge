@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
 import random
 import re
 import shlex
@@ -481,6 +482,33 @@ class TestCheckpointConfig:
     def test_rejects_zero_interval(self):
         with pytest.raises(ValueError, match="interval must be positive"):
             CheckpointConfig(interval=0)
+
+    def test_wait_timeout_sec_is_unset_by_default(self):
+        assert CheckpointConfig().wait_timeout_sec is None
+
+    def test_wait_timeout_sec_loads_as_seconds(self):
+        config = load_config(
+            cli_args=["--checkpoint.async_mode=async", "--checkpoint.wait_timeout_sec=300"]
+        )
+        assert config.checkpoint.wait_timeout_sec == 300.0
+
+    @pytest.mark.parametrize("value", [0.0, -1.0, math.nan, math.inf])
+    def test_wait_timeout_sec_must_be_a_positive_finite_number(self, value):
+        with pytest.raises(ValueError, match="wait_timeout_sec must be a finite number"):
+            CheckpointConfig(async_mode=AsyncCheckpointMode.async_, wait_timeout_sec=value)
+
+    def test_wait_timeout_sec_needs_an_async_mode(self, tmp_path):
+        """A synchronous save has no background write to wait for, so the field is refused
+        there; a command line that switches to synchronous saves can unset it."""
+        with pytest.raises(ValueError, match="async_mode='disabled' writes every save"):
+            CheckpointConfig(wait_timeout_sec=60.0)
+        toml = tmp_path / "ckpt.toml"
+        toml.write_text('[checkpoint]\nasync_mode = "async"\nwait_timeout_sec = 60\n')
+        assert load_config(str(toml), cli_args=[]).checkpoint.wait_timeout_sec == 60.0
+        with pytest.raises(ValueError, match="async_mode='disabled' writes every save"):
+            load_config(str(toml), cli_args=["--checkpoint.async_mode=disabled"])
+        unset = ["--checkpoint.async_mode=disabled", "--checkpoint.wait_timeout_sec=None"]
+        assert load_config(str(toml), cli_args=unset).checkpoint.wait_timeout_sec is None
 
     @pytest.mark.parametrize(
         "keys",
