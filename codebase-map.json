@@ -1045,7 +1045,8 @@
         "_start_lr_schedule(session) (an optimizer the checkpointer did not restore starts at the scheduler's last rate times the active lr_scale)",
         "_batch_counts(batch, image_positions) -> (documents, image_tokens, text_tokens, encoder_images)",
         "_step_counts(session, result) -> (tokens, documents, encoder_images) over the DP ranks",
-        "_shutdown_if_requested(session, step, tokens_seen, saved_this_step, nan_skipped) -> bool (the per-step vote, one all-reduce of the shutdown flag and CheckpointManager.flushing: a shutdown on any rank writes or drains the emergency checkpoint; otherwise a pending async save that no rank is still writing is drained, which moves latest)"
+        "_shutdown_if_requested(session, step, tokens_seen, saved_this_step, nan_skipped, log_vote) -> bool (the per-step vote, one all-reduce of the shutdown flag and CheckpointManager.flushing: a shutdown on any rank writes or drains the emergency checkpoint; otherwise a pending async save that no rank is still writing is drained, which moves latest; the all-reduce is timed, and with log_vote, set on a logged step, the mean since the last logged vote is logged as distributed/shutdown_vote_ms)",
+        "_record_vote(session, seconds, step, log) (adds a vote's time and, with log, logs the mean in ms as distributed/shutdown_vote_ms; nothing without a control group)"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py::TestLoopPeriodicWork",
@@ -1068,6 +1069,8 @@
         "tests/unit/test_dp_info.py::TestLoggedMetricsOverDataParallel",
         "tests/e2e/test_training_e2e.py",
         "tests/unit/test_shutdown_agreement.py::TestLoopStopsOnEveryRank",
+        "tests/unit/test_shutdown_agreement.py::TestShutdownVoteTime",
+        "tests/unit/test_train_entry.py::TestShutdownVoteTime",
         "tests/unit/test_schedule_state.py",
         "tests/unit/test_train_entry.py::TestDrainAFinishedSave",
         "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished",
@@ -2067,9 +2070,10 @@
       "tests/unit/test_shutdown_agreement.py": {
         "classes": [
           "TestAnyRank(6)",
-          "TestLoopStopsOnEveryRank(7)"
+          "TestLoopStopsOnEveryRank(7)",
+          "TestShutdownVoteTime(1)"
         ],
-        "count": 13
+        "count": 14
       },
       "tests/unit/test_schedule_state.py": {
         "classes": [
