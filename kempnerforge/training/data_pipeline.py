@@ -437,7 +437,7 @@ class DataFn(Protocol):
         phases need ``mixture_dataset``, ``mixture_sampler`` and
         ``mixture_weights``. Build the sampler with the weights a data phase at
         step 0 sets, if one does: ``MixtureSampler`` refuses a positive weight on
-        a sub-dataset that gives no rank a sample, and ``check_phase_weights``
+        an empty sub-dataset, and ``check_phase_weights``
         checks every phase's weights against it before training. An error the
         builder raises, or either refusal, on any rank fails ``run_training``
         on every rank before training, unless the builder runs a collective of

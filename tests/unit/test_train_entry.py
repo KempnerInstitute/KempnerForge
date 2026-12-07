@@ -2446,13 +2446,16 @@ class TestBuildDataPipeline:
         assert data.mixture_weights == {"a": 1.0, "b": 3.0}
 
     @staticmethod
-    def _small_source_mixture(tmp_path, **data) -> JobConfig:
-        """A [[data.datasets]] source 'tiny' of 2 samples beside 'web' of 58, at seq_len 16."""
+    def _small_source_mixture(tmp_path, tiny_tokens: int = 10, **data) -> JobConfig:
+        """A [[data.datasets]] source 'tiny' of ``tiny_tokens`` tokens beside 'web', at seq_len 16.
+
+        The default leaves 'tiny' with no sample.
+        """
         import numpy as np
 
         from kempnerforge.config.data import DatasetSource
 
-        for name, tokens in (("tiny", 2 * 17), ("web", 1000)):
+        for name, tokens in (("tiny", tiny_tokens), ("web", 1000)):
             (tmp_path / name).mkdir()
             np.save(tmp_path / name / "shard_0.npy", np.arange(tokens, dtype=np.uint16))
         config = make_config(seq_len=16)
@@ -2466,27 +2469,38 @@ class TestBuildDataPipeline:
         )
         return config
 
-    def test_a_mixture_source_smaller_than_the_data_parallel_size_is_refused_by_name(
+    def test_a_mixture_source_smaller_than_the_data_parallel_size_is_drawn(
         self, monkeypatch, tmp_path
     ):
-        """The 2-sample source with its positive weight on 4 data-parallel ranks."""
+        """A 2-sample source with its positive weight on 4 data-parallel ranks builds."""
+        import kempnerforge.training.data_pipeline as dp
+
+        config = self._small_source_mixture(tmp_path, tiny_tokens=2 * 17)
+        drawn = []
+        for rank in range(4):
+            monkeypatch.setattr(dp, "get_dp_info", lambda _mesh, rank=rank: (rank, 4))
+            sampler = dp.build_data_pipeline(config, _runtime()).mixture_sampler
+            assert sampler is not None
+            drawn += list(sampler)
+        assert {0, 1} <= set(drawn)
+
+    def test_an_empty_mixture_source_is_refused_by_name(self, tmp_path):
+        """The source with no sample and a positive weight."""
         import kempnerforge.training.data_pipeline as dp
 
         config = self._small_source_mixture(tmp_path)
-        monkeypatch.setattr(dp, "get_dp_info", lambda _mesh: (1, 4))
 
-        with pytest.raises(ValueError, match=r"^Sub-dataset 'tiny' has fewer samples \(2\) than"):
+        with pytest.raises(ValueError, match=r"^Sub-dataset 'tiny' has no samples"):
             dp.build_data_pipeline(config, _runtime())
 
     @pytest.mark.parametrize("temperature", [1.0, 10.0])
-    def test_a_small_source_that_a_step_zero_phase_turns_off_builds(
+    def test_an_empty_source_that_a_step_zero_phase_turns_off_builds(
         self, monkeypatch, tmp_path, temperature
     ):
-        """A data phase gives the 2-sample source weight 0 from step 0, on 3 data-parallel ranks.
+        """A data phase gives the empty source weight 0 from step 0, on 3 data-parallel ranks.
 
-        The mixture builds, and every rank yields ``len()`` samples, none from
-        that source, also when ``mix_temperature`` gives a zero weight a positive
-        probability.
+        The mixture builds, and every rank yields ``len()`` samples, also when
+        ``mix_temperature`` gives a zero weight a positive probability.
         """
         import kempnerforge.training.data_pipeline as dp
 
@@ -2502,14 +2516,13 @@ class TestBuildDataPipeline:
             sampler = data.mixture_sampler
             assert sampler is not None
             drawn = list(sampler)
-            assert len(drawn) == len(sampler)
-            assert not any(index < 2 for index in drawn)
+            assert len(drawn) == len(sampler) > 0
 
     @pytest.mark.parametrize(
         ("weights", "refusal"),
         [
-            ({"tiny": 0.5}, r"Sub-dataset 'tiny' has fewer samples \(2\) than data-parallel ranks"),
-            ({"web": 2.0}, r"Sub-dataset 'tiny' has fewer samples \(2\) than data-parallel ranks"),
+            ({"tiny": 0.5}, r"Sub-dataset 'tiny' has no samples"),
+            ({"web": 2.0}, r"Sub-dataset 'tiny' has no samples"),
             (
                 {"tiny": 0.0, "web": 0.0},
                 r"MixtureSampler\(weights=\.\.\.\): weights must sum to > 0",
@@ -2554,10 +2567,10 @@ class TestBuildDataPipeline:
     @pytest.mark.parametrize(
         "later", [{"tiny": 0.5}, {"web": 2.0}], ids=["weights_it", "leaves_it_at_its_base_weight"]
     )
-    def test_a_later_phase_that_weights_a_small_source_fails_before_training(
+    def test_a_later_phase_that_weights_an_empty_source_fails_before_training(
         self, monkeypatch, tmp_path, later
     ):
-        """The 2-sample source has weight 0 from step 0; a phase at step 50 weights it again.
+        """The empty source has weight 0 from step 0; a phase at step 50 weights it again.
 
         A phase that does not list a source gives it its base weight, so either
         phase is refused when the phase state is built, before training, not when
@@ -2577,15 +2590,14 @@ class TestBuildDataPipeline:
 
         with pytest.raises(
             ValueError,
-            match=r"^Data phase at step 50: Sub-dataset 'tiny' has fewer samples \(2\) than "
-            r"data-parallel ranks \(3\)",
+            match=r"^Data phase at step 50: Sub-dataset 'tiny' has no samples",
         ):
             dp.build_phase_state(config, data, 0)
 
     def test_a_later_phase_is_checked_against_a_mixture_another_builder_made(self, tmp_path):
         """A ``data_fn`` built the mixture itself, with the weights the step-0 phase sets.
 
-        A phase at step 50, after ``max_steps``, that weights the 2-sample source
+        A phase at step 50, after ``max_steps``, that weights the empty source
         again is refused when the phase state is built, on 3 data-parallel ranks.
         """
         from torch.utils.data import TensorDataset
@@ -2603,7 +2615,7 @@ class TestBuildDataPipeline:
         )
         assert config.train.max_steps < 50
         mixture = MixtureDataset(
-            [TensorDataset(torch.arange(2)), TensorDataset(torch.arange(58))], ["tiny", "web"]
+            [TensorDataset(torch.arange(0)), TensorDataset(torch.arange(58))], ["tiny", "web"]
         )
         sampler = MixtureSampler(
             mixture.cumulative_sizes, [0.0, 3.0], num_replicas=3, rank=1, names=["tiny", "web"]
@@ -2618,8 +2630,7 @@ class TestBuildDataPipeline:
 
         with pytest.raises(
             ValueError,
-            match=r"^Data phase at step 50: Sub-dataset 'tiny' has fewer samples \(2\) than "
-            r"data-parallel ranks \(3\)",
+            match=r"^Data phase at step 50: Sub-dataset 'tiny' has no samples",
         ):
             dp.build_phase_state(config, data, 0)
 

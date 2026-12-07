@@ -103,12 +103,12 @@ In `training/data_pipeline.py`:
    `bisect.bisect_right(self._cumulative, idx) - 1`. Each sample gets
    a `dataset_idx` field added for per-source metric attribution.
 
-3. `MixtureSampler(cumulative_sizes, weights, ...)` computes:
-   - Per-dataset per-rank available samples.
-   - A target draw count per dataset per epoch, proportional to the
-     normalized weights.
-   - Rounds to integers, then fixes the total to match the full
-     per-rank budget.
+3. `MixtureSampler(cumulative_sizes, weights, ...)` builds one global
+   sample order per epoch, the same at any data-parallel size, and deals
+   it to the ranks round-robin:
+   - The epoch holds as many draws as the mixture holds samples.
+   - A target draw count per dataset, proportional to the normalized
+     weights, rounded to integers, then fixed to match that total.
 
 ## Weights, temperature, and oversampling
 
@@ -133,11 +133,11 @@ samples per epoch. If a dataset has fewer samples than its target
 oversamples:
 
 ```python
-if target <= len(rank_indices):
-    drawn = rank_indices[:target]
+if target <= len(pool):
+    drawn = pool[:target]
 else:
-    reps = target // len(rank_indices) + 1
-    drawn = (rank_indices * reps)[:target]
+    reps = target // len(pool) + 1
+    drawn = pool.repeat(reps)[:target]
 ```
 
 This is standard practice for upsampling small curated sources
@@ -279,9 +279,9 @@ it from the step. See [Checkpointing § Train state](../checkpointing/train-stat
 A phase's `start_step` seldom falls on an epoch boundary. From that step
 on, the rest of the epoch draws with the new weights: its remaining
 positions are split across the datasets in proportion to the new weights,
-and each dataset fills its part from the samples this rank has not drawn
-in the epoch, before it repeats any. A dataset that no weighting of the
-epoch oversamples (asks for more samples than the rank's share holds)
+and each dataset fills its part from the samples the epoch's global order
+has not drawn, before it repeats any. A dataset that no weighting of the
+epoch oversamples (asks for more samples than it holds)
 takes at most the samples it has left, and the positions it cannot fill go
 to the datasets with samples to spare, the most weighted first, so it
 draws no sample twice in the epoch. A dataset that a weighting of the
@@ -290,9 +290,10 @@ weighting does on its own. The epoch keeps its length, and the next epoch
 draws with the new weights from its start.
 
 The sampler records the weights the epoch drew with, from its start and
-from each position where they changed, and its state dict carries that
-record as `epoch_weights`. A resume at any step, before, at or after a
-change, draws what the uninterrupted run draws. Weights that differ at a
+from each global position where they changed, and its state dict carries
+that record as `epoch_weights`. A resume at any step, before, at or after
+a change, and on any data-parallel size, draws what the uninterrupted run
+draws. Weights that differ at a
 resume, say from an added or edited phase or `anneal_start_step`, or an
 edited base weight or `mix_temperature`, take effect at the saved position
 like any other change. A checkpoint saved without the record resumes the
@@ -324,29 +325,31 @@ Exposed names come from `DatasetSource.name` (auto-derived from
 
 ## Limitations
 
-- A mixture's resume position counts this rank's samples, so it resumes
-  only on the data-parallel size that saved it; on another size the
-  loader raises `DataPositionError`, and a warm start, or an auto-resume
-  with `checkpoint.ignore_rank_state_mismatch = true`, starts the data at
-  its first sample with a warning instead (see
+- A mixture checkpoint saved before mixtures used one global order cannot
+  resume its data position: the loader raises `DataPositionError` on any
+  data-parallel size. Finish such a run on the KempnerForge commit that
+  saved it, or start a new run from its weights with an empty
+  `checkpoint.dir`, `checkpoint.load_path` set to the checkpoint and
+  `checkpoint.exclude_from_loading = ["optimizer", "train_state"]` (see
   [Stateful dataloader § Resuming on another data-parallel size](stateful-dataloader.md#resuming-on-another-data-parallel-size)).
 - All sub-datasets share the same global `tokenizer_path` and
   `pack_sequences` setting. Multiple tokenizers in one run is not
   supported.
-- A source with fewer samples than data-parallel ranks can only have
-  weight 0. A rank's share of a source is `size // dp_size` samples, so
-  such a source would never be drawn. The run refuses it when it builds
-  the mixture, naming it, unless a data phase at step 0 gives it weight 0
+- A source with no samples (fewer tokens than one sequence) can only have
+  weight 0. The run refuses a positive weight on it when it builds the
+  mixture, naming it, unless a data phase at step 0 gives it weight 0
   (a `[[data.datasets]]` weight must be positive), and it refuses any
   later phase that gives it a positive weight, including a phase that
   leaves it out and so gives it back its base weight, before training
   starts (see [Sampler § `MixtureSampler`](sampler.md#mixturesampler)).
+  A source with fewer samples than data-parallel ranks is drawn like any
+  other.
 
 ## See also
 
 - [Memory-mapped](memory-mapped.md) and [HuggingFace](huggingface.md) —
   the sub-dataset types you can mix.
-- [Sampler](sampler.md) — `MixtureSampler` rank partitioning details.
+- [Sampler](sampler.md): how `MixtureSampler` builds and deals its global order.
 - [Checkpointing § Train state](../checkpointing/train-state.md) —
   `phase_idx` in the `extra` dict.
 - [Training § Schedulers](../training/schedulers.md) — the base LR

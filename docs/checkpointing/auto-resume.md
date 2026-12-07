@@ -179,8 +179,9 @@ So two things can trigger a resume:
 A warm start restores the saved data position where it carries over to
 the new run: a single pre-tokenized, eager Hugging Face or VLM dataset
 continues at the same sample on any data-parallel size. Where it cannot,
-as with a mixture or a streamed dataset on another data-parallel size, a
-switch of `data.hf_streaming`, a changed stream, or a checkpoint saved
+as with a streamed dataset on another data-parallel size, a mixture
+checkpoint saved before mixtures used one global order, a switch of
+`data.hf_streaming`, a changed stream, or a checkpoint saved
 before the loader recorded its batch size on another data-parallel size,
 the warm start logs a warning that names the reason and every rank
 starts the data at its first sample. A resume from `checkpoint.dir`
