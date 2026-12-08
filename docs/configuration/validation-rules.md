@@ -84,12 +84,18 @@ File:
 - `grad_clip_norm > 0`.
 - `nan_action ∈ {"warn", "skip", "raise"}`; the TOML and CLI loader rejects any other value
   first, through the field's `Literal`.
-- `mixed_precision = "fp16"` is rejected, since there is no loss scaling; use `"bf16"`,
+- `compute_precision = "fp16"` is rejected, since there is no loss scaling; use `"bf16"`,
   or `"fp32"` on GPUs without bf16. A TOML that sets it fails to load everywhere,
   including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, unless an
   override replaces it. The check reads the TOML with the CLI overrides laid over it, so
-  `--train.mixed_precision=bf16` loads it on any command line that takes config
+  `--train.compute_precision=bf16` loads it on any command line that takes config
   overrides; `convert_checkpoint.py` takes none, so edit the TOML for it.
+- `mixed_precision` is the deprecated old name of `compute_precision`. A TOML, the
+  command line or a saved config table that uses it loads under the new name with one
+  `FutureWarning`, and one that sets both names to different values is refused. Between
+  the two layers the command line overrides the TOML under either name. Reading
+  `TrainConfig.mixed_precision` in Python returns `compute_precision` with a
+  `DeprecationWarning`; the constructor and assignments take `compute_precision` only.
 
 ### `OptimizerConfig`
 
@@ -324,7 +330,7 @@ These run when `JobConfig` is built, with the per-dataclass checks:
 - `plugins` must be a list of module path strings.
 - `data.hf_max_images != 1` applies to VLM image runs only, not text runs
   or `[video]`, and needs `vlm.arch = "joint_decoder"`. It is refused
-  with `train.mixed_precision = "fp8"` and, under
+  with `train.compute_precision = "fp8"` and, under
   `attention_backend = "sdpa"`, with `model.sdpa_backend = "flash"`.
 - `[video]` needs a `[vlm]` section, and `vlm.tile_grid` must stay 0
   with `[video]`.
@@ -341,7 +347,7 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   `feature_dim` or `num_tokens` above 0 logs a warning: the values
   override the ones the encoder probes.
 - `data.pack_sequences` on a VLM run needs `vlm.arch = "joint_decoder"`
-  and takes neither `[video]` nor `train.mixed_precision = "fp8"`.
+  and takes neither `[video]` nor `train.compute_precision = "fp8"`.
 - A nonempty `optimizer.lr_multipliers` needs a `[vlm]` section whose
   `module_patterns` names every listed module (see
   [`OptimizerConfig`](#optimizerconfig)).

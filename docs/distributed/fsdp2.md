@@ -93,7 +93,7 @@ MixedPrecisionPolicy(param_dtype=bfloat16, reduce_dtype=float32, cast_forward_in
 ```
 
 - **`param_dtype`** — the dtype FSDP2 casts parameters to during
-  all-gather. `bfloat16` is the default. If `mixed_precision = "fp8"`,
+  all-gather. `bfloat16` is the default. If `compute_precision = "fp8"`,
   the param dtype stays `bfloat16` and FP8 is applied as a separate
   layer on top (see [FP8](fp8.md)); FSDP2 never sees FP8 types
   directly.
@@ -171,14 +171,14 @@ you want.
 ### fp32 master weights
 
 By default the model itself is cast to `param_dtype`, so with
-`mixed_precision = "bf16"` the sharded parameters, their gradients and
+`compute_precision = "bf16"` the sharded parameters, their gradients and
 the optimizer state (Muon's momentum included) are all bf16, and the
 `param_dtype` cast above has nothing to do. At small learning rates
 many bf16 weight updates round to nothing.
 
 ```toml
 [train]
-mixed_precision = "bf16"
+compute_precision = "bf16"
 fp32_master_weights = true
 ```
 
@@ -213,7 +213,7 @@ Limits of the autocast path:
 - An MoE model is rejected on a single GPU: its expert inputs would
   stay fp32, which turns off grouped GEMM.
 
-`fp32_master_weights` with `mixed_precision = "fp32"` is rejected, since
+`fp32_master_weights` with `compute_precision = "fp32"` is rejected, since
 the weights are already fp32.
 
 ## `reshard_after_forward`

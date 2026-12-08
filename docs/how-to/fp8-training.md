@@ -35,7 +35,7 @@ One field in `[train]`:
 
 ```toml
 [train]
-mixed_precision = "fp8"
+compute_precision = "fp8"
 ```
 
 That's the whole surface. `build_model` picks it up via
@@ -51,7 +51,7 @@ is the 7B Llama-3 FP8 recipe for 16 GPUs (4 nodes of 4):
 
 ```toml
 [train]
-mixed_precision = "fp8"
+compute_precision = "fp8"
 batch_size = 8                      # larger M-dim → better TC saturation
 grad_accum_steps = 2                # keep effective batch matched
 activation_checkpointing = "full"   # full AC; selective OOMs at bs=8
@@ -101,7 +101,7 @@ The `Applied Float8 training` line (from
 [`apply_float8`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/parallel.py))
 is the confirmation, and its count says how many `Linear` layers run in
 FP8 (225 of 225 for `7b_16gpu_fp8.toml`). If it's missing,
-`mixed_precision` didn't resolve to `"fp8"`. A layer with a dimension
+`compute_precision` didn't resolve to `"fp8"`. A layer with a dimension
 that is not a multiple of 16 stays in bf16, and a warning right after
 names it (under pipeline parallelism, the line and the warning cover
 rank 0's stage only). For `configs/train/hf_wikitext.toml`, whose GPT-2
@@ -157,8 +157,8 @@ operating patterns:
 
 1. **All-FP8**. Cheapest. Accept the early-step noise. Fine for most
    long runs.
-2. **bf16 warmup → FP8 body**. Start with `mixed_precision = "bf16"`
-   for the LR warmup phase, resume with `mixed_precision = "fp8"` for
+2. **bf16 warmup → FP8 body**. Start with `compute_precision = "bf16"`
+   for the LR warmup phase, resume with `compute_precision = "fp8"` for
    the bulk of training. Not automated — you checkpoint and relaunch
    with the new flag.
 3. **FP8 body → bf16 cooldown**. Only worth it when you need the last
@@ -170,8 +170,8 @@ checkpoint-and-relaunch patterns.
 ## Troubleshooting
 
 **"Applied Float8 training" missing from log, training still runs.**
-`mixed_precision` is wrong. Check
-`config.train.mixed_precision == "fp8"` (not `"FP8"` or `"float8"`).
+`compute_precision` is wrong. Check
+`config.train.compute_precision == "fp8"` (not `"FP8"` or `"float8"`).
 The `Literal[...]` type in the dataclass lets only four values through.
 
 **`Float8 kept N Linear layer(s) in high precision` warning.** The
@@ -182,12 +182,12 @@ FP8 as well, make the dimension a multiple of 16: pad `vocab_size`
 `n_kv_heads * head_dim` is a multiple of 16, or pick an
 `ffn_hidden_dim` that is.
 
-**`ValueError: train.mixed_precision='fp8' needs model.dim divisible by 16`.**
+**`ValueError: train.compute_precision='fp8' needs model.dim divisible by 16`.**
 Every projection and the output head has `model.dim` on one side, so
 with this `dim` no layer could run in FP8. Use a `dim` that is a
 multiple of 16, or train in bf16.
 
-**`ValueError: train.mixed_precision='fp8' needs train.batch_size * train.seq_len divisible by 16`.**
+**`ValueError: train.compute_precision='fp8' needs train.batch_size * train.seq_len divisible by 16`.**
 The FP8 weight gradient multiplies over the micro-batch's tokens, so
 the first backward would fail. Pick a `batch_size` or `seq_len` that
 makes the product a multiple of 16; a `seq_len` that is one works with
@@ -206,11 +206,11 @@ train in bf16.
 
 **`ValueError: FP8 + Tensor Parallelism is not yet supported`.** The
 config validator ran. Either set `distributed.tp = 1` (and let FSDP
-handle sharding) or drop `mixed_precision = "fp8"`.
+handle sharding) or drop `compute_precision = "fp8"`.
 
 **`RuntimeError: torch._scaled_mm is only supported on CUDA devices with compute capability >= 9.0 or 8.9` in the first step.**
 The GPU is older than FP8 support (an A100 or older). FP8 does not fall
-back to bf16 matmuls there; train with `mixed_precision = "bf16"` on
+back to bf16 matmuls there; train with `compute_precision = "bf16"` on
 this cluster.
 
 **`aten.is_pinned` DTensor error at model build.** `apply_float8` was

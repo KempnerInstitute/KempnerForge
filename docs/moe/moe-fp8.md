@@ -115,7 +115,7 @@ One switch:
 
 ```toml
 [train]
-mixed_precision = "fp8"   # flips the conversion on
+compute_precision = "fp8"  # flips the conversion on
 ```
 
 No separate MoE knob. The expert/router exclusions are hardcoded in
@@ -129,7 +129,7 @@ Three separate constraints:
 
 - **FP8 + TP**: Not supported.
   [`JobConfig.validate`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/job.py)
-  raises when `train.mixed_precision = "fp8"` and `distributed.tp > 1`.
+  raises when `train.compute_precision = "fp8"` and `distributed.tp > 1`.
   Reason: torchao's `Float8Linear` does not compose with the DTensor
   sharding of the TP plan, and the float8 all-gather also calls
   `aten.is_pinned` on `DTensor`, which has no sharding strategy yet. See

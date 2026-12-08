@@ -4,13 +4,15 @@ The field sets the precision training runs in, not a mixed-precision mode, so it
 The old name stays readable for at least one release: a TOML, the command line and a saved
 config table still take it with one ``FutureWarning``, a table that sets both names to
 different values is refused, and reading ``TrainConfig.mixed_precision`` returns the new field
-with a ``DeprecationWarning``.
+with a ``DeprecationWarning``. Every shipped TOML and documented command line uses the new name.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import re
+import tomllib
 import warnings
 from pathlib import Path
 
@@ -22,6 +24,8 @@ from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import load_config
 from kempnerforge.config.training import TrainConfig
 
+ROOT = Path(__file__).resolve().parents[2]
+
 DEPRECATED = (
     r"train\.mixed_precision is deprecated and will be removed in a future release; "
     r"use train\.compute_precision, which takes the same values"
@@ -31,6 +35,8 @@ CONFLICT = (
     "train.mixed_precision is the deprecated name of train.compute_precision; set only "
     "train.compute_precision (got mixed_precision='fp8' and compute_precision='bf16' together)"
 )
+
+OLD_FLAG = re.compile(r"--train\.mixed_precision\b")
 
 
 def _toml(tmp_path: Path, body: str) -> Path:
@@ -47,6 +53,42 @@ def _renames(record: pytest.WarningsRecorder) -> list[warnings.WarningMessage]:
         for w in record
         if issubclass(w.category, FutureWarning) and "train.mixed_precision" in str(w.message)
     ]
+
+
+def _shipped_tomls() -> list[Path]:
+    """The TOML files under ``configs/`` and ``examples/``."""
+    return sorted([*ROOT.glob("configs/**/*.toml"), *ROOT.glob("examples/**/*.toml")])
+
+
+def _documentation() -> list[Path]:
+    """The Markdown pages, scripts and modules that show command lines or TOML blocks.
+
+    ``CHANGELOG.md`` records history, and tests are fixtures, so neither is read.
+    """
+    pages = [page for page in ROOT.glob("*.md") if page.name != "CHANGELOG.md"]
+    for directory in ("docs", "kempnerforge", "scripts", "configs", "examples"):
+        pages += [
+            path
+            for path in (ROOT / directory).rglob("*")
+            if path.suffix in {".md", ".py", ".sh"} and "tests" not in path.relative_to(ROOT).parts
+        ]
+    return sorted(pages)
+
+
+def _old_name_in_toml_blocks(text: str) -> list[str]:
+    """The lines of ``text``'s fenced TOML blocks that set ``mixed_precision`` in ``[train]``."""
+    found: list[str] = []
+    section, in_toml = None, False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_toml = not in_toml and stripped == "```toml"
+            section = None
+        elif in_toml and (header := re.fullmatch(r"\[\[?\s*([\w.-]+)\s*\]\]?\s*(#.*)?", stripped)):
+            section = header.group(1)
+        elif in_toml and section == "train" and re.match(r"mixed_precision\s*=", stripped):
+            found.append(stripped)
+    return found
 
 
 class TestComputePrecision:
@@ -176,3 +218,27 @@ class TestTheOldNameInPython:
         train = dataclasses.asdict(TrainConfig())
         assert train["compute_precision"] == "bf16"
         assert "mixed_precision" not in train
+
+
+class TestShippedFilesUseTheNewName:
+    def test_no_shipped_toml_sets_the_old_name(self):
+        tomls = _shipped_tomls()
+        assert any(path.name == "7b_16gpu_fp8.toml" for path in tomls)
+        old = [
+            str(path.relative_to(ROOT))
+            for path in tomls
+            if "mixed_precision" in tomllib.loads(path.read_text()).get("train", {})
+        ]
+        assert old == []
+
+    def test_no_documented_command_line_or_toml_block_uses_the_old_name(self):
+        pages = _documentation()
+        assert any(page.name == "fp8-training.md" for page in pages)
+        old: list[str] = []
+        for page in pages:
+            text = page.read_text()
+            where = str(page.relative_to(ROOT))
+            old += [f"{where}: {match.group(0)}" for match in OLD_FLAG.finditer(text)]
+            if page.suffix == ".md":
+                old += [f"{where}: {line}" for line in _old_name_in_toml_blocks(text)]
+        assert old == []

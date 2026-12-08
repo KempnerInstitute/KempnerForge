@@ -267,7 +267,7 @@ build_parallel_model(model_config, device, mesh, ...)
     │                                                each expert
     ├─ apply_tensor_parallel(...)   [if tp > 1]
     ├─ apply_expert_parallel(...)   [if ep > 1]
-    ├─ apply_float8(...)            [if mixed_precision == "fp8"]
+    ├─ apply_float8(...)            [if compute_precision == "fp8"]
     ├─ apply_ac(...)                [if activation_checkpointing]
     └─ fully_shard(...)             [FSDP2]
 ```
