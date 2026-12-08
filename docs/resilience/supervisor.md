@@ -1,0 +1,233 @@
+# Resubmitting a preempted run
+
+On a preemptible partition SLURM can take a job's nodes at any time. With
+`#SBATCH --requeue` the job goes back in the queue at the same size and
+waits there until that many nodes are free again.
+
+[`kempnerforge/resilience/supervisor.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/supervisor.py)
+adds a supervisor, a small process on a CPU allocation. It submits the
+training job (the worker), watches it, and when SLURM preempts the worker
+or loses one of its nodes, submits it again, on fewer nodes while the
+larger size waits too long in the queue. Each new job resumes from the
+newest checkpoint through [auto-resume](../checkpointing/auto-resume.md),
+and DCP loads that checkpoint on the new number of GPUs (see
+[Resharding](../checkpointing/resharding.md)).
+
+The supervisor does not make a job elastic: a preemption still stops every
+rank, and the run loses the steps since its last checkpoint.
+
+## Worked example
+
+Train a 7B model on 8 nodes of a preemptible partition, and accept 4 or 2
+nodes when 8 are not free within an hour. Save this as
+`supervise_7b.sh` in the repository and submit it with
+`sbatch supervise_7b.sh`:
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=kf-supervisor
+#SBATCH --partition=<cpu-partition>
+#SBATCH --account=<account-name>
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=4G
+#SBATCH --time=3-00:00:00
+#SBATCH --output=logs/%j_%x.out
+
+uv run python scripts/supervise.py --nodes=8,4,2 \
+    --pending-limit-sec=3600 --max-restarts=20 \
+    --sbatch-arg=--partition=<preemptible-partition> \
+    scripts/slurm/multinode.sh configs/train/7b.toml \
+    --data.dataset_path=<your shards> --train.max_steps=50000 \
+    --checkpoint.ignore_rank_state_mismatch=true
+```
+
+The supervisor job needs one CPU and little memory; it sleeps between
+checks. Run it as a batch job like this one, not on a login node, since it
+runs for days. The worker script must take the config and its overrides as
+its arguments, as `scripts/slurm/multinode.sh` does, and every argument
+after the config is a config override passed to every worker job.
+
+Its log tells the story of the run:
+
+```text
+INFO Submitted job 4100 on 8 nodes
+WARNING Job 4100 waited 3600 s for 8 nodes, past the 3600 s limit: cancelled it, asking for 4 instead
+INFO Submitted job 4101 on 4 nodes
+WARNING Job 4101 ended PREEMPTED; submitting it again (restart 1 of 20)
+INFO Submitted job 4102 on 8 nodes
+INFO Job 4102 completed and the newest checkpoint is at step 50000 of 50000: finished
+```
+
+The supervisor exits with status 0 when the newest checkpoint reaches
+`train.max_steps`, 1 when it stops otherwise, and 2 on a bad argument.
+
+## What it does
+
+The supervisor reads the worker's state with `sacct` once per poll
+interval and acts on it:
+
+| The worker | The supervisor |
+|------------|----------------|
+| waits in the queue `--pending-limit-sec` after its submission | cancels it and submits it on the next node count; the last one waits as long as it takes |
+| ends `PREEMPTED`, `NODE_FAIL` or `BOOT_FAIL` | submits it again on the first node count, up to `--max-restarts` times |
+| ends `COMPLETED` with the newest checkpoint at `train.max_steps` | stops: finished |
+| ends `COMPLETED` before `train.max_steps` | stops: the worker stopped at its time limit, on a `SIGUSR1` or on the NaN check |
+| ends in any other state, such as `FAILED`, `OUT_OF_MEMORY`, `TIMEOUT` or `CANCELLED` | stops, naming the state and the exit code |
+
+A few details:
+
+- Each submission after a preemption or a node failure asks for the first
+  node count again, so a run that stepped down returns to its full size
+  when the queue allows. `--max-restarts` counts these resubmissions; a
+  step-down does not count.
+- The step-down happens at the first check after the limit, so with the
+  default poll interval up to 10 minutes after it.
+- The supervisor passes `--nodes` and `--no-requeue` to `sbatch` after your
+  `--sbatch-arg` options, so they win over those and over the script's
+  `#SBATCH --nodes` and `#SBATCH --requeue`. Without `--no-requeue`, SLURM
+  would put a preempted worker back in the queue at its old size itself.
+- A worker seen running and then waiting in the queue again gets the full
+  pending limit again.
+- A failed `sbatch` stops the supervisor, since it may have queued the job
+  anyway: check `squeue` before you start it again. A failed `sacct` or
+  `scancel` is tried again at the next check, and the supervisor stops
+  when SLURM gives no state for the worker for an hour.
+- A run whose newest checkpoint already reached `train.max_steps` submits
+  nothing.
+
+## Changing size
+
+A job on fewer nodes runs on a smaller world size, and auto-resume refuses
+a checkpoint saved on another world size unless the config sets
+`checkpoint.ignore_rank_state_mismatch = true` (see
+[Resharding § Scaling a run to a different world size](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)).
+The supervisor refuses several node counts without it, before it submits
+anything. With it, a resume on another size keeps the step, the model,
+optimizer and scheduler state and the data position, and restarts the
+random streams from the run's seeds; a resume on the size that saved the
+checkpoint is exact, as before.
+
+Every node count must fit the run's parallel layout: nodes times GPUs per
+node must be divisible by `dp_replicate × tp × pp × cp × ep`, with
+`distributed.dp_shard` left at -1. A worker whose size does not fit fails at
+startup, which stops the supervisor.
+
+A smaller job also has a smaller data-parallel size, so each step trains
+on `train.batch_size × train.grad_accum_steps × data-parallel size`
+samples, fewer than before, while the learning-rate schedule still counts
+steps. The supervisor does not change `train.grad_accum_steps` to keep the
+global batch size.
+
+### Runs that keep their size
+
+Some data positions resume only on the data-parallel size that saved them,
+and with `checkpoint.ignore_rank_state_mismatch` the data would start over
+from its first sample on another size. The supervisor refuses several node
+counts for such a run before it submits anything; give it one. It loads the
+config and the overrides as the worker does and follows the data
+pipeline's choice of loader:
+
+- a weighted `[[data.datasets]]` mixture saves each rank's own count of
+  samples, which has no counterpart on another data-parallel size
+  ([#576](https://github.com/KempnerInstitute/KempnerForge/issues/576));
+- `data.hf_streaming = true` saves a count of batches of a split that
+  depends on the data-parallel size.
+
+A single dataset, `data.dataset_path` or `data.hf_dataset_name` without
+streaming, and the dataset of a VLM run save a position in the epoch's
+global sample order, which resumes on any size (see
+[Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)),
+and a run on random tokens has no data position to keep.
+
+## Cluster policy
+
+On FASRC's clusters, which host the Kempner partitions, a program that
+submits and watches jobs follows FASRC's
+[responsibilities](https://docs.rc.fas.harvard.edu/kb/responsibilities/),
+and the supervisor does:
+
+- It reads job states with `sacct`, as FASRC asks of such a program, one
+  `sacct` per check. It checks every `--poll-interval-sec`, 600 seconds by
+  default, and refuses an interval under 60 seconds: FASRC allows `sacct`
+  once a minute at most, and the `squeue` and `scontrol` commands only about
+  once every 10 minutes.
+- It starts an `sbatch` at least one second after the previous one
+  returned; FASRC asks for 0.5 to 1 second between submissions.
+- It never changes a file's times. If `checkpoint.dir` is on scratch, the
+  [scratch policy](https://docs.rc.fas.harvard.edu/kb/policy-scratch/)
+  purges old files there, and changing their times to keep them from the
+  purge is not allowed. Copy a checkpoint you want to keep to lab storage.
+
+## Restarting the supervisor
+
+The supervisor keeps its state in memory. When its own job ends, at its
+time limit or by `scancel`, it logs the worker job it leaves behind, which
+keeps running:
+
+```text
+WARNING Supervisor stopped; job 4102 is left as it is. To watch it again, start the supervisor with --job-id=4102
+```
+
+Start the next supervisor with the same arguments and `--job-id=4102`: it
+watches that job instead of submitting one. Without `--job-id` it would
+submit a second worker on the same checkpoint directory while the first
+one runs. It does not step down a job given with `--job-id`, since it did
+not choose that job's size, and its count of restarts starts at 0.
+
+A worker that reaches its time limit ends `COMPLETED` before
+`train.max_steps` once its emergency checkpoint is saved (see
+[SLURM preemption](slurm-preemption.md)), and in another state, such as
+`FAILED` or `TIMEOUT`, when the save does not finish in time. The
+supervisor stops either way, since SLURM's record does not tell a stop at
+the time limit from one on `SIGUSR1` or on the NaN check. Give the worker the
+partition's longest time limit, for example with
+`--sbatch-arg=--time=3-00:00:00`, and start the supervisor again to go on
+from the checkpoint.
+
+## Stopping a supervised run
+
+Stop the worker as usual, `scancel --signal=USR1 <job>` for a checkpoint
+first (see [SLURM preemption § SIGUSR1](slurm-preemption.md#sigusr1)). It
+ends `COMPLETED` before `train.max_steps`, or `CANCELLED` after a plain
+`scancel`, and the supervisor stops without submitting it again.
+
+## Options
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `SCRIPT` | | batch script that takes a config and overrides, like `scripts/slurm/multinode.sh` |
+| `CONFIG` | | training config; the arguments after it are config overrides for every job |
+| `--nodes` | required | node counts to ask for, largest first, such as `8,4,2` |
+| `--pending-limit-sec` | 3600 | how long a job may wait in the queue before the next smaller size |
+| `--max-restarts` | 10 | resubmissions after a preemption or a node failure |
+| `--poll-interval-sec` | 600 | seconds between checks of the worker's state, at least 60 |
+| `--sbatch-arg` | none | an `sbatch` option for every worker job, such as `--sbatch-arg=--partition=<name>`; repeat it for more |
+| `--job-id` | none | a worker job to watch first instead of submitting one |
+
+From Python, `Supervisor` takes the same settings; `run()` returns a
+`SupervisorResult` with `finished`, `reason` and `restarts`:
+
+```python
+from kempnerforge.resilience import Supervisor
+
+result = Supervisor(
+    "scripts/slurm/multinode.sh",
+    "configs/train/7b.toml",
+    ["--train.max_steps=50000", "--checkpoint.ignore_rank_state_mismatch=true"],
+    [8, 4, 2],
+).run()
+```
+
+Every SLURM command goes through one runner, `Slurm(runner)`. Pass a
+runner that answers `sbatch`, `sacct` and `scancel` to try the supervisor
+without a cluster, as `tests/unit/test_supervisor.py` does.
+
+## See also
+
+- [SLURM preemption](slurm-preemption.md): what a worker does when SLURM
+  signals it, and `--requeue`.
+- [Auto-resume](../checkpointing/auto-resume.md): how each new worker finds
+  the checkpoint it resumes from.
+- [`scripts/supervise.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/supervise.py):
+  the command line.
