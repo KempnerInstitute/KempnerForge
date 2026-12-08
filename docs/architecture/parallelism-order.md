@@ -27,8 +27,7 @@ The canonical source is
 `apply_float8` replaces `nn.Linear` with `Float8Linear` (torchao,
 TENSORWISE recipe: E4M3 forward, E5M2 backward, master weights left
 in their dtype, bf16, or fp32 with `fp32_master_weights`). It runs on
-the meta-device model when TP is on, as torchtitan's converters do.
-Order matters on each side:
+the meta-device model when TP is on. Order matters on each side:
 
 - **Before TP**: the TP plan gives each `Float8Linear` it finds
   torchao's `Float8ColwiseParallel` or `Float8RowwiseParallel`, which

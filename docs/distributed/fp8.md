@@ -137,8 +137,9 @@ TP degree, so it gets that default (see
 ### Under tensor parallelism
 
 `build_parallel_model` converts the model to float8 on the meta device,
-**before** `apply_tensor_parallel`, as torchtitan does, and passes
-`tp` so the shape check reads each rank's shard (see
+**before** `apply_tensor_parallel`, so the TP plan finds each
+`Float8Linear`, and passes `tp` so the shape check reads each rank's
+shard (see
 [Exclusion rules](#exclusion-rules)). The TP plan then gives each
 converted projection torchao's `Float8ColwiseParallel` or
 `Float8RowwiseParallel`, with the layouts of the plain style it
