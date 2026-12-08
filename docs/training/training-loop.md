@@ -309,6 +309,8 @@ in order, then hands a `TrainingSession` to `run_training_loop`:
 1. `load_config(path, cli_args)` — TOML + CLI overrides into a
    `JobConfig` dataclass (done by `scripts/train.py`).
 2. `setup_distributed(config)` — `JobConfig.validate(world_size)`, then
+   the activation of `model.flash_attention_impl` when it is set (see
+   [Model § Flash-attention implementations](../architecture/model.md#flash-attention-implementations)),
    `dist.init_process_group`, `DeviceMesh` and seeded RNG; returns a
    `RuntimeContext`. Several processes need a GPU each. One process gets
    no process group or mesh, and runs on CPU where there is no GPU.

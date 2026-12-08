@@ -45,6 +45,13 @@ File:
   from the expert weights.
 - `sdpa_backend ∈ {"auto", "flash", "efficient", "cudnn", "math"}`.
 - `attention_backend ∈ {"sdpa", "flex"}`.
+- `flash_attention_impl ∈ {None, "FA3", "FA4"}`. A set value requires
+  `attention_backend = "sdpa"` and `sdpa_backend = "flash"`: the
+  implementation runs behind SDPA's flash backend, which only `"flash"` pins.
+  Under `"auto"` PyTorch picks the kernel, and on Hopper and Blackwell GPUs
+  with cuDNN newer than 9.15.0 it tries cuDNN attention first. Whether the
+  process can run it is checked at setup (see
+  [Flash-attention implementations at setup](#flash-attention-implementations-at-setup)).
 - `attention_backend = "flex"` requires `dim // n_heads ≥ 16` (below that the
   Triton template fails to lower). There is no upper bound: head_dim
   256/320/384/512 are all verified working. Note the usable set is not an
@@ -860,6 +867,31 @@ pipeline is built, since only the dataset knows it has such rows. A
 forward that passes a dense mask to SDPA some other way on CUDA, such as
 attention groups from a collator of your own, raises a `ValueError` that
 names the setting instead of PyTorch's `No available kernel`.
+
+### Flash-attention implementations at setup
+
+```
+model.flash_attention_impl is not None && (
+    the process runs without a CUDA device
+    || torch.nn.attention.list_flash_attention_impls() does not list it
+    || the GPU's compute capability major is not one its kernels accept
+       (FA3: 9; FA4: 9 or 10)
+    || the module PyTorch imports for it is not installed
+       (FA3: flash_attn_interface; FA4: flash_attn.cute.interface)
+    || torch.nn.attention.activate_flash_attention_impl raises
+)  →  RuntimeError
+```
+
+Checked by `kempnerforge.training.runtime.apply_flash_attention_impl`,
+which the training setup and `scripts/eval.py` call after the config
+checks and before the process group starts, and `scripts/generate.py`
+calls before it builds the model. These are refusals of the process, not
+of the config, so they raise `RuntimeError`. A missing module is named
+with how to install it, since PyTorch does not ship it and KempnerForge
+does not depend on it (see
+[Model § Flash-attention implementations](../architecture/model.md#flash-attention-implementations)).
+Otherwise the implementation is activated once per process; with
+`None` nothing is checked or activated.
 
 ## Example: a failing config and its error
 
