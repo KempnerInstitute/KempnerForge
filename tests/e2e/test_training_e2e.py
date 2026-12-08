@@ -208,14 +208,14 @@ def test_pipeline_parallel(tmp_path):
 
 @pytest.mark.e2e
 @requires_gpus(4)
-def test_fp32_mixed_precision(tmp_path: Path) -> None:
+def test_fp32_compute_precision(tmp_path: Path) -> None:
     """4 GPU FSDP with fp32, which checks a non-bf16 param_dtype end to end."""
     result = _run_training(
         [
             DEBUG_CONFIG,
             "--train.max_steps=10",
             "--metrics.log_interval=5",
-            "--train.mixed_precision=fp32",
+            "--train.compute_precision=fp32",
             f"--checkpoint.dir={tmp_path}/ckpt",
         ],
         nproc=4,
@@ -224,13 +224,13 @@ def test_fp32_mixed_precision(tmp_path: Path) -> None:
 
 
 @pytest.mark.e2e
-def test_fp16_mixed_precision_rejected_at_launch(tmp_path: Path) -> None:
+def test_fp16_compute_precision_rejected_at_launch(tmp_path: Path) -> None:
     """There is no loss scaling, so fp16 fails at config load, before any GPU work."""
     result = _run_training(
         [
             DEBUG_CONFIG,
             "--train.max_steps=10",
-            "--train.mixed_precision=fp16",
+            "--train.compute_precision=fp16",
             f"--checkpoint.dir={tmp_path}/ckpt",
         ],
         nproc=1,
@@ -238,7 +238,7 @@ def test_fp16_mixed_precision_rejected_at_launch(tmp_path: Path) -> None:
     output = result.stdout + result.stderr
     excerpt = traceback_or_tail(output, 2000)
     assert result.returncode != 0, f"fp16 run was not rejected:\n{excerpt}"
-    assert "ValueError: train.mixed_precision='fp16' is not supported" in output, excerpt
+    assert "ValueError: train.compute_precision='fp16' is not supported" in output, excerpt
     assert "Training complete" not in output
 
 
@@ -1093,7 +1093,7 @@ def test_fp8_single_gpu(tmp_path):
             DEBUG_CONFIG,
             "--train.max_steps=10",
             "--metrics.log_interval=5",
-            "--train.mixed_precision=fp8",
+            "--train.compute_precision=fp8",
             f"--checkpoint.dir={tmp_path}/ckpt",
         ],
         nproc=1,
@@ -1114,7 +1114,7 @@ def test_fp8_fsdp_4gpu(tmp_path):
             DEBUG_CONFIG,
             "--train.max_steps=10",
             "--metrics.log_interval=5",
-            "--train.mixed_precision=fp8",
+            "--train.compute_precision=fp8",
             f"--checkpoint.dir={tmp_path}/ckpt",
         ],
         nproc=4,
@@ -1133,7 +1133,7 @@ def test_fp8_moe_fsdp_4gpu(tmp_path):
             DEBUG_MOE_CONFIG,
             "--train.max_steps=10",
             "--metrics.log_interval=5",
-            "--train.mixed_precision=fp8",
+            "--train.compute_precision=fp8",
             f"--checkpoint.dir={tmp_path}/ckpt",
         ],
         nproc=4,
@@ -1160,7 +1160,7 @@ def test_fp8_unaligned_linears_stay_bf16_single_gpu(tmp_path, geometry):
             DEBUG_CONFIG,
             "--train.max_steps=3",
             "--metrics.log_interval=1",
-            "--train.mixed_precision=fp8",
+            "--train.compute_precision=fp8",
             *geometry,
             f"--checkpoint.dir={tmp_path}/ckpt",
         ],

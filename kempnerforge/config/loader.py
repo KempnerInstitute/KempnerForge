@@ -18,6 +18,7 @@ import shlex
 import sys
 import tomllib
 import types
+import warnings
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from pathlib import Path
@@ -27,6 +28,7 @@ from kempnerforge.config.model import CORE_MLP_KEY_ACTIVATIONS, Activation, Norm
 from kempnerforge.config.registry import registry
 from kempnerforge.config.scheduler import SchedulerType
 from kempnerforge.config.schema import JobConfig
+from kempnerforge.config.training import TrainConfig
 from kempnerforge.config.vlm import VLMConfig
 
 _REGISTRY_ENUMS: dict[type[Enum], str] = {
@@ -34,6 +36,51 @@ _REGISTRY_ENUMS: dict[type[Enum], str] = {
     NormType: "norm",
     Activation: "mlp",
 }
+
+_RENAMED_KEYS: dict[type, tuple[str, dict[str, str]]] = {
+    TrainConfig: ("train", {"mixed_precision": "compute_precision"}),
+}
+"""Keys a section still takes under a deprecated old name, by the section's dataclass:
+the section's name, and each old key with the field that replaced it."""
+
+
+def _with_new_names(dc_type: type, *tables: dict[str, Any]) -> list[dict[str, Any]]:
+    """``tables``, layers of one ``dc_type`` section, with each old key under its new name.
+
+    An old key in any of ``tables`` gets one ``FutureWarning``, which points at the first
+    caller outside the config package, such as the line that calls ``load_config``.
+
+    Raises:
+        ValueError: A table sets an old key and its new name to different values.
+    """
+    if dc_type not in _RENAMED_KEYS:
+        return list(tables)
+    section, renamed = _RENAMED_KEYS[dc_type]
+    used: dict[str, str] = {}
+    result = []
+    for table in tables:
+        if renamed.keys() & table.keys():
+            table = dict(table)
+            for old, new in renamed.items():
+                if old not in table:
+                    continue
+                value = table.pop(old)
+                if new in table and table[new] != value:
+                    raise ValueError(
+                        f"{section}.{old} is the deprecated name of {section}.{new}; set only "
+                        f"{section}.{new} (got {old}={value!r} and {new}={table[new]!r} together)"
+                    )
+                table[new] = value
+                used[old] = new
+        result.append(table)
+    for old, new in used.items():
+        warnings.warn(
+            f"{section}.{old} is deprecated and will be removed in a future release; use "
+            f"{section}.{new}, which takes the same values",
+            FutureWarning,
+            skip_file_prefixes=(str(Path(__file__).parent),),
+        )
+    return result
 
 
 def _coerce_registry_enum(enum_type: type[Enum], category: str, value: Any) -> Any:
@@ -270,13 +317,19 @@ def _instantiate_from_dict(dc_type: type, data: dict[str, Any]) -> Any:
     populating fields, so subclass-specific fields (e.g.
     ``cross_attention_every_n_layers``) are recognized.
 
+    A key ``dc_type`` renamed is read under its deprecated old name too, with a
+    ``FutureWarning`` (see ``_with_new_names``), so a table an older release saved, such
+    as a ``[train]`` with ``mixed_precision``, still builds.
+
     Raises:
         ValueError: ``data`` holds a key ``dc_type`` does not declare, which catches
-            typos early, a value its field cannot take, or settings a
-            ``__post_init__`` check refuses.
+            typos early, a value its field cannot take, settings a
+            ``__post_init__`` check refuses, or an old key and its new name set to
+            different values.
     """
     if dc_type is VLMConfig:
         dc_type = _resolve_vlm_subclass(data)
+    (data,) = _with_new_names(dc_type, data)
     type_hints = _get_type_hints(dc_type)
     field_names = {f.name for f in fields(dc_type)}
     unknown = set(data.keys()) - field_names
@@ -345,14 +398,20 @@ def _overlay(dc_type: type, base: dict[str, Any], top: dict[str, Any]) -> dict[s
     building the config lays dotted keys over the field's default. Nothing is built, so no
     ``__post_init__`` check runs here.
 
+    Each layer's deprecated keys take their new names first, so the old name in one layer
+    and the new one in the other are one field, and ``top`` overrides ``base`` as for any
+    other key.
+
     Raises:
-        ValueError: ``base`` is a ``[vlm]`` table whose ``arch`` is not registered, or
-            ``top`` sets an ``arch`` that needs another config class than ``base``'s.
+        ValueError: ``base`` is a ``[vlm]`` table whose ``arch`` is not registered,
+            ``top`` sets an ``arch`` that needs another config class than ``base``'s, or
+            one layer sets an old key and its new name to different values.
     """
     if dc_type is VLMConfig:
         dc_type = _resolve_vlm_subclass(base)
         if "arch" in top:
             _check_vlm_arch_override(dc_type, top["arch"])
+    base, top = _with_new_names(dc_type, base, top)
     type_hints = _get_type_hints(dc_type)
     merged = dict(base)
     for key, value in top.items():
@@ -492,6 +551,9 @@ def load_config(
 
     Modules named by the top-level ``plugins`` key are imported before the
     overlay, so components they register are visible to those validations.
+
+    A renamed key, such as ``train.mixed_precision`` (now ``train.compute_precision``),
+    is still read under its old name in either layer, with one ``FutureWarning``.
 
     Args:
         config_path: Path to a TOML config file (or None for defaults).

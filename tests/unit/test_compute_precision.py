@@ -1,0 +1,178 @@
+"""``train.compute_precision`` and its deprecated old name ``train.mixed_precision`` (#501).
+
+The field sets the precision training runs in, not a mixed-precision mode, so it was renamed.
+The old name stays readable for at least one release: a TOML, the command line and a saved
+config table still take it with one ``FutureWarning``, a table that sets both names to
+different values is refused, and reading ``TrainConfig.mixed_precision`` returns the new field
+with a ``DeprecationWarning``.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import warnings
+from pathlib import Path
+
+import pytest
+import torch
+
+from kempnerforge.config import loader
+from kempnerforge.config.job import JobConfig
+from kempnerforge.config.loader import load_config
+from kempnerforge.config.training import TrainConfig
+
+DEPRECATED = (
+    r"train\.mixed_precision is deprecated and will be removed in a future release; "
+    r"use train\.compute_precision, which takes the same values"
+)
+
+CONFLICT = (
+    "train.mixed_precision is the deprecated name of train.compute_precision; set only "
+    "train.compute_precision (got mixed_precision='fp8' and compute_precision='bf16' together)"
+)
+
+
+def _toml(tmp_path: Path, body: str) -> Path:
+    """A TOML file in ``tmp_path`` holding ``body``."""
+    path = tmp_path / "run.toml"
+    path.write_text(body)
+    return path
+
+
+def _renames(record: pytest.WarningsRecorder) -> list[warnings.WarningMessage]:
+    """The warnings in ``record`` that a use of ``train.mixed_precision`` raised."""
+    return [
+        w
+        for w in record
+        if issubclass(w.category, FutureWarning) and "train.mixed_precision" in str(w.message)
+    ]
+
+
+class TestComputePrecision:
+    def test_defaults_to_bf16(self):
+        assert TrainConfig().compute_precision == "bf16"
+        assert TrainConfig().param_dtype == torch.bfloat16
+
+    @pytest.mark.parametrize(
+        ("precision", "dtype"),
+        [("bf16", torch.bfloat16), ("fp32", torch.float32), ("fp8", torch.bfloat16)],
+    )
+    def test_sets_the_compute_dtype(self, precision, dtype):
+        train = TrainConfig(compute_precision=precision)
+        assert train.param_dtype == dtype
+        assert train.is_fp8 is (precision == "fp8")
+
+    def test_loads_from_a_toml_and_the_command_line_without_a_warning(self, tmp_path):
+        path = _toml(tmp_path, '[train]\ncompute_precision = "fp8"\n')
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            from_toml = load_config(path, cli_args=[])
+            from_cli = load_config(cli_args=["--train.compute_precision=fp32"])
+        assert from_toml.train.compute_precision == "fp8"
+        assert from_cli.train.compute_precision == "fp32"
+
+
+class TestTheOldNameInAConfig:
+    @pytest.mark.parametrize("other", ["", "batch_size = 4\n"], ids=["alone", "with-other-keys"])
+    def test_a_toml_loads_with_one_warning(self, tmp_path, other):
+        path = _toml(tmp_path, f'[train]\n{other}mixed_precision = "fp8"\n')
+        with pytest.warns(FutureWarning, match=DEPRECATED) as record:
+            config = load_config(path, cli_args=[])
+        assert config.train.compute_precision == "fp8"
+        assert len(_renames(record)) == 1
+
+    @pytest.mark.parametrize("toml", [None, "[train]\nbatch_size = 4\n"], ids=["no-toml", "toml"])
+    def test_the_command_line_loads_with_one_warning(self, tmp_path, toml):
+        path = None if toml is None else _toml(tmp_path, toml)
+        with pytest.warns(FutureWarning, match=DEPRECATED) as record:
+            config = load_config(path, cli_args=["--train.mixed_precision=fp32"])
+        assert config.train.compute_precision == "fp32"
+        assert config.train.param_dtype == torch.float32
+        assert len(_renames(record)) == 1
+
+    def test_the_warning_points_at_the_caller(self):
+        with pytest.warns(FutureWarning, match=DEPRECATED) as record:
+            load_config(cli_args=["--train.mixed_precision=fp32"])
+        assert [w.filename for w in _renames(record)] == [__file__]
+
+    def test_the_old_name_in_both_layers_warns_once(self, tmp_path):
+        path = _toml(tmp_path, '[train]\nmixed_precision = "fp8"\n')
+        with pytest.warns(FutureWarning, match=DEPRECATED) as record:
+            config = load_config(path, cli_args=["--train.mixed_precision=fp32"])
+        assert config.train.compute_precision == "fp32"
+        assert len(_renames(record)) == 1
+
+    @pytest.mark.parametrize(
+        ("toml", "cli"),
+        [
+            ('mixed_precision = "fp8"', "--train.compute_precision=fp32"),
+            ('compute_precision = "fp8"', "--train.mixed_precision=fp32"),
+        ],
+        ids=["old-toml-new-cli", "new-toml-old-cli"],
+    )
+    def test_the_command_line_overrides_the_toml_under_either_name(self, tmp_path, toml, cli):
+        """The two names are one field, so the layers merge as for any other key."""
+        path = _toml(tmp_path, f"[train]\n{toml}\n")
+        with pytest.warns(FutureWarning, match=DEPRECATED) as record:
+            config = load_config(path, cli_args=[cli])
+        assert config.train.compute_precision == "fp32"
+        assert len(_renames(record)) == 1
+
+    def test_both_names_with_one_value_load_with_one_warning(self, tmp_path):
+        path = _toml(tmp_path, '[train]\nmixed_precision = "fp8"\ncompute_precision = "fp8"\n')
+        with pytest.warns(FutureWarning, match=DEPRECATED) as record:
+            config = load_config(path, cli_args=[])
+        assert config.train.compute_precision == "fp8"
+        assert len(_renames(record)) == 1
+
+    def test_a_toml_that_sets_both_names_to_different_values_is_refused(self, tmp_path):
+        path = _toml(tmp_path, '[train]\nmixed_precision = "fp8"\ncompute_precision = "bf16"\n')
+        with pytest.raises(ValueError) as excinfo:
+            load_config(path, cli_args=[])
+        assert str(excinfo.value) == CONFLICT
+
+    @pytest.mark.parametrize("toml", [None, "[train]\nbatch_size = 4\n"], ids=["no-toml", "toml"])
+    def test_a_command_line_that_sets_both_names_to_different_values_is_refused(
+        self, tmp_path, toml
+    ):
+        path = None if toml is None else _toml(tmp_path, toml)
+        args = ["--train.mixed_precision=fp8", "--train.compute_precision=bf16"]
+        with pytest.raises(ValueError) as excinfo:
+            load_config(path, cli_args=args)
+        assert str(excinfo.value) == CONFLICT
+
+    def test_an_old_saved_config_loads(self):
+        """A config an older release saved, as the MLflow ``config.json`` artifact holds it."""
+        saved = json.loads(
+            json.dumps(dataclasses.asdict(JobConfig(train=TrainConfig(compute_precision="fp8"))))
+        )
+        saved["train"]["mixed_precision"] = saved["train"].pop("compute_precision")
+        with pytest.warns(FutureWarning, match=DEPRECATED) as record:
+            config = loader._instantiate_from_dict(JobConfig, saved)
+        assert config.train == TrainConfig(compute_precision="fp8")
+        assert len(_renames(record)) == 1
+
+
+class TestTheOldNameInPython:
+    def test_reading_it_returns_compute_precision_with_a_deprecation_warning(self):
+        train = TrainConfig(compute_precision="fp8")
+        match = "TrainConfig.mixed_precision is deprecated; use compute_precision"
+        with pytest.warns(DeprecationWarning, match=match):
+            assert train.mixed_precision == "fp8"
+
+    def test_it_is_read_only(self):
+        train = TrainConfig()
+        with pytest.raises(AttributeError):
+            train.mixed_precision = "fp32"  # type: ignore[misc]
+        assert train.compute_precision == "bf16"
+
+    def test_the_constructor_takes_only_the_new_name(self):
+        with pytest.raises(TypeError, match="mixed_precision"):
+            TrainConfig(mixed_precision="fp32")  # type: ignore[call-arg]
+
+    def test_it_is_not_a_field(self):
+        """``asdict``, and the MLflow params and ``config.json`` built from it, hold the new key."""
+        train = dataclasses.asdict(TrainConfig())
+        assert train["compute_precision"] == "bf16"
+        assert "mixed_precision" not in train

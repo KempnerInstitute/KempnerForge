@@ -374,7 +374,7 @@ def apply_float8(model: Transformer, enable_fsdp_float8_all_gather: bool = True)
     if counts["linear"] and not counts["converted"]:
         raise ValueError(
             f"Float8 converted 0 of {counts['linear']} Linear layers, so "
-            "train.mixed_precision='fp8' would train entirely in high precision. Experts, "
+            "train.compute_precision='fp8' would train entirely in high precision. Experts, "
             "shared experts and routers are excluded by name, and torch._scaled_mm needs both "
             f"dimensions of a weight divisible by {FP8_DIM_MULTIPLE}, which these are not: "
             f"{kept or 'none'}. Make those dimensions multiples of {FP8_DIM_MULTIPLE}, or "

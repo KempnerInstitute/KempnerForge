@@ -55,7 +55,7 @@ def _config(vlm: VLMConfig, tmp_path, encoder: str = _ENCODER, steps: int = 3) -
             dim=32, n_layers=1, n_heads=2, n_kv_heads=2, vocab_size=64, max_seq_len=16
         ),
         train=TrainConfig(
-            batch_size=2, seq_len=12, max_steps=steps, compile_model=False, mixed_precision="fp32"
+            batch_size=2, seq_len=12, max_steps=steps, compile_model=False, compute_precision="fp32"
         ),
         optimizer=OptimizerConfig(fused=False),
         checkpoint=CheckpointConfig(dir=str(tmp_path / "ckpt"), interval=1000),

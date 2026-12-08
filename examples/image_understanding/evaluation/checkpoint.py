@@ -121,7 +121,7 @@ def load_model(config: JobConfig, step_dir: Path, device: torch.device) -> VLMWr
     """The model ``config`` describes with the weights saved in ``step_dir``, in eval mode.
 
     The language model and the adapter compute in the dtype of
-    ``train.mixed_precision``. The image encoder computes in
+    ``train.compute_precision``. The image encoder computes in
     ``vision_encoder.mixed_precision`` when that is set and otherwise in the
     dtype it loads in, which is how a training build on one device leaves it.
     The calling process loads the whole model, whatever saved it. A checkpoint that

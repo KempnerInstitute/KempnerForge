@@ -11,26 +11,26 @@ from kempnerforge.config.schema import TrainConfig
 
 
 class TestFP8Config:
-    def test_mixed_precision_fp8_accepted(self):
-        tc = TrainConfig(mixed_precision="fp8")
-        assert tc.mixed_precision == "fp8"
+    def test_compute_precision_fp8_accepted(self):
+        tc = TrainConfig(compute_precision="fp8")
+        assert tc.compute_precision == "fp8"
 
     def test_fp8_param_dtype_is_bf16(self):
         """FP8 is a compute mode — master weights stay in bf16."""
-        tc = TrainConfig(mixed_precision="fp8")
+        tc = TrainConfig(compute_precision="fp8")
         assert tc.param_dtype == torch.bfloat16
 
     def test_is_fp8_true(self):
-        tc = TrainConfig(mixed_precision="fp8")
+        tc = TrainConfig(compute_precision="fp8")
         assert tc.is_fp8 is True
 
     def test_is_fp8_false_for_bf16(self):
-        tc = TrainConfig(mixed_precision="bf16")
+        tc = TrainConfig(compute_precision="bf16")
         assert tc.is_fp8 is False
 
     def test_other_precisions_unchanged(self):
-        assert TrainConfig(mixed_precision="bf16").param_dtype == torch.bfloat16
-        assert TrainConfig(mixed_precision="fp32").param_dtype == torch.float32
+        assert TrainConfig(compute_precision="bf16").param_dtype == torch.bfloat16
+        assert TrainConfig(compute_precision="fp32").param_dtype == torch.float32
 
     def test_fp8_plus_tp_rejected(self):
         """FP8 + TP is not supported — should fail config validation."""
@@ -39,7 +39,7 @@ class TestFP8Config:
         with pytest.raises(ValueError, match="FP8.*Tensor Parallelism.*not yet supported"):
             JobConfig(
                 model=ModelConfig(dim=256, n_layers=4, n_heads=4, vocab_size=32000),
-                train=TrainConfig(mixed_precision="fp8"),
+                train=TrainConfig(compute_precision="fp8"),
                 distributed=DistributedConfig(tp=2, dp_shard=2),
             ).validate(world_size=4)
 
@@ -49,7 +49,7 @@ class TestFP8Config:
 
         config = JobConfig(
             model=ModelConfig(dim=256, n_layers=4, n_heads=4, vocab_size=32000),
-            train=TrainConfig(mixed_precision="fp8"),
+            train=TrainConfig(compute_precision="fp8"),
             distributed=DistributedConfig(dp_shard=4),
         )
         config.validate(world_size=4)
@@ -61,7 +61,7 @@ class TestFP8Config:
 
         config = JobConfig(
             model=ModelConfig(dim=72, n_layers=2, n_heads=4, vocab_size=256),
-            train=TrainConfig(mixed_precision=precision),
+            train=TrainConfig(compute_precision=precision),
         )
         if precision == "bf16":
             config.validate(world_size=1)
@@ -75,7 +75,7 @@ class TestFP8Config:
 
         JobConfig(
             model=ModelConfig(dim=64, n_layers=2, n_heads=8, n_kv_heads=1, vocab_size=256),
-            train=TrainConfig(mixed_precision="fp8"),
+            train=TrainConfig(compute_precision="fp8"),
         ).validate(world_size=1)
 
     @pytest.mark.parametrize(("batch_size", "ok"), [(1, False), (4, True)])
@@ -85,7 +85,7 @@ class TestFP8Config:
 
         config = JobConfig(
             model=ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=256, max_seq_len=128),
-            train=TrainConfig(mixed_precision="fp8", batch_size=batch_size, seq_len=100),
+            train=TrainConfig(compute_precision="fp8", batch_size=batch_size, seq_len=100),
         )
         if ok:
             config.validate(world_size=1)
