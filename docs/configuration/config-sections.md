@@ -303,6 +303,7 @@ DCP-based checkpointing.
 | `interval` | `int` | `1000` | save every N steps (outside any `dyn_ckpt_window`) |
 | `dyn_ckpt_window` | `DynamicCheckpointWindow \| None` | `None` | optional dense save phase; see [`[checkpoint.dyn_ckpt_window]`](#checkpointdyn_ckpt_window-dynamiccheckpointwindow) |
 | `async_mode` | `"disabled" \| "async" \| "async_with_pinned_mem"` | `"disabled"` | DCP async-save mode |
+| `wait_timeout_sec` | `float \| None` | `None` | seconds each wait for an async save's background write may take; a write still running then raises `CheckpointWriteTimeout`, naming its checkpoint, the save fails on every rank, and `latest` never names a step whose write did not finish. Keep it below `distributed.nccl_timeout_sec`. `None` waits as long as the write takes. Needs an async `async_mode` (see [DCP model § A bounded wait](../checkpointing/dcp-model.md#a-bounded-wait)) |
 | `keep_last_n` | `int` | `3` | retain the most recent N checkpoints (`<= 0` keeps all); steps saved by `dyn_ckpt_window` are always kept |
 | `load_path` | `str \| None` | `None` | checkpoint for training to start from while `dir` holds none (a warm start); once `dir` has a checkpoint, auto-resume loads that instead and rank 0 warns that `load_path` is not used, unless it names that checkpoint. `scripts/eval.py` and `scripts/generate.py` load `load_path` first |
 | `export_dtype` | `"float32" \| "bfloat16"` | `"bfloat16"` | dtype for HF exports via `scripts/convert_checkpoint.py dcp-to-hf` when its `--dtype` flag is not given; the flag wins and also takes `float16` (see [HuggingFace conversion](../checkpointing/hf-conversion.md#dtypes)) |
@@ -480,7 +481,9 @@ again once the encoder has reported its token count.
   [Validation rules](validation-rules.md#vlm-architectures-under-tensor-parallelism)).
   Under `cross_attention`, both resolved cross-attention head counts and
   the FFN width (`model.ffn_hidden_dim`, or the width derived from
-  `model.dim` when it is unset) must also divide by `tp`.
+  `model.dim` when it is unset) must also divide by `tp`. Under `moma`,
+  the expert width (`model.computed_expert_ffn_hidden_dim`) must divide by
+  `tp`, since every expert is split across the `tp` ranks.
 - `distributed.ep > 1` is refused for an arch whose config class keeps
   `supports_expert_parallel` off (`mot`, `moma`, and an arch a plugin
   registers with a class derived directly from `VLMConfig`, until that
@@ -549,7 +552,7 @@ generate (`is_generative` is `False`). MoMa needs `model.num_experts = 0` and
 | `moma_modalities` | `tuple[str, ...]` | `("image", "text")` | modality groups; at least two, `"image"` and `"text"` among them, without repeats |
 | `moma_experts_per_modality` | `dict[str, int]` | `{"image": 4, "text": 4}` | experts in each group: a positive count for every modality and no other keys |
 | `moma_capacity_factor` | `float` | `0.0` | each expert picks `ceil(factor × n)` of its group's `n` tokens in a batch, at least one and at most `n`; `0` → `1 / (experts in the group)`, the balanced load; must be `≥ 0` |
-| `moma_gumbel_noise` | `bool` | `True` | add Gumbel noise to the router logits in training |
+| `moma_gumbel_noise` | `bool` | `True` | add Gumbel noise to the router logits in training; under tensor parallelism every rank adds the noise of its group's first rank |
 
 ### `[[vlm.freeze]]`: `FreezeSpec`
 
@@ -702,7 +705,7 @@ type that uses it may sit in different layers: a TOML with
 
 Video input for a VLM run: the job trains on clips, each decoded into frames
 that the vision encoder and adapter process like images. Requires `[vlm]`,
-and so `[vision_encoder]`. Decoding needs PyAV (`uv sync --group video`); see
+and so `[vision_encoder]`. Decoding needs PyAV (`uv sync --extra video`); see
 [Train on video](../how-to/train-on-video.md).
 [`kempnerforge/config/video.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/video.py).
 

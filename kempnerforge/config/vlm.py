@@ -637,8 +637,10 @@ class MoMaConfig(VLMConfig):
 
     @property
     def supports_tensor_parallel(self) -> bool:
-        """The tensor-parallel plan shards the shared attention; each modality's expert
-        group stays whole on every tensor-parallel rank."""
+        """The tensor-parallel plan shards the shared attention and splits every expert's
+        hidden dim, which must divide by ``distributed.tp``. The routers stay whole, and in
+        training every tensor-parallel rank adds the routing noise of the group's first rank,
+        so all of them pick the same tokens."""
         return True
 
     @property

@@ -25,7 +25,7 @@ for micro_step in range(grad_accum_steps):       ── maybe_no_sync sets
 
 [EP] average_non_expert_grads_(model)
 grad_norm = clip_grad_norm_(model, grad_clip_norm)
-if NaN: drop the routers' counts, zero_grad, maybe stop, skip the update;
+if NaN: drop the routers' counts, zero_grad, on_nan_step, maybe stop, skip the update;
         still run freeze stages / phases, scheduler.step() and the shutdown check
 optimizer.step() ; [MoE] model.balance_routers()
 step += 1 ; freeze stages / phases due at step ; scheduler.step()
@@ -86,7 +86,13 @@ initializes the collaborators:
   streaming dataset, wrapped by `StreamingDataLoader` with no sampler.
   Both loaders are in
   [`kempnerforge.data`](https://github.com/KempnerInstitute/KempnerForge/tree/main/kempnerforge/data).
-  `ckpt_mgr.apply_dataloader_state` then hands the loader the position the
+- **Data-build agreement**: every rank reports, over the checkpoint
+  manager's gloo group (`ckpt_mgr.agree`), whether its pipeline built
+  with the data-parallel partition `get_dp_info` gives it and a sampler
+  that takes every data phase's weights (`check_phase_weights`), before
+  any rank goes on, so a build that fails on one rank stops every rank,
+  the others with an error naming it. Right after that agreement,
+  `ckpt_mgr.apply_dataloader_state` hands the loader the position the
   load kept; without that call `run_training_loop` stops before its first
   step.
 - **Eval dataloader and `torch.profiler`** (optional).
@@ -200,7 +206,9 @@ grad_norm = clip_grad_norm_(model, tc.grad_clip_norm)
 if not nan_detector.check_loss(avg_loss, step, grad_norm=grad_norm):
     _route_balance(session, step_ran=False)  # drops the sigmoid routers' counts
     optimizer.zero_grad()
-    if nan_detector.rollback_recommended:
+    stop = nan_detector.rollback_recommended
+    hook_runner.on_nan_step(NaNStepContext(step=step + 1, ...))
+    if stop:
         break
     step += 1
     _apply_step_transitions(session, step)   # freeze stages, then phases (section 9)
@@ -209,7 +217,7 @@ if not nan_detector.check_loss(avg_loss, step, grad_norm=grad_norm):
         session, step, tokens_seen, saved_this_step=False, nan_skipped=True
     ):
         break
-    continue                                 # no update, token count, metrics or hooks
+    continue                                 # no update, token count, metrics or on_step_end
 
 optimizer.step()
 _route_balance(session, step_ran=True)       # sigmoid routers balance (MoE)
@@ -229,8 +237,11 @@ parameters. Under pipeline parallelism `pipeline_step` also passes the PP
 group, so the norm covers every stage rather than this rank's own; under
 expert parallelism it reads the EP group from the model and covers every
 rank's experts. The NaN detector returns `False` on a NaN/Inf loss or
-gradient norm, and the loop zeroes the grads. A step that updates the
-model keeps its gradients until its hooks have run (section 10).
+gradient norm, and the loop zeroes the grads, then runs the
+`on_nan_step` hooks (see
+[Hooks § `NaNStepContext`](../training/hooks.md#nanstepcontext)). A
+step that updates the model keeps its gradients until its hooks have
+run (section 10).
 After `max_consecutive` NaN steps in a row the detector sets
 `rollback_recommended` and the loop stops; rolling back to an earlier
 checkpoint is manual (see
@@ -240,8 +251,8 @@ A skipped step still counts as a step (section 8): it applies the freeze
 stages and the phases (section 9) due at the new step, advances the LR
 schedule, and runs the shutdown check (section 11), so all three stay on
 the step counter. It skips the update, the token count
-(section 8), metrics and hooks (section 10), and the rest of the
-periodic work in section 11.
+(section 8), metrics and the `on_step_end` hooks (section 10), and the
+rest of the periodic work in section 11.
 
 Phase LR scaling applies *after* the scheduler: it multiplies the base
 LR that `scheduler.step()` just computed, with the `lr_scale` of the

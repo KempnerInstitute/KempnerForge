@@ -4,7 +4,8 @@
 with the checkpoint's model, scores it with the task's scorer and writes the
 task metrics and the per-row predictions. Under several processes each rank
 decodes its own batches of a split and rank 0 merges them, so the results are
-those of one process.
+those of one process. A scorer that rates a split's rows together
+(``Scorer.corpus``) rates them on rank 0 once they are merged.
 
 A row is scored as it is or counted under a reason, never changed to fit:
 
@@ -209,7 +210,8 @@ def evaluate_batch(
     ``question``, reference ``answers``, the decoded ``generation``, the
     ``prediction`` that was scored (the generation with special tokens skipped),
     whether the decode ``stopped`` on a stop
-    token, and its ``score``. A skipped row records the reason under ``skipped``.
+    token, and its ``score``, which ``score_corpus`` replaces for a scorer that
+    rates the split's rows together. A skipped row records the reason under ``skipped``.
     The rows are read and rendered by ``pool``, or by the calling thread without one.
 
     A reader with a ``reference`` method gives each row's reference to score
@@ -266,6 +268,35 @@ def merge_records(per_rank: Sequence[Sequence[Record]], rows: int) -> list[Recor
             "must be decoded exactly once"
         )
     return merged
+
+
+def score_corpus(task: EvalTask, reader: DocumentSource, records: Sequence[Record]) -> list[Record]:
+    """``records`` with the scores of a scorer that rates the split's rows together.
+
+    A scorer with a ``corpus`` (``cider``) rates the scored rows of ``records``
+    together, in row order, from each row's ``prediction`` and its reference as
+    ``evaluate_batch`` scores it: ``reader.reference(row)`` for a reader with a
+    ``reference`` method, else the row's ``answers``. Each scored row then
+    holds the score ``corpus`` gave it; the input records are not changed. The
+    records of any other scorer are returned as they are.
+    """
+    corpus = get_scorer(task.scorer).corpus
+    if corpus is None:
+        return list(records)
+    reference = getattr(reader, "reference", None)
+    scored = [record for record in records if "skipped" not in record]
+    scores = corpus(
+        [record["prediction"] for record in scored],
+        [record["answers"] if reference is None else reference(_row(record)) for record in scored],
+    )
+    by_row = {
+        _row(record): dict(score) if isinstance(score, Mapping) else score
+        for record, score in zip(scored, scores, strict=True)
+    }
+    return [
+        {**record, "score": by_row[_row(record)]} if _row(record) in by_row else record
+        for record in records
+    ]
 
 
 def summarize(task: EvalTask, records: Sequence[Record]) -> Record:
@@ -384,7 +415,7 @@ def evaluate_checkpoint(
         )
         summary = _on_rank_zero(
             rank,
-            partial(_finish_task, task, _gather(records), len(reader), output),
+            partial(_finish_task, task, reader, _gather(records), output),
             f"Writing the results of task {task.name!r}",
         )
         if summary is not None:
@@ -593,10 +624,14 @@ def _start(output: Path, checkpoint: str | Path) -> str:
 
 
 def _finish_task(
-    task: EvalTask, per_rank: Sequence[Sequence[Record]], rows: int, output: Path
+    task: EvalTask, reader: DocumentSource, per_rank: Sequence[Sequence[Record]], output: Path
 ) -> Record:
-    """Merge the ranks' records of ``task``, write its predictions and return its report."""
-    records = merge_records(per_rank, rows)
+    """Merge the ranks' records of ``task``, write its predictions and return its report.
+
+    The merged records are scored together first when the task's scorer rates
+    the split's rows together (``score_corpus``).
+    """
+    records = score_corpus(task, reader, merge_records(per_rank, len(reader)))
     summary = summarize(task, records)
     predictions = Path(PREDICTIONS_DIR) / f"{task.name}.jsonl"
     _write_whole(

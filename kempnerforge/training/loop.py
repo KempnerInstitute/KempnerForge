@@ -49,7 +49,7 @@ from kempnerforge.training.data_pipeline import DataPipeline, PhaseState, advanc
 from kempnerforge.training.eval import run_eval
 from kempnerforge.training.freeze import apply_freeze_specs, freeze_meta_at_step
 from kempnerforge.training.grad import maybe_no_sync
-from kempnerforge.training.hooks import HookRunner, StepContext
+from kempnerforge.training.hooks import HookRunner, NaNStepContext, StepContext
 from kempnerforge.training.optimizer import evaluation_point, module_learning_rates
 from kempnerforge.training.runtime import PipelineBundle, RuntimeContext, pp_group
 
@@ -217,6 +217,8 @@ class TrainingSession:
     documents_seen: int | None = None
     _batch_stream: BatchStream | None = field(default=None, init=False, repr=False)
     _dp_groups: tuple | None = field(default=None, init=False, repr=False)
+    _vote_seconds: float = field(default=0.0, init=False, repr=False)
+    _vote_count: int = field(default=0, init=False, repr=False)
 
     @property
     def batches(self) -> BatchStream:
@@ -927,6 +929,23 @@ def _apply_step_transitions(session: TrainingSession, step: int) -> None:
         session.batches.reset()
 
 
+def _record_vote(session: TrainingSession, seconds: float, step: int, *, log: bool) -> None:
+    """Add one shutdown vote's time; with ``log``, log the votes' mean and start over.
+
+    The mean, in milliseconds, of the votes since the last logged mean is logged at ``step``
+    as ``distributed/shutdown_vote_ms``. Without a control group the vote is this rank's own
+    flags, with no all-reduce to time, so nothing is recorded.
+    """
+    if session.control_group is None:
+        return
+    session._vote_seconds += seconds
+    session._vote_count += 1
+    if log:
+        mean_ms = 1000 * session._vote_seconds / session._vote_count
+        session.tracker.log_eval({"distributed/shutdown_vote_ms": mean_ms}, step)
+        session._vote_seconds, session._vote_count = 0.0, 0
+
+
 def _shutdown_if_requested(
     session: TrainingSession,
     step: int,
@@ -934,6 +953,7 @@ def _shutdown_if_requested(
     *,
     saved_this_step: bool,
     nan_skipped: bool = False,
+    log_vote: bool = False,
 ) -> bool:
     """Write the emergency checkpoint when a shutdown is pending on any rank.
 
@@ -962,11 +982,20 @@ def _shutdown_if_requested(
     gradient norm were finite) they are not, and their checkpoint would
     become ``latest`` and count toward ``keep_last_n``, which can prune the
     last good one.
+
+    The vote's all-reduce alone is timed, with ``time.perf_counter`` and no
+    synchronization added, so the time includes any wait for a rank that
+    reaches the vote later. With ``log_vote``, which the loop sets on a step
+    whose metrics were logged, the mean over the votes since the last logged
+    one is logged as ``distributed/shutdown_vote_ms`` (see ``_record_vote``).
     """
     session.shutdown_handler.reinstall()
     requested_here = session.shutdown_handler.should_shutdown()
     ckpt_mgr = session.checkpointer
-    requested, flushing = any_rank_each([requested_here, ckpt_mgr.flushing], session.control_group)
+    flags = [requested_here, ckpt_mgr.flushing]
+    start = time.perf_counter()
+    requested, flushing = any_rank_each(flags, session.control_group)
+    _record_vote(session, time.perf_counter() - start, step, log=log_vote)
     if not requested:
         if ckpt_mgr.has_pending_save and not flushing:
             with _logged_time(session.tracker, "checkpoint/wait_sec", step):
@@ -1033,6 +1062,9 @@ def run_training_loop(
     than ending as if it completed. The NaN stop, once
     ``nan_detector.rollback_recommended``, saves nothing either and returns:
     nothing rolls back, and the rollback to an earlier checkpoint is manual.
+    Every step skipped for a NaN/Inf loss or gradient norm runs the
+    ``on_nan_step`` hooks once its gradients are cleared, the step that trips
+    that stop included.
 
     Before anything else it raises ``RuntimeError`` when ``session.data`` has
     a loader and ``session.checkpointer`` still holds a data position that
@@ -1118,6 +1150,7 @@ def run_training_loop(
     owns_control_group = session.control_group is None
     if owns_control_group:
         session.control_group = new_control_group(config.distributed.nccl_timeout_sec)
+    session._vote_seconds, session._vote_count = 0.0, 0
 
     try:
         while step < tc.max_steps:
@@ -1135,7 +1168,20 @@ def run_training_loop(
             if not session.nan_detector.check_loss(result.loss, step, grad_norm=result.grad_norm):
                 _route_balance(session, step_ran=False)
                 optimizer.zero_grad()
-                if session.nan_detector.rollback_recommended:
+                stop = session.nan_detector.rollback_recommended
+                hooks.on_nan_step(
+                    NaNStepContext(
+                        step=step + 1,
+                        consecutive_nans=session.nan_detector.state.consecutive_nans,
+                        rollback_recommended=stop,
+                        loss=result.loss,
+                        grad_norm=result.grad_norm,
+                        model=model,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                    )
+                )
+                if stop:
                     logger.error(
                         f"Too many consecutive NaNs at step {step}: stopping without a "
                         "checkpoint. Nothing rolls back on its own; to roll back, resubmit "
@@ -1248,7 +1294,13 @@ def run_training_loop(
                     )
                 hooks.on_checkpoint_save(step, config.checkpoint.dir)
 
-            if _shutdown_if_requested(session, step, tokens_seen, saved_this_step=saved_this_step):
+            if _shutdown_if_requested(
+                session,
+                step,
+                tokens_seen,
+                saved_this_step=saved_this_step,
+                log_vote=step_metrics is not None,
+            ):
                 break
 
             if step >= tc.max_steps:

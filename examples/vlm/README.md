@@ -87,7 +87,7 @@ uv run python examples/vlm/train.py examples/vlm/configs/vlm_debug.toml \
     --train.max_steps=20 --checkpoint.dir=/your/run/dir
 ```
 
-Video needs PyAV: `uv sync --group video`.
+Video needs PyAV: `uv sync --extra video`.
 
 Tests: see [Tests](#tests) (they are outside the core
 `testpaths`, so run them by path).
@@ -222,14 +222,14 @@ example and is imported only by `eval.py` (or the tests), so
 `import kempnerforge` works without lmms-eval installed.
 
 **Video evaluation** additionally needs the `av` (PyAV) video-decoding
-dependency, which ships in the optional `video` group:
+dependency, which ships in the optional `video` extra:
 
 ```bash
-uv sync --group video
+uv sync --extra video
 ```
 
 PyAV's manylinux wheel bundles FFmpeg, so no system FFmpeg or CUDA libraries are
-required. (Image-only evaluation does not need this group.)
+required. (Image-only evaluation does not need this extra.)
 
 ### Usage
 
@@ -284,7 +284,7 @@ standard error and sample count) and `scores.json` are uploaded to the same run 
 evaluations never overwrite each other. No run is started, ended or edited.
 
 Publishing is on by default and `--no-publish` turns it off. It needs pandas and the MLflow
-client, which install with KempnerForge (`uv sync`, plus `--group video` for video tasks), and
+client, which install with KempnerForge (`uv sync`, plus `--extra video` for video tasks), and
 credentials for the run's tracking server, by any of the routes in
 [MLflow backend § Authentication](../../docs/metrics-and-profiling/mlflow.md#authentication).
 Publishing authenticates the way training does, so a route that trains also publishes, except
@@ -311,7 +311,7 @@ tests.
 When `--config` is a **video checkpoint** (its TOML has a `[video]` section), the
 harness evaluates lmms-eval *video* `generate_until` tasks: each request's video
 is decoded into frames and fed to the model as a single clip. This needs the `av`
-video group (see [Install lmms-eval](#install-lmms-eval)).
+video extra (see [Install lmms-eval](#install-lmms-eval)).
 
 ```bash
 uv run python examples/vlm/eval.py \

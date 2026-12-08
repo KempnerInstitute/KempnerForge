@@ -8,19 +8,19 @@ import os
 import statistics
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 from _gloo_ranks import exit_rank, gloo_group, held_store
-from evaluation import evaluator
+from evaluation import evaluator, readers
 from evaluation.checkpoint import load_model
 from evaluation.evaluator import (
     PROMPT_TOO_LONG,
@@ -35,10 +35,12 @@ from evaluation.evaluator import (
     evaluate_checkpoint,
     merge_records,
     read_row,
+    score_corpus,
     shard_batches,
     summarize,
     token_budgets,
 )
+from evaluation.extraction import AnswerExtractor
 from evaluation.generation import Generation, greedy_decode, stop_token_ids
 from evaluation.inputs import (
     RenderSettings,
@@ -46,7 +48,7 @@ from evaluation.inputs import (
     build_renderer,
     document_inputs,
 )
-from evaluation.scorers import SCORERS, Scorer, anls
+from evaluation.scorers import SCORERS, Scorer, anls, cider_d
 from evaluation.tasks import READERS, EvalTask, build_reader, load_tasks
 from image_text.document import Document, Turn
 from image_text.render import ChatRenderer, UnrenderableDocumentError
@@ -111,6 +113,71 @@ def _decoder(run: Run) -> Decoder:
 def _batch_records(run: Run, tasks: Path, batch: range) -> list[dict[str, Any]]:
     (task,) = load_tasks(tasks)
     return evaluate_batch(_decoder(run), task, build_reader(task), batch)
+
+
+MATHVISTA_PROBLEMS: list[dict[str, Any]] = [
+    {
+        "pid": "1",
+        "query": "which color is it ?",
+        "answer": "blue",
+        "question_type": "multi_choice",
+        "answer_type": "text",
+        "choices": ["red", "blue"],
+        "precision": None,
+    },
+    {
+        "pid": "2",
+        "query": "how many ?",
+        "answer": "3",
+        "question_type": "free_form",
+        "answer_type": "integer",
+        "choices": None,
+        "precision": None,
+    },
+    {
+        "pid": "3",
+        "query": "how many ?",
+        "answer": "2",
+        "question_type": "free_form",
+        "answer_type": "integer",
+        "choices": None,
+        "precision": None,
+    },
+    {
+        "pid": "4",
+        "query": "is it a cat ?",
+        "answer": "no",
+        "question_type": "multi_choice",
+        "answer_type": "text",
+        "choices": ["yes", "no"],
+        "precision": None,
+    },
+]
+NUMBER_WORDS = {"one": "1", "two": "2", "three": "3"}
+
+
+def _mathvista_task(split: Path) -> Path:
+    path = split.with_suffix(".toml")
+    path.write_text(
+        '[[tasks]]\nname = "mathvista"\nreader = "mathvista"\nscorer = "mathvista_accuracy"\n'
+        f'max_new_tokens = 4\n\n[tasks.reader_args]\nannotation_file = "{split}"\n'
+    )
+    return path
+
+
+def _number_words(question: str, reply: str) -> str:
+    return NUMBER_WORDS.get(reply, reply)
+
+
+def _load_nowhere(device: torch.device) -> Any:
+    raise OSError("the extractor is not on this node")
+
+
+def _replies(run: Run, words: list[list[str]]) -> Callable[..., list[Generation]]:
+    """A stand-in for ``greedy_decode`` that gives row ``i`` of a batch the words ``words[i]``."""
+    tokenizer = build_renderer(run.config).tokenizer
+    ids = [tuple(tokenizer.convert_tokens_to_ids(reply)) for reply in words]
+    return lambda model, rows, **kwargs: [Generation(ids[i], True) for i in range(len(rows))]
 
 
 class _NamesItsRow(list):
@@ -479,6 +546,47 @@ class TestEvaluateBatch:
         evaluate_batch(_decoder(run), task, build_reader(task), range(2))
         assert seen == [["reference 0"], ["reference 1"]]
 
+    def test_a_mathvista_split_is_scored_against_its_problems(
+        self,
+        run: Run,
+        write_mathvista: Callable[..., Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        asked: list[tuple[str, str]] = []
+
+        def extract(question: str, reply: str) -> str:
+            asked.append((question, reply))
+            return _number_words(question, reply)
+
+        monkeypatch.setattr(readers, "bigbird_extractor", lambda device: extract)
+        monkeypatch.setattr(
+            evaluator, "greedy_decode", _replies(run, [["blue"], ["three"], ["one"], []])
+        )
+        (task,) = load_tasks(_mathvista_task(write_mathvista(MATHVISTA_PROBLEMS)))
+        records = evaluate_batch(_decoder(run), task, build_reader(task), range(4))
+        assert [record["prediction"] for record in records] == ["blue", "three", "one", ""]
+        assert [record["score"] for record in records] == [1.0, 1.0, 0.0, 1.0]
+        assert [record["answers"] for record in records] == [["blue"], ["3"], ["2"], ["no"]]
+        assert asked == [("how many ?", "three"), ("how many ?", "one")]
+
+    def test_the_extractor_loads_only_when_a_reply_needs_it(
+        self,
+        run: Run,
+        write_mathvista: Callable[..., Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(
+            readers, "bigbird_extractor", lambda device: AnswerExtractor(device, _load_nowhere)
+        )
+        (task,) = load_tasks(_mathvista_task(write_mathvista(MATHVISTA_PROBLEMS)))
+        reader, decoder = build_reader(task), _decoder(run)
+        monkeypatch.setattr(evaluator, "greedy_decode", _replies(run, [["blue"], []]))
+        records = evaluate_batch(decoder, task, reader, range(0, 4, 3))
+        assert [record["score"] for record in records] == [1.0, 1.0]
+        monkeypatch.setattr(evaluator, "greedy_decode", _replies(run, [["three"]]))
+        with pytest.raises(OSError, match="the extractor is not on this node"):
+            evaluate_batch(decoder, task, reader, range(1, 2))
+
     def test_a_missing_image_file_fails(self, run: Run, write_task: Callable[..., Path]) -> None:
         tasks = write_task(rows=2)
         (tasks.parent / tasks.stem / "1.png").unlink()
@@ -567,6 +675,163 @@ class TestSummarize:
         records = [{"row": 0, "skipped": UNREADABLE_ROW}, {"row": 1, "skipped": PROMPT_TOO_LONG}]
         with pytest.raises(ValueError, match="task 'docvqa': none of its 2 rows was scored"):
             summarize(self.TASK, records)
+
+
+CAPTION_PROMPT = "what is shown in the image ?"
+OTHER_CAPTIONS = (
+    "a red square",
+    "a blue circle left of a green square",
+    "two big dogs and one small cat",
+    "it is a bird",
+    "a small blue square",
+)
+
+
+def _caption_task(
+    tmp_path: Path, captions: Sequence[Sequence[str]], name: str = "captions"
+) -> Path:
+    """Writes a split in the Karpathy val layout, image ``i`` with ``captions[i]``, and its task."""
+    root = tmp_path / name
+    root.mkdir()
+    rows = []
+    for row, texts in enumerate(captions):
+        Image.new("RGB", (8, 6), (40 * row % 256, 90, 25 * row % 256)).save(root / f"{row}.png")
+        rows.append({"image": f"{row}.png", "caption": list(texts)})
+    (root / "annotations.json").write_text(json.dumps(rows))
+    path = tmp_path / f"{name}.toml"
+    path.write_text(
+        f'[[tasks]]\nname = "{name}"\nreader = "coco_captions"\nscorer = "cider"\n'
+        f"max_new_tokens = 6\n\n[tasks.reader_args]\n"
+        f'annotation_file = "{root / "annotations.json"}"\nimage_root = "{root}"\n'
+        f'prompt = "{CAPTION_PROMPT}"\n'
+    )
+    return path
+
+
+def _captions_with_the_runs_own(run: Run, tmp_path: Path, rows: int) -> list[list[str]]:
+    """Five captions for each of ``rows`` images, one of them the run's own for every second image.
+
+    The run's caption of an image is what it decodes for it, so those rows share
+    n-grams with their references and score above 0.
+    """
+    first = _caption_task(tmp_path, [OTHER_CAPTIONS] * rows, name="first")
+    _evaluate(run, first, tmp_path / "first-results")
+    records = _predictions(tmp_path / "first-results", "first")
+    decoded = [record["prediction"].strip() for record in records]
+    own = [row for row in range(0, rows, 2) if decoded[row]]
+    assert own
+    return [
+        [decoded[row], *OTHER_CAPTIONS[1:]] if row in own else list(OTHER_CAPTIONS)
+        for row in range(rows)
+    ]
+
+
+class TestScoreCorpus:
+    CAPTIONS = EvalTask(
+        "captions",
+        "coco_captions",
+        "cider",
+        6,
+        {"annotation_file": "a", "image_root": "b", "prompt": CAPTION_PROMPT},
+    )
+    RECORDS = (
+        {
+            "row": 0,
+            "prediction": "a red square",
+            "answers": ["a red square", "a square"],
+            "score": 0.0,
+            "stopped": True,
+        },
+        {"row": 1, "skipped": UNREADABLE_ROW},
+        {
+            "row": 2,
+            "prediction": "a blue circle",
+            "answers": ["a blue circle"],
+            "score": 0.0,
+            "stopped": False,
+        },
+        {
+            "row": 3,
+            "prediction": "two dogs",
+            "answers": ["one cat", "two dogs"],
+            "score": 0.0,
+            "stopped": True,
+        },
+    )
+
+    def _with(self, monkeypatch: pytest.MonkeyPatch, scorer: Scorer) -> EvalTask:
+        monkeypatch.setitem(SCORERS, "together", scorer)
+        return dataclasses.replace(self.CAPTIONS, scorer="together")
+
+    def test_the_scored_rows_are_scored_together_and_the_skipped_ones_kept(self) -> None:
+        records = [dict(record) for record in self.RECORDS]
+        rescored = score_corpus(self.CAPTIONS, [], records)
+        scored = [records[0], records[2], records[3]]
+        expected = cider_d([r["prediction"] for r in scored], [r["answers"] for r in scored])
+        assert min(expected) > 0.0
+        assert [record.get("score") for record in rescored] == [
+            expected[0],
+            None,
+            expected[1],
+            expected[2],
+        ]
+        assert [{**r, "score": 0.0} if "score" in r else r for r in rescored] == records
+        assert records == list(self.RECORDS)
+
+    def test_a_scorer_without_a_corpus_leaves_the_records_as_they_are(self) -> None:
+        assert score_corpus(TestSummarize.TASK, [], self.RECORDS) == list(self.RECORDS)
+
+    def test_a_reader_with_references_is_scored_against_them(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Referenced(list):
+            def reference(self, row: int) -> list[str]:
+                return [f"reference {row}"]
+
+        seen: list[Any] = []
+
+        def corpus(predictions: Sequence[str], references: Sequence[Any]) -> list[float]:
+            seen.append((list(predictions), list(references)))
+            return [1.0] * len(predictions)
+
+        task = self._with(monkeypatch, Scorer(lambda prediction, reference: 0.0, corpus=corpus))
+        rescored = score_corpus(task, Referenced(), self.RECORDS)
+        assert seen == [
+            (
+                ["a red square", "a blue circle", "two dogs"],
+                [["reference 0"], ["reference 2"], ["reference 3"]],
+            )
+        ]
+        assert [record.get("score") for record in rescored] == [1.0, None, 1.0, 1.0]
+
+    def test_a_corpus_may_score_named_components(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def corpus(predictions: Sequence[str], references: Sequence[Any]) -> list[Any]:
+            return [MappingProxyType({"exact": 1.0, "close": 0.5})] * len(predictions)
+
+        task = self._with(monkeypatch, Scorer(lambda prediction, reference: {}, corpus=corpus))
+        rescored = score_corpus(task, [], self.RECORDS)
+        assert [record.get("score") for record in rescored] == [
+            {"exact": 1.0, "close": 0.5},
+            None,
+            {"exact": 1.0, "close": 0.5},
+            {"exact": 1.0, "close": 0.5},
+        ]
+        assert json.loads(json.dumps(rescored)) == rescored
+        assert summarize(task, rescored)["metrics"] == {"exact": 1.0, "close": 0.5}
+
+    def test_a_corpus_must_score_every_scored_row(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        task = self._with(
+            monkeypatch,
+            Scorer(lambda prediction, reference: 0.0, corpus=lambda predictions, references: [1.0]),
+        )
+        with pytest.raises(ValueError):
+            score_corpus(task, [], self.RECORDS)
+
+    def test_a_split_with_no_scored_row_is_left_for_summarize_to_refuse(self) -> None:
+        records = [{"row": 0, "skipped": UNREADABLE_ROW}]
+        assert score_corpus(self.CAPTIONS, [], records) == records
+        with pytest.raises(ValueError, match="task 'captions': none of its 1 rows was scored"):
+            summarize(self.CAPTIONS, records)
 
 
 class TestClearResults:
@@ -872,6 +1137,46 @@ class TestEvaluateCheckpoint:
         assert merged == _predictions(tmp_path / "reference")
         summary = {**summarize(task, merged), "predictions": "predictions/docvqa.jsonl"}
         assert summary == reference["tasks"]["docvqa"]
+
+    def test_a_caption_task_scores_its_rows_with_the_weights_of_the_whole_split(
+        self, run: Run, tmp_path: Path
+    ) -> None:
+        captions = _captions_with_the_runs_own(run, tmp_path, rows=6)
+        output = tmp_path / "results"
+        results = _evaluate(run, _caption_task(tmp_path, captions), output, batch_size=4)
+        rows = _predictions(output, "captions")
+        scores = cider_d([row["prediction"] for row in rows], [row["answers"] for row in rows])
+        assert [(row["question"], row["answers"]) for row in rows] == [
+            (CAPTION_PROMPT, texts) for texts in captions
+        ]
+        assert [row["score"] for row in rows] == scores
+        assert max(scores) > 0.0
+        assert results["tasks"]["captions"]["metrics"] == {"score": statistics.fmean(scores)}
+        assert json.loads((output / "metrics.json").read_text()) == {
+            "captions/score": statistics.fmean(scores)
+        }
+
+    @pytest.mark.parametrize(("world_size", "batch_size"), [(2, 1), (3, 2)])
+    def test_the_shards_of_any_number_of_ranks_score_a_caption_task_as_one_rank(
+        self, run: Run, tmp_path: Path, world_size: int, batch_size: int
+    ) -> None:
+        tasks = _caption_task(tmp_path, _captions_with_the_runs_own(run, tmp_path, rows=7))
+        reference = _evaluate(run, tasks, tmp_path / "reference", batch_size=4)
+        (task,) = load_tasks(tasks)
+        per_rank = [
+            [
+                record
+                for batch in shard_batches(7, batch_size, rank, world_size)
+                for record in _batch_records(run, tasks, batch)
+            ]
+            for rank in range(world_size)
+        ]
+        merged = merge_records(per_rank, 7)
+        assert {record["score"] for record in merged} == {0.0}
+        rescored = score_corpus(task, build_reader(task), merged)
+        assert rescored == _predictions(tmp_path / "reference", "captions")
+        summary = {**summarize(task, rescored), "predictions": "predictions/captions.jsonl"}
+        assert summary == reference["tasks"]["captions"]
 
     def test_an_unsupported_config_is_refused_before_anything_is_read(
         self, write_config: Callable[..., Path], write_task: Callable[..., Path], tmp_path: Path
@@ -1227,7 +1532,20 @@ def _evaluate_on_rank(
     evaluator.publish_metrics = publish
     evaluator.init_distributed = start_group
     evaluator.destroy_distributed = group.close
-    if rank == broken_rank:
+    if broken == "extractor":
+        from transformers import AutoTokenizer
+
+        tokenizer_path = load_config(config, cli_args=[]).data.tokenizer_path
+        three = AutoTokenizer.from_pretrained(tokenizer_path).convert_tokens_to_ids("three")
+        evaluator.greedy_decode = lambda model, rows, **kwargs: [
+            Generation((three,), True) for _ in rows
+        ]
+        readers.bigbird_extractor = (
+            partial(AnswerExtractor, load=_load_nowhere)
+            if rank == broken_rank
+            else lambda device: _number_words
+        )
+    elif rank == broken_rank:
         if broken == "split":
             evaluator.build_reader = open_split
         else:
@@ -1307,6 +1625,19 @@ class TestSeveralRanks:
             json.loads((output / "metrics.json").read_text()),
         ]
 
+    def test_two_ranks_score_a_caption_task_as_one_process(self, run: Run, tmp_path: Path) -> None:
+        """Rank 0 scores the merged rows together, so the split's weights are one process's."""
+        tasks = _caption_task(tmp_path, _captions_with_the_runs_own(run, tmp_path, rows=7))
+        _evaluate(run, tasks, tmp_path / "one" / "results", batch_size=2)
+        output = tmp_path / "ranks" / "results"
+        output.parent.mkdir()
+        assert _spawn_ranks(2, run, tasks, output) == ["finished"] * 2
+        for name in ("results.json", "metrics.json", "predictions/captions.jsonl"):
+            assert (output / name).read_bytes() == (
+                tmp_path / "one" / "results" / name
+            ).read_bytes()
+        assert max(row["score"] for row in _predictions(output, "captions")) > 0.0
+
     def test_a_finished_rank_skips_the_interpreter_shutdown(
         self, run: Run, write_task: Callable[..., Path], tmp_path: Path
     ) -> None:
@@ -1351,6 +1682,20 @@ class TestSeveralRanks:
         assert first == "RuntimeError: Preparing the evaluation failed on ranks [1]"
         assert second == "OSError: the tokenizer is not on this node"
         assert not output.exists()
+        assert not list(output.parent.glob("published-*"))
+
+    def test_an_extractor_one_rank_cannot_load_fails_every_rank(
+        self, run: Run, write_mathvista: Callable[..., Path], tmp_path: Path
+    ) -> None:
+        """Rows 2 and 3 are rank 1's, and their replies need the extractor rank 1 cannot load."""
+        problem = MATHVISTA_PROBLEMS[1]
+        tasks = _mathvista_task(write_mathvista([{**problem, "pid": str(row)} for row in range(4)]))
+        output = tmp_path / "ranks" / "results"
+        output.parent.mkdir()
+        first, second = _spawn_ranks(2, run, tasks, output, broken_rank=1, broken="extractor")
+        assert first == "RuntimeError: Evaluating task 'mathvista' failed on ranks [1]"
+        assert second == "OSError: the extractor is not on this node"
+        assert not (output / "results.json").exists()
         assert not list(output.parent.glob("published-*"))
 
     def test_a_marker_rank_zero_cannot_remove_fails_every_rank(

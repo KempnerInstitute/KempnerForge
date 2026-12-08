@@ -110,7 +110,8 @@ CSV manifests under `raw/<dataset_name>/data/<split>/partitions/` and `.mp4`
 files under `raw/videos/<split>/`.
 
 Decoding uses **PyAV**, an **optional** dependency (its wheel bundles FFmpeg, so
-no system FFmpeg is required): install it with `uv sync --group video`. It is
+no system FFmpeg is required): install it with `uv sync --extra video`, or ask
+for `kempnerforge[video]` in a project that depends on KempnerForge. It is
 imported lazily, so the package imports without `av` and only actual decoding
 requires it.
 

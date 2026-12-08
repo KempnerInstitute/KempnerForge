@@ -16,7 +16,7 @@ examples/image_understanding/
 ├── evaluate_checkpoint.py   # evaluation entry point (below)
 ├── mixture.py            # packed loader over a mixture of image-text sources
 ├── configs/
-│   ├── eval_tasks.toml   # the board's evaluation tasks, with placeholder paths
+│   ├── eval_tasks.toml   # the board's evaluation tasks, RealWorldQA and MathVista, with placeholder paths
 │   ├── evaluate_checkpoint.sbatch   # sample job script for evaluating one checkpoint
 │   ├── qwen3_0.6b_siglip2_p16_512_stage1.toml          # stage 1 on DataComp captions
 │   └── qwen3_0.6b_siglip2_p16_512_tile3x3_stage2.toml  # stage 2 on the packed mixture
@@ -358,8 +358,8 @@ uv run python examples/vlm/scripts/convert_hf_backbone.py \
 ```
 
 The run takes 4 nodes of 4 GPUs. Launch it the way `scripts/slurm/multinode.sh`
-does, with one task per GPU and that script's `MASTER_ADDR`, `MASTER_PORT` and
-NCCL settings, running the example's entry point:
+does, with one task per GPU and that script's `MASTER_ADDR`, `MASTER_PORT`,
+NCCL and glibc malloc settings, running the example's entry point:
 
 ```bash
 srun --kill-on-bad-exit=1 uv run python examples/image_understanding/train.py \
@@ -424,6 +424,12 @@ srun --kill-on-bad-exit=1 uv run python examples/image_understanding/train.py \
 ```
 
 From a converted `.pt`, pass `--checkpoint.load_path=/your/init/checkpoint` instead.
+
+Keep the launch scripts' malloc settings (`MALLOC_MMAP_THRESHOLD_=1048576`,
+`MALLOC_TRIM_THRESHOLD_=4194304`) in this run's environment: without them each loader
+worker keeps the heap its tiling temporaries grew, and its memory rises with every sample
+until the node runs out of host memory hours into the run
+([Environment variables](../../docs/reference/environment-variables.md#glibc-malloc-loader-worker-memory)).
 
 The mixture file and the run's settings for it (`[vlm]`, `data.pack_sequences`,
 `train.batch_size = 1`) are checked before training starts. The run saves every
@@ -508,8 +514,10 @@ skipped and nothing else cleaned up; the scorers normalize their own input. The
 predictions file keeps the raw `generation` beside it.
 
 A task's metrics are over its scored rows, with the counts beside them. A
-missing image file, a task whose cap leaves no room for any prompt, or a task
-with no scored row fails the run.
+scorer that rates a split's rows together, as `cider` does, rates them on
+rank 0 once they are merged, and each row's record then holds the score it got
+among them. A missing image file, a task whose cap leaves no room for any
+prompt, or a task with no scored row fails the run.
 
 ```
 /your/results/dir/
@@ -688,6 +696,18 @@ scorer.
   solution's `####`, and MMLU's question lists the options as `A.` to `D.`,
   then "Answer with the letter of the correct option.", answered by the letter.
   `testbed.py`'s `aokvqa` reads A-OKVQA with every direct answer kept.
+  `mathvista` reads a MathVista split's parquet file as Hugging Face publishes
+  it (`AI4Math/MathVista`, whose `testmini` split holds the 1,000 problems with
+  answers; CC BY-SA 4.0, for use as a test set only), images included, so
+  nothing is converted first. A problem asks its `query`, the question with its
+  hint and lettered options, as the recipe asks it, and `reference(row)` is the
+  problem (`MathVistaReference`): its answer, question and answer types,
+  options, precision and query. Every row is checked as the file loads, so a
+  split without answers, as the test split is, or a problem the scorer could not
+  score is refused with its `pid` named; an image that does not decode is passed
+  over. Its `extractor_device` (`cpu` by default, or a CUDA device) is where the
+  answer extractor of `mathvista_accuracy` runs; any other device, or a CUDA
+  device the process does not have, is refused before the split is read.
 - `scorers.py`: a scorer rates one prediction against a sample's reference
   answers with a value in [0, 1], and a task's score is the mean over its
   samples. A reader with a `reference(row)` method gives the reference instead.
@@ -695,6 +715,23 @@ scorer.
   a non-empty sequence of `str`; anything else raises before any scoring, naming
   the argument. `get_scorer` returns one by name; its `score` rates a sample and its
   `aggregate` turns a task's sample scores into the task's metrics.
+  - `cider` (COCO Captions, Flickr30k): CIDEr-D (Vedantam, Zitnick and Parikh,
+    CVPR 2015) with n-grams of one to four words and sigma 6: n-gram counts
+    weighted by inverse document frequency over the references of the split's
+    scored rows, compared for each n as a cosine with the prediction's counts
+    clipped to the reference's, a Gaussian penalty on the difference in length,
+    averaged over the references and the four n, times 10. The weights need
+    every row, so the rows are scored together on rank 0 once they are merged
+    (the scorer's `corpus`): each row's record holds its own CIDEr-D under the
+    split's weights, and the task's score, the mean of the rows', is the
+    split's CIDEr-D. It can exceed 1, and a split of one row scores 0. As in
+    the recipe, the prediction and the references are split on whitespace as
+    written, so case and punctuation count (`yak.` is not `yak`); the standard
+    COCO caption evaluation first lowercases them and drops punctuation with
+    its PTB tokenizer, so these numbers differ from its. On the same raw
+    strings they match pycocoevalcap's `Cider`. The `coco_captions` reader asks
+    each image the task's `prompt` and keeps all of its captions as the
+    references.
   - `vqa_accuracy` (VQAv2, TextVQA): each annotator is left out in turn, the
     prediction scores `min(1, m / 3)` against the `m` remaining annotators who
     gave the same answer, and the score is the mean over those rounds, after the
@@ -749,11 +786,54 @@ scorer.
     reference.
   - `choice_letter` (MMLU): 1 when the first standalone capital `A` to `D` is the
     reference letter.
+  - `mathvista_accuracy` (MathVista): 1 when the answer a reply gives, extracted
+    and normalized after MathVista's `extract_answer.py` and
+    `calculate_score.py`, is the reference answer. An empty reply gives no
+    answer; a multiple-choice reply that is exactly an option, or the reply to an
+    integer or float problem that `int` or `float` reads whole, is taken as it
+    is; any other reply goes to an extractive question-answering model,
+    `google/bigbird-base-trivia-itc`, asked the problem's query with the reply as
+    the context. Then for multiple choice an option's letter, or the letter in
+    `(b)`, gives that option and anything else the option the fewest Levenshtein
+    edits away, so an empty reply picks the shortest option; an integer answer is
+    read through `float` and truncated, a float answer rounded to its precision,
+    and a list answer kept as extracted. As in the recipe, which departs from the
+    official code here, the model replaces the official GPT-4 extraction, a
+    failed extraction stops the evaluation instead of giving no answer, and the
+    answers are compared as text. The model's files (about 530 MB, at a pinned
+    revision) are downloaded to the Hugging Face cache the first time a MathVista
+    task is evaluated: every rank fetches them once it has checked the task's
+    split, in the step where it fetches the tokenizer, before anything is
+    decoded, and a download that fails stops the evaluation there on every rank.
+    As with the tokenizer, a rank whose download blocks holds the others in that
+    step, so for a run over several nodes fetch the files beforehand
+    (`EXTRACTOR_MODEL`, `EXTRACTOR_REVISION` and `EXTRACTOR_FILES` in
+    `extraction.py`). Each rank loads the model from them when one of its rows
+    first needs it, as each rank scores its own rows; a reply needing no
+    extraction loads nothing, and MathVista tasks on the same device share one
+    extractor (a bare `cuda` is the rank's current CUDA device), so a process
+    loads the model at most once per device. A question over 3,964 tokens with
+    a reply too long to fit one window beside it, on which the tokenizer would
+    abort (or, from 4,093 question tokens, raise its own truncation error), gets
+    a plain error from the extractor instead (testmini's longest query is 281
+    tokens).
+    transformers 5 has
+    no question-answering pipeline, so `extraction.py` reads the span as the
+    transformers 4 pipeline the recipe calls does, with the same tokenizer, built
+    from the model's SentencePiece file with `protobuf` (the `sentencepiece`
+    package is not needed). Two things differ from the recipe: the model attends
+    fully at every length, where BigBird's block-sparse attention turns full only
+    from its first short input, which made the recipe's extraction depend on the
+    order rows are scored in; and a reply of only whitespace gives no answer,
+    where the recipe's pipeline finds none and the recipe stops the evaluation.
 
-`configs/eval_tasks.toml` is a sample with VQAv2 (10), the nine tasks of the
+`configs/eval_tasks.toml` is a sample with COCO Captions (Karpathy val, 5,000
+images) and Flickr30k (val, 1,014 images), each capped at the recipe's 100 and
+asked "Provide a short caption for the image.", as the training mixtures ask
+for a caption, VQAv2 (10), the nine tasks of the
 board, with its caps: A-OKVQA 10, DocVQA 50, TextVQA 75, ChartQA human and
-machine 50, PixMo pointing 75 and counting 20, GSM8K 256 and MMLU 10, and
-RealWorldQA (16). The
+machine 50, PixMo pointing 75 and counting 20, GSM8K 256 and MMLU 10,
+RealWorldQA (16), and MathVista testmini (the recipe's 100). The
 PixMo caps are short for answers in the trained point-then-count format, which
 lists a point tag before the count (two to ten objects take about 50 to 180
 tokens with Qwen3's tokenizer), so such answers are cut before their count or
@@ -796,7 +876,9 @@ the pinned revision.
 
 A reader is an entry of `READERS` and a scorer an entry of `SCORERS`, so a new
 one is added there. A scorer may report several named components per sample and
-aggregate them its own way; the default is the mean of each component.
+aggregate them its own way; the default is the mean of each component. A scorer
+whose sample scores depend on the whole split, as CIDEr-D's do, sets `corpus`,
+which rates the split's scored rows together on rank 0.
 
 ## Roadmap
 

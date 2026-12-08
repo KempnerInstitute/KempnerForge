@@ -13,6 +13,17 @@ resolution-markers = [
     "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
+[manifest]
+build-constraints = [
+    { name = "editables", specifier = "==0.6" },
+    { name = "hatchling", specifier = "==1.33.0" },
+    { name = "packaging", specifier = "==26.4" },
+    { name = "pathspec", specifier = "==1.1.1" },
+    { name = "pluggy", specifier = "==1.7.0" },
+    { name = "tomlkit", specifier = "==0.15.3" },
+    { name = "trove-classifiers", specifier = "==2026.9.21.13" },
+]
+
 [[package]]
 name = "absl-py"
 version = "2.4.0"
@@ -1425,6 +1436,11 @@ dependencies = [
     { name = "wandb" },
 ]
 
+[package.optional-dependencies]
+video = [
+    { name = "av" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "ipykernel" },
@@ -1451,11 +1467,12 @@ eval = [
     { name = "pandas" },
 ]
 video = [
-    { name = "av" },
+    { name = "kempnerforge", extra = ["video"] },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "av", marker = "extra == 'video'", specifier = ">=17.1.0" },
     { name = "databricks-sdk", specifier = ">=0.103.0" },
     { name = "datasets", specifier = ">=3.5.1" },
     { name = "mlflow-skinny", specifier = ">=3.1" },
@@ -1473,6 +1490,7 @@ requires-dist = [
     { name = "transformers", specifier = ">=5.4.0" },
     { name = "wandb", specifier = ">=0.17.2" },
 ]
+provides-extras = ["video"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1497,7 +1515,7 @@ docs = [
     { name = "sphinx-copybutton", specifier = ">=0.5" },
 ]
 eval = [{ name = "pandas" }]
-video = [{ name = "av", specifier = ">=17.1.0" }]
+video = [{ name = "kempnerforge", extras = ["video"] }]
 
 [[package]]
 name = "kiwisolver"

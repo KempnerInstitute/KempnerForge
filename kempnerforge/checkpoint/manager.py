@@ -112,7 +112,7 @@ from kempnerforge.data.dataloader import (
     StatefulDataLoader,
     StreamingDataLoader,
 )
-from kempnerforge.distributed.utils import agree_across_ranks
+from kempnerforge.distributed.utils import agree_across_ranks, run_keeping_own_error
 
 logger = logging.getLogger(__name__)
 
@@ -1618,7 +1618,9 @@ class CheckpointManager:
             Required for every module ``lr_multipliers`` lists.
         group_timeout_sec: Collective timeout of the gloo group the manager creates to order
             its saves across ranks, ``distributed.nccl_timeout_sec`` in training. None leaves
-            PyTorch's default.
+            PyTorch's default. It also bounds the agreement that follows each wait for an
+            async write, so with ``checkpoint.wait_timeout_sec`` a rank that never reaches it
+            cannot hold the others there longer.
     """
 
     def __init__(
@@ -1656,7 +1658,9 @@ class CheckpointManager:
         self.base_dir = Path(config.dir)
         self._rank = dist.get_rank() if dist.is_initialized() else 0
         self._world_size = dist.get_world_size() if dist.is_initialized() else 1
-        self._async_ckpt = AsyncCheckpointer(mode=config.async_mode)
+        self._async_ckpt = AsyncCheckpointer(
+            mode=config.async_mode, wait_timeout_sec=config.wait_timeout_sec
+        )
         self._process_group = process_group
         self._pp_rank = pp_rank
         self._pp_size = pp_size
@@ -1854,9 +1858,12 @@ class CheckpointManager:
 
         On a failure every rank first settles the checkpoint still waiting for its
         ``latest`` commit: rank 0 commits it when every rank's write of it ended well, and
-        it is dropped when any rank's failed. Then a rank with an error re-raises its own,
-        and every other rank raises a ``RuntimeError`` naming the ranks that failed (see
-        ``agree``).
+        it is dropped when any rank's failed, or was still running when the wait for it ran
+        out of ``checkpoint.wait_timeout_sec`` (``CheckpointWriteTimeout``). Then a rank with
+        an error re-raises its own, and every other rank raises a ``RuntimeError`` naming the
+        ranks that failed (see ``agree``). If the all-reduce itself raises, that checkpoint
+        stays pending, and a rank with an error still raises its own, with the all-reduce's
+        failure in a note (see ``run_keeping_own_error``).
         """
         own = error if error is not None else flush_error
         if error is not None and flush_error is not None:
@@ -1871,7 +1878,9 @@ class CheckpointManager:
             rank = dist.get_rank(self._sync_group)
             flags[0, rank] = int(own is not None)
             flags[1, rank] = int(flush_failed)
-            dist.all_reduce(flags, group=self._sync_group)
+            run_keeping_own_error(
+                lambda: dist.all_reduce(flags, group=self._sync_group), own, "Checkpoint save"
+            )
             failed = flags[0].nonzero().flatten().tolist()
             flush_failed = bool(flags[1].any())
         if own is None and not failed:
@@ -1978,7 +1987,9 @@ class CheckpointManager:
         A rank that cannot list its entries still enters every collective, sending why in
         their place, and rank 0 still broadcasts a verdict when comparing them fails, with why
         in its place: the rank that failed raises its own error and every other rank a
-        ``RuntimeError`` naming it.
+        ``RuntimeError`` naming it. If one of these collectives itself raises, a rank with an
+        error still raises its own, as rank 0 does its refusal, with the collective's failure
+        in a note (see ``run_keeping_own_error``).
 
         Raises:
             ValueError: The checkpoint does not fit the model.
@@ -2003,7 +2014,11 @@ class CheckpointManager:
         gathered: list[Any] | None = [mine]
         if distributed:
             gathered = [None] * dist.get_world_size(self._sync_group) if self._rank == 0 else None
-            dist.gather_object(mine, gathered, dst=0, group=self._sync_group)
+            run_keeping_own_error(
+                lambda: dist.gather_object(mine, gathered, dst=0, group=self._sync_group),
+                local_error,
+                "Checkpoint load",
+            )
         outcome: list[Exception | None] = [None]
         comparison_error: Exception | None = None
         if gathered is not None:
@@ -2017,7 +2032,12 @@ class CheckpointManager:
                     f"{type(e).__name__}: {_error_text(e)}"
                 )
         if distributed:
-            dist.broadcast_object_list(outcome, src=0, group=self._sync_group)
+            own = local_error if local_error is not None else comparison_error
+            run_keeping_own_error(
+                lambda: dist.broadcast_object_list(outcome, src=0, group=self._sync_group),
+                own if own is not None else outcome[0],
+                "Checkpoint load",
+            )
         for error in (local_error, comparison_error, outcome[0]):
             if error is not None:
                 raise error
@@ -2223,19 +2243,22 @@ class CheckpointManager:
             )
 
     def _gather_rank_states(
-        self, dataloader: Any | None
+        self, dataloader: Any | None, error: BaseException | None
     ) -> tuple[dict[str, Any] | None, BaseException | None]:
         """Collect every rank's own loader/RNG payload into a versioned envelope.
 
         Collective: every rank calls it once per ``save()``, whatever its own part of
-        the save has raised so far. Uses the dedicated gloo group so the gather cannot
-        interleave with DCP collectives an in-flight async flush is issuing on the
-        default group from its background thread. Each rank captures and serializes
-        its payload before the gather, and a rank whose capture raises enters the
-        gather with no payload, so no rank is left waiting in it. Entries are keyed by
-        each payload's own global rank rather than by gather position, so the envelope
-        is correct under any group ordering. Each rank's ``dp_info`` rides along to
-        record the data-parallel layout.
+        the save has raised so far, which it passes as ``error``. Uses the dedicated gloo
+        group so the gather cannot interleave with DCP collectives an in-flight async
+        flush is issuing on the default group from its background thread. Each rank
+        captures and serializes its payload before the gather, and a rank whose capture
+        raises enters the gather with no payload, so no rank is left waiting in it.
+        Entries are keyed by each payload's own global rank rather than by gather
+        position, so the envelope is correct under any group ordering. Each rank's
+        ``dp_info`` rides along to record the data-parallel layout. If the gather itself
+        raises, a rank with ``error``, or else with an error from its own capture, still
+        raises that error, with the gather's failure in a note (see
+        ``run_keeping_own_error``).
 
         Returns:
             The envelope and ``None``; or ``None`` and the error this rank reports:
@@ -2253,7 +2276,11 @@ class CheckpointManager:
         gathered: list[Any] = [mine]
         if dist.is_initialized():
             gathered = [None] * self._world_size
-            dist.all_gather_object(gathered, mine, group=self._sync_group)
+            run_keeping_own_error(
+                lambda: dist.all_gather_object(gathered, mine, group=self._sync_group),
+                error if error is not None else capture_error,
+                "Checkpoint save",
+            )
         if capture_error is not None:
             return None, capture_error
         failed = sorted(int(rank) for rank, _, data in gathered if data is None)
@@ -2455,7 +2482,10 @@ class CheckpointManager:
         builds the state DCP writes and waits for its previous async write, and the ranks
         agree on the outcome (see ``_agree_to_write``). A failure on one rank, such as a full
         disk at ``mkdir``, then raises on every rank at once: no rank writes this step, and
-        ``latest`` never names it.
+        ``latest`` never names it. With ``checkpoint.wait_timeout_sec``, a previous write
+        still running when the wait for it runs out is such a failure: that rank raises
+        ``CheckpointWriteTimeout``, the previous checkpoint is never committed, and its
+        write stays pending.
 
         Args:
             step: Current training step.
@@ -2490,7 +2520,7 @@ class CheckpointManager:
         if drain_error is not None:
             error = drain_error
 
-        per_rank, gather_error = self._gather_rank_states(dataloader)
+        per_rank, gather_error = self._gather_rank_states(dataloader, error)
         if error is None:
             error = gather_error
 
@@ -2586,6 +2616,16 @@ class CheckpointManager:
         the loop exits, so the final checkpoint's `latest` is committed before
         process teardown. A flush that failed on any rank raises on every
         rank, and nothing is committed.
+
+        With ``checkpoint.wait_timeout_sec``, a write still running when the
+        wait for it runs out raises ``CheckpointWriteTimeout`` on that rank,
+        and the agreement that follows on the manager's gloo group, whose
+        timeout is ``group_timeout_sec``, raises on every other rank. Under PP
+        that checkpoint is not committed. Without PP rank 0 commits it before
+        the agreement when its own wait saw the write end, as for any flush,
+        which one DCP write over every rank allows only once every rank's
+        write has ended. The write stays pending on a rank that timed out, so
+        its next wait or save waits for it again.
         """
         error = _attempt(self._async_ckpt.wait)
         self.agree(self._drain_pending_finalize(error=error))
@@ -2603,7 +2643,9 @@ class CheckpointManager:
         Also commits the deferred `latest` symlink for that save, so a
         transition (or any caller draining the queue) leaves `latest`
         pointed at the now-durable checkpoint. A flush that failed on any
-        rank raises on every rank, and nothing is committed.
+        rank raises on every rank, and nothing is committed. One still
+        running when ``checkpoint.wait_timeout_sec`` runs out raises on every
+        rank too (see ``wait``).
         """
         error = _attempt(self._async_ckpt.wait)
         self.agree(self._drain_pending_finalize(error=error))
@@ -3126,7 +3168,9 @@ class CheckpointManager:
         Every rank passes the error its read of its index raised, or ``None``, and whether its
         index holds optimizer state. After one all-reduce on the manager's gloo group a rank
         with an error re-raises it, and every other rank raises a ``RuntimeError`` naming the
-        ranks that failed. Without an initialized process group, ``error`` is raised if set.
+        ranks that failed. If the all-reduce itself raises, a rank with an error still raises
+        it, with the all-reduce's failure in a note (see ``run_keeping_own_error``). Without an
+        initialized process group, ``error`` is raised if set.
         """
         if not dist.is_initialized():
             if error is not None:
@@ -3136,7 +3180,9 @@ class CheckpointManager:
         rank = dist.get_rank(self._sync_group)
         flags[0, rank] = int(error is not None)
         flags[1, rank] = int(holds)
-        dist.all_reduce(flags, group=self._sync_group)
+        run_keeping_own_error(
+            lambda: dist.all_reduce(flags, group=self._sync_group), error, "Checkpoint load"
+        )
         if error is not None:
             raise error
         failed = flags[0].nonzero().flatten().tolist()
@@ -3465,6 +3511,13 @@ class CheckpointManager:
         that holds no data position, such as a streaming checkpoint saved before
         streaming positions were recorded, leaves a stateful loader at its first
         sample, with a warning.
+
+        If sharing the verdicts itself fails, as on a rank that waited in it past
+        the group's timeout, a rank whose check failed, or refused where a refusal
+        raises, still raises its own error, with that failure in a note (see
+        ``run_keeping_own_error``). After a ``warm_start`` load, or on a carried
+        position, a rank whose check refused logs why as a warning in its own log,
+        then raises that failure, as a rank whose check passed does.
         """
         missing, self._pending_dataloader_missing = self._pending_dataloader_missing, False
         if self._pending_dataloader_state is None:
@@ -3501,7 +3554,9 @@ class CheckpointManager:
                 return
             logger.info("Applied stashed dataloader state")
             return
-        refusals, world = self._position_refusals(dataloader, state)
+        refusals, world = self._position_refusals(
+            dataloader, state, refusal_raises=not (warm_start or carried)
+        )
         if refusals:
             mine = refusals.get(self._rank)
             first = min(refusals)
@@ -3527,7 +3582,7 @@ class CheckpointManager:
         logger.info("Applied stashed dataloader state")
 
     def _position_refusals(
-        self, dataloader: Any, state: dict[str, Any]
+        self, dataloader: Any, state: dict[str, Any], *, refusal_raises: bool
     ) -> tuple[dict[int, str], int]:
         """Why each rank's loader cannot place ``state``, gathered on every rank.
 
@@ -3538,7 +3593,14 @@ class CheckpointManager:
         too, so every rank raises together. Collective on the dedicated gloo group;
         ``apply_dataloader_state`` calls it whenever a position is pending for one of
         the loaders that check it, which the broadcast train state and the
-        configured loader decide alike on every rank.
+        configured loader decide alike on every rank. ``refusal_raises`` says whether
+        a refusal raises ``DataPositionError``, as on a resume, rather than restarting
+        the data. If the gather itself raises, as on a rank that waited in it past the
+        group's timeout, a rank whose check failed, or refused where ``refusal_raises``,
+        still raises that error, with the gather's failure in a note, and any other
+        rank raises the gather's failure, with a note naming the check (see
+        ``run_keeping_own_error``). A rank whose check refused where ``refusal_raises``
+        is false logs why as a warning in its own log first.
 
         Returns:
             Global rank -> why its loader cannot place the position (empty when
@@ -3547,20 +3609,42 @@ class CheckpointManager:
         Raises:
             Exception: On a rank whose check failed other than with
                 ``DataPositionError``, that error; ``RuntimeError`` on every other rank.
+            DataPositionError: If the gather itself raises, on a rank whose check
+                refused where ``refusal_raises``.
+            BaseException: If the gather itself raises, on a rank whose check passed, or
+                refused where ``refusal_raises`` is false, what the gather raised, with a
+                note naming the check.
         """
         failure: Exception | None = None
+        refusal: DataPositionError | None = None
         verdict: tuple[str, str] | None = None
         try:
             dataloader.check_state(state)
         except DataPositionError as e:
             verdict = ("refused", str(e))
+            if refusal_raises:
+                refusal = DataPositionError(str(e))
         except Exception as e:
             failure = e
             verdict = ("failed", f"{type(e).__name__}: {_error_text(e)}")
         verdicts: dict[int, tuple[str, str] | None] = {self._rank: verdict}
         if dist.is_initialized():
             gathered: list[Any] = [None] * dist.get_world_size(self._sync_group)
-            dist.all_gather_object(gathered, verdict, group=self._sync_group)
+            try:
+                run_keeping_own_error(
+                    lambda: dist.all_gather_object(gathered, verdict, group=self._sync_group),
+                    failure if failure is not None else refusal,
+                    "Checking the saved data position",
+                )
+            except BaseException:
+                if not refusal_raises and verdict is not None and verdict[0] == "refused":
+                    logger.warning(
+                        f"The saved data position does not carry over to this run on rank "
+                        f"{self._rank}, and sharing the ranks' checks of it failed, so the run "
+                        f"stops: {verdict[1]}",
+                        extra={"every_rank": True},
+                    )
+                raise
             verdicts = dict(enumerate(gathered))
         if failure is not None:
             raise failure

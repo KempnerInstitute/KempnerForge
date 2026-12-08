@@ -45,6 +45,7 @@ from kempnerforge.training.data_pipeline import (
     build_data_pipeline,
     build_eval_dataloader,
     build_phase_state,
+    check_phase_weights,
 )
 from kempnerforge.training.entry import (
     build_checkpoint_manager,
@@ -169,8 +170,18 @@ def build_data(
     Mirrors ``run_training``, which builds the data after the model, so that a VLM run can
     read its ``tokens_per_image`` off the built model, and after the restore:
 
-    - ``apply_dataloader_state`` after the restore and right after the loader is built,
-      before the loop draws a batch from it. The restore ran before the loader existed, so
+    - ``CheckpointManager.agree`` on the build before ``apply_dataloader_state``: every rank
+      reports whether ``build_data_pipeline`` built its data, with a sampler that takes every
+      data phase's weights (``check_phase_weights``), before any rank goes on. A rank whose
+      build failed raises its own error, and every other rank a ``RuntimeError`` naming it.
+      Leave it out and a build that fails on one rank stops that rank alone: the others go
+      on into collectives it never joins, such as the training loop's first, which holds
+      them until the process-group timeout, ``distributed.nccl_timeout_sec`` (1800 s by
+      default), or the launcher's kill. On a resume, ``apply_dataloader_state``'s check of
+      the position can fail on them first, with a lost-connection error that does not say
+      what failed.
+    - ``apply_dataloader_state`` after the restore and the agreement on the build, before
+      the loop draws a batch from the loader. The restore ran before the loader existed, so
       the load kept the saved data position rather than applying it, and this call applies
       it; called before the restore, it would find nothing to apply, and the loop would
       raise as if it were left out. Left out, the model, optimizer and scheduler would
@@ -187,7 +198,15 @@ def build_data(
     builder of your own in its place must return that ``dp_rank`` and ``dp_size``, which
     ``run_training`` checks of a ``data_fn``: the loop scales its token counts by them.
     """
-    data = build_data_pipeline(config, runtime)
+    data: DataPipeline | None = None
+    error: Exception | None = None
+    try:
+        data = build_data_pipeline(config, runtime)
+        check_phase_weights(config, data)
+    except Exception as exc:
+        error = exc
+    ckpt_mgr.agree(error, "Data pipeline build")
+    assert data is not None
     if data.dataloader is not None:
         ckpt_mgr.apply_dataloader_state(data.dataloader)
     eval_dataloader = build_eval_dataloader(config, runtime)
