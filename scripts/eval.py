@@ -41,7 +41,7 @@ from kempnerforge.distributed.utils import data_parallel_groups, get_dp_info
 from kempnerforge.metrics.logger import get_logger
 from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.training import build_loss_fn, run_eval
-from kempnerforge.training.runtime import apply_matmul_precision
+from kempnerforge.training.runtime import apply_flash_attention_impl, apply_matmul_precision
 
 logger = get_logger(__name__)
 
@@ -89,6 +89,7 @@ def main() -> None:
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
 
     config.validate(world_size, training=False)
+    apply_flash_attention_impl(config.model, device)
     device_mesh = init_distributed(config.distributed, seed=config.train.seed)
     apply_matmul_precision(config.train)
 

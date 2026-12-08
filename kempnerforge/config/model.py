@@ -30,6 +30,8 @@ FLEX_BLOCK_SIZE = 128
 
 FLEX_MIN_HEAD_DIM = 16
 
+FLASH_ATTENTION_IMPLS = ("FA3", "FA4")
+
 
 @dataclass
 class ModelConfig:
@@ -39,6 +41,12 @@ class ModelConfig:
     under ``mlp``. Core's own ``mlp`` keys (``CORE_MLP_KEY_ACTIVATIONS``) are rejected in
     favor of the activation that selects each, and a plugin's MLP is rejected with
     ``num_experts > 0``: the MoE expert kernels compute core's SwiGLU or standard MLP.
+
+    ``flash_attention_impl`` names one of PyTorch's prototype flash-attention
+    implementations (``FLASH_ATTENTION_IMPLS``) to run behind SDPA's flash backend in
+    place of its default FlashAttention-2, so it needs ``attention_backend="sdpa"`` and
+    ``sdpa_backend="flash"``. ``None`` leaves PyTorch's default. The setup of a run
+    activates it once per process (``kempnerforge.training.runtime.apply_flash_attention_impl``).
 
     ``model_type`` names a builder registered under ``model``: core's ``Transformer``
     (``CORE_MODEL_TYPE``) or a plugin's model. Only a text run without pipeline
@@ -65,6 +73,7 @@ class ModelConfig:
     init_std: float = 0.02
     model_type: str = CORE_MODEL_TYPE
     sdpa_backend: str = "auto"
+    flash_attention_impl: str | None = None
     attention_backend: str = "sdpa"
 
     num_experts: int = 0
@@ -141,6 +150,26 @@ class ModelConfig:
             raise ValueError(
                 f"Unknown attention_backend: '{self.attention_backend}'. Options: 'sdpa', 'flex'"
             )
+        impl = self.flash_attention_impl
+        if impl is not None:
+            if impl not in FLASH_ATTENTION_IMPLS:
+                raise ValueError(
+                    f"Unknown flash_attention_impl: {impl!r}. Options: 'FA3', 'FA4', or None "
+                    "for PyTorch's default FlashAttention-2"
+                )
+            if self.attention_backend != "sdpa":
+                raise ValueError(
+                    f"flash_attention_impl={impl!r} needs attention_backend='sdpa', got "
+                    f"{self.attention_backend!r}: it runs behind SDPA's flash backend, and "
+                    "FlexAttention runs the forwards given a BlockMask"
+                )
+            if self.sdpa_backend != "flash":
+                raise ValueError(
+                    f"flash_attention_impl={impl!r} needs sdpa_backend='flash', got "
+                    f"{self.sdpa_backend!r}: it runs behind SDPA's flash backend, which only "
+                    "'flash' pins. Under 'auto' PyTorch picks the kernel, and on Hopper and "
+                    "Blackwell GPUs with cuDNN newer than 9.15.0 it tries cuDNN attention first"
+                )
         if self.attention_backend == "flex":
             if self.head_dim < FLEX_MIN_HEAD_DIM:
                 raise ValueError(

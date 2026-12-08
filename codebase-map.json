@@ -1052,14 +1052,19 @@
         },
         "PipelineBundle": {
           "purpose": "PP rank/size/schedule (pp > 1 only); the process group is derived on demand"
+        },
+        "FlashAttentionImplNeeds": {
+          "purpose": "What one of PyTorch's flash-attention implementations needs: the module PyTorch imports to activate it, the compute capability majors its kernels accept, the GPUs and how to install the module (FLASH_ATTENTION_IMPL_NEEDS holds FA3's and FA4's)"
         }
       },
       "functions": [
-        "setup_distributed(config) -> RuntimeContext",
+        "setup_distributed(config) -> RuntimeContext (validates the config, refuses sdpa_backend=flash with masks on CUDA and activates model.flash_attention_impl, all before the process group starts)",
+        "apply_flash_attention_impl(model, device) (None does nothing; otherwise refuses with RuntimeError a process without CUDA, a name PyTorch does not list, a GPU the kernels do not support and a missing module, naming how to install it, then activates it with torch.nn.attention.activate_flash_attention_impl once per process; training, scripts/eval.py and scripts/generate.py call it)",
         "pp_group(runtime) -> ProcessGroup"
       ],
       "tested_by": [
-        "tests/unit/test_train_entry.py"
+        "tests/unit/test_train_entry.py",
+        "tests/unit/test_flash_attention_impl.py"
       ]
     },
     "kempnerforge/training/data_pipeline.py": {
@@ -1984,13 +1989,19 @@
     },
     "scripts/eval.py": {
       "purpose": "Standalone evaluation — load model + checkpoint, compute loss/perplexity",
-      "entry": "main()"
+      "entry": "main()",
+      "tested_by": [
+        "tests/unit/test_eval_script.py",
+        "tests/unit/test_train_entry.py::TestEvalScriptSetup",
+        "tests/unit/test_flash_attention_impl.py::TestTheSetupsActivateIt"
+      ]
     },
     "scripts/generate.py": {
       "purpose": "Text generation — load model, sample from prompts, interactive REPL",
       "entry": "main()",
       "tested_by": [
-        "tests/unit/test_ep_checkpoint.py::TestUnfixedCheckpoint"
+        "tests/unit/test_ep_checkpoint.py::TestUnfixedCheckpoint",
+        "tests/unit/test_flash_attention_impl.py::TestTheSetupsActivateIt"
       ]
     },
     "scripts/convert_checkpoint.py": {
@@ -2063,9 +2074,16 @@
         ],
         "count": 86
       },
+      "tests/unit/test_flash_attention_impl.py": {
+        "classes": [
+          "TestApplyFlashAttentionImpl(9)",
+          "TestTheSetupsActivateIt(5)"
+        ],
+        "count": 14
+      },
       "tests/unit/test_config.py": {
         "classes": [
-          "TestModelConfig(23)",
+          "TestModelConfig(29)",
           "TestTrainConfig(24)",
           "TestOptimizerConfig(7)",
           "TestDistributedConfig(6)",
@@ -2087,7 +2105,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 214
+        "count": 220
       },
       "tests/unit/test_training.py": {
         "classes": [

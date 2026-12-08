@@ -39,6 +39,7 @@ from kempnerforge.checkpoint.manager import drop_derived_model_keys
 from kempnerforge.config.loader import load_config
 from kempnerforge.config.registry import registry
 from kempnerforge.model.generate import generate
+from kempnerforge.training.runtime import apply_flash_attention_impl
 
 
 def _load_model(config, device, dtype):
@@ -123,6 +124,7 @@ def main() -> None:
     else:
         device = torch.device(args.device)
     dtype = getattr(torch, args.dtype)
+    apply_flash_attention_impl(config.model, device)
 
     model = _load_model(config, device, dtype)
 
