@@ -782,6 +782,25 @@ class TestJobConfig:
         assert not config.model.tp_sequence_parallel
         config.validate(world_size=4)
 
+    @pytest.mark.parametrize("pp", [1, 2])
+    def test_validation_for_evaluation_checks_the_seq_len_split_at_any_pp(self, pp):
+        config = JobConfig(
+            train=TrainConfig(seq_len=511),
+            distributed=DistributedConfig(pp=pp, tp=2, dp_shard=1),
+        )
+        assert config.model.tp_sequence_parallel
+        message = r"train.seq_len \(511\) must be divisible by tp \(2\)"
+        with pytest.raises(ValueError, match=message):
+            config.validate(world_size=2 * pp, training=False)
+
+    def test_training_takes_a_seq_len_tp_does_not_divide_on_pipeline_stages(self):
+        config = JobConfig(
+            train=TrainConfig(seq_len=511),
+            distributed=DistributedConfig(pp=2, tp=2, dp_shard=1),
+        )
+        assert config.model.tp_sequence_parallel
+        config.validate(world_size=4)
+
     def test_validate_passes_for_valid_config(self):
         config = JobConfig()
         config.validate(world_size=1)

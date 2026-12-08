@@ -2086,7 +2086,7 @@
           "TestDataConfig(2)",
           "TestMetricsConfig(2)",
           "TestProfilingConfig(1)",
-          "TestJobConfig(18)",
+          "TestJobConfig(20)",
           "TestCrossAttentionUnderTensorParallelism(4)",
           "TestMoMaUnderTensorParallelism(2)",
           "TestTomlLoading(12)",
@@ -2099,7 +2099,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 216
+        "count": 218
       },
       "tests/unit/test_training.py": {
         "classes": [
