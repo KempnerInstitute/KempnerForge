@@ -485,7 +485,8 @@ attention keeps a row independent of its batch in exact arithmetic; across batch
 sizes the scores match up to floating-point (bf16) numerics, which can flip a
 close argmax. On a GPU the decode runs SDPA's memory-efficient kernel whatever
 `model.sdpa_backend` says, so view-group masks do not land on different kernels
-from one run to the next, which would break near-ties differently.
+from one run to the next, which would break near-ties differently;
+`model.flash_attention_impl`, which runs behind the flash kernel, is dropped.
 
 A row is scored as it is or counted under a reason, never changed to fit:
 

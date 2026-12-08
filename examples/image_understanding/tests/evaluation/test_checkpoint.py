@@ -221,6 +221,12 @@ class TestLoadModel:
         assert (on_gpu.attention_backend, on_gpu.sdpa_backend) == ("sdpa", "efficient")
         assert decode_model_config(model, CPU).sdpa_backend == "auto"
 
+    def test_a_decode_drops_the_flash_attention_impl(self, load: Callable[..., JobConfig]) -> None:
+        model = load("--model.sdpa_backend=flash", "--model.flash_attention_impl=FA3").model
+        for device in (torch.device("cuda", 0), CPU):
+            assert decode_model_config(model, device).flash_attention_impl is None
+        assert model.flash_attention_impl == "FA3"
+
     def test_a_flex_attention_run_loads_to_decode_on_sdpa(
         self, load: Callable[..., JobConfig], save_checkpoint: Callable[..., Path]
     ) -> None:
