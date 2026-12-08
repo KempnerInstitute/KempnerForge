@@ -17,7 +17,7 @@ TOML preset ─┐
 CLI override ┘    (dataclasses)   (training loop)  │     Token Embedding → Blocks (RoPE · GQA · SwiGLU or MoE) → Output Head
                                                    │
                                                    ├──► Parallelism (strict order)
-                                                   │     1 · TP → 2 · EP → 3 · FP8 → 4 · AC → 5 · FSDP2
+                                                   │     1 · FP8 → 2 · TP → 3 · EP → 4 · AC → 5 · FSDP2
                                                    │
                                                    ├──► Data
                                                    │     MemoryMapped / HF → DistributedSampler / MixtureSampler → StatefulDataLoader
@@ -72,7 +72,7 @@ data-flow
   RoPE → attention → SwiGLU or MoE → RMSNorm → output head, plus weight
   init.
 - **[Parallelism order](parallelism-order.md)** — the 5-step order
-  (TP → EP → FP8 → AC → FSDP2) and what goes wrong when you violate it.
+  (FP8 → TP → EP → AC → FSDP2) and what goes wrong when you violate it.
 - **[Data flow](data-flow.md)** — the path of a batch from
   `StatefulDataLoader` through forward, loss, backward, optimizer step,
   and checkpoint tick.

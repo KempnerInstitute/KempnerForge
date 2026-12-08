@@ -211,6 +211,12 @@ File:
 [`kempnerforge/config/checkpoint.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/checkpoint.py).
 
 - `interval > 0`.
+- If `wait_timeout_sec` is set:
+  - it is a finite number of seconds `> 0`;
+  - `async_mode` is `"async"` or `"async_with_pinned_mem"`, since with
+    `"disabled"` every save is written synchronously and nothing would
+    read it. `--checkpoint.wait_timeout_sec=None` unsets it on the
+    command line.
 - If `dyn_ckpt_window` is set:
   - `dyn_ckpt_window.start >= 0`.
   - `dyn_ckpt_window.stop >= dyn_ckpt_window.start`.
@@ -601,7 +607,7 @@ property to override.
 
 The tensor-parallel plan
 ([`apply_tensor_parallel`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/tensor_parallel.py))
-is written for `TransformerBlock` and `CrossAttentionBlock`.
+is written for `TransformerBlock`, `MoMaBlock` and `CrossAttentionBlock`.
 
 - `mot`: `MoTBlock` renames the attention modules (`attn_norm`, `attn`) and
   holds `mlp_norm` and `mlp` as per-modality `ModuleDict`s, so the build
@@ -619,9 +625,11 @@ With sequence parallelism off, which an MoE model or tied embeddings give
 (for `moma` only tied embeddings, since MoMa keeps `model.num_experts = 0`),
 `joint_decoder`, `cross_attention` and `moma` train under tensor parallelism
 and match an unsharded model with the same weights. The plan shards the
-transformer blocks and the cross-attention blocks, and MoMa's expert groups
-stay whole on every tensor-parallel rank and compute the same result there,
-as MoE experts do in text models. Otherwise set `distributed.tp = 1`.
+transformer blocks, the cross-attention blocks and every MoMa expert, while
+MoE experts stay whole on every tensor-parallel rank. Each MoMa router stays
+whole too, and in training adds the routing noise of the tensor-parallel
+group's first rank, so every rank of the group picks the same tokens.
+Otherwise set `distributed.tp = 1`.
 
 A cross-attention block splits its heads and its MLP's hidden dim across the
 tensor-parallel ranks too, so after the head-divisibility checks below, both
@@ -643,6 +651,22 @@ when that is unset. Its row-parallel `down_proj` needs even shards, and with
 MoE the cross-attention blocks hold the model's only dense MLPs, so without
 the check a width such as 198 under `tp = 4` would fail in the first forward.
 
+A MoMa block splits every expert's hidden dim across the tensor-parallel
+ranks, so after the head-divisibility checks the expert width must divide by
+`distributed.tp` too:
+
+```
+moma && model.computed_expert_ffn_hidden_dim % distributed.tp != 0  →  ValueError
+```
+
+The expert width is `model.ffn_hidden_dim`, or the width derived from
+`model.dim` when that is unset, times `model.moe_expert_ffn_multiplier`,
+rounded to a multiple of 16. A `tp` of 2, 4, 8 or 16 therefore always
+divides it, and one such as 3 or 6 may not. The error names the width and
+`tp`, such as `model.computed_expert_ffn_hidden_dim (256) must be divisible
+by tp (3)`. Each expert's row-parallel `down_proj` needs even shards, so
+without the check such a width would fail in the first forward.
+
 ### Tensor-parallel head divisibility
 
 When `distributed.tp > 1`:
@@ -653,14 +677,26 @@ When `distributed.tp > 1`:
   counts too (see
   [VLM architectures under tensor parallelism](#vlm-architectures-under-tensor-parallelism))
 
-### FP8 + TP
+With sequence parallelism on (`distributed.pp = 1`, a dense model with
+untied embeddings), `train.seq_len % distributed.tp == 0` too: sequence
+parallelism gives every tp rank an equal slice of each sequence between
+blocks. Without the check, a bf16 run fails on every rank in its first
+forward, and an FP8 run fails only on the ranks whose slice is short while
+the others wait in a collective.
+
+### FP8 + TP + PP
 
 ```
-train.is_fp8 && distributed.tp > 1  →  ValueError
+train.is_fp8 && distributed.tp > 1 && distributed.pp > 1  →  ValueError
 ```
 
-Rationale in the error message: `torchao.Float8Linear` does not compose
-with DTensor sharding today.
+FP8 trains with tensor parallelism: the build converts the model to
+float8 before the TP plan, which gives each converted projection
+torchao's float8 styles (see
+[Tensor parallelism § FP8](../distributed/tensor-parallelism.md#fp8)).
+Pipeline stages with both have not been tested, so the combination is
+refused; FP8 with PP alone, or with TP alone, passes. The error names
+both degrees, such as `(distributed.tp=4, distributed.pp=2)`.
 
 ### FP8 geometry
 
@@ -675,8 +711,9 @@ head has `model.dim` on one side, so with any other `dim` no layer
 could run in FP8. Other unaligned layers are not errors: `k_proj` and
 `v_proj` with a small `n_kv_heads * head_dim`, an output head with a
 `vocab_size` such as 50257, or an explicit `ffn_hidden_dim` that is not
-a multiple of 16 stay in bf16, and `apply_float8` names them in a
-startup warning (see
+a multiple of 16 stay in bf16, as does, under tensor parallelism, a
+projection whose shard on each rank is not a multiple of 16, and
+`apply_float8` names them in a startup warning (see
 [FP8 § Exclusion rules](../distributed/fp8.md#exclusion-rules)).
 
 The second rule covers the weight gradient. torchao computes it as

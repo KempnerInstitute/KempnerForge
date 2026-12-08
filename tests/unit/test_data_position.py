@@ -9,7 +9,10 @@ tests load again after a load that kept a position: a load that restores none dr
 The loop tests resume through ``run_training_loop``, which refuses to start while the
 position a restore kept is still waiting for ``apply_dataloader_state``. The
 changed-topology tests auto-resume each rank's per-rank state, as the training entry
-does, with and without ``checkpoint.ignore_rank_state_mismatch``.
+does, with and without ``checkpoint.ignore_rank_state_mismatch``. The gather tests make
+the gather of every rank's check of the position fail, as on a rank that waited in it
+past the group's timeout: a rank keeps the error its own check would raise, and logs why
+its check refused where a refusal would only restart the data.
 """
 
 from __future__ import annotations
@@ -28,11 +31,24 @@ import torch.distributed as dist
 from kempnerforge.config.schema import DataConfig
 from kempnerforge.data.dataloader import DataPositionError, StatefulDataLoader
 from kempnerforge.data.sampler import DistributedSampler, MixtureSampler
+from kempnerforge.metrics.logger import _RankFilter
 from kempnerforge.training.hooks import HookRunner, TrainingHook
-from tests.gloo_ranks import gloo_group, spawn
+from tests.gloo_ranks import (
+    gloo_group,
+    mark,
+    run_to_outcomes,
+    spawn,
+    wait_for_outcome,
+    write_outcome,
+)
 
 SEED = 42
 _CONFIG = DataConfig(num_workers=0, pin_memory=False)
+GATHER_TIMEOUT_S = 5
+CHECK_NOT_AGREED = "Checking the saved data position could not be agreed across ranks: "
+CHECK_SUCCEEDED_HERE = (
+    "Checking the saved data position succeeded on this rank but could not be agreed across ranks"
+)
 
 
 class _Indices(torch.utils.data.Dataset):
@@ -447,6 +463,102 @@ def test_auto_resume_refuses_a_position_that_cannot_carry_over(tmp_path):
         manager.apply_dataloader_state(_loader(_Indices(4_096), 2, 0, 4))
 
 
+def _failing_check(kind: str):
+    """A ``check_state`` that raises at once: ``FileNotFoundError`` for ``"failed"``, as for a
+    data file this rank cannot see, and ``DataPositionError`` for ``"refused"``, as when this
+    rank sees a data file at another size."""
+
+    def check_state(state: dict) -> None:
+        if kind == "failed":
+            raise FileNotFoundError(2, "No such file or directory", "train-00001.jsonl")
+        raise DataPositionError("The data changed since the save: a data file changed size")
+
+    return check_state
+
+
+def _restore_on_a_changed_topology(tmp_path: Path):
+    """Auto-resume ``tmp_path / "saved"``, saved on one rank, as rank 0 of two.
+
+    ``checkpoint.ignore_rank_state_mismatch`` lets the exact resume onto the changed
+    topology and carries the saved data position over to it.
+    """
+    from kempnerforge.checkpoint.manager import CheckpointManager
+    from kempnerforge.config.checkpoint import CheckpointConfig
+
+    config = CheckpointConfig(dir=str(tmp_path / "saved"), ignore_rank_state_mismatch=True)
+    model = torch.nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    manager = CheckpointManager(config, model, optimizer)
+    manager._world_size = 2
+    assert manager.load(exact_resume=True)[0] == 3
+    assert manager._pending_dataloader_carried
+    return manager
+
+
+_RESTORES = {
+    "resume": lambda tmp_path: _restore(tmp_path, warm_start=False),
+    "warm_start": lambda tmp_path: _restore(tmp_path, warm_start=True),
+    "carried": _restore_on_a_changed_topology,
+}
+
+
+@pytest.mark.parametrize("kind", ["failed", "refused"])
+@pytest.mark.parametrize("start", ["resume", "warm_start", "carried"])
+def test_a_failed_gather_keeps_a_ranks_own_error_and_logs_a_refusal_that_does_not_raise(
+    tmp_path, caplog, monkeypatch, start, kind
+):
+    """The gather of the checks raises, as on a rank of two that waited in it past the
+    group's timeout. A check that failed is this rank's own error after any restore, and so
+    is a refusal on a resume: the rank raises it, with the gather's failure in a note, and
+    logs nothing. After a warm start, or on a position that
+    ``checkpoint.ignore_rank_state_mismatch`` carried onto a changed topology, a refusal only
+    restarts the data when the gather completes, so a rank whose check refused logs why as a
+    warning that says the run stops, then raises the gather's failure, with a note naming the
+    check, as a rank whose check passed does. Only that rank knows why, so the warning must
+    pass the training log's rank-0 filter on the other ranks.
+
+    The ``kempnerforge`` logger stops propagation once configured, so the test lets records
+    reach ``caplog`` after the restore.
+    """
+    from kempnerforge.checkpoint import manager as manager_module
+
+    _save_loader_state(tmp_path / "saved", _legacy_state(1, 100))
+    manager = _RESTORES[start](tmp_path)
+    failure = RuntimeError("Timed out waiting 5000ms for recv operation to complete")
+
+    def all_gather_object(object_list, obj, group=None):
+        raise failure
+
+    monkeypatch.setattr(manager_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(manager_module.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(manager_module.dist, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+    loader = _loader(_Indices(4_096), 2, 0, 4)
+    loader.check_state = _failing_check(kind)
+    restarts = kind == "refused" and start != "resume"
+    own = FileNotFoundError if kind == "failed" else DataPositionError
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"),
+        pytest.raises(RuntimeError if restarts else own) as caught,
+    ):
+        manager.apply_dataloader_state(loader)
+    logged = [record.getMessage() for record in caplog.records]
+    if restarts:
+        assert caught.value is failure
+        assert failure.__notes__ == [CHECK_SUCCEEDED_HERE]
+        assert logged == [
+            "The saved data position does not carry over to this run on rank 0, and sharing "
+            "the ranks' checks of it failed, so the run stops: The data changed since the "
+            "save: a data file changed size"
+        ]
+        monkeypatch.setenv("RANK", "1")
+        assert _RankFilter(rank=0).filter(caplog.records[0]), "the training log would drop it"
+    else:
+        assert caught.value.__notes__ == [f"{CHECK_NOT_AGREED}RuntimeError: {failure}"]
+        assert logged == []
+
+
 _RELOADS = ["weights_only", "no_train_state", "no_position"]
 
 
@@ -850,3 +962,68 @@ def test_the_saved_layout_restores_each_ranks_own_state(four_rank_checkpoints, l
             if "ignore_rank_state_mismatch" in w or "data position" in w.lower()
         ]
         assert about_the_position == [], about_the_position
+
+
+def _check_with_rank_0_late(
+    rank: int, world: int, port: int, kind: str, root: str, out_dir: str
+) -> None:
+    """One rank of a 2-rank gloo job in which rank 1's check of the kept position fails at once.
+
+    Both ranks save step 1 with a loader and load it, which keeps the loader's position. Rank
+    1's check then raises as ``_failing_check(kind)`` does, and rank 0 applies the position
+    only once rank 1 has written its outcome, so rank 1's wait in the gather of the checks
+    runs past the manager group's ``GATHER_TIMEOUT_S`` first. Writes how
+    ``apply_dataloader_state`` ended on this rank: a line for the error and one for each of
+    its notes.
+    """
+    from kempnerforge.checkpoint.manager import CheckpointManager
+    from kempnerforge.config.checkpoint import CheckpointConfig
+
+    with gloo_group(rank, world, port):
+        model = torch.nn.Linear(2, 2)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        config = CheckpointConfig(dir=root)
+        manager = CheckpointManager(config, model, optimizer, group_timeout_sec=GATHER_TIMEOUT_S)
+        loader = _loader(_Indices(64), world, rank, 4)
+        manager.save(step=1, dataloader=loader)
+        manager.load()
+        if rank == 1:
+            loader.check_state = _failing_check(kind)
+        mark(out_dir, rank)
+        if rank == 0:
+            wait_for_outcome(out_dir, 1)
+        try:
+            manager.apply_dataloader_state(loader)
+            outcome = "applied"
+        except Exception as e:
+            outcome = "\n".join([f"{type(e).__name__}: {e}", *getattr(e, "__notes__", ())])
+        write_outcome(out_dir, rank, outcome)
+
+
+@pytest.mark.timeout(360)
+@pytest.mark.parametrize(
+    ("kind", "own_error"),
+    [
+        ("failed", "FileNotFoundError: [Errno 2] No such file or directory: 'train-00001.jsonl'"),
+        ("refused", "DataPositionError: The data changed since the save: a data file changed size"),
+    ],
+    ids=["failed", "refused"],
+)
+def test_a_check_that_failed_or_refused_raises_its_own_error_when_the_gather_times_out(
+    tmp_path, kind, own_error
+):
+    """Rank 1's check of the kept position fails at once, and rank 0 checks only once rank 1's
+    wait in the gather of the checks has timed out. Rank 1 still raises its own error, with
+    the gather's failure in a note, and rank 0's error notes the check that could not be
+    agreed. The ranks get 240 s to reach the check, 45 s in it and 60 s to exit; the 360 s
+    timeout covers all three and the 5 s grace period for stopping the ranks."""
+    outcomes = run_to_outcomes(
+        _check_with_rank_0_late,
+        2,
+        (kind, str(tmp_path / "ckpt")),
+        tmp_path / "outcomes",
+        part="apply_dataloader_state with rank 0 late to the gather",
+        part_s=45,
+    )
+    assert outcomes[1].startswith(f"{own_error}\n{CHECK_NOT_AGREED}"), outcomes[1]
+    assert outcomes[0].endswith(f"\n{CHECK_SUCCEEDED_HERE}"), outcomes[0]

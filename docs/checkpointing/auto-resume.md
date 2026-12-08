@@ -345,6 +345,13 @@ rank's write of it ended well, and dropped if one failed. A write that
 failed raises once, from the first `save()`, `wait()` or
 `flush_pending_save()` that finds it, and the next save writes again.
 
+With `checkpoint.wait_timeout_sec` set, a write still running when the
+wait for it runs out fails the same way: its rank raises
+`CheckpointWriteTimeout`, naming the checkpoint, every other rank raises
+naming that rank, and `latest` never names a step whose write did not
+finish. The write stays pending, since its thread cannot be stopped (see
+[DCP model § A bounded wait](dcp-model.md#a-bounded-wait)).
+
 ## One run per checkpoint directory
 
 Two live runs pointed at one `checkpoint.dir`, such as one config

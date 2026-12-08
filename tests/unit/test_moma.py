@@ -8,7 +8,8 @@ Covers:
 - ``MoMaStrategy``: ``ModalityContext`` construction (prefix_embeds,
   output_slice, modality_ids), modality_ids value/shape/dtype, num_image_tokens.
 - ``ExpertChoiceSigmoidRouter``: forward shapes, Gumbel-noise behavior
-  (train vs eval), empty input, k_e clamping, expert_counts metric.
+  (train vs eval, and the order its two samples are added in), empty
+  input, k_e clamping, expert_counts metric.
 - ``ExpertChoiceMoE``: forward shape, empty input, gradient flow,
   multi-expert accumulation onto the same token, zero contribution when
   no expert picks a token.
@@ -19,9 +20,10 @@ Covers:
   layout (shared QKVO + per-modality MoE FFN).
 - End-to-end ``Transformer`` + ``MoMaConfig``: build, forward, gradient
   flow, output shape.
-- Tensor parallelism: on 2 gloo CPU ranks the plan shards the attention
-  projections, resolves every key and keeps the expert groups whole, and
-  the model matches an unsharded copy.
+- Tensor parallelism: on gloo CPU ranks the plan shards the attention
+  projections and every expert and resolves every key, the model matches an
+  unsharded copy, and the ranks of a tensor-parallel group share their first
+  rank's routing noise.
 
 No GPU required; uses CPU tensors.
 """
@@ -34,6 +36,7 @@ import warnings
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
@@ -41,6 +44,7 @@ from torch.distributed.tensor import DTensor, Shard
 
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.config.vlm import MoMaConfig
+from kempnerforge.distributed.parallel import apply_ac, apply_fsdp2, default_mp_policy
 from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
 from kempnerforge.model.attention import Attention
 from kempnerforge.model.modality import ModalityContext
@@ -49,6 +53,7 @@ from kempnerforge.model.moma import (
     ExpertChoiceSigmoidRouter,
     MoMaBlock,
     MoMaFFN,
+    _gumbel_like,
 )
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.model.vlm import MoMaStrategy
@@ -285,6 +290,22 @@ class TestMoMaStrategy:
         assert strategy.num_image_tokens(wrapper) == 7
 
 
+def _noised_logits(router: ExpertChoiceSigmoidRouter, x: torch.Tensor) -> torch.Tensor:
+    """The logits, noise included, that ``router`` passes to the sigmoid when it routes ``x``."""
+    seen: list[torch.Tensor] = []
+    sigmoid = torch.sigmoid
+
+    def record(logits: torch.Tensor) -> torch.Tensor:
+        seen.append(logits)
+        return sigmoid(logits)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch, "sigmoid", record)
+        router(x)
+    assert len(seen) == 1
+    return seen[0]
+
+
 class TestExpertChoiceSigmoidRouter:
     def test_construction_rejects_nonpositive_experts(self):
         with pytest.raises(ValueError, match="num_experts must be positive"):
@@ -346,6 +367,24 @@ class TestExpertChoiceSigmoidRouter:
         torch.manual_seed(1)
         scores_b, _ = router(x)
         assert not torch.allclose(scores_a, scores_b)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+    def test_gumbel_noise_adds_one_sample_at_a_time(self, dtype: torch.dtype) -> None:
+        """Without a mesh the noised logits are ``logits + first - second`` bit for bit, with
+        the two Gumbel samples in the order they are drawn. At these sizes adding their
+        difference as one term rounds differently, so it would change every noised run."""
+        torch.manual_seed(0)
+        router = ExpertChoiceSigmoidRouter(dim=64, num_experts=8, capacity_factor=0.125).to(dtype)
+        router.train()
+        x = torch.randn(256, 64, dtype=dtype)
+        torch.manual_seed(1)
+        noised = _noised_logits(router, x)
+        torch.manual_seed(1)
+        logits = router.gate(x)
+        first = _gumbel_like(logits)
+        second = _gumbel_like(logits)
+        assert torch.equal(noised, logits + first - second)
+        assert not torch.equal(logits + first - second, logits + (first - second))
 
     def test_eval_mode_deterministic(self):
         router = ExpertChoiceSigmoidRouter(
@@ -817,63 +856,223 @@ def test_k_e_formula_matches_paper():
         assert expected <= n
 
 
-def _check_tp_shards_attention_and_keeps_experts_whole(rank: int, world: int, port: int) -> None:
+def _moma_tp_model(*, gumbel_noise: bool) -> Transformer:
+    """A 2-layer MoMa model with two experts per modality and tied embeddings, MoMa's only
+    way to turn SequenceParallel off under tensor parallelism."""
+    config = ModelConfig(
+        dim=64,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        vocab_size=128,
+        max_seq_len=32,
+        ffn_hidden_dim=128,
+        tie_embeddings=True,
+    )
+    vlm = MoMaConfig(
+        moma_experts_per_modality={"image": 2, "text": 2}, moma_gumbel_noise=gumbel_noise
+    )
+    return Transformer(config, vlm_config=vlm, num_image_tokens=4)
+
+
+def _moma_tp_batch(
+    seed: int, *, image_masked: bool = False
+) -> tuple[torch.Tensor, ModalityContext]:
+    """Eight text tokens behind a 4-token image prefix, twice; with ``image_masked`` every
+    image position is padding, so no image token is routed."""
+    generator = torch.Generator().manual_seed(seed)
+    tokens = torch.randint(0, 128, (2, 8), generator=generator)
+    image = torch.randn(2, 4, 64, generator=generator)
+    modality_ids = torch.ones(2, 12, dtype=torch.long)
+    modality_ids[:, :4] = 0
+    context = ModalityContext(
+        prefix_embeds=image,
+        output_slice=slice(4, None),
+        modality_ids=modality_ids,
+        key_padding_mask=modality_ids == 1 if image_masked else None,
+    )
+    return tokens, context
+
+
+TP_LAYOUTS = {
+    "tp2": ((2,), ("tp",)),
+    "dp_shard2_tp2": ((2, 2), ("dp_shard", "tp")),
+}
+"""Gloo CPU meshes: tensor parallelism alone, and under FSDP2 on a ``dp_shard`` dimension."""
+
+
+def _parallelize(model: Transformer, layout: str, ac: str = "none"):
+    """Apply tensor parallelism on ``layout``'s mesh, then ``ac`` activation checkpointing,
+    then FSDP2 when the layout has a ``dp_shard`` dimension, in ``build_parallel_model``'s
+    order; return the mesh."""
+    sizes, names = TP_LAYOUTS[layout]
+    mesh = init_device_mesh("cpu", sizes, mesh_dim_names=names)
+    apply_tensor_parallel(model, mesh)
+    apply_ac(model, ac)
+    if "dp_shard" in names:
+        apply_fsdp2(model, mesh, mp_policy=default_mp_policy(torch.float32))
+    return mesh
+
+
+def _tp_placement(param: torch.Tensor):
+    """The placement of ``param`` on the ``tp`` mesh dimension, or None if it has none."""
+    names = param.device_mesh.mesh_dim_names if isinstance(param, DTensor) else None
+    if not names or "tp" not in names:
+        return None
+    return param.placements[names.index("tp")]
+
+
+def _check_tp_shards_attention_and_experts(rank: int, world: int, port: int, layout: str) -> None:
+    torch.set_num_threads(1)
     with gloo_group(rank, world, port):
         torch.manual_seed(0)
-        config = ModelConfig(
-            dim=64,
-            n_layers=2,
-            n_heads=4,
-            n_kv_heads=2,
-            vocab_size=128,
-            max_seq_len=32,
-            ffn_hidden_dim=128,
-            tie_embeddings=True,
-        )
-        vlm = MoMaConfig(moma_experts_per_modality={"image": 2, "text": 2}, moma_gumbel_noise=False)
-        model = Transformer(config, vlm_config=vlm, num_image_tokens=4)
+        model = _moma_tp_model(gumbel_noise=True)
         reference = copy.deepcopy(model)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            apply_tensor_parallel(model, init_device_mesh("cpu", (2,), mesh_dim_names=("tp",)))
+            _parallelize(model, layout)
         messages = [str(w.message) for w in caught]
         unresolved = [m.split(":")[0] for m in messages if "could not be resolved" in m]
         assert not unresolved, unresolved
 
         params = dict(model.named_parameters())
         attention = {n for n in params if ".attention." in n and n.endswith("_proj.weight")}
-        sharded = {n for n, p in params.items() if isinstance(p, DTensor)}
+        experts = {n for n in params if ".experts." in n and n.endswith("_proj.weight")}
+        sharded = {n for n, p in params.items() if _tp_placement(p) is not None}
         assert len(attention) == 8, sorted(attention)
-        assert sharded == attention, sorted(sharded ^ attention)
-        for name in attention:
-            assert params[name].placements == (Shard(1 if "o_proj" in name else 0),), name
+        assert len(experts) == 24, sorted(experts)
+        assert sharded == attention | experts, sorted(sharded ^ (attention | experts))
+        for name in sharded:
+            row_parallel = name.endswith(("o_proj.weight", "down_proj.weight"))
+            assert _tp_placement(params[name]) == Shard(1 if row_parallel else 0), name
+        routers = [m for m in model.modules() if isinstance(m, ExpertChoiceSigmoidRouter)]
+        assert len(routers) == 4
+        first = rank - rank % 2
+        for router in routers:
+            assert router.noise_mesh is not None
+            assert router.noise_mesh.mesh.tolist() == [first, first + 1]
+        if layout == "tp2":
+            copied = copy.deepcopy(model).modules()
+            copies = [m for m in copied if isinstance(m, ExpertChoiceSigmoidRouter)]
+            assert [r.noise_mesh.mesh.tolist() for r in copies] == [[0, 1]] * 4
 
-        generator = torch.Generator().manual_seed(1)
-        tokens = torch.randint(0, 128, (2, 8), generator=generator)
-        image = torch.randn(2, 4, 64, generator=generator)
-        modality_ids = torch.ones(2, 12, dtype=torch.long)
-        modality_ids[:, :4] = 0
-        context = ModalityContext(
-            prefix_embeds=image, output_slice=slice(4, None), modality_ids=modality_ids
-        )
-        logits = []
-        for each in (model, reference):
-            out = each(tokens, modality=context)
-            F.cross_entropy(out.flatten(0, 1), tokens.flatten()).backward()
-            logits.append(out.detach())
-        torch.testing.assert_close(logits[0], logits[1])
+        model.eval()
+        reference.eval()
         expected = dict(reference.named_parameters())
-        for name, param in params.items():
-            grad = param.grad.full_tensor() if isinstance(param.grad, DTensor) else param.grad
-            torch.testing.assert_close(grad, expected[name].grad, msg=name)
+        for image_masked in (False, True):
+            model.zero_grad()
+            reference.zero_grad()
+            tokens, context = _moma_tp_batch(1, image_masked=image_masked)
+            logits = []
+            for each in (model, reference):
+                out = each(tokens, modality=context)
+                F.cross_entropy(out.flatten(0, 1), tokens.flatten()).backward()
+                logits.append(out.detach())
+            torch.testing.assert_close(logits[0], logits[1])
+            for name, param in params.items():
+                assert param.grad is not None, name
+                grad = param.grad.full_tensor() if isinstance(param.grad, DTensor) else param.grad
+                torch.testing.assert_close(grad, expected[name].grad, msg=name)
+                if image_masked and ".experts.image." in name:
+                    assert torch.count_nonzero(grad) == 0, name
+
+
+def _check_tp_ranks_share_the_routing_noise(
+    rank: int, world: int, port: int, layout: str, ac: str
+) -> None:
+    torch.set_num_threads(1)
+    with gloo_group(rank, world, port):
+        torch.manual_seed(0)
+        model = _moma_tp_model(gumbel_noise=True)
+        reference = copy.deepcopy(model)
+        _parallelize(model, layout, ac)
+        picks: list[torch.Tensor] = []
+        for module in model.modules():
+            if isinstance(module, ExpertChoiceSigmoidRouter):
+                module.register_forward_hook(lambda m, args, out: picks.append(out[1].flatten()))
+
+        start = torch.get_rng_state()
+        if rank % 2 == 1:
+            torch.rand(1)
+        losses = {}
+        for name, each in (("tp", model), ("reference", reference)):
+            if name == "reference":
+                torch.set_rng_state(start)
+            optimizer = torch.optim.SGD(each.parameters(), lr=0.5)
+            losses[name] = []
+            for step in range(3):
+                tokens, context = _moma_tp_batch(step)
+                out = each(tokens, modality=context)
+                loss = F.cross_entropy(out.flatten(0, 1), tokens.flatten())
+                loss.backward()
+                optimizer.step()
+                optimizer.zero_grad()
+                losses[name].append(loss.detach())
+
+        mine = torch.cat(picks)
+        everyone = [torch.empty_like(mine) for _ in range(world)]
+        dist.all_gather(everyone, mine)
+        for first in range(0, world, 2):
+            pair = everyone[first], everyone[first + 1]
+            assert torch.equal(*pair), f"TP ranks {first} and {first + 1} picked different tokens"
+        torch.testing.assert_close(torch.stack(losses["tp"]), torch.stack(losses["reference"]))
+
+
+def _check_each_tp_group_takes_its_first_ranks_noise(rank: int, world: int, port: int) -> None:
+    torch.set_num_threads(1)
+    with gloo_group(rank, world, port):
+        sizes, names = TP_LAYOUTS["dp_shard2_tp2"]
+        mesh = init_device_mesh("cpu", sizes, mesh_dim_names=names)["tp"]
+        first = int(mesh.mesh[0])
+        torch.manual_seed(0)
+        router = ExpertChoiceSigmoidRouter(dim=8, num_experts=4, capacity_factor=0.25)
+        x = torch.randn(16, 8)
+        torch.manual_seed(100 + first)
+        expected = _noised_logits(router, x)
+        router.noise_mesh = mesh
+        torch.manual_seed(100 + rank)
+        noised = _noised_logits(router, x)
+        message = f"rank {rank} did not add rank {first}'s noise as a router without a mesh does"
+        assert torch.equal(noised, expected), message
 
 
 class TestMoMaTensorParallel:
-    """Under tensor parallelism on two gloo CPU ranks, with tied embeddings (MoMa's only way
-    to turn SequenceParallel off), every plan key resolves and only the attention
-    projections are sharded: Q/K/V column-wise and O row-wise. The routers and expert groups
-    stay whole, plain tensors on every rank, and the model computes what an unsharded copy
-    computes: the logits and every parameter's full gradient."""
+    """Tensor parallelism on gloo CPU ranks, alone or under FSDP2, with tied embeddings (MoMa's
+    only way to turn SequenceParallel off). Every plan key resolves; the attention
+    projections and every expert's projections are sharded over ``tp``, column-wise (Q/K/V,
+    gate, up) or row-wise (O, down); the routers are not, and get their TP mesh, which a deep
+    copy of the model keeps (FSDP2 refuses a deep copy, so only the ``tp2`` model is
+    copied). In eval mode the model computes what an unsharded copy computes, logits and
+    every parameter's full gradient, a batch whose image positions are all padding included
+    (its image experts get zero gradients). In training, every TP rank adds the routing
+    noise of its group's first rank, as a router without a mesh adds its own, so the ranks
+    pick the same tokens even when their random number streams differ. Each rank runs one
+    intra-op thread, since the ranks share the CPU and more threads per rank make the steps
+    time out under load."""
 
-    def test_the_attention_is_sharded_and_the_expert_groups_stay_whole(self):
-        spawn(_check_tp_shards_attention_and_keeps_experts_whole, 2)
+    @pytest.mark.parametrize("layout", sorted(TP_LAYOUTS))
+    def test_the_attention_and_every_expert_are_sharded(self, layout):
+        spawn(_check_tp_shards_attention_and_experts, math.prod(TP_LAYOUTS[layout][0]), layout)
+
+    @pytest.mark.parametrize(
+        ("layout", "ac"),
+        [
+            pytest.param("tp2", "none", id="tp2"),
+            pytest.param("dp_shard2_tp2", "full", id="dp_shard2_tp2-full-ac"),
+        ],
+    )
+    def test_the_ranks_pick_the_same_tokens_when_one_draws_an_extra_number(self, layout, ac):
+        """The second rank of each TP group draws one number before training, so without the
+        broadcast its noise, and so its routing, would differ from the first rank's. Three
+        SGD steps match a single process that starts from the first rank's random number
+        state; under full activation checkpointing the recompute broadcasts again."""
+        world = math.prod(TP_LAYOUTS[layout][0])
+        spawn(_check_tp_ranks_share_the_routing_noise, world, layout, ac)
+
+    def test_each_tp_group_takes_its_first_ranks_noise(self):
+        """On a 2 x 2 data- and tensor-parallel mesh, ranks 2 and 3 take rank 2's noise: the
+        broadcast's source is the group's first rank, not global rank 0. Every rank's noised
+        logits equal, bit for bit, those of a router without a mesh seeded as its group's
+        first rank, so the noise is added with the same arithmetic as without tensor
+        parallelism."""
+        spawn(_check_each_tp_group_takes_its_first_ranks_noise, 4)

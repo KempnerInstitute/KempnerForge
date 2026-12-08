@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import Replicate
+from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, SequenceParallel
 
 from kempnerforge.config.schema import ModelConfig
@@ -202,27 +202,50 @@ class TestBuildBlockTPPlan:
         plan = _build_block_tp_plan(block, sequence_parallel=False)
         assert len(plan) == 7
 
-    def test_moma_block_plan_has_only_the_attention_projections(self):
-        """A MoMa block's plan has no ``mlp.*`` entry, so its expert groups stay whole on
-        every TP rank. MoMa runs tensor parallelism only without SequenceParallel, which
-        leaves the norms out too; with it on, the plan still has no ``mlp.*`` entry."""
+    @pytest.mark.parametrize(
+        ("activation", "projections"),
+        [
+            pytest.param("silu", ("gate_proj", "up_proj", "down_proj"), id="swiglu"),
+            pytest.param("relu", ("up_proj", "down_proj"), id="standard"),
+        ],
+    )
+    def test_moma_block_plan_splits_every_expert(self, activation, projections):
+        """A MoMa block's plan has its four attention projections and every expert's
+        projections, each key naming a Linear: ``gate_proj`` and ``up_proj`` column-wise and
+        ``down_proj`` row-wise, with replicated layouts with or without SequenceParallel,
+        since an expert runs on the tokens its router picked from the whole sequence. The
+        routers get no entry."""
         block = MoMaBlock(
-            ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=128),
+            ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=128, activation=activation),
             modalities=("image", "text"),
-            experts_per_modality={"image": 2, "text": 2},
+            experts_per_modality={"image": 2, "text": 3},
             capacity_factor_per_modality={"image": 0.5, "text": 0.5},
             gumbel_noise=False,
             layer_idx=0,
         )
-        plan = _build_block_tp_plan(block, sequence_parallel=False)
-        assert set(plan) == {
-            "attention.q_proj",
-            "attention.k_proj",
-            "attention.v_proj",
-            "attention.o_proj",
+        attention = {f"attention.{name}_proj" for name in "qkvo"}
+        experts = {
+            f"mlp.experts.{modality}.experts.{i}.{name}"
+            for modality, count in (("image", 2), ("text", 3))
+            for i in range(count)
+            for name in projections
         }
+        plan = _build_block_tp_plan(block, sequence_parallel=False)
+        assert set(plan) == attention | experts
+        assert all(isinstance(block.get_submodule(key), torch.nn.Linear) for key in plan)
         with_sp = _build_block_tp_plan(block, sequence_parallel=True)
-        assert not [key for key in with_sp if key.startswith("mlp.")]
+        assert set(with_sp) == attention | experts | {"attention_norm", "mlp_norm"}
+        for each in (plan, with_sp):
+            for key in experts:
+                style = each[key]
+                if key.endswith("down_proj"):
+                    assert type(style) is RowwiseParallel, key
+                    assert style.input_layouts == (Shard(-1),), key
+                    assert style.output_layouts == (Replicate(),), key
+                else:
+                    assert type(style) is ColwiseParallel, key
+                    assert style.input_layouts == (Replicate(),), key
+                    assert style.output_layouts == (Shard(-1),), key
 
 
 class TestApplyTensorParallelSequenceParallel:

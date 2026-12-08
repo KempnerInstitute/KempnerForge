@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
 import random
 import re
 import shlex
@@ -482,6 +483,33 @@ class TestCheckpointConfig:
         with pytest.raises(ValueError, match="interval must be positive"):
             CheckpointConfig(interval=0)
 
+    def test_wait_timeout_sec_is_unset_by_default(self):
+        assert CheckpointConfig().wait_timeout_sec is None
+
+    def test_wait_timeout_sec_loads_as_seconds(self):
+        config = load_config(
+            cli_args=["--checkpoint.async_mode=async", "--checkpoint.wait_timeout_sec=300"]
+        )
+        assert config.checkpoint.wait_timeout_sec == 300.0
+
+    @pytest.mark.parametrize("value", [0.0, -1.0, math.nan, math.inf])
+    def test_wait_timeout_sec_must_be_a_positive_finite_number(self, value):
+        with pytest.raises(ValueError, match="wait_timeout_sec must be a finite number"):
+            CheckpointConfig(async_mode=AsyncCheckpointMode.async_, wait_timeout_sec=value)
+
+    def test_wait_timeout_sec_needs_an_async_mode(self, tmp_path):
+        """A synchronous save has no background write to wait for, so the field is refused
+        there; a command line that switches to synchronous saves can unset it."""
+        with pytest.raises(ValueError, match="async_mode='disabled' writes every save"):
+            CheckpointConfig(wait_timeout_sec=60.0)
+        toml = tmp_path / "ckpt.toml"
+        toml.write_text('[checkpoint]\nasync_mode = "async"\nwait_timeout_sec = 60\n')
+        assert load_config(str(toml), cli_args=[]).checkpoint.wait_timeout_sec == 60.0
+        with pytest.raises(ValueError, match="async_mode='disabled' writes every save"):
+            load_config(str(toml), cli_args=["--checkpoint.async_mode=disabled"])
+        unset = ["--checkpoint.async_mode=disabled", "--checkpoint.wait_timeout_sec=None"]
+        assert load_config(str(toml), cli_args=unset).checkpoint.wait_timeout_sec is None
+
     @pytest.mark.parametrize(
         "keys",
         [
@@ -734,6 +762,25 @@ class TestJobConfig:
         )
         with pytest.raises(ValueError, match="n_heads.*divisible by.*tp"):
             config.validate(world_size=3)
+
+    def test_validate_seq_len_not_divisible_by_tp_under_sequence_parallel(self):
+        config = JobConfig(
+            train=TrainConfig(seq_len=1022),
+            distributed=DistributedConfig(tp=4, dp_shard=1),
+        )
+        assert config.model.tp_sequence_parallel
+        message = r"train.seq_len \(1022\) must be divisible by tp \(4\)"
+        with pytest.raises(ValueError, match=message):
+            config.validate(world_size=4)
+
+    def test_seq_len_need_not_split_over_tp_without_sequence_parallel(self):
+        config = JobConfig(
+            model=ModelConfig(tie_embeddings=True),
+            train=TrainConfig(seq_len=1022),
+            distributed=DistributedConfig(tp=4, dp_shard=1),
+        )
+        assert not config.model.tp_sequence_parallel
+        config.validate(world_size=4)
 
     def test_validate_passes_for_valid_config(self):
         config = JobConfig()
@@ -1294,8 +1341,8 @@ class TestVLMParallelismSupport:
         self, arch, num_experts, tie_embeddings
     ):
         """With sequence parallelism off these train and match an unsharded copy: the plan
-        shards the transformer blocks and the cross-attention blocks, and MoMa's expert
-        groups stay whole on every rank, as MoE experts do in text models."""
+        shards the transformer blocks, the cross-attention blocks and MoMa's experts, while
+        MoE experts stay whole on every rank."""
         job = _vlm_job(arch, tp=2, num_experts=num_experts, tie_embeddings=tie_embeddings)
         job.validate(world_size=2)
 
@@ -1446,6 +1493,64 @@ class TestCrossAttentionUnderTensorParallelism:
 
     def test_an_mlp_hidden_dim_that_splits_over_tp_validates(self):
         self._job(ffn_hidden_dim=200, num_experts=4, tie_embeddings=False).validate(world_size=4)
+
+
+class TestMoMaUnderTensorParallelism:
+    """Tensor parallelism splits every MoMa expert's hidden dim across the ``tp`` ranks, so
+    ``JobConfig.validate`` asks ``model.computed_expert_ffn_hidden_dim`` to divide by ``tp``.
+    That width is a multiple of 16, so only a ``tp`` such as 3 or 6 can fail it."""
+
+    @staticmethod
+    def _job(tp: int, **model: int | float) -> JobConfig:
+        """A MoMa job on ``tp`` ranks with tied embeddings and 6 heads, which split over 2, 3
+        and 6 ranks; ``model`` sets the FFN fields."""
+        return JobConfig(
+            model=ModelConfig(
+                dim=96,
+                n_layers=2,
+                n_heads=6,
+                vocab_size=256,
+                max_seq_len=128,
+                tie_embeddings=True,
+                **model,
+            ),
+            train=TrainConfig(seq_len=64),
+            distributed=DistributedConfig(dp_shard=1, tp=tp),
+            vision_encoder=VisionEncoderConfig(type="random", num_tokens=8),
+            adapter=AdapterConfig(),
+            vlm=VLMConfig.for_arch("moma", max_text_len=32),
+        )
+
+    @pytest.mark.parametrize(
+        ("tp", "model", "width"),
+        [
+            pytest.param(3, {}, 256, id="derived"),
+            pytest.param(
+                6, {"ffn_hidden_dim": 160, "moe_expert_ffn_multiplier": 0.5}, 80, id="set"
+            ),
+        ],
+    )
+    def test_an_expert_hidden_dim_that_does_not_split_over_tp_is_refused(self, tp, model, width):
+        """Without this check the experts' row-parallel ``down_proj`` would get uneven shards
+        and fail in the first forward."""
+        message = (
+            rf"^model.computed_expert_ffn_hidden_dim \({width}\) must be divisible by tp "
+            rf"\({tp}\): tensor parallelism splits the hidden dim of each MoMa expert"
+        )
+        with pytest.raises(ValueError, match=message):
+            self._job(tp, **model).validate(world_size=tp)
+
+    @pytest.mark.parametrize(
+        ("tp", "model"),
+        [
+            pytest.param(2, {}, id="derived"),
+            pytest.param(3, {"ffn_hidden_dim": 200}, id="200-rounds-to-192"),
+        ],
+    )
+    def test_an_expert_hidden_dim_that_splits_over_tp_validates(self, tp, model):
+        """The check reads the expert width, so an FFN width of 200, which 3 does not
+        divide, passes at tp = 3: its experts are 192 wide."""
+        self._job(tp, **model).validate(world_size=tp)
 
 
 class TestFlexSdpaBackendWarning:

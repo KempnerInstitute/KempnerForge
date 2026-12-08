@@ -17,9 +17,9 @@ Per `TransformerBlock`:
 | `mlp.down_proj` | `RowwiseParallel` | Gather hidden, reduce-scatter |
 | `attention_norm`, `mlp_norm` | `SequenceParallel` | Norm computed on sequence-sharded input (see below) |
 
-MoE blocks omit the MLP entries: experts are replicated across TP
-(TP doesn't shard expert weights), EP handles that dimension
-separately.
+MoE blocks omit the MLP entries: an `MoEMLP`'s experts are replicated
+across TP, and EP handles that dimension separately (MoMa's experts are
+split, as described below).
 
 Per `CrossAttentionBlock` (the `cross_attention` VLM arch, in
 `model.cross_attention_layers`), always without SequenceParallel:
@@ -36,6 +36,25 @@ Per `CrossAttentionBlock` (the `cross_attention` VLM arch, in
 are not sharded along the sequence, so the blocks have no
 SequenceParallel plan, and `apply_tensor_parallel` raises for a model
 with cross-attention blocks whose config would turn SequenceParallel on.
+
+Per `MoMaBlock` (the `moma` VLM arch), which runs only without
+SequenceParallel, the attention is split as in a `TransformerBlock`, and
+so is every expert of every modality's group:
+
+| Module | Style | Reason |
+|--------|-------|--------|
+| `mlp.experts.<modality>.experts.<i>.gate_proj`, `up_proj` (SwiGLU) | `ColwiseParallel` | Split the expert's hidden dim |
+| `mlp.experts.<modality>.experts.<i>.down_proj` | `RowwiseParallel` | Gather hidden, all-reduce the expert's output |
+
+The expert entries keep replicated layouts: an expert runs on the tokens
+its router picked from the whole sequence, so each expert's output is
+all-reduced on its own. The routers (`mlp.experts.<modality>.router.gate`)
+stay whole on every rank. Every TP rank must pick the same tokens, so in
+training `apply_tensor_parallel` makes each router add the Gumbel noise of
+the TP group's first rank, received over a functional broadcast
+(`torch.distributed._functional_collectives.broadcast`, which
+`torch.compile` can trace), rather than rely on the ranks' random number
+streams staying aligned. Eval needs no broadcast, since it adds no noise.
 
 At the model level:
 
@@ -129,6 +148,37 @@ storage afterward.
 
 The sequence is in [FSDP2 § Application order](fsdp2.md#application-order-inside-build_parallel_model).
 
+## FP8
+
+With `train.mixed_precision = "fp8"`, `apply_float8(model, tp=tp)`
+converts the meta-device model's `Linear` layers to torchao's
+`Float8Linear` **before** `apply_tensor_parallel` runs. The plan builders
+then give each converted projection `Float8ColwiseParallel` in place of
+`ColwiseParallel`, or `Float8RowwiseParallel` in place of
+`RowwiseParallel`, with the same input and output layouts
+(`_with_float8_styles`), and keep the plain style for a projection left in
+bf16. That covers the block, cross-attention and output-head plans.
+
+The float8 styles cast a projection's input to float8 before it is
+redistributed, so under SequenceParallel each projection's all-gather of
+its sequence-sharded input moves float8 values, half the bytes of bf16,
+and they cast the gradient of the projection's output in the backward.
+Each tensor is cast with one scale computed over the whole tensor, not
+per shard, so the sharded model trains as the unsharded float8 model
+does; the CPU tests compare their losses over three steps to within
+1e-4.
+
+`torch._scaled_mm` needs both dimensions of each rank's shard to be
+multiples of 16. `apply_float8` reads which `Linear`s the plan splits, and
+along which dimension, from `tp_shard_dims`, and keeps a `Linear` whose
+shard is not aligned in bf16, with a startup warning that shows the
+shard, such as
+`layers.*.attention.k_proj (16x64, 8x64 per TP rank) x32` (see
+[FP8 § Exclusion rules](fp8.md#exclusion-rules)). The FSDP2 float8
+all-gather stays off under TP, and `JobConfig.validate` refuses FP8 with
+TP on pipeline stages, which has not been tested (see
+[FP8 § Under tensor parallelism](fp8.md#under-tensor-parallelism)).
+
 ## Head divisibility
 
 `n_heads % tp == 0` and `n_kv_heads % tp == 0` are required —
@@ -144,15 +194,19 @@ Cross-attention blocks have head counts of their own,
 `CrossAttentionConfig.resolved_heads` resolves them (`0` takes
 `model.n_heads`, then the resolved heads), and both must divide by `tp`
 as well, as must their MLP's hidden dim (`model.computed_ffn_hidden_dim`).
+MoMa's experts split their hidden dim
+(`model.computed_expert_ffn_hidden_dim`), which must divide by `tp` too;
+it is a multiple of 16, so a `tp` of 2, 4, 8 or 16 always divides it.
 
 See
 [Validation rules § Tensor-parallel head divisibility](../configuration/validation-rules.md#tensor-parallel-head-divisibility).
 
 ## VLM architectures
 
-The plan is written for `TransformerBlock` and `CrossAttentionBlock`.
-Each VLM config class says whether its arch runs under tensor parallelism
-with `supports_tensor_parallel`, which is off for a class derived directly
+The plan is written for `TransformerBlock`, `MoMaBlock` and
+`CrossAttentionBlock`. Each VLM config class says whether its arch runs
+under tensor parallelism with `supports_tensor_parallel`, which is off for
+a class derived directly
 from `VLMConfig` until the class turns it on (a subclass of an in-tree
 config class inherits that class's answer). `JobConfig.validate` rejects `tp > 1`, ahead
 of the head-divisibility check, for an arch that has not turned it on,
@@ -162,15 +216,15 @@ and for every arch while SequenceParallel is on:
 |------------|------------------------------------------------|-----------------------------------------------|
 | `mot` | Rejected: the build fails with a `KeyError` | Rejected: nothing is sharded |
 | `joint_decoder` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains |
-| `moma` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains with tied embeddings (MoMa keeps `model.num_experts = 0`) |
+| `moma` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains with tied embeddings (MoMa keeps `model.num_experts = 0`), with the expert hidden dim divisible by `tp` |
 | `cross_attention` | Rejected: the cross-attention blocks have no SequenceParallel plan | Trains, with both cross-attention head counts and the MLP hidden dim divisible by `tp` |
 | A plugin's arch | Rejected | Rejected until its config class turns `supports_tensor_parallel` on |
 
 `mot` keeps `supports_tensor_parallel` off; the other three turn it on.
-With SequenceParallel off the plan shards the transformer blocks and the
-cross-attention blocks. A MoMa block's plan holds only its attention
-projections, so its expert groups stay whole on every TP rank, as MoE
-experts do. See
+With SequenceParallel off the plan shards the transformer blocks, the
+cross-attention blocks and every MoMa expert, while each MoMa router stays
+whole and takes the routing noise of the TP group's first rank (see
+[What gets sharded](#what-gets-sharded)). See
 [Validation rules § VLM architectures under tensor parallelism](../configuration/validation-rules.md#vlm-architectures-under-tensor-parallelism).
 
 ## TP across vs within nodes
@@ -202,6 +256,7 @@ The rule of thumb and supporting benchmarks are in
 - [FSDP2](fsdp2.md) — runs after TP and shards the remaining params.
 - [Expert parallelism](expert-parallelism.md) — what happens to MoE
   experts (TP replicates, EP shards).
+- [FP8](fp8.md#under-tensor-parallelism): FP8 training under TP.
 - [Parallelism order](../architecture/parallelism-order.md) — the
   full sequence with reasoning.
 - [Configuration § Validation rules](../configuration/validation-rules.md#tensor-parallel-head-divisibility) —

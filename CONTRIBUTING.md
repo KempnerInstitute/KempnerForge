@@ -365,11 +365,11 @@ tests/
 2. Add config fields in `kempnerforge/config/distributed.py`.
 3. Update `validate_world_size()` if it adds a new mesh dimension.
 4. Respect the parallelism application order — wrong order causes silent correctness bugs:
-   1. **Tensor Parallelism** — must see raw `nn.Linear` modules
-   2. **Expert Parallelism** — partitions MoE experts across EP group
-   3. **Float8 Training** — converts `nn.Linear` to `Float8Linear` (excludes experts/router)
-   4. **Activation Checkpointing** — wraps blocks in `CheckpointWrapper`
-   5. **FSDP2** — shards everything (uses float8 all-gather when FP8 is enabled)
+   1. **Float8 Training**: converts `nn.Linear` to `Float8Linear` (excludes experts/router), which the TP plan then gives torchao's float8 styles
+   2. **Tensor Parallelism**: must see the blocks before AC wraps them
+   3. **Expert Parallelism**: partitions MoE experts across EP group
+   4. **Activation Checkpointing**: wraps blocks in `CheckpointWrapper`
+   5. **FSDP2**: shards everything (uses float8 all-gather when FP8 is enabled without TP)
 5. Add distributed tests with `torchrun --nproc_per_node=4`.
 6. Add an E2E test with the new parallelism configuration.
 
@@ -504,6 +504,8 @@ Always use `uv`, never pip, conda, or venv. PyTorch is pinned to the CUDA 13.0 i
 
 Every runtime dependency needs a lower bound (`uv add` writes one at the version it resolves), and every library `kempnerforge` imports must be declared, even one another dependency already installs; `tests/unit/test_check_dependency_floors.py` checks both. The `unit-tests (dependency floors)` CI leg installs each runtime dependency at its lower bound and runs the unit tests, so a bound must be a version the code works with. Its install takes the lowest version the other requirements allow, which is newer than a bound set below that, so the leg first runs `scripts/check_dependency_floors.py`: it fails, naming each one, when a dependency in `[project].dependencies` or the `video` extra is installed at a version other than its lower bound, is missing, or declares no inclusive lower bound (`>=`, `~=` or `==`). Raise such a bound to the version the leg installed, and lower a bound only after that leg passes with it. The install takes only releases uploaded before the cutoff date it passes to `--exclude-newer`, so the packages no bound fixes stay the same from run to run. A bound, or a new dependency, whose release is newer than the cutoff does not resolve there: move the date in `.github/workflows/ci.yml` forward in the same PR, to a time already past at which the leg passes, as a UTC timestamp.
 
+The build backend is pinned too. `[build-system]` asks for hatchling with no bound, and `uv.lock` does not lock what a build installs, so `[tool.uv] build-constraint-dependencies` in `pyproject.toml` pins hatchling, each package it needs, and `editables`, which hatchling installs for an editable build such as `uv sync`, each to one version. `uv sync`, and `uv pip install -e .` run from the repository root, build KempnerForge with those versions, in every CI job and locally, so a new release of any of them changes no build until a PR moves the pins. To move them, set the list to what `printf 'hatchling\neditables\n' | uv pip compile --no-header --no-annotate -` prints, then run `uv lock`, which copies the list into `uv.lock`. The floor leg's `--exclude-newer` cutoff applies to its build too, so a pin on a release uploaded after the cutoff fails that leg's install: move the date forward in the same PR, as for a bound.
+
 ## Quick Reference
 
 ```bash
@@ -538,7 +540,7 @@ uv run torchrun --nproc_per_node=4 scripts/train.py configs/train/debug.toml \
 |---------|---------------|-----|
 | Skip `ruff format --check` | CI format check fails even when lint passes | Run `uv run ruff format` before pushing |
 | GPU-dependent unit test | CI unit tests run on CPU-only runners | Use `DEVICE = torch.device("cuda" if ... else "cpu")` |
-| Wrong parallelism order | Silent numerical correctness bugs | Follow the 5-step order: TP -> EP -> FP8 -> AC -> FSDP |
+| Wrong parallelism order | Silent numerical correctness bugs | Follow the 5-step order: FP8 -> TP -> EP -> AC -> FSDP |
 | `print()` in library code | Duplicated output on every rank | Use `get_logger(__name__)` |
 | New config without validation | Invalid values accepted silently | Add `__post_init__` check + rejection test |
 | New config with breaking default | Existing configs break | Default to disabled (`0`, `False`, `"none"`) |
