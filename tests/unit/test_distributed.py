@@ -8,14 +8,18 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from torch.distributed.tensor.parallel import SequenceParallel
+import torch.distributed as dist
+from torch.distributed.tensor import Replicate, Shard
+from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, SequenceParallel
 
 from kempnerforge.config.schema import ModelConfig
+from kempnerforge.config.vlm import CrossAttentionConfig
 from kempnerforge.distributed import tensor_parallel
 from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
 from kempnerforge.distributed.setup import _detect_ib_interface, _set_nccl_env, get_world_info
 from kempnerforge.distributed.tensor_parallel import _build_block_tp_plan
-from kempnerforge.distributed.utils import clip_grad_norm_
+from kempnerforge.distributed.utils import agree_across_ranks, clip_grad_norm_
+from kempnerforge.model.moma import MoMaBlock
 from kempnerforge.model.transformer import Transformer, TransformerBlock
 
 
@@ -54,6 +58,88 @@ class TestClipGradNorm:
         model = torch.nn.Linear(4, 4, bias=False)
         norm = clip_grad_norm_(model, max_norm=1.0)
         assert norm.item() == 0.0
+
+
+class TestAgreeAcrossRanks:
+    """``agree_across_ranks`` when its all-reduce raises, as it does on a rank that waited in it
+    past the group's timeout."""
+
+    TIMED_OUT = "Timed out waiting 5000ms for send operation to complete"
+
+    @staticmethod
+    def _all_reduce_raises(monkeypatch, failure: BaseException) -> None:
+        """Make this rank 0 of 2 in a process group whose all-reduce raises ``failure``."""
+
+        def all_reduce(tensor, group=None):
+            raise failure
+
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+        monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+        monkeypatch.setattr(dist, "all_reduce", all_reduce)
+
+    @pytest.fixture
+    def collective_error(self, monkeypatch) -> RuntimeError:
+        """Make this rank 0 of 2 in a process group whose all-reduce raises the returned error."""
+        error = RuntimeError(self.TIMED_OUT)
+        self._all_reduce_raises(monkeypatch, error)
+        return error
+
+    def test_a_rank_with_an_error_raises_it_noting_the_failure(self, collective_error):
+        error = OSError(28, "No space left on device")
+        with pytest.raises(OSError) as raised:
+            agree_across_ranks(error, "Checkpoint save")
+        assert raised.value is error
+        assert error.__notes__ == [
+            f"Checkpoint save could not be agreed across ranks: RuntimeError: {self.TIMED_OUT}"
+        ]
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_a_rank_without_an_error_raises_the_failure_naming_what(self, collective_error):
+        with pytest.raises(RuntimeError) as raised:
+            agree_across_ranks(None, "Checkpoint save")
+        assert raised.value is collective_error
+        assert collective_error.__notes__ == [
+            "Checkpoint save succeeded on this rank but could not be agreed across ranks"
+        ]
+
+    def test_an_error_keeps_the_cause_it_already_has(self, collective_error):
+        cause = ValueError("weights must sum to > 0")
+        error = ValueError("Data phase at step 0: weights must sum to > 0")
+        error.__cause__ = cause
+        with pytest.raises(ValueError) as raised:
+            agree_across_ranks(error, "Data pipeline build")
+        assert raised.value is error
+        assert error.__cause__ is cause
+        assert error.__notes__ == [
+            f"Data pipeline build could not be agreed across ranks: RuntimeError: {self.TIMED_OUT}"
+        ]
+
+    def test_an_interrupt_still_raises_the_ranks_own_error(self, monkeypatch):
+        self._all_reduce_raises(monkeypatch, KeyboardInterrupt())
+        cause = ValueError("weights must sum to > 0")
+        error = ValueError("Data phase at step 0: weights must sum to > 0")
+        error.__cause__ = cause
+        with pytest.raises((ValueError, KeyboardInterrupt)) as raised:
+            agree_across_ranks(error, "Data pipeline build")
+        assert raised.value is error
+        assert error.__cause__ is cause
+        assert error.__notes__ == [
+            "Data pipeline build could not be agreed across ranks: KeyboardInterrupt"
+        ]
+
+    def test_a_failure_python_prints_on_several_lines_is_noted_whole(self, monkeypatch):
+        failure = SyntaxError("bad syntax", ("generated.py", 3, 1, "x =\n"))
+        self._all_reduce_raises(monkeypatch, failure)
+        error = OSError(28, "No space left on device")
+        with pytest.raises(OSError) as raised:
+            agree_across_ranks(error, "Checkpoint save")
+        assert raised.value is error
+        (note,) = error.__notes__
+        assert note.startswith("Checkpoint save could not be agreed across ranks: ")
+        assert 'File "generated.py", line 3' in note
+        assert note.endswith("\nSyntaxError: bad syntax")
 
 
 class TestBuildBlockTPPlan:
@@ -115,6 +201,51 @@ class TestBuildBlockTPPlan:
         block = _make_block(activation="silu")
         plan = _build_block_tp_plan(block, sequence_parallel=False)
         assert len(plan) == 7
+
+    @pytest.mark.parametrize(
+        ("activation", "projections"),
+        [
+            pytest.param("silu", ("gate_proj", "up_proj", "down_proj"), id="swiglu"),
+            pytest.param("relu", ("up_proj", "down_proj"), id="standard"),
+        ],
+    )
+    def test_moma_block_plan_splits_every_expert(self, activation, projections):
+        """A MoMa block's plan has its four attention projections and every expert's
+        projections, each key naming a Linear: ``gate_proj`` and ``up_proj`` column-wise and
+        ``down_proj`` row-wise, with replicated layouts with or without SequenceParallel,
+        since an expert runs on the tokens its router picked from the whole sequence. The
+        routers get no entry."""
+        block = MoMaBlock(
+            ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=128, activation=activation),
+            modalities=("image", "text"),
+            experts_per_modality={"image": 2, "text": 3},
+            capacity_factor_per_modality={"image": 0.5, "text": 0.5},
+            gumbel_noise=False,
+            layer_idx=0,
+        )
+        attention = {f"attention.{name}_proj" for name in "qkvo"}
+        experts = {
+            f"mlp.experts.{modality}.experts.{i}.{name}"
+            for modality, count in (("image", 2), ("text", 3))
+            for i in range(count)
+            for name in projections
+        }
+        plan = _build_block_tp_plan(block, sequence_parallel=False)
+        assert set(plan) == attention | experts
+        assert all(isinstance(block.get_submodule(key), torch.nn.Linear) for key in plan)
+        with_sp = _build_block_tp_plan(block, sequence_parallel=True)
+        assert set(with_sp) == attention | experts | {"attention_norm", "mlp_norm"}
+        for each in (plan, with_sp):
+            for key in experts:
+                style = each[key]
+                if key.endswith("down_proj"):
+                    assert type(style) is RowwiseParallel, key
+                    assert style.input_layouts == (Shard(-1),), key
+                    assert style.output_layouts == (Replicate(),), key
+                else:
+                    assert type(style) is ColwiseParallel, key
+                    assert style.input_layouts == (Replicate(),), key
+                    assert style.output_layouts == (Shard(-1),), key
 
 
 class TestApplyTensorParallelSequenceParallel:
@@ -200,6 +331,88 @@ class TestApplyTensorParallelSequenceParallel:
         blocks, final = self._sequence_parallel_norms(monkeypatch, model)
         assert blocks == [expected, expected]
         assert final is expected
+
+
+def _cross_attention_model(
+    *, tie_embeddings: bool = True, activation: str = "silu", num_experts: int = 0
+) -> Transformer:
+    """A small cross-attention Transformer with a cross-attention block after each layer."""
+    config = ModelConfig(
+        dim=64,
+        n_layers=2,
+        n_heads=4,
+        vocab_size=128,
+        activation=activation,
+        num_experts=num_experts,
+        moe_top_k=1,
+        tie_embeddings=tie_embeddings,
+    )
+    return Transformer(config, vlm_config=CrossAttentionConfig(cross_attention_every_n_layers=1))
+
+
+class TestBuildCrossAttentionTPPlan:
+    """``apply_tensor_parallel`` gives each cross-attention block a plan of its own: the heads
+    and the MLP's hidden dim split across TP ranks, with replicated activations, since the
+    blocks run without sequence parallelism."""
+
+    @staticmethod
+    def _record(monkeypatch) -> list[tuple[torch.nn.Module, dict]]:
+        """The ``(module, plan)`` of every ``parallelize_module`` call, which then does nothing."""
+        calls = []
+        monkeypatch.setattr(tensor_parallel, "get_tp_mesh", lambda mesh: mesh)
+        monkeypatch.setattr(
+            tensor_parallel,
+            "parallelize_module",
+            lambda module, mesh, plan: calls.append((module, plan)),
+        )
+        return calls
+
+    @pytest.mark.parametrize(
+        ("activation", "column"),
+        [
+            pytest.param("silu", {"mlp.gate_proj", "mlp.up_proj"}, id="swiglu"),
+            pytest.param("gelu", {"mlp.up_proj"}, id="standard"),
+        ],
+    )
+    def test_plan_splits_the_heads_and_the_mlp_hidden_dim(self, activation, column):
+        block = _cross_attention_model(activation=activation).cross_attention_layers["0"]
+        plan = tensor_parallel._build_cross_attention_tp_plan(block)
+        column = column | {"attn.q_proj", "attn.k_proj", "attn.v_proj"}
+        row = {"attn.o_proj", "mlp.down_proj"}
+        assert set(plan) == column | row
+        for name in column:
+            assert type(plan[name]) is ColwiseParallel, name
+            assert plan[name].input_layouts == (Replicate(),), name
+        for name in row:
+            assert type(plan[name]) is RowwiseParallel, name
+            assert plan[name].output_layouts == (Replicate(),), name
+
+    @pytest.mark.parametrize(
+        ("tie_embeddings", "num_experts"),
+        [pytest.param(True, 0, id="tied"), pytest.param(False, 2, id="moe")],
+    )
+    def test_every_cross_attention_block_gets_its_plan(
+        self, monkeypatch, tie_embeddings, num_experts
+    ):
+        model = _cross_attention_model(tie_embeddings=tie_embeddings, num_experts=num_experts)
+        calls = self._record(monkeypatch)
+        tensor_parallel.apply_tensor_parallel(model, SimpleNamespace(size=lambda: 2))
+        planned = {id(module): set(plan) for module, plan in calls}
+        blocks = list(model.cross_attention_layers.values())
+        assert len(blocks) == 2
+        for block in blocks:
+            assert planned[id(block)] == set(tensor_parallel._build_cross_attention_tp_plan(block))
+
+    def test_sequence_parallelism_is_refused_before_the_model_is_touched(self, monkeypatch):
+        """A dense model with untied embeddings would run sequence parallelism, which the
+        cross-attention blocks have no plan for."""
+        model = _cross_attention_model(tie_embeddings=False)
+        calls = self._record(monkeypatch)
+        with pytest.raises(ValueError, match="cross-attention blocks, which have no sequence"):
+            tensor_parallel.apply_tensor_parallel(model, SimpleNamespace(size=lambda: 2))
+        assert calls == []
+        assert model.token_embedding is not None
+        assert not model.token_embedding._forward_hooks
 
 
 class TestDetectIBInterface:

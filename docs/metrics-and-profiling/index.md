@@ -41,11 +41,14 @@ smoothed/mfu           smoothed/step_time
 ```
 
 Plus eval metrics (via `tracker.log_eval`): eval loss, MoE aux loss and
-router stats, per-dataset losses and token counts for mixtures, and the
+router stats, per-dataset losses and token counts for mixtures, the
 time each checkpoint save and async drain took (`checkpoint/save_sec`,
-`checkpoint/wait_sec`). The eval loss and the per-dataset losses and
-token counts cover every data-parallel rank, not rank 0 alone; the MoE
-series are still rank 0's own values.
+`checkpoint/wait_sec`), and, in a distributed run, the mean time of the
+per-step shutdown vote since the last logged step
+(`distributed/shutdown_vote_ms`). The eval loss and the per-dataset
+losses and token counts cover every data-parallel rank, not rank 0
+alone; the MoE series are still rank 0's own values, and the vote time
+is rank 0's own time in the vote.
 
 ## Config
 

@@ -24,6 +24,8 @@ CORE_MLP_KEY_ACTIVATIONS: dict[str, Activation] = {
     "standard_relu": Activation.relu,
 }
 
+CORE_MODEL_TYPE = "transformer"
+
 FLEX_BLOCK_SIZE = 128
 
 FLEX_MIN_HEAD_DIM = 16
@@ -37,6 +39,12 @@ class ModelConfig:
     under ``mlp``. Core's own ``mlp`` keys (``CORE_MLP_KEY_ACTIVATIONS``) are rejected in
     favor of the activation that selects each, and a plugin's MLP is rejected with
     ``num_experts > 0``: the MoE expert kernels compute core's SwiGLU or standard MLP.
+
+    ``model_type`` names a builder registered under ``model``: core's ``Transformer``
+    (``CORE_MODEL_TYPE``) or a plugin's model. Only a text run without pipeline
+    parallelism looks it up; a VLM run and a pipeline-parallel run build core's
+    ``Transformer``. ``JobConfig`` refuses a name nothing registers, and any name but
+    ``CORE_MODEL_TYPE`` on those two runs.
     """
 
     dim: int = 4096
@@ -55,7 +63,7 @@ class ModelConfig:
     tie_embeddings: bool = False
     qk_norm: bool = False
     init_std: float = 0.02
-    model_type: str = "transformer"
+    model_type: str = CORE_MODEL_TYPE
     sdpa_backend: str = "auto"
     attention_backend: str = "sdpa"
 
@@ -145,8 +153,11 @@ class ModelConfig:
                 import logging
 
                 logging.getLogger(__name__).warning(
-                    "sdpa_backend=%r is ignored when attention_backend='flex' -- the flex "
-                    "path does not route through the SDPA kernel selector.",
+                    "With attention_backend='flex', only a forward given a BlockMask "
+                    "(document or attention-group ids without a key padding mask) runs "
+                    "FlexAttention, which ignores sdpa_backend=%r. Every other forward runs "
+                    "exactly as with attention_backend='sdpa', and sdpa_backend applies to "
+                    "it as it does there.",
                     self.sdpa_backend,
                 )
 

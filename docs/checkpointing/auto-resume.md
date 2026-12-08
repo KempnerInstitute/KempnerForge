@@ -10,7 +10,7 @@ again" just works, as long as a checkpoint directory exists.
 [`resolve_resume_path`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py):
 
 ```python
-# kempnerforge/resilience/elastic.py (abridged — logging calls elided)
+# kempnerforge/resilience/elastic.py (abridged: logging calls elided)
 def resolve_resume_path(
     checkpoint_dir: str, num_stages: int | None = None, *, require_train_state: bool = True
 ) -> Path | None:
@@ -18,65 +18,98 @@ def resolve_resume_path(
     if not base.exists():
         return None
 
-    # 1. latest symlink, if every stage's DCP shards there are durable
+    # 1. latest symlink, if it is a complete save (the rule of is_complete_checkpoint)
     latest = base / "latest"
+    committed = None
     if latest.exists():
         resolved = latest.resolve()
-        if _dcp_durable(resolved, num_stages):
+        reason = _incomplete_reason(resolved, num_stages, require_train_state)
+        if reason is None:
             return resolved
+        if _incomplete_reason(resolved, num_stages, require_train_state=False) is None:
+            committed = resolved, reason  # every shard there, a train-state file lost
 
     # 2. newest step_N directory whose save completed
     step_dirs = sorted(
-        (d for d in base.iterdir()
-         if d.is_dir() and d.name.startswith("step_") and d.name.split("_")[1].isdigit()),
-        key=lambda d: int(d.name.split("_")[1]),
+        (d for d in base.iterdir() if d.is_dir() and re.fullmatch(r"step_[0-9]+", d.name)),
+        key=lambda d: int(d.name.removeprefix("step_")),
         reverse=True,
     )
     short_of_stages = None
     for path in step_dirs:
-        if require_train_state and _dcp_durable(path) and missing_train_state(path):
-            continue
-        if _dcp_durable(path, num_stages):
+        if _incomplete_reason(path, num_stages, require_train_state) is None:
             return path
-        if _dcp_durable(path):  # every stage directory present is complete
-            short_of_stages = short_of_stages or path
+        if num_stages is not None and num_stages > 1:
+            if _incomplete_reason(path, None, require_train_state) is None:
+                short_of_stages = short_of_stages or path  # every stage present is complete
 
-    # 3. no step has every stage: keep the old choice (logged as an error)
+    # 3. nothing complete: keep the old choices (logged as errors)
+    if committed is not None:
+        return committed[0]
     return short_of_stages
 ```
 
-Two fallbacks:
+A checkpoint counts when
+[`is_complete_checkpoint`](index.md#a-complete-save) accepts it, with the
+same `num_stages` and `require_train_state`; `_incomplete_reason` is the
+private function behind it that also says why not. Two fallbacks:
 
 1. **`latest` symlink**: the canonical pointer, updated atomically
    after every successful save (see [Symlink updates](#symlink-updates)
    below). Used in all healthy cases. Its target is checked like a
-   `step_N` below, every stage's `.metadata` included, so one that lost
-   files after it was committed is skipped with a warning and the scan
-   picks the checkpoint.
+   `step_N` below, every stage's `.metadata`, `train_state.pt` and
+   `metadata.json` included, so one that lost files after it was
+   committed is skipped with a warning and the scan picks the
+   checkpoint. When nothing is complete and the target holds all its
+   shards but lost `train_state.pt` or `metadata.json`, it is chosen
+   anyway, after an error log, instead of the run starting over from
+   step 0: the load then refuses a target without `train_state.pt`,
+   and the optimizer state of one without `metadata.json`, the only
+   record of the weight-decay scope that state was saved under.
 2. **Newest complete `step_N` directory**: a safety net. If the symlink
    is missing (disk corruption, manual `rm`, never created because
    no save has completed), the resolver scans the `step_N` directories
    from the highest number down and uses the first whose save completed.
    It skips, with a warning, a directory without DCP's `.metadata` (a
    save cut short while writing its shards) and one whose shards hold
-   optimizer state but that has no `train_state.pt` (a save cut short
-   between the two, or a copy that lost the file). Resuming the second
-   kind would continue its weights and optimizer moments from step 0.
-   A directory whose shards hold no optimizer state, such as an
-   `hf-to-dcp` import, needs no `train_state.pt`. A caller that loads
+   optimizer state, or that has a `train_state.pt`, but that lacks
+   `train_state.pt` or `metadata.json` (a save cut short before rank 0
+   wrote both, `metadata.json` last, or a copy that lost one). Resuming
+   the second kind would continue its weights and optimizer moments from
+   step 0, or, without `metadata.json`, stop the run on every requeue:
+   the load restores no optimizer state without the weight-decay scope
+   that file records. A directory whose shards hold no optimizer state
+   and that has no `train_state.pt`, such as an `hf-to-dcp` import,
+   needs neither file. A caller that loads
    the weights alone, such as `scripts/eval.py`, passes
    `require_train_state=False` and keeps the second kind.
 
    Under pipeline parallelism, DCP's `.metadata` means every stage's
-   `pp{k}/.metadata`, for `pp0` through `pp{n-1}` where `n` is
-   `distributed.pp`, so a step that one stage never started saving is
-   skipped instead of resumed with that stage loading an older step.
-   When no step has every stage, the newest one that is otherwise
-   complete (neither of the two kinds skipped above) is resumed as
-   before, after an error log, instead of the run starting over. The
-   stage layout records no degree, so a checkpoint saved with another
-   `distributed.pp` looks the same; resume needs the degree it was
-   saved with.
+   `pp{k}/.metadata`, for `pp0` through `pp{n-1}` where `n` is the
+   degree the checkpoint's `metadata.json` records as `pp`, so a step
+   that one stage never started saving is skipped instead of resumed
+   with that stage loading an older step. A checkpoint of another
+   layout counts as complete when its own shards are, so the newest
+   one is resumed as found, never passed over for an older one, and
+   the load applies the layout checks it applies to any checkpoint
+   (see [Resharding § PP](resharding.md#pp-the-one-special-case)): a
+   stage checkpoint of another `pp`, or one resumed without PP, is
+   refused, naming both layouts, while each stage resumes its own
+   layers and their optimizer state from a checkpoint saved without
+   PP. Moving onto PP usually changes the world size or the
+   data-parallel layout, and then that resume also needs
+   `checkpoint.ignore_rank_state_mismatch` (see
+   [Resharding § Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size));
+   it does not when neither changes, as when a run without data
+   parallelism moves from TP to PP on the same ranks.
+
+   A checkpoint saved before the degree was recorded takes `n` from
+   `distributed.pp`. When no step has every stage, the newest one that
+   is otherwise complete (neither of the two kinds skipped above) is
+   resumed as before, after an error log, instead of the run starting
+   over. Such a checkpoint saved with another `distributed.pp` looks
+   the same, and the load refuses it, naming the stage directories it
+   holds.
 
 If neither path finds anything, the function returns `None` and
 training starts from step 0, or from `checkpoint.load_path` when one is
@@ -102,7 +135,7 @@ if resume_path or config.checkpoint.load_path:
     warm_start_exclude = (
         (config.checkpoint.exclude_from_loading or None) if resume_path is None else None
     )
-    vlm_freeze_expected = ...  # VLM runs, unless a weights-only warm start
+    vlm_freeze_expected = partial(freeze_meta_at_step, config=config.vlm)  # VLM, not weights-only
     with _trainable_for_the_run(model, config) as unfrozen_later:
         step, tokens_seen, ckpt_extra_loaded = ckpt_mgr.load(
             path=str(resume_path) if resume_path else None,
@@ -121,6 +154,16 @@ if resume_path or config.checkpoint.load_path:
     elif rank_zero:
         _tag_warm_start_run(config, ckpt_extra_loaded)
 ```
+
+The load runs before the data pipeline exists, so it keeps the saved data
+position rather than applying it. `run_training` hands the position to the
+loader with `ckpt_mgr.apply_dataloader_state(data.dataloader)` right after
+it builds the data, before the first batch. A run assembled from these
+pieces must make the same call: while a kept position waits for it
+(`CheckpointManager.has_pending_dataloader_state`) and the run has a data
+loader, `run_training_loop` raises a `RuntimeError` that names
+`apply_dataloader_state` before its first step, since the loader would
+start at its first sample and train again on batches the saved run read.
 
 So two things can trigger a resume:
 
@@ -191,9 +234,9 @@ streams restart. See
 
 A training checkpoint also holds `train_state.pt`, and `load_path` restores
 it: the step, token count, LR schedule, dataloader position and RNG state
-continue from the saved run, and the saved freeze metadata is compared with
-the new run's. To start a new stage from a previous stage's weights alone,
-add `"train_state"`:
+continue from the saved run, and the freeze the checkpoint records is compared
+with the new run's at the step it records. To start a new stage from a
+previous stage's weights alone, add `"train_state"`:
 
 ```toml
 [checkpoint]
@@ -210,12 +253,14 @@ freeze check; with the model excluded too, nothing would load. A MoT run
 with `mot_warm_start_from_text` keeps the loaded weights: the text warm
 start runs only when no checkpoint supplied the model, that is on a run
 with nothing to resume from or a warm start that excludes `"model"` and
-starts at step 0, and never on a resume. A weights-only warm start also skips the
-`metadata.json` probe for the freeze check, since the new run's own
-freeze applies, and the `plugins` comparison. Any other warm start, like
-a resume, compares the run's `plugins` list with the one `metadata.json`
-records before reading any state, and refuses another list unless
-`checkpoint.ignore_plugins_mismatch` is set.
+starts at step 0, and never on a resume. A weights-only warm start also skips
+the freeze check, since the new run's own freeze applies, and the `plugins`
+comparison. The freeze check takes the step and the freeze from rank 0's read
+of the `metadata.json` of the checkpoint `load` settles on, the one it falls
+back to included, so every rank compares the same record. Any other warm
+start, like a resume, compares the run's `plugins` list with the one
+`metadata.json` records before reading any state, and refuses another list
+unless `checkpoint.ignore_plugins_mismatch` is set.
 
 ## Symlink updates
 
@@ -224,6 +269,7 @@ Inside `CheckpointManager.save` (rank 0 only):
 ```python
 # manager.py
 latest = self._latest_link()                # <dir>/latest
+_sync_checkpoint_dirs(ckpt_dir)             # fsync step_N and its pp{k}, best effort
 tag = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex}"
 tmp_link = latest.with_name(f"{latest.name}.{tag}.tmp")
 tmp_link.symlink_to(ckpt_dir.name)          # relative link: "step_1000"
@@ -232,6 +278,7 @@ try:
 except BaseException:
     tmp_link.unlink(missing_ok=True)
     raise
+_sync_dir(latest.parent)                    # fsync <dir>, best effort
 ```
 
 Three details that matter:
@@ -242,28 +289,67 @@ Three details that matter:
 - **Atomic rename**: `tmp_link.rename(latest)` is a single atomic
   syscall (`rename(2)` on POSIX). Either the old symlink is still
   there or the new one is, never a half-written state. Safe against
-  crashes mid-save.
+  crashes mid-save. Rank 0 fsyncs `<dir>` after the rename, so the
+  rename survives a node crash or power loss, and before it the
+  checkpoint's own directories, `step_N` and under pipeline
+  parallelism each `pp{k}`, where DCP creates its shards and renames
+  its `.metadata` into place, and rank 0 renames `train_state.pt` and
+  `metadata.json` into place, none of them syncing the directory.
+  These directory syncs are best effort: a filesystem that refuses
+  one is logged at debug level, any other error as a warning, and
+  neither fails the save.
 - **A temporary name of its own**: the new link is made under a name
   of this host, process and call, so no other writer removes or
   replaces it before the rename, and a rename that fails removes it.
 
-The symlink is updated **after** the DCP save completes (async save
-futures are resolved before the next save starts), so `latest` only
-ever points at a fully-flushed checkpoint. Under pipeline parallelism
-each stage saves through its own process group, so every rank first
-waits at a barrier until every stage's save has completed; only then
-does rank 0 move `latest` and prune.
+The symlink is updated **after** the DCP save completes, so `latest`
+only ever points at a fully-flushed checkpoint. A synchronous save
+moves it before `save()` returns. An async save moves it once its
+background write has ended on every rank: at the end of every step the
+training loop's shutdown vote also all-reduces each rank's
+`CheckpointManager.flushing`, which reads the write's future without
+blocking, and at the first step at which no rank is still writing,
+every rank calls `wait()`, which no longer blocks on the write and
+moves `latest`. The check adds no collective to the step, since it
+rides on the vote. The next `save()`, a freeze stage's flush and the
+loop's final `wait()` move `latest` too, if they come first. A crash
+after that step resumes from the async save rather than from the
+checkpoint before it. Under pipeline parallelism each stage saves
+through its own process group, so every rank first waits at a barrier
+until every stage's save has completed; only then does rank 0 move
+`latest` and prune.
 
 A save that fails on any rank (a DCP write or async flush, a rank's
 capture of its own dataloader and RNG state, or rank 0's
 `train_state.pt`, `metadata.json` or move of `latest`) fails on every
-rank, and `latest` never points at it. The barriers that end `save()`,
+rank, and `latest` never points at it. An async write that fails raises
+at the first step at which no rank is still writing, through the same
+`wait()`. The barriers that end `save()`,
 `wait()` and `flush_pending_save()` carry each rank's outcome: a rank
 whose own part failed raises that error, and every other rank raises a
 `RuntimeError` naming the ranks that failed, so no rank is left waiting
 for one that has already raised. Pruning runs only once `latest` has
 moved, so an error while pruning fails no rank (see
 [Retention cleanup](#retention-cleanup)).
+
+Before any rank writes a step, every rank creates its directory, builds
+the state DCP writes and waits for its own previous async write, and
+the ranks agree on the outcome in one more small all-reduce, like the
+barriers above. A failure there on one rank, such as a full disk at
+`mkdir`, then fails every rank at once, with the same errors, rather
+than leaving the others in DCP's collectives or the rank-state gather until
+`distributed.nccl_timeout_sec` runs out, and no rank writes the step.
+An async save still waiting for its `latest` is then committed if every
+rank's write of it ended well, and dropped if one failed. A write that
+failed raises once, from the first `save()`, `wait()` or
+`flush_pending_save()` that finds it, and the next save writes again.
+
+With `checkpoint.wait_timeout_sec` set, a write still running when the
+wait for it runs out fails the same way: its rank raises
+`CheckpointWriteTimeout`, naming the checkpoint, every other rank raises
+naming that rank, and `latest` never names a step whose write did not
+finish. The write stays pending, since its thread cannot be stopped (see
+[DCP model § A bounded wait](dcp-model.md#a-bounded-wait)).
 
 ## One run per checkpoint directory
 
@@ -336,10 +422,21 @@ sessions and NFSv3 servers with a duplicate request cache give both; on
 a server that loses its reply cache, rare orderings could still admit
 two owners.
 
+Once the directory is the run's, rank 0 removes the temp files of
+saves that were killed mid-write, for example by the `SIGKILL` that
+follows SLURM's `SIGTERM`, and logs each removal at INFO:
+`.train_state.pt.<hex>.tmp` and `.metadata.json.<hex>.tmp` at the top
+of each `step_N` directory, and `latest.<host>-<pid>-<hex>.tmp` beside
+`latest`. It removes no other name, and no other run can be writing
+these files then, since the run owns the directory. A `step_N` that is
+a link is skipped, since it can lead into another run's directory, and
+one that cannot be listed is logged as a warning while the others are
+still swept.
+
 ## Retention cleanup
 
 After updating the symlink, `CheckpointManager._cleanup()` keeps the
-`config.checkpoint.keep_last_n` highest-numbered `step_*` directories
+`config.checkpoint.keep_last_n` highest-numbered `step_N` directories
 and removes the older ones, except three kinds it never removes:
 
 - the checkpoint `latest` points at;
@@ -348,6 +445,11 @@ and removes the older ones, except three kinds it never removes:
   present, as after the manual rewind below;
 - every `dyn_ckpt_window` milestone, so the dense early checkpoints
   survive a finite `keep_last_n`.
+
+A `step_N` directory here is one whose whole name is `step_` followed
+by digits, as in the `step_N` scan of auto-resume. Any other entry, such
+as a `step_best` directory or link, or a `step_3_old` copy, is neither
+counted toward `keep_last_n` nor removed.
 
 Default `keep_last_n = 3`. Set `keep_last_n = 0`, or any value `<= 0`,
 to keep every checkpoint: cleanup then removes nothing.
@@ -374,24 +476,35 @@ committed and the save still succeeds on every rank.
   paths in resume.
 - **Empty checkpoint directory** — `resolve_resume_path` returns
   `None`, training starts from step 0. No error.
+- **A resume from `step_0`**: a run that resumes the train state of
+  the step-0 checkpoint of a `dyn_ckpt_window` that starts at 0 does
+  not save step 0 again, and logs that at INFO, since that save would
+  rewrite in place the DCP shards of the checkpoint it just loaded. A
+  `step_0` without `train_state.pt` restores no train state, so the run
+  still saves step 0 again.
 - **`latest` points at a removed or damaged checkpoint**: if the link's
   target is gone, the resolver goes straight to the `step_N` scan; if
-  the target is there but not every stage's DCP shards in it are
-  durable, it warns and falls through to the scan. This catches the
+  the target is there but is not a complete save, it warns, naming
+  what is missing, and falls through to the scan. This catches the
   case where someone rm-rf'd a checkpoint, or part of one, but left the
   symlink.
-- **The checkpoint being resumed loses shards after it was resolved**:
-  on an auto-resume, rank 0 checks again in `ckpt_mgr.load` that every
-  stage directory in it holds DCP's `.metadata`. If not, it picks the
-  newest `step_N` beside it in which every stage directory does, and
-  logs a warning; with none, it keeps the checkpoint as resolved, and
-  the load fails on the stage that lacks its shards. This check has no
-  pipeline degree, so a stage that never created its directory is not
-  noticed here; the resolver, which has the degree, has already skipped
-  such a `latest`. Every rank loads
-  the checkpoint rank 0 picked, whatever its own view of the filesystem,
-  so no stage resumes a different step than another. A checkpoint named
-  by `load_path` is loaded as named.
+- **The checkpoint being resumed loses files after it was resolved**:
+  on an auto-resume, rank 0 checks again in `ckpt_mgr.load` that it is
+  a complete save, by the same rule (`is_complete_checkpoint`, with the
+  train state an exact resume restores). If not, it picks the newest
+  complete `step_N` beside it and logs a warning; with none, it keeps
+  the checkpoint as resolved, and the load fails on the stage that lacks
+  its shards, or refuses its optimizer state, which needs
+  `train_state.pt` for the step it was saved at and `metadata.json` for
+  the weight-decay scope it was saved under.
+  A stage that never
+  created its directory is noticed here too, by the degree the
+  checkpoint records or, for one saved before that record, by the
+  run's `distributed.pp`. Every rank loads
+  the checkpoint rank 0 picked, as the layout rank 0 read in it, whatever
+  its own view of the filesystem, so no stage resumes a different step
+  or layout than another. A checkpoint named by `load_path` is loaded as
+  named.
 - **A rank that cannot see the checkpoint**: every load, a `load_path`
   warm start or an evaluation as well as a resume, takes the directory
   rank 0 resolves (the path passed to it, `load_path`, or `latest`,
@@ -402,12 +515,16 @@ committed and the save still succeeds on every rank.
   cannot read the files still fails when it reads them.
 - **Corrupted `step_N` directory**: `resolve_resume_path` checks
   only that a save completed (DCP's `.metadata`, and `train_state.pt`
-  when the shards hold optimizer state), not the contents. If DCP
-  can't load from the resolved path, `ckpt_mgr.load` raises and
-  training aborts.
-- **Checkpoint without `train_state.pt`**: when `latest` or
-  `load_path` names a checkpoint whose shards hold optimizer state but
-  that has no `train_state.pt`, `ckpt_mgr.load` raises
+  and `metadata.json` when the shards hold optimizer state), not the
+  contents. If DCP can't load from the resolved path, `ckpt_mgr.load`
+  raises on every rank and training aborts. Under pipeline parallelism,
+  where each stage reads its own shards, the stages whose read succeeded
+  raise too, naming the ranks whose read failed, instead of waiting for
+  them.
+- **Checkpoint without `train_state.pt`**: when `load_path` names a
+  checkpoint whose shards hold optimizer state but that has no
+  `train_state.pt`, or `latest` does and no checkpoint in `dir` is
+  complete, `ckpt_mgr.load` raises
   `FileNotFoundError` before it loads anything, instead of resuming its
   weights and optimizer moments at step 0. To start from its weights
   alone, use a new `dir` with `load_path` pointing at it and

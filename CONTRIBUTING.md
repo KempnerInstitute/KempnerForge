@@ -26,7 +26,7 @@ uv sync
 
 ### Verify Your Setup
 
-Run all three checks that CI will run on your PR:
+Run the checks CI runs on a PR that changes code:
 
 ```bash
 # Lint + format + type check
@@ -60,6 +60,12 @@ uv run torchrun --nproc_per_node=4 -m pytest tests/distributed/ -v
 # E2E tests (4 GPUs, opt-in)
 uv run pytest tests/e2e/ --e2e -v
 ```
+
+## Contribution Terms
+
+By submitting a contribution, you confirm that you have not knowingly introduced a bug or vulnerability into it without disclosing it, for any purpose, including research or the evaluation of human or automated reviewers. Known limitations are welcome when the pull request states them. If you want to study our review process, contact the maintainers before you submit anything. A contribution that breaks this is reverted, and its author may be blocked from the project and reported to their institution.
+
+Maintainers may take over a pull request: push changes to its branch or carry it into a new pull request, modify it further, and then merge or close it.
 
 ## Contribution Workflow
 
@@ -164,6 +170,9 @@ Open a PR on GitHub targeting `main`. Use this structure:
 - [ ] `uv run pytest tests/e2e/ --e2e -v` passes (if applicable)
 - [ ] Tested on N GPUs with config: `configs/train/debug.toml --scheduler.wsd_decay_type=sqrt`
 
+## Contribution terms
+- [ ] I have read the contribution terms and this PR follows them
+
 Closes #42
 ```
 
@@ -173,6 +182,7 @@ Include `Closes #N` to auto-close the issue on merge.
 - Keep PRs focused. One feature or fix per PR.
 - If your change is large, break it into smaller PRs that each leave the codebase in a working state.
 - Respond to review comments. Push follow-up commits (don't force-push during review).
+- Leave `CHANGELOG.md` alone: open PRs that each add an entry there conflict with one another. Put every user-visible change and behavior note in the PR's Summary instead. Each release's section of `CHANGELOG.md` is written when the release is cut, from GitHub's generated release notes, which group the merged PRs by label (`.github/release.yml`), and from those Summaries.
 
 ## Code Style
 
@@ -196,14 +206,16 @@ uv run pyright kempnerforge/
 
 ## CI Pipeline
 
-CI runs on every push to `main` and every PR. All jobs must pass before merge.
+CI runs on every push to `main` and every PR. Every job that runs must pass before merge.
 
 | Job | What it checks | Runs on |
 |-----|----------------|---------|
 | `lint` | `ruff check` + `ruff format --check` + `pyright` | Every push/PR |
-| `unit-tests` | `pytest tests/unit/ -v --timeout=60` | Every push/PR |
-| `gpu-tests` | `pytest tests/integration/` | Manual dispatch |
+| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg, which first checks that each one is installed at exactly that bound) | Manual dispatch, and pushes/PRs that change a file outside `docs/`, `examples/`, `plugins/`, `benchmarks/` and the repository files the workflow's `changes` job lists (such as `README.md`, `CONTRIBUTING.md` and `codebase-map.json`). When every changed file is in that set and one of them is `README.md` or a `.md` page under `docs/`, `examples/` or `plugins/`, the `unit-tests (doc pages)` job runs just the test that reads those pages |
+| `integration-cpu` | `pytest tests/integration/ -m "not slow"` on a CPU runner, so the integration tests that need a GPU skip | Manual dispatch |
 | `<example>-tests` | `examples/<example>/tests` in one pytest session, manual-only tiers excluded | Pushes/PRs touching `examples/<example>/`, `kempnerforge/`, `pyproject.toml`, `uv.lock` or the workflow |
+
+Every job runs on a CPU runner. No workflow runs the GPU tiers (`tests/distributed/`, `tests/e2e/` and `tests/smoke/`) or the integration tests that need a GPU, so run the ones your change affects on GPUs yourself (see GPU Access on SLURM Clusters and Step 3). The Codecov report and the coverage badge in `README.md` count the unit tests alone.
 
 The most common CI failure is `ruff format --check`. Run `uv run ruff format --check .` locally before pushing.
 
@@ -260,7 +272,7 @@ class TestMyFeature:
 - Every config field with constraints needs both a default-value test and a rejection test.
 - Use `pytest.raises(ValueError, match="...")` with a match pattern for validation tests.
 
-**Multi-process tests** run real collectives on CPU ranks over gloo. Use `tests/gloo_ranks.py`: `spawn(fn, world, *args)` starts `fn(rank, world, port, *args)` on every rank, and the rank does its work inside `with gloo_group(rank, world, port):`. The test process holds the rendezvous port open until the ranks finish, and a rank leaves the group only once every rank has finished its block (a block that raises leaves at once). The wait to leave gives up after 45 s, or the `timeout` given to `gloo_group`, and names the ranks still in their block. Leaving tears the group down, so finish background collectives, such as an async save's, before the block returns. Never pick a free port and release it for the ranks to bind later: another process can take it in between. To time one part of the ranks' work, such as a save, without counting their start-up and exit, use `run_to_outcomes`.
+**Multi-process tests** run real collectives on CPU ranks over gloo. Use `tests/gloo_ranks.py`: `spawn(fn, world, *args)` starts `fn(rank, world, port, *args)` on every rank, and the rank does its work inside `with gloo_group(rank, world, port):`. The test process holds the rendezvous port open until the ranks finish, and a rank leaves the group only once every rank has finished its block (a block that raises leaves at once). The wait to leave gives up after 45 s, or the `timeout` given to `gloo_group`, and names the ranks still in their block. Leaving tears the group down, so finish background collectives, such as an async save's, before the block returns. Never pick a free port and release it for the ranks to bind later: another process can take it in between. To time one part of the ranks' work, such as a save, without counting their start-up and exit, use `run_to_outcomes`. Starting the ranks takes seconds, far longer than a small model's work, and under `--timeout=60` a fixture's spawns count against the first test that uses it, so start each test's ranks once. A rank may join, leave and join again; when the ranks do not all join the same groups, as when two save before four resume, give each `gloo_group` a `name`. A named group is keyed by its name and the count of the process's joins under that name, so ranks that skip a named group still meet the others in the next one, and the ranks that joined a name may join it again.
 
 ### Running Specific Tests
 
@@ -383,7 +395,7 @@ class MyHook(TrainingHook):
             do_something(ctx.model)
 ```
 
-Available hook points: `on_train_begin`, `on_step_end`, `on_eval_end`, `on_checkpoint_save`, `on_train_end`.
+Available hook points: `on_train_begin`, `on_step_end`, `on_nan_step`, `on_eval_end`, `on_checkpoint_save`, `on_train_end`.
 
 ## Configuration System
 
@@ -489,6 +501,10 @@ uv add --group dev <package>
 ```
 
 Always use `uv`, never pip, conda, or venv. PyTorch is pinned to the CUDA 13.0 index in `pyproject.toml`.
+
+Every runtime dependency needs a lower bound (`uv add` writes one at the version it resolves), and every library `kempnerforge` imports must be declared, even one another dependency already installs; `tests/unit/test_check_dependency_floors.py` checks both. The `unit-tests (dependency floors)` CI leg installs each runtime dependency at its lower bound and runs the unit tests, so a bound must be a version the code works with. Its install takes the lowest version the other requirements allow, which is newer than a bound set below that, so the leg first runs `scripts/check_dependency_floors.py`: it fails, naming each one, when a dependency in `[project].dependencies` or the `video` extra is installed at a version other than its lower bound, is missing, or declares no inclusive lower bound (`>=`, `~=` or `==`). Raise such a bound to the version the leg installed, and lower a bound only after that leg passes with it. The install takes only releases uploaded before the cutoff date it passes to `--exclude-newer`, so the packages no bound fixes stay the same from run to run. A bound, or a new dependency, whose release is newer than the cutoff does not resolve there: move the date in `.github/workflows/ci.yml` forward in the same PR, to a time already past at which the leg passes, as a UTC timestamp.
+
+The build backend is pinned too. `[build-system]` asks for hatchling with no bound, and `uv.lock` does not lock what a build installs, so `[tool.uv] build-constraint-dependencies` in `pyproject.toml` pins hatchling, each package it needs, and `editables`, which hatchling installs for an editable build such as `uv sync`, each to one version. `uv sync`, and `uv pip install -e .` run from the repository root, build KempnerForge with those versions, in every CI job and locally, so a new release of any of them changes no build until a PR moves the pins. To move them, set the list to what `printf 'hatchling\neditables\n' | uv pip compile --no-header --no-annotate -` prints, then run `uv lock`, which copies the list into `uv.lock`. The floor leg's `--exclude-newer` cutoff applies to its build too, so a pin on a release uploaded after the cutoff fails that leg's install: move the date forward in the same PR, as for a bound.
 
 ## Quick Reference
 

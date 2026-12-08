@@ -45,6 +45,9 @@ Key mechanics:
   data-parallel ranks when logged.
 - **Loss scaling** — `loss / grad_accum_steps` keeps the effective
   learning rate invariant to the accumulation factor.
+- **Attention ids**: a packed batch's `doc_ids` reach the model, and so
+  do its `attention_group_ids` when a collator emits them. A batch
+  without group ids calls the model without that argument, as before.
 
 ### PP step (`pipeline_step`)
 
@@ -67,7 +70,14 @@ Under PP, microbatches are collected up front and handed as one tensor
 to the schedule (`1f1b` / `gpipe`, built by
 [`build_pipeline_schedule`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/pipeline_parallel.py)).
 The schedule splits along dim 0 internally; the Python loop only sees
-one `step()` call. Loss is meaningful only on the last stage and is
+one `step()` call. A batch's `doc_ids` and `attention_group_ids`, when
+it has them, go to that call as keyword arguments on every stage and
+are split the same way. Every rank checks them first
+(`check_stage_ids`), so ids a stage would refuse fail every stage of the
+pipeline at once, not only the first while the others wait for its
+activations (see
+[Pipeline parallelism § Training step under PP](../distributed/pipeline-parallelism.md#training-step-under-pp)).
+Loss is meaningful only on the last stage and is
 broadcast across the PP dimension for logging. The gradient norm is not
 broadcast: every stage clips with the whole model's norm, so each one
 already has it.
@@ -77,21 +87,31 @@ already has it.
 After the step body (either branch):
 
 ```python
+average_non_expert_grads_(model)
 grad_norm = clip_grad_norm_(model, tc.grad_clip_norm)
 if not nan_detector.check_loss(avg_loss, step, grad_norm=grad_norm):
     _route_balance(session, step_ran=False)
     optimizer.zero_grad()
-    if nan_detector.rollback_recommended:
+    stop = nan_detector.rollback_recommended
+    hook_runner.on_nan_step(NaNStepContext(step=step + 1, ...))
+    if stop:
         break
-    _advance_lr_schedule(session)
     step += 1
     _apply_step_transitions(session, step)
+    _advance_lr_schedule(session)
     if _shutdown_if_requested(
         session, step, tokens_seen, saved_this_step=False, nan_skipped=True
     ):
         break
     continue
 ```
+
+The step bodies make the first two calls through `clip_grads`. Under EP,
+`average_non_expert_grads_` first gives every EP rank the EP group's
+mean gradient of each parameter it holds a copy of, so the copies stay
+bitwise equal (see
+[Expert parallelism § Gradients and clipping](../distributed/expert-parallelism.md#gradients-and-clipping));
+without EP it does nothing.
 
 `clip_grad_norm_` is the DTensor-aware wrapper from
 [`kempnerforge.distributed.utils`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/utils.py) —
@@ -111,13 +131,16 @@ The gradient norm is checked because a finite loss can come with
 non-finite gradients: a micro-batch whose labels are all `-100` has an exact
 zero cross-entropy loss whatever its activations.
 
-A skipped step still counts as a step. It drops the optimizer update,
-the token count, metrics, hooks and every periodic tick below except the
-shutdown check, but the LR schedule advances, the freeze stages and data
-phases due at the new step are applied, and a pending shutdown writes
-the emergency checkpoint, if every rank's weights are finite, and stops
-the loop. The step that trips `rollback_recommended` stops before any of
-that. See
+A skipped step still counts as a step. Once its gradients are zeroed
+it runs the `on_nan_step` hooks (see
+[Hooks § `NaNStepContext`](hooks.md#nanstepcontext)). It drops the
+optimizer update, the token count, metrics, the `on_step_end` hooks and
+every periodic tick below except the shutdown check, but the LR
+schedule advances, the freeze stages and data phases due at the new
+step are applied, and a pending shutdown writes the emergency
+checkpoint, if every rank's weights are finite, and stops the loop. The
+step that trips `rollback_recommended` runs its `on_nan_step` hooks,
+then stops before any of that. See
 [NaN detection § What a skipped step still does](../resilience/nan-detection.md#what-a-skipped-step-still-does).
 
 ## Optimizer and scheduler step
@@ -125,11 +148,16 @@ that. See
 ```python
 optimizer.step()
 _route_balance(session, step_ran=True)
+step += 1
+_apply_step_transitions(session, step)   # freeze stages and data phases due at step
 scheduler.step()
 if phase_lr_scale != 1.0:
     for pg in optimizer.param_groups: pg["lr"] *= phase_lr_scale
-optimizer.zero_grad()
 ```
+
+The step's gradients are not cleared here: `optimizer.zero_grad()` runs
+after the `on_step_end` hooks, so the hooks can read them (see
+[Metrics and hooks](#metrics-and-hooks)).
 
 With MoE, `_route_balance` applies the sigmoid routers' balancing right
 after the update: one all-reduce sums their expert counts over the
@@ -142,7 +170,17 @@ LR that `scheduler.step()` just computed. This lets a curriculum phase
 (see [Data](../data/index.md)) halve the LR for a cooldown segment
 without rewriting the scheduler. Both lines live in
 `_advance_lr_schedule`, which a NaN-skipped step also runs, so the
-schedule stays on the step counter.
+schedule stays on the step counter. It runs after the transitions of
+the new step, so the step that starts at a phase's `start_step` runs at
+that phase's `lr_scale` as well as on its weights.
+
+Before the first step, an optimizer whose state no checkpoint restored
+(`CheckpointManager.restored_optimizer` is False), as in a fresh run,
+after a checkpoint saved before the first update, or after a
+`load_path` warm start that leaves the optimizer out, gets the LR its
+scheduler last set, restored with the checkpoint's schedule, times the
+active phase's `lr_scale`. An optimizer restored with its state keeps
+the LR it was saved at.
 
 ## Phase transitions
 
@@ -150,21 +188,24 @@ schedule stays on the step counter.
 while current_phase_idx < len(active_phases) \
         and step >= active_phases[current_phase_idx].start_step:
     phase = active_phases[current_phase_idx]
-    new_weights = [phase.dataset_weights.get(name, original_weights_dict[name])
-                   for name in mixture_dataset.dataset_names]
-    sampler.update_weights(new_weights, temperature=config.data.mix_temperature)
     phase_lr_scale = phase.lr_scale
+    if mixture_dataset is not None:
+        new_weights = [phase.dataset_weights.get(name, original_weights_dict[name])
+                       for name in mixture_dataset.dataset_names]
+        sampler.update_weights(new_weights, temperature=config.data.mix_temperature)
+        data_iter = None   # force refresh so new weights take effect
     current_phase_idx += 1
-    data_iter = None   # force refresh so new weights take effect
 ```
 
 `data_iter = None` forces a fresh iterator on the next microbatch —
 without it, the already-materialized iterator would keep emitting
-batches from the old weights for one more step.
+batches from the old weights for one more step. A run without a
+mixture, on one source or a VLM run, keeps its iterator: its phases
+set only `phase_lr_scale`.
 
 ## Metrics and hooks
 
-Metrics fire first, hooks second:
+Metrics fire first, hooks second, and the gradients are cleared last:
 
 ```python
 applied_lr = optimizer.param_groups[0]["lr"]   # read before optimizer.step()
@@ -178,6 +219,7 @@ hook_runner.on_step_end(StepContext(
     step=step, loss=loss, grad_norm=result.grad_norm, lr=applied_lr,
     tokens_seen=tokens_seen, model=model, optimizer=optimizer,
 ))
+optimizer.zero_grad()
 ```
 
 `loss` is the mean of the step's loss over the data-parallel ranks, the
@@ -191,9 +233,12 @@ body that reports none), in one reduction with the step's documents and
 encoder images; a VLM step counts the image positions in the residual
 stream as well as the text.
 
-`StepContext` freezes the full step state for hooks that need to read
-gradients or parameter values before the next iteration. See
-[Hooks](hooks.md).
+`StepContext` holds the live model and optimizer. The hooks run before
+`optimizer.zero_grad()`, so each parameter's `p.grad` still holds the
+step's clipped gradient (see [Hooks](hooks.md)). The gradients are
+cleared right after, before the periodic work below, so eval and the
+checkpoint save run without them. `tracker.end_step` reads GPU memory
+while they are still allocated, so `gpu/allocated_gb` includes them.
 
 MoE-specific metrics (`moe/aux_loss`, per-expert token counts) are
 logged immediately after, only when `step_metrics is not None` — that
@@ -208,7 +253,7 @@ After the step body, before advancing:
 | NCCL health | `step % tc.nccl_health_check_interval == 0` | Small all-reduce; if it failed on any rank, every rank stops without saving and the loop raises `RuntimeError` |
 | Eval | `step % eval_config.interval == 0` | [`run_eval`](evaluation.md), `on_eval_end` hook |
 | Profiler | every step | `prof.step()` advances the schedule |
-| Checkpoint | `checkpoint.should_save(step)`: `dyn_ckpt_window` milestones inside the window, every `checkpoint.interval` steps outside it | `ckpt_mgr.save(step)`, logged as `checkpoint/save_sec`, then the `on_checkpoint_save` hook |
+| Checkpoint | `checkpoint.should_save(step)`: `dyn_ckpt_window` milestones inside the window, every `checkpoint.interval` steps outside it | `ckpt_mgr.save(step)`, logged as `checkpoint/save_sec`, then the `on_checkpoint_save` hook. A run that starts at step 0 inside a window that starts at 0 also saves step 0 before its first step, unless it resumed from that `step_0` (`ckpt_mgr.resumed_step == 0`): it then logs at INFO that it does not save step 0 again |
 | Shutdown | SIGTERM / SIGUSR1 pending on any rank | `ckpt_mgr.save(step)` (`checkpoint/save_sec`), or `ckpt_mgr.wait()` when the checkpoint tick just saved this step (`checkpoint/wait_sec` if that save is still pending); then break |
 
 The two stop rows are votes. Each row all-reduces the ranks' own
@@ -221,6 +266,14 @@ the shutdown handler armed; `run_training` calls `finish()` only after
 the final flush and the teardown. An NCCL stop saves nothing and fails
 the run: once the last async save is drained, the loop raises
 `RuntimeError` on every rank.
+
+The shutdown vote's all-reduce also carries each rank's
+`ckpt_mgr.flushing`, whether its write of a pending async checkpoint is
+still running. When no rank was signaled and none is still writing,
+every rank calls `ckpt_mgr.wait()` there, which moves `latest` to that
+checkpoint, so a crash from then on resumes from it rather than from
+the checkpoint before it. The check adds nothing to the vote's one
+all-reduce per step.
 
 A step skipped for a NaN / Inf loss runs only the shutdown row, through
 the same `_shutdown_if_requested` helper. The checkpoint tick does not
@@ -239,9 +292,14 @@ and MFU leave it out. Each checkpoint save (startup, scheduled,
 emergency or final) logs the time the loop waited for it as
 `checkpoint/save_sec`, and each drain that finds an async save pending
 (the final `wait()`, the wait when a shutdown finds its step already
-saved, a freeze stage's flush) logs `checkpoint/wait_sec`; a drain with
+saved, the wait at the first step at which no rank is still writing a
+pending save, a freeze stage's flush) logs `checkpoint/wait_sec`; a drain with
 nothing pending logs nothing. A freeze stage's flush runs inside its
-step, so it is also in that step's `step_time`.
+step, so it is also in that step's `step_time`. The shutdown vote's
+all-reduce is timed too: after the vote of each logged step, a
+distributed run logs the mean of the votes since the last logged step
+as `distributed/shutdown_vote_ms` (see
+[Metrics tracker § Eval path](../metrics-and-profiling/metrics-tracker.md#eval-path)).
 
 ## Entry-point setup
 
@@ -252,7 +310,8 @@ in order, then hands a `TrainingSession` to `run_training_loop`:
    `JobConfig` dataclass (done by `scripts/train.py`).
 2. `setup_distributed(config)` — `JobConfig.validate(world_size)`, then
    `dist.init_process_group`, `DeviceMesh` and seeded RNG; returns a
-   `RuntimeContext`.
+   `RuntimeContext`. Several processes need a GPU each. One process gets
+   no process group or mesh, and runs on CPU where there is no GPU.
 3. `build_loss_fn(tc)` — loss registry lookup with optional z-loss wrap
    (see [Losses](losses.md)).
 4. `build_model(config, runtime, loss_fn)` — architecture + full
@@ -269,6 +328,17 @@ in order, then hands a `TrainingSession` to `run_training_loop`:
    then `restore_checkpoint(...)`, which resumes from the `latest` symlink.
 8. `MetricsTracker`, profiler, `build_data_pipeline`,
    `build_eval_dataloader`, `build_phase_state`, `HookRunner`.
+   `run_training(config, data_fn=...)` builds the training pipeline with
+   `data_fn` in place of `build_data_pipeline`, following the `DataFn`
+   contract in `kempnerforge/training/data_pipeline.py`; the eval loader
+   still comes from `build_eval_dataloader`. Every rank reports, over the
+   checkpoint manager's gloo group, whether its training pipeline built with
+   a sampler that takes every data phase's weights (`check_phase_weights`)
+   before any rank goes on, so a build that fails on one rank stops every
+   rank, the others with an error naming it. Right after that agreement,
+   `ckpt_mgr.apply_dataloader_state` hands its loader the data position the
+   restore kept; `run_training_loop` raises before its first step while that
+   position is unapplied and the run has a loader.
 
 The full list with links lives in
 [Data flow § Startup, once](../architecture/data-flow.md#startup-once).

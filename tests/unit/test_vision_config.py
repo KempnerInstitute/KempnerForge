@@ -143,3 +143,56 @@ class TestHFEncoderPath:
 
     def test_the_random_encoder_needs_no_path(self, tmp_path):
         load_config(_vlm_toml(tmp_path, "random"), cli_args=[]).validate(world_size=1)
+
+
+_PATH_WITH_STUB = (
+    r"vision_encoder\.path = 'google/siglip2-base-patch16-224' is set, but "
+    r"vision_encoder\.type is 'random' \(the default when type is not set\)"
+)
+
+
+class TestRandomEncoderPath:
+    """The random encoder never reads ``vision_encoder.path``, so a config that sets one with
+    that type, or with no type, is refused before anything is built."""
+
+    def test_a_path_without_a_type_is_refused(self, tmp_path):
+        toml = tmp_path / "vlm_path_no_type.toml"
+        toml.write_text(
+            "[model]\ndim = 64\nn_layers = 2\nn_heads = 4\nvocab_size = 256\nmax_seq_len = 128\n\n"
+            "[train]\nseq_len = 128\n\n"
+            '[vision_encoder]\npath = "google/siglip2-base-patch16-224"\n\n'
+            '[vlm]\narch = "joint_decoder"\nmax_text_len = 64\n'
+        )
+        with pytest.raises(ValueError, match=_PATH_WITH_STUB):
+            load_config(str(toml), cli_args=[]).validate(world_size=1)
+
+    def test_a_path_with_the_random_type_is_refused(self, tmp_path):
+        toml = _vlm_toml(tmp_path, "random")
+        path = "--vision_encoder.path=google/siglip2-base-patch16-224"
+        with pytest.raises(ValueError, match=_PATH_WITH_STUB):
+            load_config(toml, cli_args=[path]).validate(world_size=1)
+
+    def test_the_error_offers_both_ways_out(self):
+        with pytest.raises(ValueError) as excinfo:
+            VisionEncoderConfig(path="google/siglip2-base-patch16-224")
+        message = str(excinfo.value)
+        assert "never reads a path" in message
+        assert "Set vision_encoder.type to the encoder the path names (one of [" in message
+        assert "'clip'" in message and "'siglip2'" in message and "'random'," not in message
+        assert message.endswith("or clear vision_encoder.path to use the random encoder.")
+
+    def test_swapping_in_the_random_encoder_from_the_command_line_clears_the_path(self, tmp_path):
+        toml = _vlm_toml(tmp_path, "siglip2")
+        path = "--vision_encoder.path=google/siglip2-base-patch16-224"
+        with pytest.raises(ValueError, match=_PATH_WITH_STUB):
+            load_config(toml, cli_args=[path, "--vision_encoder.type=random"])
+        config = load_config(
+            toml, cli_args=[path, "--vision_encoder.type=random", "--vision_encoder.path="]
+        )
+        config.validate(world_size=1)
+        assert config.vision_encoder is not None
+        assert (config.vision_encoder.type, config.vision_encoder.path) == ("random", "")
+
+    def test_an_encoder_that_reads_the_path_keeps_it(self):
+        config = VisionEncoderConfig(type="siglip2", path="google/siglip2-base-patch16-224")
+        assert config.path == "google/siglip2-base-patch16-224"

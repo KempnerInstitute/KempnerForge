@@ -27,6 +27,55 @@ contains two kinds of state:
 | `latest` symlink | Points at the most recent `step_N` (updated atomically) | [Auto-resume](auto-resume.md) |
 | `.owner` | The run that owns the directory: its claim id, host, pid, pid namespace and SLURM job | JSON, see [Auto-resume § One run per checkpoint directory](auto-resume.md#one-run-per-checkpoint-directory) |
 
+## A complete save
+
+A `step_N` directory holds a complete save once every DCP index of its layout is there: the
+`.metadata` at its top, or under pipeline parallelism one in each of `pp0/` to `pp{n-1}/`.
+A save whose shards hold optimizer state, or that wrote `train_state.pt`, also needs
+`train_state.pt` and `metadata.json`. Rank 0 writes them, `metadata.json` after
+`train_state.pt`, after the shards in a synchronous save and while they flush in an
+asynchronous one. A checkpoint without optimizer state or `train_state.pt`, such as an
+`hf-to-dcp` import, needs neither file.
+
+`kempnerforge.checkpoint.is_complete_checkpoint` applies that rule, the one auto-resume and
+the fallback of an exact resume apply, so code that reads a run's checkpoints while the run
+saves them counts the same steps as saved:
+
+```python
+import re
+
+from kempnerforge.checkpoint import is_complete_checkpoint
+
+num_stages = config.distributed.pp if config.distributed.pp > 1 else None
+step_dirs = sorted(
+    (d for d in run_dir.iterdir() if d.is_dir() and re.fullmatch(r"step_[0-9]+", d.name)),
+    key=lambda d: int(d.name.removeprefix("step_")),
+)
+for step_dir in step_dirs:
+    if is_complete_checkpoint(step_dir, num_stages):
+        evaluate(step_dir)
+```
+
+Like auto-resume and retention, the example counts only directories named `step_` followed by
+digits, so a `step_best` link or a `step_3_old` copy beside the steps is skipped.
+
+To poll a live run, keep the default `require_train_state=True` and pass the run's
+`distributed.pp` as `num_stages`, as above. A step then counts only once its save has written
+every file, except a save made before the optimizer's first step: its shards hold no optimizer
+state, so, like an import, it counts once its indexes are there, before `train_state.pt` and
+`metadata.json`. It then drops out while `train_state.pt` is there without `metadata.json`, and
+counts again once `metadata.json` lands, so count a step the first time the check accepts it.
+`require_train_state=False` leaves the train-state files out, for a reader of
+the weights alone, as `scripts/eval.py` reads a finished run.
+
+`num_stages` matters for a stage checkpoint that records no degree: one saved before the
+degree was recorded, and a live save until its `metadata.json` lands, which can come after its
+first stage's index. A stage of it that has not created its directory is noticed only
+against that degree. With `require_train_state` (the default), the DCP index of a checkpoint
+without `train_state.pt` is read to tell whether it holds optimizer state, and reading it
+unpickles it (see [Loading runs pickle](#loading-runs-pickle)). With
+`require_train_state=False` the check reads only `metadata.json`, which is plain JSON.
+
 ## `metadata.json`
 
 Written by rank 0 beside `train_state.pt`, and readable with a plain `json.load` (no torch).
@@ -34,10 +83,15 @@ It holds `step` and `tokens_seen`, plus the run's `optimizer.weight_decay_scope`
 `weight_decay_scope` when the checkpoint manager was built with it, as the training entry does
 (VLM runs add `vlm_freeze`, and `lr_multipliers` with the `lr_module_patterns` of its
 modules and the module of each optimizer param group, `lr_group_modules`, when
-`optimizer.lr_multipliers` lists any), and the run's `plugins` list as `plugins` (see
-[Train state](train-state.md)). A load reads it on rank 0, once, for the checks of
-those records. When a logging backend has a live run at save time it also holds a
-`tracking` list, one entry per backend:
+`optimizer.lr_multipliers` lists any), the run's `plugins` list as `plugins` (see
+[Train state](train-state.md)), and under pipeline parallelism the degree as `pp` (see
+[Resharding § PP](resharding.md#pp-the-one-special-case)). A load reads it on rank 0,
+once, for the checks of those records and the checkpoint's layout. A checkpoint without the
+file records none of them: the `plugins` and VLM freeze comparisons are skipped with a
+warning, and the training entry refuses to restore its optimizer state, since the
+weight-decay scope it was saved under is unknown (see
+[Optimizers](../training/optimizers.md)). When a logging backend
+has a live run at save time it also holds a `tracking` list, one entry per backend:
 
 ```json
 {

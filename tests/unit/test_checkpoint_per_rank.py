@@ -25,7 +25,8 @@ import pytest
 import torch
 
 import kempnerforge.checkpoint.manager as mgr_mod
-from kempnerforge.checkpoint.manager import _DCP_METADATA_FILE, CheckpointManager
+from kempnerforge.checkpoint.layout import DCP_INDEX_FILE
+from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.checkpoint.state import (
     PER_RANK_KEY,
     PER_RANK_VERSION,
@@ -91,6 +92,22 @@ class _FakeScheduler:
         self.last_lr = state["last_lr"]
 
 
+def _mock_dcp_reads(monkeypatch) -> None:
+    """Mock out ``dcp.load`` and the reads of the DCP index before it, which a mocked save
+    never wrote: the index of the ``torch.nn.Linear`` the mocked managers hold, with optimizer
+    state."""
+    reader = MagicMock()
+    reader.read_metadata.return_value.state_dict_metadata = {
+        "optimizer": None,
+        "model.weight": None,
+        "model.bias": None,
+    }
+    monkeypatch.setattr(
+        "kempnerforge.checkpoint.manager.dcp.FileSystemReader", MagicMock(return_value=reader)
+    )
+    monkeypatch.setattr("kempnerforge.checkpoint.manager.dcp.load", MagicMock())
+
+
 def _mock_mgr(tmp_path, monkeypatch, dp_info=None, **cfg_kwargs) -> CheckpointManager:
     """CheckpointManager with DCP calls mocked out (same seam as test_checkpoint)."""
     model = torch.nn.Linear(4, 4)
@@ -98,12 +115,7 @@ def _mock_mgr(tmp_path, monkeypatch, dp_info=None, **cfg_kwargs) -> CheckpointMa
     config = CheckpointConfig(dir=str(tmp_path), keep_last_n=5, **cfg_kwargs)
     mgr = CheckpointManager(config, model, opt, dp_info=dp_info)
     monkeypatch.setattr(mgr._async_ckpt, "save", MagicMock())
-    reader = MagicMock()
-    reader.read_metadata.return_value.state_dict_metadata = {"optimizer": None}
-    monkeypatch.setattr(
-        "kempnerforge.checkpoint.manager.dcp.FileSystemReader", MagicMock(return_value=reader)
-    )
-    monkeypatch.setattr("kempnerforge.checkpoint.manager.dcp.load", MagicMock())
+    _mock_dcp_reads(monkeypatch)
     return mgr
 
 
@@ -115,8 +127,8 @@ def _install_fake_world(
     ``all_gather_object`` fills the output list with every rank's
     ``(global_rank, dp_coordinates, serialized payload)``, exactly as the real
     collective would (coordinates from ``layout``, or None); events record the
-    gather and the closing status agreement with the group they ran on, and the
-    agreement reports no failure on any rank.
+    agreement before the write, the gather and the closing status agreement with
+    the group they ran on, and each agreement reports no failure on any rank.
     """
     monkeypatch.setattr(mgr_mod.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(mgr_mod.dist, "get_rank", lambda group=None: 0)
@@ -164,6 +176,16 @@ def _save_four_rank_ckpt(
     return events
 
 
+def _model_check_gather(world: int):
+    """A ``gather_object`` that hands rank 0 the calling rank's object as every rank's."""
+
+    def gather(obj, object_gather_list=None, dst=0, group=None):
+        if object_gather_list is not None:
+            object_gather_list[:] = [obj] * world
+
+    return gather
+
+
 def _install_fake_load_world(
     m, rank: int, layout: dict | None, ckpt_dir: Path, gathers: list, world: int = WORLD
 ):
@@ -173,7 +195,8 @@ def _install_fake_load_world(
     flag, then the train state rank 0 reads). The gather delivers every rank's current
     ``(global_rank, dp_coordinates)`` from ``layout`` and records what this
     rank contributed and on which group. The load's agreement reports no
-    failure on any other rank.
+    failure on any other rank. The model check hands rank 0 this rank's model as every
+    rank's, and its verdict delivers nothing to refuse.
     """
     m.setattr(mgr_mod.dist, "is_initialized", lambda: True)
     m.setattr(mgr_mod.dist, "get_rank", lambda group=None: rank)
@@ -182,9 +205,9 @@ def _install_fake_load_world(
     m.setattr(mgr_mod.dist, "all_reduce", lambda tensor, group=None: None)
     ts_path = ckpt_dir / "train_state.pt"
 
-    def fake_broadcast(obj_list, src=0):
-        if isinstance(obj_list[0], dict) and obj_list[0].keys() == {"dir", "error"}:
-            obj_list[0] = {"dir": str(ckpt_dir), "error": None}
+    def fake_broadcast(obj_list, src=0, group=None):
+        if isinstance(obj_list[0], dict) and obj_list[0].keys() == {"dir", "layout", "error"}:
+            obj_list[0] = {"dir": str(ckpt_dir), "layout": None, "error": None}
             return
         if obj_list[0] is False:
             obj_list[0] = ts_path.exists()
@@ -198,6 +221,7 @@ def _install_fake_load_world(
 
     m.setattr(mgr_mod.dist, "broadcast_object_list", fake_broadcast)
     m.setattr(mgr_mod.dist, "all_gather_object", fake_all_gather)
+    m.setattr(mgr_mod.dist, "gather_object", _model_check_gather(world))
 
 
 def _load_in_layout(
@@ -584,8 +608,9 @@ def _install_capture_world(m, me: int, failing: set[int], events: list) -> list:
 
     The gather hands back what this rank contributed in its own slot, a serialized
     payload for every other rank, and no payload for each rank in ``failing``, the way
-    a rank whose capture failed enters the real collective. The closing agreement marks
-    the ``failing`` ranks as failed. Returns the list of objects this rank contributed.
+    a rank whose capture failed enters the real collective. The closing agreement, the
+    all-reduce right after the gather, marks the ``failing`` ranks as failed; the one
+    before the write reports no failure. Returns the list of objects this rank contributed.
     """
     contributed: list = []
     m.setattr(mgr_mod.dist, "is_initialized", lambda: True)
@@ -594,8 +619,9 @@ def _install_capture_world(m, me: int, failing: set[int], events: list) -> list:
     m.setattr(mgr_mod.dist, "new_group", lambda backend=None: "GLOO_PG")
 
     def fake_all_reduce(flags, group=None):
+        closing = bool(events) and events[-1][0] == "gather"
         events.append(("agree", group))
-        for r in failing:
+        for r in failing if closing else ():
             flags[r] = 1
 
     def fake_all_gather(obj_list, obj, group=None):
@@ -631,7 +657,7 @@ class TestAFailedCaptureFailsEveryRank:
             with pytest.raises(OSError, match="cursor unavailable"):
                 mgr.save(step=1, dataloader=_BrokenLoader())
 
-        assert events == [("gather", "GLOO_PG"), ("agree", "GLOO_PG")]
+        assert events == [("agree", "GLOO_PG"), ("gather", "GLOO_PG"), ("agree", "GLOO_PG")]
         assert contributed == [(me, None, None)]
         assert not (tmp_path / "step_1" / "train_state.pt").exists()
         assert not (tmp_path / "latest").exists()
@@ -648,7 +674,7 @@ class TestAFailedCaptureFailsEveryRank:
             with pytest.raises(TypeError, match="cannot serialize this cursor"):
                 mgr.save(step=1, dataloader=Loader())
 
-        assert events == [("gather", "GLOO_PG"), ("agree", "GLOO_PG")]
+        assert events == [("agree", "GLOO_PG"), ("gather", "GLOO_PG"), ("agree", "GLOO_PG")]
         assert contributed == [(0, None, None)]
         assert not (tmp_path / "step_1" / "train_state.pt").exists()
 
@@ -689,6 +715,60 @@ class TestAFailedCaptureFailsEveryRank:
         assert len(agreed) == 1 and isinstance(agreed[0], ValueError)
         assert not (tmp_path / "step_1" / "train_state.pt").exists()
         assert not (tmp_path / "latest").exists()
+
+    @staticmethod
+    def _gather_fails(m) -> RuntimeError:
+        """Make the gather raise the returned error, as on a rank that waited in it past the
+        group's timeout."""
+        failure = RuntimeError("Timed out waiting 5000ms for recv operation to complete")
+
+        def fake_all_gather(obj_list, obj, group=None):
+            raise failure
+
+        m.setattr(mgr_mod.dist, "all_gather_object", fake_all_gather)
+        return failure
+
+    @pytest.mark.parametrize(
+        ("failed", "own"),
+        [("its_capture", "cursor unavailable"), ("its_write", "No space left on device")],
+    )
+    def test_a_rank_whose_part_failed_keeps_its_error_when_the_gather_fails(
+        self, tmp_path, monkeypatch, failed, own
+    ):
+        """The gather itself raises. A rank whose loader raised, or whose write of the shards
+        did before the gather, still raises that error, with the gather's failure in a note,
+        and no ``train_state.pt`` is written."""
+        with monkeypatch.context() as m:
+            _install_capture_world(m, 0, failing=set(), events=[])
+            failure = self._gather_fails(m)
+            mgr = _mock_mgr(tmp_path, m)
+            if failed == "its_write":
+                mgr._async_ckpt.save.side_effect = OSError(28, own)
+            loader = _BrokenLoader() if failed == "its_capture" else None
+            with pytest.raises(OSError, match=own) as raised:
+                mgr.save(step=1, dataloader=loader)
+
+        assert raised.value.__notes__ == [
+            f"Checkpoint save could not be agreed across ranks: RuntimeError: {failure}"
+        ]
+        assert not (tmp_path / "step_1" / "train_state.pt").exists()
+
+    def test_a_rank_whose_part_succeeded_names_the_save_when_the_gather_fails(
+        self, tmp_path, monkeypatch
+    ):
+        """The gather itself raises on a rank whose part of the save succeeded: it raises that
+        failure, with a note naming the save."""
+        with monkeypatch.context() as m:
+            _install_capture_world(m, 0, failing=set(), events=[])
+            failure = self._gather_fails(m)
+            mgr = _mock_mgr(tmp_path, m)
+            with pytest.raises(RuntimeError) as raised:
+                mgr.save(step=1)
+
+        assert raised.value is failure
+        assert failure.__notes__ == [
+            "Checkpoint save succeeded on this rank but could not be agreed across ranks"
+        ]
 
 
 class TestFourRankSaveLoad:
@@ -786,10 +866,11 @@ class TestFourRankSaveLoad:
         assert "torch_cpu" in payload["rng"]
 
     def test_collective_and_durability_ordering(self, tmp_path, monkeypatch):
-        """gather -> train_state write -> latest commit -> closing agreement.
+        """agreement before the write -> gather -> train_state write -> latest commit ->
+        closing agreement.
 
-        Only writes to a file count: pickling a payload's tensors calls ``torch.save``
-        into an in-memory buffer.
+        The write counts once ``train_state.pt`` is renamed into place, synced: it is written
+        to a temp file beside it first.
         """
         payloads, _ = _mk_payloads(seed_base=1, cursor_base=1)
         events: list = []
@@ -797,14 +878,14 @@ class TestFourRankSaveLoad:
             _install_fake_world(m, payloads, events)
             mgr = _mock_mgr(tmp_path, m)
 
-            orig_torch_save = torch.save
+            orig_replace = mgr_mod.os.replace
 
-            def recording_save(obj, f, *args, **kwargs):
-                if isinstance(f, (str, Path)):
-                    events.append(("write", Path(f).name))
-                orig_torch_save(obj, f, *args, **kwargs)
+            def recording_replace(src, dst):
+                orig_replace(src, dst)
+                if Path(dst).name == "train_state.pt":
+                    events.append(("write", Path(dst).name))
 
-            m.setattr(mgr_mod.torch, "save", recording_save)
+            m.setattr(mgr_mod.os, "replace", recording_replace)
             orig_commit = mgr._commit_latest
             m.setattr(
                 mgr,
@@ -814,9 +895,10 @@ class TestFourRankSaveLoad:
             mgr.save(step=4)
 
         names = [e[0] for e in events]
-        assert names == ["gather", "write", "commit", "agree"]
-        assert events[0][1] == "GLOO_PG" and events[-1][1] == "GLOO_PG"
-        assert events[1][1] == "train_state.pt"
+        assert names == ["agree", "gather", "write", "commit", "agree"]
+        assert events[0][1] == "GLOO_PG" and events[1][1] == "GLOO_PG"
+        assert events[-1][1] == "GLOO_PG"
+        assert events[2][1] == "train_state.pt"
 
 
 class TestLegacyAndTopology:
@@ -1353,7 +1435,7 @@ class TestLoadsThatAreNotAResume:
             )
             with monkeypatch.context() as m:
                 _install_fake_load_world(m, r, layout, ckpt_dir, gathers, world=world)
-                m.setattr("kempnerforge.checkpoint.manager.dcp.load", MagicMock())
+                _mock_dcp_reads(m)
                 model = torch.nn.Linear(4, 4)
                 opt = torch.optim.SGD(model.parameters(), lr=0.1)
                 mgr = CheckpointManager(config.checkpoint, model, opt, dp_info=layout[r])
@@ -1379,19 +1461,31 @@ def _install_recording_world(
 
     Every broadcast, gather and all-reduce appends ``(rank, collective, the object it
     carries)`` to ``calls`` and changes nothing, except that rank 0's broadcast of the
-    checkpoint it resolved delivers ``resolved`` to the other ranks.
+    checkpoint it resolved delivers ``resolved`` to the other ranks. The model check's
+    gather records the index the rank reads and hands rank 0 this rank's model as every
+    rank's.
     """
+    model_check = _model_check_gather(world)
 
-    def broadcast(obj_list, src=0):
+    def gather_object(obj, object_gather_list=None, dst=0, group=None):
+        calls.append((rank, "gather_object", obj[0]))
+        model_check(obj, object_gather_list, dst, group)
+
+    def broadcast(obj_list, src=0, group=None):
         calls.append((rank, "broadcast", obj_list[0]))
-        if rank != 0 and isinstance(obj_list[0], dict) and obj_list[0].keys() == {"dir", "error"}:
-            obj_list[0] = {"dir": str(resolved), "error": None}
+        if (
+            rank != 0
+            and isinstance(obj_list[0], dict)
+            and obj_list[0].keys() == {"dir", "layout", "error"}
+        ):
+            obj_list[0] = {"dir": str(resolved), "layout": None, "error": None}
 
     m.setattr(mgr_mod.dist, "is_initialized", lambda: True)
     m.setattr(mgr_mod.dist, "get_rank", lambda group=None: rank)
     m.setattr(mgr_mod.dist, "get_world_size", lambda group=None: world)
     m.setattr(mgr_mod.dist, "new_group", lambda backend=None: "GLOO_PG")
     m.setattr(mgr_mod.dist, "broadcast_object_list", broadcast)
+    m.setattr(mgr_mod.dist, "gather_object", gather_object)
     m.setattr(
         mgr_mod.dist,
         "all_gather_object",
@@ -1402,6 +1496,17 @@ def _install_recording_world(
         "all_reduce",
         lambda tensor, group=None: calls.append((rank, "all_reduce", None)),
     )
+
+
+def _model_check_calls(rank: int, ckpt_dir: Path) -> list[tuple]:
+    """The model check's collectives on ``rank``: the index it reads, gathered on rank 0,
+    and rank 0's verdict, which refuses nothing."""
+    return [(rank, "gather_object", str(ckpt_dir)), (rank, "broadcast", None)]
+
+
+def _read_agreement(rank: int) -> tuple:
+    """The all-reduce on ``rank`` that agrees on the outcome of DCP's read."""
+    return (rank, "all_reduce", None)
 
 
 def _per_rank_checkpoint(tmp_path, monkeypatch) -> Path:
@@ -1429,9 +1534,11 @@ class TestWeightsOnlyWarmStart:
     No rank restores loader or RNG state, its own entry or rank 0's copy, and no rank
     enters a collective of the train-state path (the existence and train-state broadcasts,
     the data-parallel layout gather), so the ranks cannot disagree on one; the only
-    collective is rank 0's broadcast of the checkpoint it resolved. Nothing is
-    checked against the saved topology: the warm start begins a new run on any world size
-    or layout without ``checkpoint.ignore_rank_state_mismatch``.
+    collectives are rank 0's broadcast of the checkpoint it resolved, the model check,
+    which gathers each rank's model on rank 0 and broadcasts its verdict, and the agreement
+    on the outcome of DCP's read. Nothing is checked against the saved topology: the warm
+    start begins a new run on any world size or layout without
+    ``checkpoint.ignore_rank_state_mismatch``.
     """
 
     @TOPOLOGIES
@@ -1461,14 +1568,26 @@ class TestWeightsOnlyWarmStart:
             assert mgr._pending_dataloader_state is None
             dcp_load.assert_called_once()
             assert set(dcp_load.call_args.args[0]) == {"model"}
-        chosen = [{"dir": str(ckpt_dir) if r == 0 else None, "error": None} for r in range(world)]
-        assert calls == [(r, "broadcast", chosen[r]) for r in range(world)]
+        chosen = [
+            {"dir": str(ckpt_dir) if r == 0 else None, "layout": None, "error": None}
+            for r in range(world)
+        ]
+        assert calls == [
+            call
+            for r in range(world)
+            for call in [
+                (r, "broadcast", chosen[r]),
+                *_model_check_calls(r, ckpt_dir),
+                _read_agreement(r),
+            ]
+        ]
 
     @TOPOLOGIES
     def test_training_entry_warm_start(self, tmp_path, monkeypatch, world, layout):
         """Through ``restore_checkpoint``, every rank's only collectives are the broadcast
-        of the resume path, which finds nothing to resume in the new run's directory, and
-        the load's broadcast of the checkpoint rank 0 resolved."""
+        of the resume path, which finds nothing to resume in the new run's directory, the
+        load's broadcast of the checkpoint rank 0 resolved, the model check, and the
+        agreement on the outcome of DCP's read."""
         from kempnerforge.config.job import JobConfig
         from kempnerforge.training.entry import restore_checkpoint
 
@@ -1485,7 +1604,7 @@ class TestWeightsOnlyWarmStart:
             scheduler = _FakeScheduler(0.1)
             with monkeypatch.context() as m:
                 _install_recording_world(m, r, world, calls, resolved=ckpt_dir)
-                m.setattr("kempnerforge.checkpoint.manager.dcp.load", MagicMock())
+                _mock_dcp_reads(m)
                 model = torch.nn.Linear(4, 4)
                 opt = torch.optim.SGD(model.parameters(), lr=0.1)
                 mgr = CheckpointManager(config.checkpoint, model, opt, dp_info=layout[r])
@@ -1495,9 +1614,20 @@ class TestWeightsOnlyWarmStart:
             assert scheduler.restored is None
             assert mgr._pending_dataloader_state is None
         nothing = {"path": None, "error": None}
-        chosen = [{"dir": str(ckpt_dir) if r == 0 else None, "error": None} for r in range(world)]
-        expected = [[(r, "broadcast", nothing), (r, "broadcast", chosen[r])] for r in range(world)]
-        assert calls == [call for pair in expected for call in pair]
+        chosen = [
+            {"dir": str(ckpt_dir) if r == 0 else None, "layout": None, "error": None}
+            for r in range(world)
+        ]
+        expected = [
+            [
+                (r, "broadcast", nothing),
+                (r, "broadcast", chosen[r]),
+                *_model_check_calls(r, ckpt_dir),
+                _read_agreement(r),
+            ]
+            for r in range(world)
+        ]
+        assert calls == [call for calls_of_rank in expected for call in calls_of_rank]
 
     def test_an_exact_resume_that_skips_it_is_refused_before_any_collective(
         self, tmp_path, monkeypatch
@@ -1524,12 +1654,12 @@ class TestMidSaveInterruption:
 
         def _save(state_dict, checkpoint_id, process_group=None):
             if st["prev"] is not None:
-                (Path(st["prev"]) / _DCP_METADATA_FILE).write_text("ok")
+                (Path(st["prev"]) / DCP_INDEX_FILE).write_text("ok")
             st["prev"] = checkpoint_id
 
         def _wait():
             if st["prev"] is not None:
-                (Path(st["prev"]) / _DCP_METADATA_FILE).write_text("ok")
+                (Path(st["prev"]) / DCP_INDEX_FILE).write_text("ok")
 
         monkeypatch.setattr(mgr._async_ckpt, "save", _save)
         monkeypatch.setattr(mgr._async_ckpt, "wait", _wait)
@@ -1573,7 +1703,7 @@ class TestMidSaveInterruption:
         mgr.save(step=20, tokens_seen=1280, dataloader=loader)
 
         assert (tmp_path / "step_20" / "train_state.pt").exists()
-        assert not (tmp_path / "step_20" / _DCP_METADATA_FILE).exists()
+        assert not (tmp_path / "step_20" / DCP_INDEX_FILE).exists()
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_10").resolve()
 
         mgr2 = _mock_mgr(tmp_path, monkeypatch)

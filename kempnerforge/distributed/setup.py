@@ -113,15 +113,24 @@ def _barrier_with_timeout(seconds: float, reason: str) -> None:
         raise RuntimeError(f"Barrier timed out after {seconds}s during {reason}.")
 
 
-def _set_seed(seed: int, rank: int, pp_rank: int = 0) -> None:
-    """Set deterministic seeds for reproducibility.
+def _set_seed(seed: int, pp_rank: int = 0) -> None:
+    """Seed the run's random number generators with ``seed + pp_rank``.
 
-    - Same seed across data-parallel replicas (for consistent dropout)
+    - Same seed across data-parallel replicas (for consistent dropout): the
+      global rank does not enter it
     - Different seed across pipeline stages (for stochastic depth variation)
     - Covers torch (CPU + all visible CUDA devices), Python's random, and
-      NumPy's legacy global RNG — matches the four generators captured by
-      ``checkpoint.state.get_rng_state`` so cold start and warm resume
+      NumPy's legacy global RNG, the four generators captured by
+      ``checkpoint.state.get_rng_state``, so cold start and warm resume
       seed the same set of generators.
+
+    Seeding makes the random draws repeat, not the arithmetic. On GPU some
+    kernels are nondeterministic, such as reductions that accumulate with
+    atomic adds, so two runs from the same seed can differ from the first step,
+    and the difference can grow over training. Bitwise repeatable GPU runs need
+    deterministic algorithms (``torch.use_deterministic_algorithms(True)``, with
+    ``CUBLAS_WORKSPACE_CONFIG`` set for cuBLAS), which cost speed and which
+    nothing in KempnerForge turns on.
     """
     effective_seed = seed + pp_rank
     torch.manual_seed(effective_seed)
@@ -147,6 +156,11 @@ def _timeout_options(timeout: timedelta) -> dist.ProcessGroupNCCL.Options:
 def init_distributed(config: DistributedConfig, seed: int = 42) -> DeviceMesh | None:
     """Initialize distributed training and build the DeviceMesh.
 
+    One process starts no process group and builds no mesh: it selects CUDA device 0 when
+    CUDA is available and otherwise runs on CPU, seeded as pipeline stage 0 either way.
+    Several processes need a CUDA GPU each, since each process selects the GPU of its local
+    rank and the mesh is a CUDA mesh; without CUDA they raise before any process group starts.
+
     ``config.nccl_timeout_sec`` is the collective timeout of the default process group
     this creates and of every group ``init_device_mesh`` creates for the mesh, which would
     otherwise get PyTorch's default. ``init_device_mesh`` creates a group for each
@@ -164,14 +178,26 @@ def init_distributed(config: DistributedConfig, seed: int = 42) -> DeviceMesh | 
         seed: Random seed for reproducibility.
 
     Returns:
-        DeviceMesh if world_size > 1, None for single-GPU.
+        DeviceMesh if world_size > 1, None for one process.
+
+    Raises:
+        RuntimeError: Several processes and no CUDA GPU.
     """
-    rank, local_rank, world_size = get_world_info()
+    _, local_rank, world_size = get_world_info()
 
     if world_size == 1:
-        torch.cuda.set_device(0)
-        _set_seed(seed, rank=0)
+        if torch.cuda.is_available():
+            torch.cuda.set_device(0)
+        _set_seed(seed)
         return None
+
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            f"{world_size} processes need a CUDA GPU each, and none is available: "
+            "init_distributed gives each process the GPU of its local rank and builds a CUDA "
+            "device mesh. Run one process to train on CPU (WORLD_SIZE, or SLURM_NTASKS when "
+            "it is unset, gives the number of processes)."
+        )
 
     _set_nccl_env()
 
@@ -244,7 +270,7 @@ def init_distributed(config: DistributedConfig, seed: int = 42) -> DeviceMesh | 
 
     timeout = timedelta(seconds=config.nccl_timeout_sec)
     default_backend = dist.get_backend()
-    world_dims_create = torch.cuda.is_available() and default_backend == "gloo"
+    world_dims_create = default_backend == "gloo"
     device_mesh = init_device_mesh(
         device_type="cuda",
         mesh_shape=tuple(mesh_sizes),
@@ -262,7 +288,7 @@ def init_distributed(config: DistributedConfig, seed: int = 42) -> DeviceMesh | 
     pp_rank = 0
     if "pp" in device_mesh.mesh_dim_names:  # type: ignore[reportOperatorIssue]
         pp_rank = device_mesh["pp"].get_local_rank()
-    _set_seed(seed, rank=rank, pp_rank=pp_rank)
+    _set_seed(seed, pp_rank=pp_rank)
 
     return device_mesh
 

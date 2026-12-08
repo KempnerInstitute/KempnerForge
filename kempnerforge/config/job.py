@@ -10,14 +10,15 @@ from kempnerforge.config.data import DataConfig
 from kempnerforge.config.distributed import DistributedConfig
 from kempnerforge.config.eval import EvalConfig
 from kempnerforge.config.metrics import MetricsConfig
-from kempnerforge.config.model import FLEX_BLOCK_SIZE, ModelConfig
+from kempnerforge.config.model import CORE_MODEL_TYPE, FLEX_BLOCK_SIZE, ModelConfig
 from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.profiling import ProfilingConfig
+from kempnerforge.config.registry import registry
 from kempnerforge.config.scheduler import SchedulerConfig
 from kempnerforge.config.training import FP8_DIM_MULTIPLE, TrainConfig
 from kempnerforge.config.video import VideoConfig
 from kempnerforge.config.vision import VisionEncoderConfig
-from kempnerforge.config.vlm import MoMaConfig, MoTConfig, VLMConfig
+from kempnerforge.config.vlm import CrossAttentionConfig, MoMaConfig, VLMConfig
 
 _HF_VISION_ENCODER_TYPES = frozenset({"siglip2", "clip"})
 
@@ -32,10 +33,31 @@ _VIDEO_INSTEAD_OF_DATA_HF_FIELDS = {
     "hf_streaming": "no [video] counterpart",
 }
 
+_TOKEN_SHARD_FIELDS = frozenset({"file_pattern", "token_dtype"})
+
+_VLM_UNREAD_DATA_FIELDS = _TOKEN_SHARD_FIELDS | {"dataset_path", "mix_temperature"}
+
 
 def _set_away_from_default(value: object, default: object) -> bool:
     """Whether ``value`` departs from ``default``; ``""`` is unset where the default is ``None``."""
     return bool(value) if default is None else value != default
+
+
+def _unread_data_settings(data: DataConfig, names: frozenset[str]) -> tuple[str, str]:
+    """The fields of ``data`` named in ``names`` that depart from their defaults, for an error.
+
+    Returns them as ``"data.<name> = <value>"`` and their defaults as ``"<name> = <default>"``,
+    each joined with ``", "`` in the order ``DataConfig`` declares them; two empty strings when
+    every such field keeps its default.
+    """
+    changed = [
+        spec
+        for spec in fields(DataConfig)
+        if spec.name in names and _set_away_from_default(getattr(data, spec.name), spec.default)
+    ]
+    settings = ", ".join(f"data.{spec.name} = {getattr(data, spec.name)!r}" for spec in changed)
+    defaults = ", ".join(f"{spec.name} = {spec.default!r}" for spec in changed)
+    return settings, defaults
 
 
 def _arch_of(vlm: VLMConfig) -> str:
@@ -82,10 +104,9 @@ class JobConfig:
         ``validate(world_size)`` covers checks that depend on the
         distributed world size; everything that is decidable from the
         config alone runs here so loader-time mistakes surface before
-        any distributed init. A check of a field that a TOML may leave to
-        a command-line override, such as ``vision_encoder.path``, runs in
-        ``validate`` instead: this also runs on the TOML layer alone, before
-        the overrides land (#526).
+        any distributed init. ``load_config`` builds the config once, from
+        the TOML with the command-line overrides laid over it, so these
+        checks read both layers together.
         """
         if not isinstance(self.plugins, list) or not all(isinstance(p, str) for p in self.plugins):
             raise ValueError(f"plugins must be a list of module paths (got {self.plugins!r})")
@@ -196,6 +217,50 @@ class JobConfig:
                 f"got {self.train.seq_len}. Use attention_backend='sdpa' for shorter sequences."
             )
 
+        self._check_model_type()
+
+    def _check_model_type(self) -> None:
+        """Refuse a ``model.model_type`` the run could not build.
+
+        The name must be registered under ``model``: core's ``CORE_MODEL_TYPE`` passes
+        whatever was imported, and a plugin's model once the module that registers it is
+        imported, as ``load_config`` does for ``plugins`` before it builds the config. Only
+        a text run without pipeline parallelism looks the name up; a VLM run and a
+        pipeline-parallel run build core's ``Transformer``, so any other name is refused
+        there. ``__post_init__`` runs this, and ``validate`` again for a config changed
+        after it was built.
+
+        Raises:
+            ValueError: The name is not registered (the message lists those that are), or
+                it is not ``CORE_MODEL_TYPE`` on a VLM or pipeline-parallel run (the message
+                names the setting, that run and the run that honors it).
+        """
+        registered = sorted({CORE_MODEL_TYPE, *registry.list("model")})
+        if self.model.model_type not in registered:
+            raise ValueError(
+                f"model.model_type = {self.model.model_type!r} is not registered under 'model'. "
+                f"Registered 'model' names: {registered}. A plugin's model is registered once "
+                "the module that registers it is imported, as load_config does for the modules "
+                "listed in 'plugins'."
+            )
+        if self.model.model_type != CORE_MODEL_TYPE and (self.is_vlm or self.distributed.pp > 1):
+            if self.is_vlm:
+                run = "[vlm]: a VLM run builds the built-in Transformer inside the VLM wrapper"
+                instead = "without [vlm]"
+            else:
+                run = (
+                    f"pipeline parallelism (distributed.pp = {self.distributed.pp}): a "
+                    "pipeline-parallel run builds each stage from the built-in Transformer's blocks"
+                )
+                instead = "with distributed.pp = 1"
+            raise ValueError(
+                f"model.model_type = {self.model.model_type!r} is not supported with {run} and "
+                "never looks model.model_type up, so it would train another model than the one "
+                "named. Only a text run without pipeline parallelism builds the model that "
+                f"model.model_type names. Set model.model_type = {CORE_MODEL_TYPE!r}, or train "
+                f"the named model {instead}."
+            )
+
     @property
     def images_per_document(self) -> int:
         """Images one document may hold: the image cap, or one clip on a video run."""
@@ -273,9 +338,15 @@ class JobConfig:
                 "sdpa_backend, such as 'auto'."
             )
 
-    def validate(self, world_size: int = 1) -> None:
-        """Run cross-config validations that depend on the world size."""
+    def validate(self, world_size: int = 1, *, training: bool = True) -> None:
+        """Run cross-config validations that depend on the world size.
+
+        ``training=False`` skips the checks that concern only a training run, such as a bf16
+        gradient reduce without a data-parallel mesh, for a job that computes no gradient
+        (``scripts/eval.py``).
+        """
         self.distributed.validate_world_size(world_size)
+        self._check_model_type()
 
         if self.train.seq_len > self.model.max_seq_len:
             raise ValueError(
@@ -316,6 +387,147 @@ class JobConfig:
                 f"({self.train.grad_accum_steps}) under pipeline parallelism: eval runs its "
                 f"batches through the training schedule, grad_accum_steps at a time."
             )
+
+        weighted = self.data.mixture_weight_fields()
+        if self.is_vlm:
+            unread = (["data.datasets"] if self.data.datasets else []) + weighted
+            if unread:
+                source = (
+                    "[video]"
+                    if self.is_video
+                    else "data.hf_dataset_name and the other data.hf_* fields"
+                )
+                lr_scale = "; a data phase's lr_scale applies without a mixture" if weighted else ""
+                raise ValueError(
+                    "A VLM run never builds a [[data.datasets]] mixture (it reads its data from "
+                    f"{source}), so these [data] fields would be ignored: {', '.join(unread)}. "
+                    f"Remove them{lr_scale}."
+                )
+        elif weighted and not self.data.datasets:
+            raise ValueError(
+                f"{', '.join(weighted)} would reweight a [[data.datasets]] mixture, but this run "
+                "has none (data.datasets is empty), so the weights would be ignored. List the "
+                "sources as [[data.datasets]] tables or remove the weights; a data phase's "
+                "lr_scale applies without a mixture."
+            )
+        shared = [
+            " and ".join(f"data.datasets[{i}]" for i in indices) + f" share the name {name!r}"
+            for name, indices in self.data.duplicate_mixture_names().items()
+        ]
+        if shared:
+            raise ValueError(
+                f"{', '.join(shared)}; the mixture knows each [[data.datasets]] source by its "
+                "name (a source without a name goes by its path or hf_name), so these sources "
+                "would take one weight once a data phase starts, and their per-source metrics "
+                "would share one name. Give each source its own name."
+            )
+        unknown = self.data.unknown_mixture_weight_keys()
+        if unknown:
+            named = ", ".join(
+                f"{field} names unknown sources {keys}" for field, keys in unknown.items()
+            )
+            sources = [source.mixture_name for source in self.data.datasets]
+            raise ValueError(
+                f"{named}; the [[data.datasets]] sources are {sources} (a source without a name "
+                "goes by its path or hf_name), and a weight for an unknown source would be "
+                "ignored."
+            )
+        if self.is_vlm:
+            unread = (
+                _VLM_UNREAD_DATA_FIELDS
+                if self.is_video
+                else _VLM_UNREAD_DATA_FIELDS | {"hf_streaming"}
+            )
+            settings, reset = _unread_data_settings(self.data, unread)
+            if settings:
+                reads = (
+                    "A [video] run reads its data from [video]"
+                    if self.is_video
+                    else "An image VLM run loads the whole data.hf_dataset_name split into a "
+                    "map-style dataset"
+                )
+                raise ValueError(
+                    f"{reads} and builds no [[data.datasets]] mixture, so these [data] fields "
+                    f"would be ignored: {settings}. Leave them at their defaults ({reset})."
+                )
+        else:
+            if self.data.hf_streaming and (self.data.datasets or self.data.dataset_path):
+                reads = (
+                    "builds a [[data.datasets]] mixture, which loads each hf_name source whole"
+                    if self.data.datasets
+                    else "reads data.dataset_path"
+                )
+                raise ValueError(
+                    "data.hf_streaming = True streams only a run on data.hf_dataset_name alone, "
+                    f"but this run {reads}, so it would be ignored. Leave data.hf_streaming at "
+                    "False."
+                )
+            if not self.data.datasets and self.data.mix_temperature != 1.0:
+                if self.data.dataset_path:
+                    reads = "reads data.dataset_path"
+                elif self.data.hf_dataset_name:
+                    reads = "reads data.hf_dataset_name"
+                else:
+                    reads = "trains on random tokens, with no data source,"
+                streaming = (
+                    " with data.hf_streaming at False, since a mixture does not stream,"
+                    if self.data.hf_streaming
+                    else ""
+                )
+                raise ValueError(
+                    f"data.mix_temperature = {self.data.mix_temperature!r} would scale the "
+                    f"weights of a [[data.datasets]] mixture, but this run {reads} and builds "
+                    "none, so it would be ignored. List the sources as [[data.datasets]] tables"
+                    f"{streaming} or leave data.mix_temperature at 1.0."
+                )
+            shards = any(source.path for source in self.data.datasets) or (
+                not self.data.datasets and bool(self.data.dataset_path)
+            )
+            settings, reset = _unread_data_settings(self.data, _TOKEN_SHARD_FIELDS)
+            if settings and not shards and (self.data.datasets or self.data.hf_dataset_name):
+                reads = (
+                    "builds a [[data.datasets]] mixture of hf_name sources only"
+                    if self.data.datasets
+                    else "reads data.hf_dataset_name"
+                )
+                raise ValueError(
+                    f"These [data] fields describe token shards, but this run {reads}, so they "
+                    f"would be ignored: {settings}. Leave them at their defaults ({reset})."
+                )
+        if self.is_vlm or not self.data.datasets:
+            if self.data.anneal_weights:
+                raise ValueError(
+                    "data.anneal_weights would be ignored: the annealing shortcut reweights a "
+                    "[[data.datasets]] mixture, which this run does not build. Remove "
+                    "data.anneal_weights."
+                )
+            if self.data.anneal_start_step > 0:
+                raise ValueError(
+                    f"data.anneal_start_step = {self.data.anneal_start_step} would be ignored: "
+                    "the annealing shortcut reweights a [[data.datasets]] mixture, which this run "
+                    "does not build. Remove data.anneal_start_step."
+                )
+        if self.data.anneal_weights and self.data.phases:
+            raise ValueError(
+                "data.anneal_weights would be ignored: data.phases take the place of the "
+                "annealing shortcut. Give the weights to a phase's dataset_weights, or remove "
+                "data.anneal_weights."
+            )
+        if self.data.anneal_weights and self.data.anneal_start_step == 0:
+            raise ValueError(
+                "data.anneal_weights would be ignored: data.anneal_start_step is 0, and the "
+                "annealing shortcut makes its phase only from both fields. Set "
+                "data.anneal_start_step to the step the weights apply from, or remove "
+                "data.anneal_weights."
+            )
+        if self.data.anneal_start_step > 0 and not self.data.anneal_weights:
+            raise ValueError(
+                f"data.anneal_start_step = {self.data.anneal_start_step} would be ignored: "
+                "data.anneal_weights is empty, and the annealing shortcut makes its phase only "
+                "from both fields. Set data.anneal_weights to the weights that apply from that "
+                "step, or leave data.anneal_start_step at 0."
+            )
+
         if self.train.fp32_master_weights and self.model.is_moe:
             resolved = self.distributed.resolve(world_size)
             if max(resolved.dp_replicate, resolved.dp_shard, resolved.tp, resolved.ep) == 1:
@@ -324,6 +536,28 @@ class JobConfig:
                     "(more than one GPU): without one the forward runs under torch.autocast, "
                     "the expert inputs stay fp32 and the experts lose grouped GEMM. Turn "
                     "fp32_master_weights off or train on more than one GPU."
+                )
+
+        unwrapped = [
+            f"{field} = 'bf16'"
+            for field, dtype in (
+                ("train.grad_reduce_dtype", self.train.grad_reduce_dtype),
+                (
+                    "vision_encoder.grad_reduce_dtype",
+                    self.vision_encoder.grad_reduce_dtype
+                    if self.is_vlm and self.vision_encoder is not None
+                    else "fp32",
+                ),
+            )
+            if dtype != "fp32"
+        ]
+        if training and unwrapped:
+            resolved = self.distributed.resolve(world_size)
+            if max(resolved.dp_replicate, resolved.dp_shard, resolved.tp, resolved.ep) == 1:
+                raise ValueError(
+                    f"{' and '.join(unwrapped)} has no effect: FSDP2 does not wrap the model "
+                    "without a data-parallel mesh (one GPU, or a pp-only mesh), so no gradient "
+                    "is reduced. Leave it 'fp32'."
                 )
 
         if self.model.is_moe and self.train.compile_model:
@@ -335,14 +569,11 @@ class JobConfig:
             )
 
         if self.distributed.tp > 1:
-            if isinstance(self.vlm, MoTConfig):
+            if self.vlm is not None and not self.vlm.supports_tensor_parallel:
                 raise ValueError(
                     f"vlm.arch={_arch_of(self.vlm)!r} does not support tensor parallelism "
-                    f"(distributed.tp={self.distributed.tp}): the tensor-parallel plan is keyed "
-                    "on TransformerBlock's module names, and MoTBlock renames the attention "
-                    "modules (attn_norm, attn) and holds mlp_norm and mlp as per-modality "
-                    "ModuleDicts, so the build fails or no parameter is sharded. Set "
-                    "distributed.tp = 1."
+                    f"(distributed.tp={self.distributed.tp}): "
+                    f"{self.vlm.tensor_parallel_refusal} Set distributed.tp = 1."
                 )
             if (
                 self.vlm is not None
@@ -354,12 +585,17 @@ class JobConfig:
                     if isinstance(self.vlm, MoMaConfig)
                     else "an MoE model or tied embeddings give"
                 )
+                fails = (
+                    "the cross-attention blocks, which read the image features, have no "
+                    "sequence-parallel plan, so apply_tensor_parallel refuses them"
+                    if isinstance(self.vlm, CrossAttentionConfig)
+                    else "the first forward then fails on mixed torch.Tensor and DTensor operands"
+                )
                 raise ValueError(
                     f"vlm.arch={_arch_of(self.vlm)!r} does not support tensor parallelism with "
                     f"sequence parallelism on (distributed.tp={self.distributed.tp}): tensor "
                     "parallelism shards the activations along the sequence for a dense model "
-                    "with untied embeddings, and the first forward then fails on mixed "
-                    "torch.Tensor and DTensor operands. Set distributed.tp = 1. This arch "
+                    f"with untied embeddings, and {fails}. Set distributed.tp = 1. This arch "
                     "runs under tensor parallelism only with sequence parallelism off, which "
                     f"{ways}."
                 )
@@ -373,6 +609,34 @@ class JobConfig:
                     f"n_kv_heads ({self.model.n_kv_heads}) must be divisible by "
                     f"tp ({self.distributed.tp})"
                 )
+            if isinstance(self.vlm, CrossAttentionConfig):
+                ca_heads = self.vlm.resolved_heads(self.model.n_heads)
+                for name, heads in zip(("n_heads", "n_kv_heads"), ca_heads, strict=True):
+                    if heads % self.distributed.tp != 0:
+                        raise ValueError(
+                            f"vlm.cross_attention_{name} ({heads}) must be divisible by "
+                            f"tp ({self.distributed.tp})"
+                        )
+                ffn = self.model.computed_ffn_hidden_dim
+                if ffn % self.distributed.tp != 0:
+                    width = str(ffn)
+                    if self.model.ffn_hidden_dim is None:
+                        width += ", derived from model.dim"
+                    raise ValueError(
+                        f"model.ffn_hidden_dim ({width}) must be divisible by "
+                        f"tp ({self.distributed.tp}): tensor parallelism splits the hidden dim "
+                        "of each cross-attention block's MLP across the tp ranks"
+                    )
+            if isinstance(self.vlm, MoMaConfig):
+                expert = self.model.computed_expert_ffn_hidden_dim
+                if expert % self.distributed.tp != 0:
+                    raise ValueError(
+                        f"model.computed_expert_ffn_hidden_dim ({expert}) must be divisible by "
+                        f"tp ({self.distributed.tp}): tensor parallelism splits the hidden dim "
+                        "of each MoMa expert across the tp ranks. It is model.ffn_hidden_dim "
+                        "(or the width derived from model.dim) times "
+                        "model.moe_expert_ffn_multiplier, rounded to a multiple of 16."
+                    )
 
         if self.train.is_fp8 and self.distributed.tp > 1:
             raise ValueError(
@@ -399,11 +663,14 @@ class JobConfig:
             )
 
         if self.model.is_moe and self.distributed.pp > 1:
-            alternatives = (
-                "Use FSDP instead; MoT runs neither TP nor EP."
-                if isinstance(self.vlm, MoTConfig)
-                else "Use FSDP, TP, or EP instead."
-            )
+            alternatives = "Use FSDP, TP, or EP instead."
+            vlm = self.vlm
+            if vlm is not None and not (
+                vlm.supports_tensor_parallel or vlm.supports_expert_parallel
+            ):
+                arch = _arch_of(vlm)
+                name = "MoT" if arch == "mot" else f"vlm.arch={arch!r}"
+                alternatives = f"Use FSDP instead; {name} runs neither TP nor EP."
             raise ValueError(
                 "MoE + Pipeline Parallelism is not supported. MoE layers use "
                 "data-dependent routing that is incompatible with pipeline stage "
@@ -411,21 +678,11 @@ class JobConfig:
             )
 
         if self.distributed.ep > 1:
-            if isinstance(self.vlm, MoTConfig):
+            if self.vlm is not None and not self.vlm.supports_expert_parallel:
                 raise ValueError(
                     f"vlm.arch={_arch_of(self.vlm)!r} does not support expert parallelism "
-                    f"(distributed.ep={self.distributed.ep}): the FSDP2 wrap for expert-parallel "
-                    "blocks expects layer.attention and layer.mlp, and MoTBlock names its "
-                    "attention attn and keeps its FFNs per modality, so a MoT model with experts "
-                    "fails to build. Set distributed.ep = 1."
-                )
-            if isinstance(self.vlm, MoMaConfig):
-                raise ValueError(
-                    f"vlm.arch={_arch_of(self.vlm)!r} does not support expert parallelism "
-                    f"(distributed.ep={self.distributed.ep}): apply_expert_parallel partitions "
-                    "MoEMLP experts only, and MoMa's per-modality expert groups need an EP-aware "
-                    "dispatch that is not wired yet, so every rank would keep every expert. Set "
-                    "distributed.ep = 1."
+                    f"(distributed.ep={self.distributed.ep}): "
+                    f"{self.vlm.expert_parallel_refusal} Set distributed.ep = 1."
                 )
             if not self.model.is_moe:
                 raise ValueError("ep > 1 requires an MoE model (num_experts > 0)")

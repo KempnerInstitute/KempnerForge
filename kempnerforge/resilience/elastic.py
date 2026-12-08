@@ -14,44 +14,11 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
-
-_DCP_METADATA_FILE = ".metadata"
-
-
-def _dcp_durable(ckpt_dir: Path, num_stages: int | None = None) -> bool:
-    """Whether ``ckpt_dir`` holds a complete set of DCP shards.
-
-    Accepts both layouts: a flat directory, and the per-stage ``pp{k}/``
-    subdirectories written under pipeline parallelism.
-
-    Under pipeline parallelism *every* stage must be durable. Each stage saves
-    through its own process group, so an interrupted save can leave the earlier
-    stages complete and the later ones empty; resuming into that mix fails in
-    ``dcp.load`` on the stages that have no ``.metadata``, or resumes them from
-    different steps. An empty stage list is not durable either -- ``all()`` is
-    vacuously true on it, and a directory with no stage at all holds nothing.
-
-    A stage that died before its save started leaves no ``pp{k}/`` directory at
-    all, so only ``num_stages``, the run's pipeline degree, can tell that it is
-    missing: with it, ``pp0`` through ``pp{num_stages - 1}`` must also be there.
-    Without it, only the stage directories that exist are checked. The stage
-    layout records no degree of its own, so a checkpoint saved with fewer stages
-    than ``num_stages`` looks the same as one whose later stages never saved.
-    """
-    if (ckpt_dir / _DCP_METADATA_FILE).exists():
-        return True
-    if not ckpt_dir.is_dir():
-        return False
-    stages = [d for d in ckpt_dir.iterdir() if d.is_dir() and d.name.startswith("pp")]
-    if not stages or not all((d / _DCP_METADATA_FILE).exists() for d in stages):
-        return False
-    if num_stages is not None and num_stages > 1:
-        return all((ckpt_dir / f"pp{k}" / _DCP_METADATA_FILE).exists() for k in range(num_stages))
-    return True
 
 
 @dataclass
@@ -117,87 +84,102 @@ def resolve_resume_path(
       1. ``{checkpoint_dir}/latest`` symlink
       2. Most recent ``step_N`` directory *whose save completed*
 
-    ``CheckpointManager`` points ``latest`` only at a checkpoint every stage has
-    saved, but it can lose files afterwards, so its DCP shards are checked like a
-    ``step_N``'s: when not every stage's are durable, a warning names it and the
-    scan below picks the checkpoint to resume. An interrupted save leaves a
-    ``step_N`` that exists but holds no ``.metadata``, and resuming into it fails
-    in ``dcp.load`` with "metadata is None". A save
-    that stopped after its DCP shards and before ``train_state.pt`` leaves
-    optimizer state without the step, LR schedule and data position that go with
-    it, which ``CheckpointManager.load`` refuses. Skipping both kinds turns an
-    unrecoverable run into one that resumes from the last complete checkpoint,
-    whatever left the partial directory behind. When ``step_N`` directories
-    exist but none is complete, a run that meant to resume starts over, so that
-    is logged at ERROR.
+    A checkpoint counts when ``is_complete_checkpoint`` accepts it, with the same
+    ``num_stages`` and ``require_train_state``, so a reader of a run's checkpoints that calls
+    that function counts the same steps as saved. An interrupted save leaves a ``step_N`` that
+    exists but holds no ``.metadata``, and resuming into it fails in ``dcp.load`` with
+    "metadata is None". A save that stopped after its DCP shards and before ``train_state.pt``
+    and ``metadata.json`` leaves optimizer state without the step, LR schedule and data
+    position that go with it, which ``CheckpointManager.load`` refuses. Skipping both kinds
+    turns an unrecoverable run into one that resumes from the last complete checkpoint,
+    whatever left the partial directory behind.
+
+    ``CheckpointManager`` points ``latest`` only at a complete save, but the save can lose
+    files afterwards, so ``latest`` is checked like a ``step_N``: when it is not complete, a
+    warning names it and why, and the scan below picks the checkpoint to resume. A ``latest``
+    whose shards are all there but that lost ``train_state.pt`` or ``metadata.json`` is still
+    returned when no checkpoint is complete, after an error log, instead of the run starting
+    over from step 0; the load then refuses one without ``train_state.pt``, and the optimizer
+    state of one without ``metadata.json``, the only record of the weight-decay scope that
+    state was saved under. Otherwise, when ``step_N`` directories exist but none is complete,
+    a run that meant to resume starts over, so that is logged at ERROR.
 
     Args:
         checkpoint_dir: Base checkpoint directory.
         num_stages: The run's pipeline degree. With it, a ``step_N`` in the
-            per-stage layout counts only when ``pp0`` through ``pp{num_stages - 1}``
-            all hold ``.metadata``, including stages that never created their
-            directory; see ``_dcp_durable``. When no step has every stage, the
-            newest one that is otherwise complete is returned as
-            before, after an error log, rather than the run starting over: a
-            checkpoint saved with another pipeline degree looks the same, and
-            resume does not support changing the degree.
-        require_train_state: Skip a ``step_N`` whose shards hold optimizer state but
-            that has no ``train_state.pt``. A caller that loads the weights alone, which
-            such a checkpoint still holds in full, passes False to keep the newest one.
+            per-stage layout that records no degree counts only when ``pp0`` through
+            ``pp{num_stages - 1}`` all hold ``.metadata``, including stages that never
+            created their directory. When no step has every
+            stage, the newest one that is otherwise complete is returned as before,
+            after an error log, rather than the run starting over: a checkpoint saved
+            with another pipeline degree before the degree was recorded looks the
+            same. One that records its degree is complete at that degree, so a
+            checkpoint of any layout is returned as it is, and loading it refuses
+            what the run cannot load with an error that names both layouts.
+        require_train_state: Skip a checkpoint whose shards hold optimizer state, or that has
+            a ``train_state.pt``, unless it has both ``train_state.pt`` and ``metadata.json``.
+            A caller that loads the weights alone, which such a checkpoint still holds in
+            full, passes False to keep the newest one whose shards are complete.
 
     Returns:
         Path to the latest usable checkpoint, or None if none found.
     """
+    from kempnerforge.checkpoint.layout import _incomplete_reason
+
     base = Path(checkpoint_dir)
     if not base.exists():
         return None
 
     latest = base / "latest"
+    committed: tuple[Path, str] | None = None
     if latest.exists():
         resolved = latest.resolve()
-        if _dcp_durable(resolved, num_stages):
+        reason = _incomplete_reason(resolved, num_stages, require_train_state)
+        if reason is None:
             logger.info(f"Auto-resume: found latest checkpoint at {resolved}")
             return resolved
+        if _incomplete_reason(resolved, num_stages, require_train_state=False) is None:
+            committed = resolved, reason
         logger.warning(
-            f"Auto-resume: skipping latest -> {resolved}: not every stage's DCP shards "
-            f"there are durable; looking for the newest step_N whose save completed"
+            f"Auto-resume: skipping latest -> {resolved}: {reason}; looking for the newest "
+            f"step_N whose save completed"
         )
 
-    from kempnerforge.checkpoint.manager import missing_train_state
-
     step_dirs = sorted(
-        (
-            d
-            for d in base.iterdir()
-            if d.is_dir() and d.name.startswith("step_") and d.name.split("_")[1].isdigit()
-        ),
-        key=lambda d: int(d.name.split("_")[1]),
+        (d for d in base.iterdir() if d.is_dir() and re.fullmatch(r"step_[0-9]+", d.name)),
+        key=lambda d: int(d.name.removeprefix("step_")),
         reverse=True,
     )
 
     short_of_stages: Path | None = None
     for path in step_dirs:
-        if require_train_state and _dcp_durable(path) and missing_train_state(path):
-            logger.warning(
-                f"Auto-resume: skipping {path}: it holds optimizer state but no "
-                f"train_state.pt, so the save that produced it did not complete or the "
-                f"file was lost"
-            )
-            continue
-        if _dcp_durable(path, num_stages):
+        reason = _incomplete_reason(path, num_stages, require_train_state)
+        if reason is None:
             logger.info(f"Auto-resume: found checkpoint at {path}")
             return path
-        if _dcp_durable(path):
-            short_of_stages = short_of_stages or path
-            logger.warning(
-                f"Auto-resume: skipping {path}: its stage directories are complete, but "
-                f"this run has {num_stages} pipeline stages and not all of them are there"
-            )
-            continue
+        if num_stages is not None and num_stages > 1:
+            otherwise = _incomplete_reason(path, None, require_train_state)
+            if otherwise is None:
+                short_of_stages = short_of_stages or path
+                logger.warning(
+                    f"Auto-resume: skipping {path}: its stage directories are complete, but "
+                    f"this run has {num_stages} pipeline stages and not all of them are there"
+                )
+                continue
+            reason = otherwise
         logger.warning(
-            f"Auto-resume: skipping {path}: no DCP .metadata, so the save that "
-            f"produced it did not complete"
+            f"Auto-resume: skipping {path}: {reason}, so the save that produced it did not "
+            f"complete, or a file was lost since"
         )
+
+    if committed is not None:
+        resolved, reason = committed
+        logger.error(
+            f"Auto-resume: no checkpoint under {base} is a complete save; resuming latest -> "
+            f"{resolved}, whose DCP shards are all there ({reason}), instead of the run "
+            f"starting over from step 0"
+        )
+        return resolved
 
     if short_of_stages is not None:
         logger.error(

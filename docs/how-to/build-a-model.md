@@ -1,9 +1,10 @@
 # Build a model
 
 KempnerForge builds a `Transformer` from a `ModelConfig` via a
-component registry. Seven sub-component categories are swappable by
-name — `mlp`, `router`, `norm`, `model`, `optimizer`, `scheduler`,
-`loss`. This page walks through the common cases: choose the
+component registry. Its `mlp`, `router`, `norm` and `model` categories
+build the model and `optimizer`, `scheduler` and `loss` train it, each
+swappable by name; [Registry](../configuration/registry.md) lists every
+category. This page walks through the common cases: choose the
 activation, flip on MoE, toggle QK-norm, and register your own MLP
 variant.
 
@@ -23,7 +24,12 @@ model   = build_parallel_model(config.model, device="cuda", device_mesh=mesh)
 looks up `config.model.model_type` (default `"transformer"`) in the
 `model` registry, constructs a `Transformer`, and applies parallelism
 in the canonical
-[5-step order](../architecture/parallelism-order.md). The
+[5-step order](../architecture/parallelism-order.md). Only a text run
+without pipeline parallelism reads `model_type`: a VLM run builds core's
+`Transformer` inside its wrapper and a pipeline-parallel run builds each
+stage from its blocks, so `JobConfig` refuses another `model_type`
+there (see
+[Validation rules](../configuration/validation-rules.md#model-type)). The
 `Transformer` itself is composition:
 
 ```
@@ -197,6 +203,35 @@ rejects `activation = "my_mlp"` with a `ValueError` that lists the
 registered `mlp` names. List the module in `plugins`, or import it at
 the top of your entry point before it calls `load_config`.
 ```
+
+## Mark what Muon leaves to AdamW
+
+With `optimizer.name = "muon"`, Muon orthogonalizes the weight of every
+`nn.Linear` and, one expert at a time, the packed expert weights of every
+`MoEMLP`, and leaves the other parameters to its AdamW fallback (see
+[Optimizers § `muon`](../training/optimizers.md#muon)). A module keeps its
+parameters on the fallback by setting `muon_exempt`: `OutputHead` sets
+`"always"`, and the routers set `"router"`, which keeps a gate on AdamW
+unless `optimizer.muon_router = true`. A model registered with
+`registry.register_model` whose head or MoE block is built from its own
+classes marks them the same way:
+
+```python
+import torch.nn as nn
+from kempnerforge.model.router import SoftmaxTopKRouter
+
+class MyModel(nn.Module):
+    def __init__(self, dim: int, vocab_size: int, num_experts: int) -> None:
+        super().__init__()
+        self.router = SoftmaxTopKRouter(dim, num_experts, top_k=2)
+        self.head = nn.Linear(dim, vocab_size, bias=False)
+        self.head.muon_exempt = "always"
+```
+
+The in-tree router needs nothing: its class sets `"router"`. A head
+class of your own can set `muon_exempt = "always"` as a class attribute
+instead. The marker covers the module's submodules, and an unmarked
+`nn.Linear` head is orthogonalized like any hidden matrix.
 
 ## What's *not* registered
 

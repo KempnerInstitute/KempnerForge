@@ -269,25 +269,23 @@ class TestGroupTimeouts:
         assert options.is_high_priority_stream is False
 
     @pytest.mark.parametrize(
-        ("dims", "sizes", "backend", "cuda", "given"),
+        ("dims", "sizes", "backend", "given"),
         [
-            ({"dp_shard": 2, "tp": 2}, {"dp_shard": 2, "tp": 2}, _MIXED, True, ("dp_shard", "tp")),
-            ({"pp": 2, "dp_shard": 2}, {"pp": 2, "dp_shard": 2}, _MIXED, True, ("pp", "dp_shard")),
-            ({"dp_shard": 2, "ep": 2}, {"dp_shard": 2, "ep": 2}, _MIXED, True, ("dp_shard", "ep")),
+            ({"dp_shard": 2, "tp": 2}, {"dp_shard": 2, "tp": 2}, _MIXED, ("dp_shard", "tp")),
+            ({"pp": 2, "dp_shard": 2}, {"pp": 2, "dp_shard": 2}, _MIXED, ("pp", "dp_shard")),
+            ({"dp_shard": 2, "ep": 2}, {"dp_shard": 2, "ep": 2}, _MIXED, ("dp_shard", "ep")),
             (
                 {"dp_replicate": 2, "dp_shard": 2},
                 {"dp_replicate": 2, "dp_shard": 2},
                 _MIXED,
-                True,
                 ("dp_replicate", "dp_shard"),
             ),
-            ({"tp": 4}, {"dp_shard": 1, "tp": 4}, _MIXED, True, ("dp_shard",)),
-            ({}, {"dp_shard": 4}, _MIXED, True, ()),
-            ({}, {"dp_shard": 4}, "nccl", True, ()),
-            ({"dp_shard": 2, "tp": 2}, {"dp_shard": 2, "tp": 2}, "nccl", True, ("dp_shard", "tp")),
-            ({}, {"dp_shard": 4}, "gloo", True, ("dp_shard",)),
-            ({"tp": 4}, {"dp_shard": 1, "tp": 4}, "gloo", True, ("dp_shard", "tp")),
-            ({}, {"dp_shard": 4}, "gloo", False, ()),
+            ({"tp": 4}, {"dp_shard": 1, "tp": 4}, _MIXED, ("dp_shard",)),
+            ({}, {"dp_shard": 4}, _MIXED, ()),
+            ({}, {"dp_shard": 4}, "nccl", ()),
+            ({"dp_shard": 2, "tp": 2}, {"dp_shard": 2, "tp": 2}, "nccl", ("dp_shard", "tp")),
+            ({}, {"dp_shard": 4}, "gloo", ("dp_shard",)),
+            ({"tp": 4}, {"dp_shard": 1, "tp": 4}, "gloo", ("dp_shard", "tp")),
         ],
     )
     def test_every_group_init_device_mesh_creates_gets_nccl_timeout_sec(
@@ -296,12 +294,12 @@ class TestGroupTimeouts:
         dims: dict[str, int],
         sizes: dict[str, int],
         backend: str,
-        cuda: bool,
         given: tuple[str, ...],
     ) -> None:
         """init_device_mesh creates a group for each dimension smaller than the world, and for
         one as wide as the world only with CUDA and Gloo alone; it reuses the default group
-        otherwise, so that dimension gets no options."""
+        otherwise, so that dimension gets no options. Several processes always have CUDA,
+        since ``init_distributed`` refuses them without it."""
         from kempnerforge.config.schema import DistributedConfig
         from kempnerforge.distributed import setup
 
@@ -315,11 +313,11 @@ class TestGroupTimeouts:
         monkeypatch.setattr(setup, "_set_nccl_env", lambda: None)
         monkeypatch.setattr(setup.dist, "is_initialized", lambda: True)
         monkeypatch.setattr(setup.dist, "get_backend", lambda group=None: backend)
-        monkeypatch.setattr(setup.torch.cuda, "is_available", lambda: cuda)
+        monkeypatch.setattr(setup.torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(setup.torch.cuda, "set_device", lambda device: None)
         monkeypatch.setattr(setup, "init_device_mesh", fake_init_device_mesh)
         monkeypatch.setattr(setup, "_barrier_with_timeout", lambda seconds, reason: None)
-        monkeypatch.setattr(setup, "_set_seed", lambda seed, rank, pp_rank=0: None)
+        monkeypatch.setattr(setup, "_set_seed", lambda seed, pp_rank=0: None)
         monkeypatch.setenv("MASTER_ADDR", "localhost")
         monkeypatch.setenv("MASTER_PORT", "29500")
 
@@ -404,10 +402,11 @@ class TestGroupTimeouts:
         runtime = SimpleNamespace(device_mesh=object())
         model = torch.nn.Linear(2, 2)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-        pipeline = SimpleNamespace(rank=1)
+        pipeline = SimpleNamespace(rank=1, size=2)
         assert (
             entry.build_checkpoint_manager(config, runtime, model, optimizer, pipeline) == "manager"
         )
         assert seen["group_timeout_sec"] == 123
         assert seen["stage_timeout_sec"] == 123
         assert seen["process_group"] == "pg"
+        assert (seen["pp_rank"], seen["pp_size"]) == (1, 2)

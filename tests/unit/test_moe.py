@@ -21,6 +21,7 @@ from kempnerforge.model.mlp import StandardMLP, SwiGLUMLP, build_mlp
 from kempnerforge.model.moe import MoEMLP, build_moe
 from kempnerforge.model.router import SigmoidTopKRouter, SoftmaxTopKRouter
 from kempnerforge.model.transformer import Transformer, TransformerBlock
+from tests.gloo_ranks import exit_rank
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -1518,6 +1519,7 @@ def _fsdp2_backward(
             moe(x).sum().backward()
     finally:
         dist.destroy_process_group()
+    exit_rank()
 
 
 def _spawn_fsdp2(store: Path, case: str, packed: bool, router: str) -> None:

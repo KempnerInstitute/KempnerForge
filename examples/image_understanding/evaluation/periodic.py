@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import queue
 import shlex
@@ -35,7 +36,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,8 +46,10 @@ import torch.distributed as dist
 from evaluation.checkpoint import step_dir_complete
 from evaluation.evaluator import RESULTS_FILE
 from evaluation.tasks import load_tasks
+from kempnerforge.checkpoint.layout import TRAIN_STATE_FILE
 from kempnerforge.config.job import JobConfig
 from kempnerforge.metrics.logger import get_logger
+from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.training.hooks import HookRunner, TrainingHook
 
 logger = get_logger(__name__)
@@ -81,8 +84,11 @@ _DISTRIBUTED_VARIABLES = frozenset(
 )
 _DISTRIBUTED_PREFIXES = ("TORCHELASTIC_",)
 _STEP_PREFIX = "step_"
-_LATEST_LINK = "latest"
 _RECORD_FILES = (RESULTS_FILE, LAUNCHED_FILE)
+_RESUME_LOGGERS = (
+    "kempnerforge.resilience.elastic",
+    "kempnerforge.checkpoint.layout",
+)
 
 
 @dataclass(frozen=True)
@@ -215,21 +221,47 @@ def _step_directories(checkpoint_dir: str | Path) -> list[tuple[int, Path]]:
     return found
 
 
+@contextlib.contextmanager
+def _unlogged(names: tuple[str, ...]) -> Iterator[None]:
+    """Drop what this thread logs through the loggers named ``names`` until the block ends."""
+    caller = threading.get_ident()
+
+    def from_other_threads(record: logging.LogRecord) -> bool:
+        return threading.get_ident() != caller
+
+    silenced = [logging.getLogger(name) for name in names]
+    for each in silenced:
+        each.addFilter(from_other_threads)
+    try:
+        yield
+    finally:
+        for each in silenced:
+            each.removeFilter(from_other_threads)
+
+
 def _resume_of(config: JobConfig) -> tuple[int | None, bool]:
     """The step the run resumed from, and whether the run saves that step again.
 
-    The step is the one the ``latest`` link of ``checkpoint.dir`` names: a run resumes
-    from it whenever it names a directory, and only rank 0 moves it, inside a save the
-    other ranks wait for, so it holds still while rank 0 looks. It is None when it cannot
-    be told this way: no link, or one to a missing directory or to a directory not named
-    ``step_N``, or the look raised. The run saves the step again when it is step 0 and a
-    dynamic checkpoint milestone, as the loop then saves step 0 before its first step.
-    Never raises, and logs nothing.
+    The step is that of the checkpoint ``resolve_resume_path`` finds in ``checkpoint.dir``
+    for the run's pipeline degree, the one the run resumed from: ``latest`` while it is a
+    complete save, else the newest complete ``step_N``. A checkpoint becomes complete
+    only through rank 0's writes, inside a save the other ranks wait for, so the answer
+    holds still while rank 0 looks, even once the other ranks begin to save step 0. It is
+    None when no checkpoint is found, when the one found is not named ``step_N``, or when
+    the look raised. The run saves the step again when it is step 0, a dynamic checkpoint
+    milestone, and the checkpoint has no ``train_state.pt``: the loop saves step 0 before
+    its first step unless the run resumed step 0's train state (see
+    ``CheckpointManager.resumed_step``). Never raises, and logs nothing: the run logged
+    this same look, so what it logs here is dropped.
     """
     try:
-        latest = Path(config.checkpoint.dir) / _LATEST_LINK
-        step = _step_of(latest.resolve().name) if latest.exists() else None
-        return step, step == 0 and config.checkpoint.is_dynamic_milestone(0)
+        with _unlogged(_RESUME_LOGGERS):
+            path = resolve_resume_path(config.checkpoint.dir, config.distributed.pp)
+        if path is None:
+            return None, False
+        step = _step_of(path.name)
+        dynamic_zero = step == 0 and config.checkpoint.is_dynamic_milestone(0)
+        return step, dynamic_zero and not (path / TRAIN_STATE_FILE).exists()
     except Exception:
         return None, False
 
@@ -641,11 +673,11 @@ class PeriodicEvaluationHook(TrainingHook):
     the first look of the next run. An error on the worker or in that wait is a warning,
     never raised into training.
 
-    At train begin the hook looks once, on the training thread, at the ``latest`` link of
-    the checkpoint directory for the step the run resumed from, and whether the run saves
-    that step again (step 0 of a dynamic checkpoint window); the launcher defers the steps
-    the run may save again, so none is evaluated while it may be half rewritten. That look
-    never raises and logs nothing.
+    At train begin the hook looks once, on the training thread, for the step the run
+    resumed from, found as the run found it, and whether the run saves that step again
+    (step 0 of a dynamic checkpoint window whose checkpoint has no ``train_state.pt``);
+    the launcher defers the steps the run may save again, so none is evaluated while it
+    may be half rewritten. That look never raises and logs nothing.
     """
 
     def __init__(

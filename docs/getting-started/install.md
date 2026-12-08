@@ -9,14 +9,18 @@ There is no `pip install kempnerforge` — you work from a clone.
   `pyproject.toml`'s `requires-python`. uv reads `.python-version` and will
   use any Python ≥ 3.12 already on your machine, or fetch a managed CPython
   for you. No manual Python install needed.
+- **PyTorch 2.12 or newer**: `uv sync` installs the version locked in
+  `uv.lock`, and `pyproject.toml` allows 2.12 and later (see
+  [Dependency floors](#dependency-floors)).
 - **NVIDIA driver 580 or newer**: PyTorch wheels are pulled from the CUDA 13.0
   index and bundle the CUDA runtime, so no separate CUDA toolkit is needed.
 - **A C++20 compiler (GCC 10 or newer)** for `torch.compile` on CPU, including
   the unit tests that compile a model on CPU: Inductor builds CPU kernels with
   `g++ -std=c++20`. Where the system compiler is older, put a newer `g++`
   first on `PATH`.
-- **NVIDIA GPU** for any training or distributed test (H100, H200, or A100).
-  Unit tests run on CPU.
+- **NVIDIA GPU** for distributed tests and for training at speed (H100, H200,
+  or A100); several processes need a GPU each. Unit tests run on CPU, and so
+  does training in one process, slowly.
 - **uv** — install once per machine:
 
   ```bash
@@ -40,7 +44,7 @@ The `.venv` is project-local. Every command in the docs runs through
 
 ## Verify
 
-Run the same checks CI runs on every PR:
+Run the same checks CI runs on a PR that changes code:
 
 ```bash
 uv run ruff check .
@@ -50,6 +54,31 @@ uv run pytest tests/unit/ -v --timeout=60
 ```
 
 If all four pass, your environment is ready.
+
+## Dependency floors
+
+`uv sync` installs the exact versions in `uv.lock`. For an install that does
+not go through the lock, `pyproject.toml` gives every runtime dependency a
+lower bound, the oldest release KempnerForge supports. CI tests those bounds:
+its `unit-tests (dependency floors)` job installs every runtime dependency at
+its lower bound on Python 3.12 and runs the unit tests. Before the tests,
+`scripts/check_dependency_floors.py` fails the job if a dependency did not
+install at exactly its lower bound, which happens when the bound is lower than
+the other requirements allow. The commands are in `.github/workflows/ci.yml`.
+The floors are tested on Python 3.12 only: some of the oldest releases, such as
+Pillow 10.0.0, PyYAML 6.0.1 and NumPy 1.26.1, publish no wheels for Python 3.13
+or newer.
+
+The packages that no bound fixes, such as the dependencies of the dependencies,
+install at the newest release the other requirements allow among those uploaded
+before a fixed cutoff date, which the job passes to
+`uv pip install --exclude-newer`. A new release of one of those packages
+therefore cannot change what the job installs, or turn it red on its own. The
+cutoff applies to the bounds and to the build too: a change that raises a
+bound, adds a dependency, or moves a build pin in
+`[tool.uv] build-constraint-dependencies` to a release uploaded after the
+cutoff also moves the date forward in `ci.yml`, to a time already past at which
+the job passes, written as a UTC timestamp.
 
 ## Optional: docs dependencies
 

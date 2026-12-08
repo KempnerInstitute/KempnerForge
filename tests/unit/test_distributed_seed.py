@@ -2,27 +2,34 @@
 
 Cold-start seeding must cover the same four RNGs captured on checkpoint
 (Python random, NumPy, torch CPU, torch CUDA) so that cold-start runs
-have the same reproducibility guarantees as warm-resumed runs.
+have the same reproducibility guarantees as warm-resumed runs. One process
+starts and is seeded on a machine without CUDA too; several are refused there.
 """
 
 from __future__ import annotations
 
+import inspect
+import json
+import os
 import random
+from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from kempnerforge.distributed.setup import _set_seed
+from tests.gloo_ranks import spawn
 
 
 def test_set_seed_seeds_all_four_generators():
     """_set_seed must make Python random, NumPy, and torch CPU deterministic."""
-    _set_seed(42, rank=0)
+    _set_seed(42)
     py_a = [random.random() for _ in range(4)]
     np_a = np.random.rand(4).tolist()
     torch_cpu_a = torch.randn(4).tolist()
 
-    _set_seed(42, rank=0)
+    _set_seed(42)
     py_b = [random.random() for _ in range(4)]
     np_b = np.random.rand(4).tolist()
     torch_cpu_b = torch.randn(4).tolist()
@@ -36,25 +43,137 @@ def test_set_seed_seeds_all_four_generators():
 
 def test_set_seed_varies_with_pp_rank():
     """Different PP stages must get different seeds (for per-stage dropout variation)."""
-    _set_seed(42, rank=0, pp_rank=0)
+    _set_seed(42, pp_rank=0)
     py_stage0 = [random.random() for _ in range(4)]
 
-    _set_seed(42, rank=0, pp_rank=1)
+    _set_seed(42, pp_rank=1)
     py_stage1 = [random.random() for _ in range(4)]
 
     assert py_stage0 != py_stage1, "PP rank offset not applied to seed"
 
 
-def test_set_seed_same_across_dp_ranks():
-    """DP replicas must share the seed so dropout masks agree (within a PP stage)."""
-    _set_seed(42, rank=0, pp_rank=0)
-    py_dp0 = [random.random() for _ in range(4)]
+class _Mesh:
+    """The parts of a DeviceMesh ``init_distributed`` reads, for one pipeline stage."""
 
-    _set_seed(42, rank=4, pp_rank=0)
-    py_dp4 = [random.random() for _ in range(4)]
+    mesh_dim_names = ("pp", "dp_shard")
 
-    assert py_dp0 == py_dp4, (
+    def __init__(self, pp_rank: int) -> None:
+        self.pp_rank = pp_rank
+
+    def __getitem__(self, name: str) -> _Mesh:
+        return self
+
+    def get_local_rank(self) -> int:
+        return self.pp_rank
+
+
+def _draws_after_init(monkeypatch: pytest.MonkeyPatch, rank: int, pp_rank: int) -> list[float]:
+    """Python ``random``'s first draws after ``init_distributed`` as ``rank`` of 4 on a stage.
+
+    Several processes need CUDA, so the ranks see it, with ``set_device`` stubbed.
+    """
+    from kempnerforge.config.schema import DistributedConfig
+    from kempnerforge.distributed import setup
+
+    monkeypatch.setattr(setup, "get_world_info", lambda: (rank, rank % 2, 4))
+    monkeypatch.setattr(setup, "_set_nccl_env", lambda: None)
+    monkeypatch.setattr(setup.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(setup.dist, "get_backend", lambda group=None: "gloo")
+    monkeypatch.setattr(setup.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(setup.torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(setup, "init_device_mesh", lambda **kwargs: _Mesh(pp_rank))
+    monkeypatch.setattr(setup, "_barrier_with_timeout", lambda seconds, reason: None)
+    monkeypatch.setenv("MASTER_ADDR", "localhost")
+    monkeypatch.setenv("MASTER_PORT", "29500")
+    setup.init_distributed(DistributedConfig(pp=2), seed=42)
+    return [random.random() for _ in range(4)]
+
+
+def test_set_seed_same_across_dp_ranks(monkeypatch):
+    """DP replicas must share the seed so dropout masks agree (within a PP stage).
+
+    ``init_distributed`` seeds global ranks 0 and 1, the two data-parallel replicas
+    of stage 0, alike, and rank 2 on stage 1 otherwise: the seed takes the stage
+    and never the global rank.
+    """
+    assert "rank" not in inspect.signature(_set_seed).parameters
+    stage0_rank0 = _draws_after_init(monkeypatch, rank=0, pp_rank=0)
+    stage0_rank1 = _draws_after_init(monkeypatch, rank=1, pp_rank=0)
+    stage1_rank2 = _draws_after_init(monkeypatch, rank=2, pp_rank=1)
+
+    assert stage0_rank0 == stage0_rank1, (
         "Same PP stage across DP replicas must produce the same Python random sequence"
+    )
+    assert stage0_rank0 != stage1_rank2
+
+
+def test_a_single_process_is_seeded_as_pipeline_stage_zero(monkeypatch):
+    """With one process, ``init_distributed`` seeds as every rank of stage 0 does."""
+    from kempnerforge.config.schema import DistributedConfig
+    from kempnerforge.distributed import setup
+
+    stage0 = _draws_after_init(monkeypatch, rank=0, pp_rank=0)
+    monkeypatch.setattr(setup, "get_world_info", lambda: (0, 0, 1))
+
+    assert setup.init_distributed(DistributedConfig(), seed=42) is None
+    assert [random.random() for _ in range(4)] == stage0
+
+
+def _draw_each() -> list[float]:
+    """The next draw of Python ``random``, NumPy and torch on CPU."""
+    return [random.random(), float(np.random.random()), float(torch.rand(()))]
+
+
+def _start_alone(rank: int, world: int, port: int, out: str) -> None:
+    """One process: whether it sees CUDA, whether ``init_distributed`` built a mesh, and the
+    draws after it, written to ``out``."""
+    from kempnerforge.config.schema import DistributedConfig
+    from kempnerforge.distributed import setup
+
+    os.environ.update(RANK="0", LOCAL_RANK="0", WORLD_SIZE="1")
+    mesh = setup.init_distributed(DistributedConfig(), seed=42)
+    report = {"cuda": torch.cuda.is_available(), "mesh": mesh is not None, "draws": _draw_each()}
+    Path(out).write_text(json.dumps(report))
+
+
+def test_one_process_starts_on_a_machine_without_cuda(monkeypatch, tmp_path):
+    """With CUDA hidden and ``set_device`` not stubbed, one process gets no mesh and is
+    seeded as pipeline stage 0. It runs in a child that sees no GPU, so this holds on GPU
+    hosts too. The expected draws are taken before the environment hides CUDA, since torch
+    keeps the device count it first sees for the rest of the test process."""
+    _set_seed(42, pp_rank=0)
+    expected = _draw_each()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "")
+    out = tmp_path / "alone.json"
+    spawn(_start_alone, 1, str(out))
+
+    assert json.loads(out.read_text()) == {"cuda": False, "mesh": False, "draws": expected}
+
+
+def test_several_processes_without_cuda_are_refused_before_any_setup(monkeypatch):
+    """Each process would select the GPU of its local rank, so ``init_distributed`` refuses
+    them before it touches the environment or starts a process group. The message names the
+    variables that set the process count, for a process that ``SLURM_NTASKS`` counts as one
+    of several inside an allocation."""
+    from kempnerforge.config.schema import DistributedConfig
+    from kempnerforge.distributed import setup
+
+    def set_up(*args, **kwargs) -> None:
+        pytest.fail("init_distributed set something up for several processes without CUDA")
+
+    monkeypatch.setattr(setup, "get_world_info", lambda: (1, 1, 4))
+    monkeypatch.setattr(setup.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(setup.torch.cuda, "set_device", set_up)
+    monkeypatch.setattr(setup, "_set_nccl_env", set_up)
+    monkeypatch.setattr(setup.dist, "init_process_group", set_up)
+    monkeypatch.setattr(setup, "init_device_mesh", set_up)
+
+    with pytest.raises(RuntimeError, match="4 processes need a CUDA GPU each") as refused:
+        setup.init_distributed(DistributedConfig(), seed=42)
+    assert str(refused.value).endswith(
+        "Run one process to train on CPU (WORLD_SIZE, or SLURM_NTASKS when it is unset, gives "
+        "the number of processes)."
     )
 
 
@@ -67,10 +186,10 @@ def test_set_seed_matches_checkpoint_coverage():
     """
     from kempnerforge.checkpoint.state import get_rng_state
 
-    _set_seed(7, rank=0)
+    _set_seed(7)
     state_a = get_rng_state()
 
-    _set_seed(7, rank=0)
+    _set_seed(7)
     state_b = get_rng_state()
 
     assert state_a["python"] == state_b["python"]

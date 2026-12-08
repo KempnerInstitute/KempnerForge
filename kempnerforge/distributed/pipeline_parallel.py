@@ -12,16 +12,17 @@ Application order when combining parallelisms:
   1. Build per-stage model via build_stage_module()
   2. Tensor parallelism (per stage, via apply_tensor_parallel) — must see raw blocks
   3. Activation checkpointing (per stage, via apply_ac)
-  4. FSDP2 (per stage, via apply_fsdp2)
+  4. FSDP2 (per stage, via apply_fsdp2 with reshard_after_forward=False)
 
 Note on FSDP reshard policy:
-  The training entry wraps each stage with apply_fsdp2's default,
-  reshard_after_forward=True. False would keep a stage's params gathered
-  across its microbatches and save the repeated all-gathers, but a unit left
-  gathered keeps what it gathered last: evaluation then needs
+  The training entry wraps each stage with reshard_after_forward=False: the
+  schedule sends every microbatch of a step through the stage, and its units
+  stay gathered after each forward, so the next forward or backward through
+  them does not all-gather them again. A unit left gathered keeps what it
+  gathered last, so the training loop evaluates inside
   evaluation_point(optimizer, model), which reshards the model around the
-  schedule-free swap, or the next training step would see the averaged
-  weights x.
+  schedule-free swap; otherwise the next training step would see the
+  averaged weights x.
 """
 
 from __future__ import annotations
@@ -34,6 +35,9 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.pipelining import PipelineStage
+from torch.distributed.pipelining._backward import stage_backward
 
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.model.embedding import OutputHead, TokenEmbedding
@@ -41,7 +45,7 @@ from kempnerforge.model.init import init_weights
 from kempnerforge.model.masking import build_attention_mask
 from kempnerforge.model.norm import build_norm
 from kempnerforge.model.position import precompute_rope_frequencies
-from kempnerforge.model.transformer import TransformerBlock
+from kempnerforge.model.transformer import TransformerBlock, check_core_model_type
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +142,43 @@ def compute_layer_assignment(
     return assignments
 
 
+def check_stage_ids(
+    batch: int,
+    seq_len: int,
+    doc_ids: torch.Tensor | None = None,
+    attention_group_ids: torch.Tensor | None = None,
+) -> None:
+    """Refuse ids a pipeline stage cannot build its attention mask from.
+
+    ``PipelineStageModule.forward`` checks its ids with this, and ``pipeline_step`` checks
+    a step's ids with it on every rank before the schedule starts. A stage after the first
+    runs its forward only once the previous stage's activations arrive, so ids that only
+    the forward refused would fail the first stage and leave the others waiting in their
+    receive until the process-group timeout. The stages of one pipeline load the same
+    batch, so each reaches the same verdict.
+
+    Args:
+        batch: Rows each ids tensor must have.
+        seq_len: Positions each row must have.
+        doc_ids: Per-token document ids, or None.
+        attention_group_ids: Per-token visibility group ids, or None.
+
+    Raises:
+        ValueError: If ``attention_group_ids`` is not int64, or either tensor is not
+            shaped ``(batch, seq_len)``.
+    """
+    if attention_group_ids is not None and attention_group_ids.dtype != torch.long:
+        raise ValueError(
+            f"attention_group_ids.dtype must be torch.long, got {attention_group_ids.dtype}"
+        )
+    expected = (batch, seq_len)
+    for name, ids in (("doc_ids", doc_ids), ("attention_group_ids", attention_group_ids)):
+        if ids is not None and tuple(ids.shape) != expected:
+            raise ValueError(
+                f"{name} must have shape (batch, seq_len) = {expected}, got {tuple(ids.shape)}"
+            )
+
+
 class PipelineStageModule(nn.Module):
     """A model chunk for a single pipeline stage.
 
@@ -147,7 +188,9 @@ class PipelineStageModule(nn.Module):
       - Last stage: assigned transformer layers + final norm + output head
 
     Layer keys in self.layers match the full Transformer (e.g. "4", "5", "6")
-    to maintain DCP checkpoint compatibility.
+    to maintain DCP checkpoint compatibility. The blocks are core's, so a ``config``
+    whose ``model_type`` names another model is refused with a ``ValueError`` (see
+    ``check_core_model_type``).
     """
 
     def __init__(
@@ -157,6 +200,7 @@ class PipelineStageModule(nn.Module):
         num_stages: int,
         layer_range: tuple[int, int],
     ) -> None:
+        check_core_model_type(config, "PipelineStageModule")
         super().__init__()
         self.config = config
         self.stage_id = stage_id
@@ -206,7 +250,12 @@ class PipelineStageModule(nn.Module):
             )
         init_weights(self, self.config)
 
-    def forward(self, x: torch.Tensor, doc_ids: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        doc_ids: torch.Tensor | None = None,
+        attention_group_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Forward pass for this pipeline stage.
 
         Args:
@@ -219,25 +268,33 @@ class PipelineStageModule(nn.Module):
                 stages as an activation -- ``PipelineStage`` calls
                 ``requires_grad_(True)`` on every received buffer without
                 checking dtype, which an integer tensor cannot satisfy. Each
-                stage builds its own document mask from these ids, once per
+                stage builds its own mask from the ids it is given, once per
                 forward: a ``BlockMask`` is not a tensor and could not be
-                transmitted either. Document isolation is the only visibility
-                rule a stage applies; it takes no visibility group ids and no
-                key padding mask.
+                transmitted either.
+            attention_group_ids: Per-token visibility group ids, shape
+                (batch, seq_len), int64; negative means no group. Tokens of one
+                document that share a nonnegative id see each other
+                bidirectionally, as in ``Transformer.forward``. Supplied as a
+                schedule kwarg, like ``doc_ids`` and for the same reason. A
+                stage takes no key padding mask.
 
         Returns:
             For last stage: logits of shape (batch, seq_len, vocab_size).
             For other stages: hidden states of shape (batch, seq_len, dim).
 
         Raises:
-            ValueError: If ``doc_ids`` is not shaped ``(batch, seq_len)``.
+            ValueError: If ``doc_ids`` or ``attention_group_ids`` is not shaped
+                ``(batch, seq_len)``, or ``attention_group_ids`` is not int64
+                (``check_stage_ids``).
         """
+        check_stage_ids(x.shape[0], x.shape[1], doc_ids, attention_group_ids)
         attn_mask = build_attention_mask(
             backend=self.config.attention_backend,
             batch=x.shape[0],
             seq_len=x.shape[1],
             device=x.device,
             doc_ids=doc_ids,
+            group_ids=attention_group_ids,
         )
 
         if self.is_first and self.token_embedding is not None:
@@ -275,6 +332,10 @@ def build_stage_module(
 
     Returns:
         A PipelineStageModule containing only the parameters for this stage.
+
+    Raises:
+        ValueError: ``config.model_type`` names a model other than core's ``Transformer``
+            (see ``PipelineStageModule``).
     """
     assignments = compute_layer_assignment(config.n_layers, pp_size)
     layer_range = assignments[pp_rank]
@@ -287,6 +348,31 @@ def build_stage_module(
     )
 
 
+class _ReduceEachMicrobatchStage(PipelineStage):
+    """A ``PipelineStage`` whose FSDP2 module reduces each microbatch's gradients.
+
+    ``PipelineStage`` turns FSDP2's gradient sync off for every microbatch's backward and
+    reduces once in ``perform_reduce_grad``, so the running sum is held unsharded in the
+    reduce dtype. Here each full backward keeps the sync on: FSDP2 reduce-scatters that
+    microbatch's gradients and adds them into the sharded gradient, in its dtype, and
+    ``perform_reduce_grad`` only finishes the step.
+    """
+
+    def backward_maybe_with_nosync(
+        self, backward_type, bwd_kwargs: dict, last_backward: bool = False
+    ) -> tuple[tuple[torch.Tensor | None, ...], list[dict] | None]:
+        """Run a full backward with FSDP2's gradient sync on; defer anything else."""
+        if backward_type != "full" or not isinstance(self.submod, FSDPModule):
+            return super().backward_maybe_with_nosync(backward_type, bwd_kwargs, last_backward)
+        self.submod.set_is_last_backward(False)
+        self.submod.set_reshard_after_backward(False)
+        self.submod.set_requires_gradient_sync(True)
+        grads = stage_backward(
+            bwd_kwargs["stage_output"], bwd_kwargs["output_grads"], bwd_kwargs["input_values"]
+        )
+        return grads, None
+
+
 def build_pipeline_stage(
     stage_module: PipelineStageModule,
     device_mesh: DeviceMesh,
@@ -294,7 +380,8 @@ def build_pipeline_stage(
     batch_size: int,
     seq_len: int,
     param_dtype: torch.dtype = torch.bfloat16,
-) -> torch.distributed.pipelining.PipelineStage:  # type: ignore[reportAttributeAccessIssue]
+    reduce_every_microbatch: bool = False,
+) -> PipelineStage:
     """Wrap a stage module in a PipelineStage for schedule execution.
 
     Args:
@@ -304,12 +391,12 @@ def build_pipeline_stage(
         batch_size: Micro-batch size (for shape inference).
         seq_len: Sequence length (for shape inference).
         param_dtype: Dtype for intermediate activations (matches mixed precision).
+        reduce_every_microbatch: Reduce an FSDP2-wrapped stage's gradients after each
+            microbatch's backward instead of once after the last (``_ReduceEachMicrobatchStage``).
 
     Returns:
         A PipelineStage ready for use with a pipeline schedule.
     """
-    from torch.distributed.pipelining import PipelineStage
-
     pp_mesh = get_pp_mesh(device_mesh)
     pp_group = pp_mesh.get_group() if pp_mesh is not None else None
 
@@ -326,7 +413,8 @@ def build_pipeline_stage(
             ),
         )
 
-    return PipelineStage(
+    stage_cls = _ReduceEachMicrobatchStage if reduce_every_microbatch else PipelineStage
+    return stage_cls(
         submodule=stage_module,
         stage_index=stage_module.stage_id,
         num_stages=stage_module.num_stages,

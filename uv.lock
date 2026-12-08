@@ -1,5 +1,5 @@
 version = 1
-revision = 2
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -11,6 +11,17 @@ resolution-markers = [
     "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+]
+
+[manifest]
+build-constraints = [
+    { name = "editables", specifier = "==0.6" },
+    { name = "hatchling", specifier = "==1.33.0" },
+    { name = "packaging", specifier = "==26.4" },
+    { name = "pathspec", specifier = "==1.1.1" },
+    { name = "pluggy", specifier = "==1.7.0" },
+    { name = "tomlkit", specifier = "==0.15.3" },
+    { name = "trove-classifiers", specifier = "==2026.9.21.13" },
 ]
 
 [[package]]
@@ -1410,8 +1421,12 @@ dependencies = [
     { name = "databricks-sdk" },
     { name = "datasets" },
     { name = "mlflow-skinny" },
+    { name = "numpy" },
     { name = "nvidia-ml-py" },
+    { name = "pandas" },
+    { name = "pillow" },
     { name = "psutil" },
+    { name = "pyarrow" },
     { name = "pyyaml" },
     { name = "tensorboard" },
     { name = "tokenizers" },
@@ -1419,6 +1434,11 @@ dependencies = [
     { name = "torchao" },
     { name = "transformers" },
     { name = "wandb" },
+]
+
+[package.optional-dependencies]
+video = [
+    { name = "av" },
 ]
 
 [package.dev-dependencies]
@@ -1447,24 +1467,30 @@ eval = [
     { name = "pandas" },
 ]
 video = [
-    { name = "av" },
+    { name = "kempnerforge", extra = ["video"] },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "databricks-sdk", specifier = ">=0.20" },
-    { name = "datasets" },
+    { name = "av", marker = "extra == 'video'", specifier = ">=17.1.0" },
+    { name = "databricks-sdk", specifier = ">=0.103.0" },
+    { name = "datasets", specifier = ">=3.5.1" },
     { name = "mlflow-skinny", specifier = ">=3.1" },
-    { name = "nvidia-ml-py" },
-    { name = "psutil" },
-    { name = "pyyaml" },
-    { name = "tensorboard" },
-    { name = "tokenizers" },
+    { name = "numpy", specifier = ">=1.26.1" },
+    { name = "nvidia-ml-py", specifier = ">=11.470.66" },
+    { name = "pandas", specifier = ">=2.1.2" },
+    { name = "pillow", specifier = ">=10.0.0" },
+    { name = "psutil", specifier = ">=5.9.4" },
+    { name = "pyarrow", specifier = ">=15.0.0" },
+    { name = "pyyaml", specifier = ">=6.0.1" },
+    { name = "tensorboard", specifier = ">=2.17.1" },
+    { name = "tokenizers", specifier = ">=0.22.1" },
     { name = "torch", specifier = ">=2.12", index = "https://download.pytorch.org/whl/cu130" },
     { name = "torchao", specifier = ">=0.18.0" },
-    { name = "transformers" },
-    { name = "wandb" },
+    { name = "transformers", specifier = ">=5.4.0" },
+    { name = "wandb", specifier = ">=0.17.2" },
 ]
+provides-extras = ["video"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1489,7 +1515,7 @@ docs = [
     { name = "sphinx-copybutton", specifier = ">=0.5" },
 ]
 eval = [{ name = "pandas" }]
-video = [{ name = "av", specifier = ">=17.1.0" }]
+video = [{ name = "kempnerforge", extras = ["video"] }]
 
 [[package]]
 name = "kiwisolver"

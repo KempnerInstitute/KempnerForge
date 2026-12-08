@@ -34,7 +34,8 @@ lr_scale        = 0.5
   `hf_dataset_name`).
 - **`mix_temperature`** rescales declared weights before sampling.
 - **`[[data.phases]]`** swaps weights (and scales LR) at specific
-  steps during training.
+  steps during training. The LR scaling also works without a mixture;
+  see [Phases without a mixture](#phases-without-a-mixture).
 
 A fourth control, `anneal_start_step` / `anneal_weights`, is sugar for
 the common "change the mix once, late in training" pattern — see
@@ -47,7 +48,7 @@ Each `[[data.datasets]]` block is a
 
 | Field | Meaning |
 |-------|---------|
-| `name`   | Label for per-dataset metrics and phase overrides. Auto-filled from `path`/`hf_name` if empty. |
+| `name`   | Label for per-dataset metrics and the key of the source's phase weights, one per source. Auto-filled from `path`/`hf_name` if empty. |
 | `path`   | Pre-tokenized directory (use with `file_pattern`). |
 | `hf_name` | HuggingFace dataset ID (alternative to `path`). |
 | `hf_config` | HF dataset config (e.g. `"wikitext-103-raw-v1"`). |
@@ -55,7 +56,11 @@ Each `[[data.datasets]]` block is a
 | `token_dtype` | Dtype of the raw `.bin` shards under `path`, `"uint16"` or `"uint32"`. Empty uses `data.token_dtype`; either must agree with a `metadata.yaml` beside the shards (see [Memory-mapped dataset](../data/memory-mapped.md)). |
 
 At least one of `path` / `hf_name` must be set per source, enforced by
-`DataConfig.__post_init__`.
+`DataConfig.__post_init__`. `JobConfig.validate` refuses two sources that
+go by one name, since a phase would give them one weight and their
+metrics would share one label; two configs of one `hf_name` need a `name`
+each. A mixture loads each `hf_name` source whole: `data.hf_streaming` does
+not apply to it, and `JobConfig.validate` refuses it.
 
 When any `[[data.datasets]]` is present, `build_data_pipeline` builds a
 [`MixtureDataset`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/dataset.py)
@@ -97,8 +102,8 @@ contributing normally or drifting. A rising `loss/code` while
 
 `mix_temperature` rescales the declared `weight` values before
 normalization. The math in
-[`MixtureSampler.__init__`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/sampler.py)
-is:
+[`_mixture_probs`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/sampler.py),
+which `MixtureSampler` runs at construction and in `update_weights`, is:
 
 ```python
 log_w  = [log(max(w, 1e-12)) / temperature for w in weights]
@@ -121,6 +126,10 @@ a small, high-quality source isn't drowned out. A typical value is in
 the 1.3–2.0 range; the right number depends on the relative size of
 your corpora.
 
+The temperature needs a mixture: on a run without `[[data.datasets]]`,
+including every VLM run, `JobConfig.validate` refuses a value other than
+1.0.
+
 ## Phase transitions
 
 A `[[data.phases]]` entry is a
@@ -129,8 +138,8 @@ A `[[data.phases]]` entry is a
 | Field | Meaning |
 |-------|---------|
 | `start_step`      | Step at which this phase activates (must be non-negative). |
-| `dataset_weights` | `{name: weight}` — any source not listed keeps its original weight. |
-| `lr_scale`        | Multiplier applied to *every* param group's LR once this phase fires. |
+| `dataset_weights` | `{name: weight}`; each key is a source's name, and any source not listed keeps its original weight. Needs `[[data.datasets]]`. |
+| `lr_scale`        | Multiplier applied to *every* param group's LR once this phase fires, with or without a mixture. |
 
 Constraints (validated in `DataConfig.__post_init__`):
 
@@ -139,6 +148,12 @@ Constraints (validated in `DataConfig.__post_init__`):
   below — not both.
 - All `dataset_weights` values must be non-negative; `lr_scale > 0`.
 
+`JobConfig.validate` also refuses `dataset_weights`, and the annealing
+shortcut, on a run that builds no mixture (see
+[Phases without a mixture](#phases-without-a-mixture)), and a key that
+names no source, listing the sources' names, so a misspelled name stops
+the run at startup instead of leaving that source at its declared weight.
+
 ### What happens on a phase transition
 
 On the first training step where `step >= phase.start_step`, the loop
@@ -146,10 +161,10 @@ in
 [`training/data_pipeline.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/data_pipeline.py)
 does two things:
 
-1. Builds a new `weights` list by overriding the original declared
-   weights with `phase.dataset_weights` entries where specified, then
-   calls `sampler.update_weights(new_weights, temperature=config.data.mix_temperature)`
-   — the next `__iter__()` call on the sampler uses the new mix.
+1. On a mixture, builds a new `weights` list by overriding the original
+   declared weights with `phase.dataset_weights` entries where specified,
+   then calls `sampler.update_weights(new_weights, temperature=config.data.mix_temperature)`,
+   and the next `__iter__()` call on the sampler uses the new mix.
 2. Sets `phase_lr_scale = phase.lr_scale`. From this step forward,
    the training loop multiplies every parameter group's LR by
    `phase_lr_scale` after the scheduler has computed the base LR. The
@@ -162,19 +177,44 @@ cosine decay, a phase with `lr_scale = 0.5` means the optimizer sees
 `phase_lr_scale` with their own value; there's no compounding across
 phases.
 
+### Phases without a mixture
+
+A run on one source (`dataset_path` or `hf_dataset_name`) and every VLM
+run build no mixture, so a phase there only scales the LR, from its
+`start_step` and across a resume as on a mixture run. The data iterator
+is left alone:
+
+```toml
+[data]
+dataset_path = "/data/tokenized/web"
+
+[[data.phases]]
+start_step = 40_000
+lr_scale   = 0.3
+```
+
+A phase's `dataset_weights` and the annealing shortcut would have
+nothing to reweight there, so `JobConfig.validate` refuses them before
+the process group starts, naming each field. On a text run, list the
+sources as `[[data.datasets]]` to anneal the mix. A VLM run reads its data
+from `data.hf_dataset_name` or `[video]` and refuses `[[data.datasets]]`
+too.
+
 ### Resume behavior
 
 At startup, the training loop walks the phase list and applies every
 phase whose `start_step <= current_step`, logging
-`"Resumed into phase K, lr_scale=S"`. The checkpoint itself tracks
+`"Starting step N in phase K, lr_scale=S"`. A fresh run does the same
+at step 0, so a phase with `start_step = 0` sets the weights and
+`lr_scale` of the first step. The checkpoint itself tracks
 the current phase index (stored in the `ckpt_extra` field), so a
 mid-phase resume lands on the correct weights without re-firing older
 phases.
 
-`mixture_dataset.dataset_names` is the key into `phase.dataset_weights`
-— keep `name` stable across checkpoint / resume or you'll silently
-revert to the original declared weights for any name that no longer
-matches.
+`mixture_dataset.dataset_names` is the key into `phase.dataset_weights`.
+When a source's `name` changes between runs, change the phase keys with
+it: `JobConfig.validate` refuses a key that names no source, so a resume
+with a stale key stops at startup.
 
 ## Annealing shortcut
 
@@ -202,6 +242,10 @@ Default `lr_scale` is **1.0** — the LR curve doesn't change unless you
 say so. If you want both weight annealing **and** an LR drop on
 transition, use `[[data.phases]]` explicitly.
 
+Set both fields: `JobConfig.validate` refuses either one alone, which
+would make no phase, and `anneal_weights` beside `[[data.phases]]`, which
+run instead of the shortcut.
+
 ## Sanity checks
 
 Before committing to a long run, verify the mix is what you think:
@@ -222,8 +266,6 @@ sum(data/code/tokens)  ≈ (code_prob) × sum over names of sum(data/{name}/toke
 If the shares are off by much more than one batch's worth of tokens,
 double-check:
 
-- `name` values in `[[data.datasets]]` vs any `phase.dataset_weights`
-  overrides (case-sensitive, exact match).
 - That phase `start_step` values haven't already fired before step
   100 (phase transitions change what you're measuring).
 - That `mix_temperature` is what you intended — a temperature other

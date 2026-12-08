@@ -156,9 +156,15 @@ members. `model.activation` also rejects core's own `mlp` keys
 and `relu`, and rejects a plugin's MLP when `num_experts > 0`, since the
 MoE expert kernels compute core's MLPs from the expert weights.
 
+`model.model_type` is a string that selects a `model` builder, so
+`--model.model_type` must name `transformer` (core's `Transformer`) or a
+model registered under `model`, such as one a module in `plugins`
+registers; any other name raises a `ValueError` that lists the
+registered names.
+
 ## Unknown keys
 
-`_apply_dict_to_dataclass` rejects keys not declared on the dataclass.
+The loader rejects keys not declared on the dataclass.
 A typo surfaces immediately:
 
 ```bash
@@ -168,10 +174,11 @@ Valid keys: ['activation', 'dim', ...]
 ```
 
 `--vlm.arch` is the one field an override cannot always change. Each
-arch has its own `[vlm]` config class, picked when the TOML's `[vlm]`
-section is built, and an override keeps that class; so when the TOML
-has a `[vlm]` section, `--vlm.arch` naming another arch is rejected with
-a `ValueError` that says to set `arch` in the TOML instead.
+arch has its own `[vlm]` config class, picked by the `arch` of the
+TOML's `[vlm]` section, whose other keys were written for it, and an
+override keeps that class; so when the TOML has a `[vlm]` section,
+`--vlm.arch` naming another arch is rejected with a `ValueError` that
+says to set `arch` in the TOML instead.
 
 ## Inspecting the final config
 

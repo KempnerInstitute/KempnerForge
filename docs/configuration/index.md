@@ -31,6 +31,13 @@ limits of VLM packing).
    layered dict. `ast.literal_eval` parses ints, floats, lists, tuples,
    and booleans; anything unparseable stays as a string.
 
+The config is built once, from the dataclass defaults and the merged
+layers, so every `__post_init__` check reads the TOML and the overrides
+together. A default that `__post_init__` derives from other fields
+follows them whichever layer sets them: an unset `model.n_kv_heads` takes
+the merged `model.n_heads`, and a `[vlm]` run without `[adapter]` gets
+the default adapter.
+
 ## Pages
 
 ```{toctree}
@@ -42,16 +49,20 @@ validation-rules
 registry
 ```
 
-- **[Config sections](config-sections.md)** — `JobConfig` and its 10
-  sub-configs, field by field.
+- **[Config sections](config-sections.md)** — `JobConfig` and its
+  sub-configs, the VLM and video sections included, field by field.
 - **[CLI overrides](cli-overrides.md)** — dotted-path syntax, booleans,
   lists, nested dataclasses.
 - **[Validation rules](validation-rules.md)** — per-dataclass
   `__post_init__` checks plus the cross-section rules of
   `JobConfig.__post_init__` and `JobConfig.validate(world_size)`.
-- **[Registry](registry.md)** — the seven component categories
-  (`model`, `optimizer`, `scheduler`, `loss`, `norm`, `router`,
-  `mlp`) and how to plug a new builder in.
+- **[Registry](registry.md)**: the sixteen registry categories, fourteen
+  of components (`model`, `optimizer`, `scheduler`, `loss`, `norm`,
+  `router`, `mlp`, `adapter`, `vision_encoder`, `vlm_config`,
+  `modality_strategy`, `video_dataset`, `sampling_policy`,
+  `dyn_ckpt_strategy`) and two of adapter declarations
+  (`adapter_accepts`, `adapter_output_num_tokens`), and how to plug a
+  new builder in.
 
 ## See also
 

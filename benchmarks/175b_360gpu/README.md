@@ -130,9 +130,11 @@ reach a large global batch. It ran out of memory in the first backward pass, twi
 seq-len 4096 and 2048, with an identical ~136 GB failure. The failure being
 sequence-independent is the clue: with gradient accumulation, FSDP2 retains the **unsharded fp32
 gradient** across microbatches, which at 175B is roughly the model size in fp32 divided by TP,
-about **87 GB**, on top of the working set. Setting `grad_accum_steps=1` reduce-scatters and
-therefore shards gradients every step, and it fits with headroom. Supporting gradient
-accumulation at this scale would require gating gradient sync on non-final microbatches.
+about **175 GB** per GPU at TP 4. That alone is more than an H200 holds. Setting
+`grad_accum_steps=1` reduce-scatters and therefore shards gradients every step, and it fits with
+headroom. The retained gradient is the cost of skipping gradient sync on non-final microbatches,
+which KempnerForge does under gradient accumulation; syncing on every microbatch would keep
+gradients sharded, at one reduce-scatter per microbatch.
 
 **2. Small batches are communication-bound.** With `grad_accum=1` and `batch_size=1` the run fit
 easily, 19.7 GB, but reached only **8.1% MFU**: one microbatch cannot amortize the per-step FSDP

@@ -100,8 +100,9 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    to the model): `kempnerforge.model.masking.build_attention_mask` combines
    document isolation, bidirectional visibility groups and key validity into one
    mask, built once per forward at the Transformer or pipeline-stage boundary in
-   the form the configured backend consumes (a dense boolean mask for SDPA, a
-   `BlockMask` for flex). Every block receives it as `attn_mask`.
+   the form the configured backend consumes (a dense boolean mask for SDPA; for
+   flex a `BlockMask`, or the dense mask when a key padding mask applies). Every
+   block receives it as `attn_mask`.
 2. **Standard causal** (training and prefill into an empty cache, no mask
    inputs): SDPA with `is_causal=True`.
 3. **Single-token decode** (`seq_len == 1` with a KV cache): no mask, so the
@@ -122,7 +123,9 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
 A further, slower path fires only when `capture_attention_weights=True`:
 `_attention_with_weights` computes `softmax(Q·Kᵀ / √d)` manually so
 attention weights can be extracted for interpretability. Don't enable it
-for training runs.
+for training runs. It needs the dense mask: a forward given a `BlockMask`
+raises, since the flex kernel fuses the mask and never forms an
+attention-weight matrix.
 
 ### KV cache placement
 
@@ -152,6 +155,68 @@ the configs that build one (see
 [Validation rules](../configuration/validation-rules.md#flash-attention-and-masked-runs)).
 Capturing attention weights computes attention without SDPA and is not
 affected.
+
+Under `attention_backend = "flex"`, only a forward given a `BlockMask` runs
+FlexAttention, which `sdpa_backend` does not select. Every other forward runs
+exactly as under `"sdpa"`, and `sdpa_backend` applies to it as it does there.
+
+### Attention backend
+
+`attention_backend` (default `"sdpa"`) chooses the form of path 1's mask.
+Under `"sdpa"` it is a dense `(B, 1, S, S)` bool mask, which is not a
+FlashAttention-2 shape, so SDPA runs the mem-efficient kernel. Under
+`"flex"` it is a FlexAttention `BlockMask`, unless a key padding mask
+applies: the mask predicate compiles into
+the attention kernel, fully-masked blocks are skipped rather than computed,
+and GQA goes through `enable_gqa`, so repeated K/V heads are never
+materialized. The setting only matters for a masked forward; an unpacked
+batch takes the `is_causal` fast path either way.
+
+Measured on one H200 with torch 2.14.1, 134M params (`dim=768`, 12 layers,
+12 heads), forward+backward, 8 documents per sequence, median of 3 runs
+([`benchmarks/micro/bench_forward.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/benchmarks/micro/bench_forward.py)):
+
+| seq_len | `sdpa` packed | `flex` packed | speedup | peak memory |
+|---|---|---|---|---|
+| 512 | 281k tok/s | 299k tok/s | 1.06x | 4.97 → 4.87 GB |
+| 2048 | 244k tok/s | 316k tok/s | **1.29x** | 10.16 → 9.36 GB |
+| 8192 | 128k tok/s | 301k tok/s | **2.35x** | 12.66 → 9.38 GB |
+
+Three things worth reading off that table:
+
+- **The win shrinks toward short sequences, and on one GPU it does not
+  reverse.** At 512 the two are near parity (1.06x): the mask block size is
+  128, so a short sequence has little block sparsity to exploit and mask
+  construction is a larger share of the step. On 4 GPUs it does reverse: flex
+  runs at 0.88-0.95x of the dense mask from 512 to 2048 under FSDP, and at
+  0.85x at 512 under PP
+  ([`benchmarks/flex_packing_parallel/`](https://github.com/KempnerInstitute/KempnerForge/tree/main/benchmarks/flex_packing_parallel)).
+  Separately, `seq_len < 128` is rejected outright, because an
+  Inductor-compiled model leaks attention across document boundaries there.
+  That is a correctness bound, not a performance one — the kernel is exact at
+  those lengths in isolation, so the fault sits in Inductor codegen rather than
+  in FlexAttention; the cause is unestablished and the bound is empirical.
+- **The gap widens with sequence length**, because the dense path's cost is
+  quadratic in `seq_len` while the block-diagonal one is closer to
+  quadratic in *document* length. At 8192 the dense-mask path is slower
+  than not packing at all (128k vs 237k tok/s unpacked). Flex at 8192 (301k)
+  is *faster* than unpacked causal: causal SDPA skips the key blocks above
+  the diagonal, and flex also skips the blocks between documents.
+- **Memory falls by one mask-sized tensor per layer.** The dense mask is
+  built once per forward, but the difference is 12 × B·S² × 2 bytes at every
+  length, one bf16 `(B, 1, S, S)` tensor per layer: at `S=8192`, `B=2`,
+  12 × 268 MB = 3.2 GB of the 3.3 GB. That fits each layer's SDPA call
+  turning the shared bool mask into an additive bias in the compute dtype and
+  keeping it for backward. Flex keeps none.
+
+`create_block_mask` is itself compiled: 0.22 ms at `S=2048` and 0.30 ms at
+`S=8192, B=8`, against a 52-54 ms step. It does not show up in the table.
+
+More documents per sequence makes the mask sparser, so flex improves while
+the dense path does not move at all (at `S=2048`: 302k / 319k / 319k tok/s
+for 2 / 16 / 64 documents, against a flat 244k for `sdpa`). GQA widens the
+gap further (1.36x at `S=2048`, `n_heads=12`, `n_kv_heads=4`), since flex
+passes `enable_gqa` instead of materializing repeated K/V heads.
 
 ## MLP
 
@@ -275,6 +340,16 @@ applies the GPT-2 / Llama convention:
 - Parameters whose name ends in `o_proj.weight` or `down_proj.weight` get
   scaled by `1 / sqrt(2 * n_layers)`. Without this, the residual stream's
   variance grows linearly with depth.
+- Packed experts (`moe_packed_experts = true`) are drawn as the unpacked
+  experts they stack: after the layer's router and shared expert, one
+  expert at a time, each projection drawn in a linear layer's `(out, in)`
+  layout and stored transposed, with `down_w` at the same
+  `1 / sqrt(2 * n_layers)` scale as `down_proj`. From one seed, both
+  layouts start with the same weights. The exception is a build under
+  tensor parallelism: its device mesh always has a `dp_shard` dimension
+  (of size 1 without data parallelism), so FSDP2 shards the meta-device
+  model before init, and each packed weight is drawn whole, at the same
+  scales but with other values.
 - Biases and norm weights are left at their defaults (zeros and ones).
 - Meta-device parameters are skipped — `init_weights_and_freqs()` runs
   after materialization.
@@ -284,15 +359,29 @@ applies the GPT-2 / Llama convention:
 Swap pieces without touching the transformer code by registering a new
 builder under the right category:
 
-| Category | Existing keys | Builder |
-|----------|---------------|---------|
-| `"model"` | `"transformer"` | `@registry.register_model(...)` |
-| `"mlp"` | `"swiglu"`, `"standard_gelu"`, `"standard_relu"` | `registry.register("mlp", ...)` |
-| `"norm"` | `"rmsnorm"`, `"layernorm"` | `registry.register("norm", ...)` |
-| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `registry.register("router", ...)` |
-| `"optimizer"` | `"adamw"`, `"lion"`, `"muon"`, `"schedule_free_adamw"` | `@registry.register_optimizer(...)` |
-| `"scheduler"` | `"cosine"`, `"linear"`, `"wsd"`, `"constant"`, `"rex"`, `"none"` | `@registry.register_scheduler(...)` |
-| `"loss"` | `"cross_entropy"`, `"chunked_cross_entropy"` | `@registry.register_loss(...)` |
+| Category | Existing keys | Selected by | Builder | Looked up in |
+|----------|---------------|-------------|---------|--------------|
+| `"model"` | `"transformer"` | `model.model_type` | `@registry.register_model(...)` | `build_parallel_model` |
+| `"mlp"` | `"swiglu"`, `"standard_gelu"`, `"standard_relu"` | `model.activation` (mapped) | `registry.register("mlp", ...)` | `build_mlp` |
+| `"norm"` | `"rmsnorm"`, `"layernorm"` | `model.norm_type`, `adapter.pre_norm` | `registry.register("norm", ...)` | `build_norm` |
+| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `model.moe_router` | `registry.register("router", ...)` | `build_moe` |
+| `"optimizer"` | `"adamw"`, `"lion"`, `"muon"`, `"schedule_free_adamw"` | `optimizer.name` | `@registry.register_optimizer(...)` | `build_optimizer` |
+| `"scheduler"` | `"cosine"`, `"linear"`, `"wsd"`, `"constant"`, `"rex"`, `"none"` | `scheduler.name` | `@registry.register_scheduler(...)` | `build_scheduler` |
+| `"loss"` | `"cross_entropy"`, `"chunked_cross_entropy"` | `train.loss_fn` | `@registry.register_loss(...)` | `build_loss_fn` |
+| `"adapter"` | `"mlp_2layer"`, `"linear"`, `"avgpool"`, `"attentional_pool"` | `adapter.type` | `@registry.register_adapter(...)` | `build_adapter` |
+| `"vision_encoder"` | `"random"`, `"siglip2"`, `"clip"` | `vision_encoder.type` | `@registry.register_vision_encoder(...)` | `build_vlm_wrapper`, and `_build_vlm` under `build_parallel_model` |
+| `"vlm_config"` | `"joint_decoder"`, `"cross_attention"`, `"mot"`, `"moma"` | `vlm.arch` | `@registry.register_vlm_config(...)` | the config loader (the `[vlm]` table), `VLMConfig.for_arch` |
+| `"modality_strategy"` | `"joint_decoder"`, `"cross_attention"`, `"mot"`, `"moma"` | `vlm.arch` | `@registry.register_modality_strategy(...)` | `build_modality_strategy` |
+| `"video_dataset"` | `"webvid"` | `video.dataset_type` | `@registry.register_video_dataset(...)` | `build_video_dataset` |
+| `"sampling_policy"` | `"uniform"` | `video.sampling_policy` | `@registry.register_sampling_policy(...)` | `decode_video_frames` |
+| `"dyn_ckpt_strategy"` | `"power2"` | `checkpoint.dyn_ckpt_window.strategy` | `@registry.register_dyn_ckpt_strategy(...)` | `DynamicCheckpointWindow.is_milestone` |
+| `"adapter_accepts"` | `"avgpool"` | `adapter.type` | `@registry.register_adapter(..., accepts=...)` | `AdapterConfig._fields_in_use` |
+| `"adapter_output_num_tokens"` | `"attentional_pool"`, `"avgpool"` | `adapter.type` | `@registry.register_adapter(..., output_num_tokens=...)` | `AdapterConfig.output_num_tokens` |
+
+The last two categories hold an adapter's declarations rather than a
+component: `register_adapter` files its `accepts` and
+`output_num_tokens` arguments, when given, under the adapter's name, and
+`AdapterConfig` reads them for `adapter.type`.
 
 See [Configuration](../configuration/index.md) for the step-by-step
 pattern for registering new components.

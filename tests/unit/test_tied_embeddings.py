@@ -18,6 +18,7 @@ import kempnerforge.distributed.parallel as parallel
 from kempnerforge.config.model import ModelConfig
 from kempnerforge.distributed.parallel import apply_float8, build_parallel_model
 from kempnerforge.model.transformer import Transformer
+from tests.gloo_ranks import exit_rank
 
 
 @pytest.fixture
@@ -84,6 +85,7 @@ def _build_and_step(
         assert not torch.equal(_values(model.output_head.proj.weight), before)
     finally:
         dist.destroy_process_group()
+    exit_rank()
 
 
 def _spawn(store: Path, shape: tuple[int, ...], names: tuple[str, ...], dtype: torch.dtype) -> None:

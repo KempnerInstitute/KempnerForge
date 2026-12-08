@@ -19,13 +19,18 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.utils.data import DataLoader
 
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.vlm import FreezeSpec
+from kempnerforge.data.dataloader import shutdown_workers
+from kempnerforge.distributed.expert_parallel import average_non_expert_grads_
 from kempnerforge.distributed.parallel import refresh_fsdp_dtypes
+from kempnerforge.distributed.pipeline_parallel import check_stage_ids
 from kempnerforge.distributed.utils import (
     any_rank,
+    any_rank_each,
     clip_grad_norm_,
     data_parallel_groups,
     dp_all_reduce_,
@@ -44,7 +49,7 @@ from kempnerforge.training.data_pipeline import DataPipeline, PhaseState, advanc
 from kempnerforge.training.eval import run_eval
 from kempnerforge.training.freeze import apply_freeze_specs, freeze_meta_at_step
 from kempnerforge.training.grad import maybe_no_sync
-from kempnerforge.training.hooks import HookRunner, StepContext
+from kempnerforge.training.hooks import HookRunner, NaNStepContext, StepContext
 from kempnerforge.training.optimizer import evaluation_point, module_learning_rates
 from kempnerforge.training.runtime import PipelineBundle, RuntimeContext, pp_group
 
@@ -54,9 +59,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 LossFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
-
-
-_WORKER_KILL_TIMEOUT_S = 5.0
 
 
 class BatchStream:
@@ -97,38 +99,36 @@ class BatchStream:
         """Drop the iterator so the next step takes a fresh one from the loader.
 
         A ``StatefulDataLoader`` re-applies its recorded skip, so this picks up
-        inside the current epoch rather than restarting it.
+        inside the current epoch rather than restarting it. A loader with a
+        ``restart()``, as ``StatefulDataLoader`` and ``StreamingDataLoader``
+        have, is told, so a checkpoint saved before the next step records what
+        the iterator that step starts draws.
         """
         self._iter = None
+        restart = getattr(self.pipeline.dataloader, "restart", None)
+        if restart is not None:
+            restart()
 
     def close(self) -> None:
-        """Shut the loader's worker processes down explicitly.
+        """Drop the live iterator and shut the loader's worker processes down.
 
-        Workers ignore SIGTERM (see ``ignore_shutdown_signals_in_worker``) so a
-        preemption signal cannot kill them out from under an in-flight step.
-        The same shield means ``Process.terminate()``, which is SIGTERM, cannot
-        reap them either: left to the interpreter's exit hook, the process would
-        block forever joining daemonic children that refuse to die. Draining
-        them through the loader's own sentinel path avoids that.
+        Calls the loader's ``close()`` where it has one, as ``StatefulDataLoader``
+        and ``StreamingDataLoader`` do, and ``shutdown_workers`` for a plain
+        ``DataLoader``. Both stop the workers through the loader's own sentinel
+        path, since workers that ignore SIGTERM (see
+        ``ignore_shutdown_signals_in_worker``) cannot be stopped with it.
 
-        Rank-local and idempotent — it issues no collectives, so it is safe on
-        the exception path in ``train_loop``'s ``finally``.
+        Rank-local and idempotent, with no collective, so it is safe on the
+        exception path in ``train_loop``'s ``finally``.
         """
         self._iter = None
         self._source = None
         loader = self.pipeline.dataloader
-        if loader is None:
-            return
-        inner = getattr(loader, "_dataloader", loader)
-        iterator = getattr(inner, "_iterator", None)
-        if iterator is not None and hasattr(iterator, "_shutdown_workers"):
-            iterator._shutdown_workers()
-            for worker in getattr(iterator, "_workers", ()):
-                if worker.is_alive():
-                    worker.kill()
-                    worker.join(timeout=_WORKER_KILL_TIMEOUT_S)
-        if hasattr(inner, "_iterator"):
-            inner._iterator = None
+        close = getattr(loader, "close", None)
+        if close is not None:
+            close()
+        elif isinstance(loader, DataLoader):
+            shutdown_workers(loader)
 
     def next_batch(self) -> dict[str, torch.Tensor]:
         if self.dataloader is None:
@@ -217,6 +217,8 @@ class TrainingSession:
     documents_seen: int | None = None
     _batch_stream: BatchStream | None = field(default=None, init=False, repr=False)
     _dp_groups: tuple | None = field(default=None, init=False, repr=False)
+    _vote_seconds: float = field(default=0.0, init=False, repr=False)
+    _vote_count: int = field(default=0, init=False, repr=False)
 
     @property
     def batches(self) -> BatchStream:
@@ -244,6 +246,13 @@ class TrainingSession:
 
 
 def clip_grads(model: torch.nn.Module, max_norm: float, pp_group: Any = None) -> float:
+    """Clip the step's gradients to ``max_norm``; return their norm before clipping.
+
+    Under expert parallelism the gradients of the parameters every EP rank holds a copy
+    of are first averaged over the EP group (``average_non_expert_grads_``), so every EP
+    rank clips and steps its copies alike. Every rank must make the call.
+    """
+    average_non_expert_grads_(model)
     grad_norm = clip_grad_norm_(model, max_norm, pp_group=pp_group)
     return grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm
 
@@ -298,8 +307,19 @@ def _expert_balance(routers: list[tuple[str | None, torch.Tensor]]) -> dict[str,
     return balance
 
 
+_STAGE_KWARGS = ("doc_ids", "attention_group_ids")
+"""Batch keys a pipeline step hands every stage as schedule kwargs, when the batch has them."""
+
+
 def pipeline_step(session: TrainingSession, step: int) -> StepResult:
     """PP step: collect microbatches, hand them to the schedule, broadcast loss.
+
+    A batch's ``doc_ids`` and ``attention_group_ids``, when it carries them, go to
+    every stage as schedule kwargs, which the schedule splits into microbatches
+    with the tokens. Every rank checks them with ``check_stage_ids`` before the
+    schedule starts: a stage after the first reaches its own check only once the
+    previous stage's activations arrive, so ids only the first stage refused would
+    leave the others waiting in their receive until the process-group timeout.
 
     ``step`` is unused — MoE (the only step-dependent branch) is rejected
     with PP in ``JobConfig.validate``.
@@ -313,14 +333,16 @@ def pipeline_step(session: TrainingSession, step: int) -> StepResult:
     if pipeline is None:
         raise RuntimeError("pipeline_step requires TrainingSession.pipeline")
 
-    input_ids_list, labels_list, doc_ids_list = [], [], []
+    input_ids_list, labels_list = [], []
+    stage_kwargs: dict[str, list[torch.Tensor]] = {key: [] for key in _STAGE_KWARGS}
     for _ in range(tc.grad_accum_steps):
         if batches.has_data:
             batch = batches.next_batch()
             input_ids_list.append(batch["input_ids"].to(device))
             labels_list.append(batch["labels"].to(device))
-            if "doc_ids" in batch:
-                doc_ids_list.append(batch["doc_ids"].to(device))
+            for key, parts in stage_kwargs.items():
+                if key in batch:
+                    parts.append(batch[key].to(device))
         else:
             input_ids_list.append(
                 torch.randint(0, mc.vocab_size, (tc.batch_size, tc.seq_len), device=device)
@@ -331,7 +353,8 @@ def pipeline_step(session: TrainingSession, step: int) -> StepResult:
 
     full_input = torch.cat(input_ids_list, dim=0)
     full_labels = torch.cat(labels_list, dim=0)
-    pp_kwargs = {"doc_ids": torch.cat(doc_ids_list, dim=0)} if doc_ids_list else {}
+    pp_kwargs = {key: torch.cat(parts, dim=0) for key, parts in stage_kwargs.items() if parts}
+    check_stage_ids(full_input.shape[0], full_input.shape[1], **pp_kwargs)
 
     is_first = pipeline.rank == 0
     is_last = pipeline.rank == pipeline.size - 1
@@ -604,6 +627,10 @@ def _step_counts(
 def text_step(session: TrainingSession, step: int) -> StepResult:
     """Standard step (no PP, text-only), with optional per-dataset mixture metrics.
 
+    A batch's ``doc_ids`` reach the model, and so do its ``attention_group_ids`` when
+    it carries them; without them the model is called with no such argument, so a
+    registered model whose forward does not take one still runs.
+
     Each source's tokens and loss are counted only on a step the tracker will log,
     which is ``step + 1``: ``step`` counts the steps done before this one. The loss is
     the plain cross-entropy of the source's labeled tokens, without the z-loss or MoE
@@ -639,12 +666,14 @@ def text_step(session: TrainingSession, step: int) -> StepResult:
             doc_ids = None
         seq_len = input_ids.shape[1]
         total_tokens += input_ids.numel()
+        groups = batch.get("attention_group_ids")
+        extras = {} if groups is None else {"attention_group_ids": groups.to(device)}
 
         with maybe_no_sync(model, micro_step, tc.grad_accum_steps):
             if mc.is_moe:
                 inner_transformer(model).set_moe_step(step, tc.max_steps)  # type: ignore[attr-defined]
             with session.autocast():
-                logits = model(input_ids, doc_ids=doc_ids)
+                logits = model(input_ids, doc_ids=doc_ids, **extras)
                 loss = session.loss_fn(logits, labels)
 
             if ds_tokens is not None and ds_losses is not None and "dataset_idx" in batch:
@@ -682,7 +711,11 @@ def select_step_fn(config: JobConfig) -> StepFn:
 
 
 def checkpoint_extra(
-    config: JobConfig, step: int, phases: PhaseState, documents_seen: int | None = None
+    config: JobConfig,
+    step: int,
+    phases: PhaseState,
+    documents_seen: int | None = None,
+    consecutive_nans: int = 0,
 ) -> dict:
     """Metadata saved alongside every checkpoint so a resume is exact.
 
@@ -690,11 +723,16 @@ def checkpoint_extra(
     has fired (see ``freeze_meta_at_step``). ``plugins`` is the run's plugins
     list, which a resume compares with its own (see ``restore_checkpoint``).
     ``documents_seen``, when given, is saved for the resumed run to count on from.
+    ``consecutive_nans``, the NaN detector's count of NaN steps in a row, is saved
+    when it is not zero, for the resumed run to count on from, so it stops at the
+    step the uninterrupted run stops at; a checkpoint without it resumes at zero.
     """
     extra: dict = {"phase_idx": phases.next_idx} if phases.phases else {}
     extra["plugins"] = list(config.plugins)
     if documents_seen is not None:
         extra["documents_seen"] = documents_seen
+    if consecutive_nans:
+        extra["consecutive_nans"] = consecutive_nans
     if config.metrics.wandb_run_id:
         extra["wandb_run_id"] = config.metrics.wandb_run_id
     if config.metrics.mlflow_run_id:
@@ -790,11 +828,29 @@ def _log_dataset_metrics(
         session.tracker.log_eval(ds_metrics, step)
 
 
+def _start_lr_schedule(session: TrainingSession) -> None:
+    """Give an optimizer no checkpoint restored the LR its schedule sets for the first step.
+
+    Such an optimizer has the rate its scheduler wrote when it was built: in a fresh run,
+    after a checkpoint saved before the first update, and after a ``load_path`` warm start
+    that leaves the optimizer out. Each param group then gets the scheduler's last rate for
+    it, restored with the checkpoint's schedule, times the active phase's ``lr_scale``. An
+    optimizer whose state ``session.checkpointer`` restored keeps the rate it was saved at.
+    """
+    if session.checkpointer.restored_optimizer:
+        return
+    rates = session.scheduler.get_last_lr()
+    for group, rate in zip(session.optimizer.param_groups, rates, strict=True):
+        group["lr"] = rate * session.phases.lr_scale
+
+
 def _advance_lr_schedule(session: TrainingSession) -> None:
     """Step the scheduler, then scale the new LR by the active phase's ``lr_scale``.
 
     Runs once per step, a step skipped for a non-finite loss included, so
-    the schedule stays aligned with the step counter.
+    the schedule stays aligned with the step counter. It runs after the
+    phases due at the new step have fired, so the step that starts at a
+    phase's ``start_step`` runs at that phase's ``lr_scale``.
     """
     session.scheduler.step()
     if session.phases.lr_scale != 1.0:
@@ -865,12 +921,29 @@ def _apply_step_transitions(session: TrainingSession, step: int) -> None:
 
     Runs right after the step counter advances, on a step skipped for a
     non-finite loss too, so a transition lands on its configured step. A
-    phase that fires drops the data iterator, so the next batch is drawn
-    with the new sampler weights.
+    phase that reweights the mixture drops the data iterator, so the next
+    batch is drawn with the new sampler weights.
     """
     _apply_freeze_stages(session, step)
     if advance_phases(session.phases, session.data, step):
         session.batches.reset()
+
+
+def _record_vote(session: TrainingSession, seconds: float, step: int, *, log: bool) -> None:
+    """Add one shutdown vote's time; with ``log``, log the votes' mean and start over.
+
+    The mean, in milliseconds, of the votes since the last logged mean is logged at ``step``
+    as ``distributed/shutdown_vote_ms``. Without a control group the vote is this rank's own
+    flags, with no all-reduce to time, so nothing is recorded.
+    """
+    if session.control_group is None:
+        return
+    session._vote_seconds += seconds
+    session._vote_count += 1
+    if log:
+        mean_ms = 1000 * session._vote_seconds / session._vote_count
+        session.tracker.log_eval({"distributed/shutdown_vote_ms": mean_ms}, step)
+        session._vote_seconds, session._vote_count = 0.0, 0
 
 
 def _shutdown_if_requested(
@@ -880,6 +953,7 @@ def _shutdown_if_requested(
     *,
     saved_this_step: bool,
     nan_skipped: bool = False,
+    log_vote: bool = False,
 ) -> bool:
     """Write the emergency checkpoint when a shutdown is pending on any rank.
 
@@ -894,6 +968,12 @@ def _shutdown_if_requested(
     that ``run_training_loop`` ends with and the caller's teardown, and the
     caller calls ``finish()`` after both.
 
+    The same all-reduce tells whether any rank's write of a pending async
+    checkpoint is still running (``CheckpointManager.flushing``). When none is
+    and no rank was signaled, every rank drains the save with ``wait()``,
+    which checks every rank's write and moves ``latest`` to it, so auto-resume
+    finds it from this step on rather than only after the next save.
+
     Returns True when the loop must stop. With ``saved_this_step``, the
     scheduled save of ``step`` is the emergency checkpoint, so it is drained
     with ``wait()`` rather than written twice. A ``nan_skipped`` step is
@@ -902,15 +982,28 @@ def _shutdown_if_requested(
     gradient norm were finite) they are not, and their checkpoint would
     become ``latest`` and count toward ``keep_last_n``, which can prune the
     last good one.
+
+    The vote's all-reduce alone is timed, with ``time.perf_counter`` and no
+    synchronization added, so the time includes any wait for a rank that
+    reaches the vote later. With ``log_vote``, which the loop sets on a step
+    whose metrics were logged, the mean over the votes since the last logged
+    one is logged as ``distributed/shutdown_vote_ms`` (see ``_record_vote``).
     """
     session.shutdown_handler.reinstall()
     requested_here = session.shutdown_handler.should_shutdown()
-    if not any_rank(requested_here, session.control_group):
+    ckpt_mgr = session.checkpointer
+    flags = [requested_here, ckpt_mgr.flushing]
+    start = time.perf_counter()
+    requested, flushing = any_rank_each(flags, session.control_group)
+    _record_vote(session, time.perf_counter() - start, step, log=log_vote)
+    if not requested:
+        if ckpt_mgr.has_pending_save and not flushing:
+            with _logged_time(session.tracker, "checkpoint/wait_sec", step):
+                ckpt_mgr.wait()
         return False
     if not requested_here:
         session.shutdown_handler.request()
         logger.warning(f"Shutdown requested on another rank at step {step}")
-    ckpt_mgr = session.checkpointer
     if saved_this_step:
         logger.warning(
             f"Shutdown requested at step {step}; "
@@ -936,7 +1029,11 @@ def _shutdown_if_requested(
                 scheduler=session.scheduler,
                 dataloader=session.data.dataloader,
                 extra=checkpoint_extra(
-                    session.config, step, session.phases, session.documents_seen
+                    session.config,
+                    step,
+                    session.phases,
+                    session.documents_seen,
+                    consecutive_nans=session.nan_detector.state.consecutive_nans,
                 ),
             )
     return True
@@ -947,10 +1044,14 @@ def run_training_loop(
 ) -> tuple[int, int]:
     """Run the step loop from ``step`` to ``train.max_steps``.
 
-    Returns the final ``(step, tokens_seen)``. Drains any pending async
-    checkpoint before returning so the caller can tear down the process
+    Returns the final ``(step, tokens_seen)``. Drains an async checkpoint at
+    the first step boundary at which no rank is still writing it, and any
+    still pending before returning, so the caller can tear down the process
     group safely. ``session.data`` is read once and must stay fixed for the
-    duration; only its ``dataloader`` may be swapped mid-run.
+    duration; only its ``dataloader`` may be swapped mid-run. An optimizer
+    whose state ``session.checkpointer`` did not restore starts at the rate
+    its scheduler last set, times the active phase's ``lr_scale``; a restored
+    one keeps its rate.
 
     Every rank must call it: the shutdown and NCCL-health stops are agreed
     over ``session.control_group``. When that is ``None`` the loop makes the
@@ -961,6 +1062,27 @@ def run_training_loop(
     than ending as if it completed. The NaN stop, once
     ``nan_detector.rollback_recommended``, saves nothing either and returns:
     nothing rolls back, and the rollback to an earlier checkpoint is manual.
+    Every step skipped for a NaN/Inf loss or gradient norm runs the
+    ``on_nan_step`` hooks once its gradients are cleared, the step that trips
+    that stop included.
+
+    Before anything else it raises ``RuntimeError`` when ``session.data`` has
+    a loader and ``session.checkpointer`` still holds a data position that
+    ``load()`` kept and ``apply_dataloader_state`` never applied: the loader
+    would start at its first sample and train again on batches the saved run
+    read. A run without a loader reads no position, so it starts. No
+    collective is needed: every rank reads the same broadcast train state, in
+    which every saving rank's entry holds a position or none does, and a
+    loader built from the config, as ``build_data_pipeline`` builds it,
+    exists on every rank or on none, pipeline stages included, so every rank
+    raises together.
+
+    A run that starts at step 0 inside a ``dyn_ckpt_window`` that starts at 0
+    saves step 0 before its first step, unless ``session.checkpointer``
+    resumed step 0 (``resumed_step``): that save would rewrite in place the
+    shards of the checkpoint the run loaded, so the loop logs that it skips
+    it, and no ``on_checkpoint_save`` hook runs for step 0. Every rank skips
+    it or none does, since every rank reads the same broadcast train state.
     """
     config = session.config
     tc = config.train
@@ -976,6 +1098,14 @@ def run_training_loop(
     phases = session.phases
     prof = session.profiler
 
+    if data.dataloader is not None and ckpt_mgr.has_pending_dataloader_state:
+        raise RuntimeError(
+            "A data position the checkpoint load kept was never applied to the training "
+            "loader, so the loader would start again at its first sample and train on batches "
+            "the saved run already read. Call apply_dataloader_state(loader) on the checkpoint "
+            "manager after load() and before the loader's first batch, as run_training does."
+        )
+
     logger.info(
         f"Starting training: step={step}, max_steps={tc.max_steps}, "
         f"batch_size={tc.batch_size}, grad_accum={tc.grad_accum_steps}, "
@@ -984,6 +1114,7 @@ def run_training_loop(
     if phases.phases:
         logger.info(f"Phase scheduling: {len(phases.phases)} phase(s) configured")
 
+    _start_lr_schedule(session)
     model.train()
     hooks.on_train_begin(config)
 
@@ -991,15 +1122,27 @@ def run_training_loop(
         prof.start()
 
     if step == 0 and config.checkpoint.is_dynamic_milestone(0):
-        with _logged_time(tracker, "checkpoint/save_sec", 0):
-            ckpt_mgr.save(
-                step=0,
-                tokens_seen=0,
-                scheduler=scheduler,
-                dataloader=data.dataloader,
-                extra=checkpoint_extra(config, 0, phases, session.documents_seen),
+        if ckpt_mgr.resumed_step == 0:
+            logger.info(
+                "Not saving step 0 again: the run resumed from step_0, and a second save "
+                "would rewrite its shards in place"
             )
-        hooks.on_checkpoint_save(0, config.checkpoint.dir)
+        else:
+            with _logged_time(tracker, "checkpoint/save_sec", 0):
+                ckpt_mgr.save(
+                    step=0,
+                    tokens_seen=0,
+                    scheduler=scheduler,
+                    dataloader=data.dataloader,
+                    extra=checkpoint_extra(
+                        config,
+                        0,
+                        phases,
+                        session.documents_seen,
+                        consecutive_nans=session.nan_detector.state.consecutive_nans,
+                    ),
+                )
+            hooks.on_checkpoint_save(0, config.checkpoint.dir)
 
     completed_normally = False
     ckpt_extra: dict = {}
@@ -1007,6 +1150,7 @@ def run_training_loop(
     owns_control_group = session.control_group is None
     if owns_control_group:
         session.control_group = new_control_group(config.distributed.nccl_timeout_sec)
+    session._vote_seconds, session._vote_count = 0.0, 0
 
     try:
         while step < tc.max_steps:
@@ -1024,7 +1168,20 @@ def run_training_loop(
             if not session.nan_detector.check_loss(result.loss, step, grad_norm=result.grad_norm):
                 _route_balance(session, step_ran=False)
                 optimizer.zero_grad()
-                if session.nan_detector.rollback_recommended:
+                stop = session.nan_detector.rollback_recommended
+                hooks.on_nan_step(
+                    NaNStepContext(
+                        step=step + 1,
+                        consecutive_nans=session.nan_detector.state.consecutive_nans,
+                        rollback_recommended=stop,
+                        loss=result.loss,
+                        grad_norm=result.grad_norm,
+                        model=model,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                    )
+                )
+                if stop:
                     logger.error(
                         f"Too many consecutive NaNs at step {step}: stopping without a "
                         "checkpoint. Nothing rolls back on its own; to roll back, resubmit "
@@ -1032,9 +1189,9 @@ def run_training_loop(
                         "an earlier step_N"
                     )
                     break
-                _advance_lr_schedule(session)
                 step += 1
                 _apply_step_transitions(session, step)
+                _advance_lr_schedule(session)
                 if _shutdown_if_requested(
                     session, step, tokens_seen, saved_this_step=False, nan_skipped=True
                 ):
@@ -1045,9 +1202,6 @@ def run_training_loop(
             applied_module_lrs = module_learning_rates(optimizer)
             optimizer.step()
             _route_balance(session, step_ran=True)
-            _advance_lr_schedule(session)
-
-            optimizer.zero_grad()
 
             step += 1
             tokens_seen += tokens_in_step
@@ -1055,6 +1209,7 @@ def run_training_loop(
                 session.documents_seen = (session.documents_seen or 0) + documents_in_step
 
             _apply_step_transitions(session, step)
+            _advance_lr_schedule(session)
 
             loss = dp_mean(result.loss, session.dp_groups, runtime.device)
             step_metrics = tracker.end_step(
@@ -1078,6 +1233,7 @@ def run_training_loop(
                     optimizer=optimizer,
                 )
             )
+            optimizer.zero_grad()
 
             if step_metrics is not None:
                 if applied_module_lrs:
@@ -1119,7 +1275,13 @@ def run_training_loop(
             if prof is not None:
                 prof.step()
 
-            ckpt_extra = checkpoint_extra(config, step, phases, session.documents_seen)
+            ckpt_extra = checkpoint_extra(
+                config,
+                step,
+                phases,
+                session.documents_seen,
+                consecutive_nans=session.nan_detector.state.consecutive_nans,
+            )
             saved_this_step = config.checkpoint.should_save(step)
             if saved_this_step:
                 with _logged_time(tracker, "checkpoint/save_sec", step):
@@ -1132,7 +1294,13 @@ def run_training_loop(
                     )
                 hooks.on_checkpoint_save(step, config.checkpoint.dir)
 
-            if _shutdown_if_requested(session, step, tokens_seen, saved_this_step=saved_this_step):
+            if _shutdown_if_requested(
+                session,
+                step,
+                tokens_seen,
+                saved_this_step=saved_this_step,
+                log_vote=step_metrics is not None,
+            ):
                 break
 
             if step >= tc.max_steps:

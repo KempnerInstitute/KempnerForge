@@ -50,6 +50,7 @@ from kempnerforge.model.router import Recomputing, SigmoidTopKRouter, SoftmaxTop
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.model.vlm import inner_transformer
 from kempnerforge.training.loop import add_moe_losses
+from tests.gloo_ranks import exit_rank
 
 NONE = ActivationCheckpointing.none
 FULL = ActivationCheckpointing.full
@@ -393,6 +394,7 @@ def _check_fsdp_parity(rank: int, world: int, store: str) -> None:
                 assert compared > 0, (arch, mode)
     finally:
         dist.destroy_process_group()
+    exit_rank()
 
 
 class TestUnderFsdp2:

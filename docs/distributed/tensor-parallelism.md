@@ -17,9 +17,44 @@ Per `TransformerBlock`:
 | `mlp.down_proj` | `RowwiseParallel` | Gather hidden, reduce-scatter |
 | `attention_norm`, `mlp_norm` | `SequenceParallel` | Norm computed on sequence-sharded input (see below) |
 
-MoE blocks omit the MLP entries: experts are replicated across TP
-(TP doesn't shard expert weights), EP handles that dimension
-separately.
+MoE blocks omit the MLP entries: an `MoEMLP`'s experts are replicated
+across TP, and EP handles that dimension separately (MoMa's experts are
+split, as described below).
+
+Per `CrossAttentionBlock` (the `cross_attention` VLM arch, in
+`model.cross_attention_layers`), always without SequenceParallel:
+
+| Module | Style | Reason |
+|--------|-------|--------|
+| `attn.q_proj` | `ColwiseParallel` | Split the heads; reads the text hidden state |
+| `attn.k_proj`, `attn.v_proj` | `ColwiseParallel` | Split the key/value heads; read the image features, the same on every TP rank |
+| `attn.o_proj` | `RowwiseParallel` | Gather heads, all-reduce to a replicated output |
+| `mlp.gate_proj`, `mlp.up_proj` (SwiGLU) | `ColwiseParallel` | Split hidden dim |
+| `mlp.down_proj` | `RowwiseParallel` | Gather hidden, all-reduce |
+
+`attn_norm` and `mlp_norm` stay whole on every rank. The image features
+are not sharded along the sequence, so the blocks have no
+SequenceParallel plan, and `apply_tensor_parallel` raises for a model
+with cross-attention blocks whose config would turn SequenceParallel on.
+
+Per `MoMaBlock` (the `moma` VLM arch), which runs only without
+SequenceParallel, the attention is split as in a `TransformerBlock`, and
+so is every expert of every modality's group:
+
+| Module | Style | Reason |
+|--------|-------|--------|
+| `mlp.experts.<modality>.experts.<i>.gate_proj`, `up_proj` (SwiGLU) | `ColwiseParallel` | Split the expert's hidden dim |
+| `mlp.experts.<modality>.experts.<i>.down_proj` | `RowwiseParallel` | Gather hidden, all-reduce the expert's output |
+
+The expert entries keep replicated layouts: an expert runs on the tokens
+its router picked from the whole sequence, so each expert's output is
+all-reduced on its own. The routers (`mlp.experts.<modality>.router.gate`)
+stay whole on every rank. Every TP rank must pick the same tokens, so in
+training `apply_tensor_parallel` makes each router add the Gumbel noise of
+the TP group's first rank, received over a functional broadcast
+(`torch.distributed._functional_collectives.broadcast`, which
+`torch.compile` can trace), rather than rely on the ranks' random number
+streams staying aligned. Eval needs no broadcast, since it adds no noise.
 
 At the model level:
 
@@ -123,25 +158,42 @@ For Llama-3 70B (`n_heads=64, n_kv_heads=8`), `tp` must be in `{1, 2,
 4, 8}` — and `tp=8` means 1 KV head per TP rank, which is usually
 where the GQA sharing stops paying off.
 
+Cross-attention blocks have head counts of their own,
+`vlm.cross_attention_n_heads` and `vlm.cross_attention_n_kv_heads` as
+`CrossAttentionConfig.resolved_heads` resolves them (`0` takes
+`model.n_heads`, then the resolved heads), and both must divide by `tp`
+as well, as must their MLP's hidden dim (`model.computed_ffn_hidden_dim`).
+MoMa's experts split their hidden dim
+(`model.computed_expert_ffn_hidden_dim`), which must divide by `tp` too;
+it is a multiple of 16, so a `tp` of 2, 4, 8 or 16 always divides it.
+
 See
 [Validation rules § Tensor-parallel head divisibility](../configuration/validation-rules.md#tensor-parallel-head-divisibility).
 
 ## VLM architectures
 
-The plan is written for `TransformerBlock`, and `apply_tensor_parallel`
-walks `model.layers` only. `JobConfig.validate` rejects `tp > 1`, ahead of
-the head-divisibility check, wherever a VLM run would fail or shard nothing:
+The plan is written for `TransformerBlock`, `MoMaBlock` and
+`CrossAttentionBlock`. Each VLM config class says whether its arch runs
+under tensor parallelism with `supports_tensor_parallel`, which is off for
+a class derived directly
+from `VLMConfig` until the class turns it on (a subclass of an in-tree
+config class inherits that class's answer). `JobConfig.validate` rejects `tp > 1`, ahead
+of the head-divisibility check, for an arch that has not turned it on,
+and for every arch while SequenceParallel is on:
 
 | `vlm.arch` | SequenceParallel on (dense, untied embeddings) | SequenceParallel off (MoE or tied embeddings) |
 |------------|------------------------------------------------|-----------------------------------------------|
 | `mot` | Rejected: the build fails with a `KeyError` | Rejected: nothing is sharded |
 | `joint_decoder` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains |
-| `moma` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains with tied embeddings (MoMa keeps `model.num_experts = 0`) |
-| `cross_attention` | Rejected: the first cross-attention block fails on the sequence-sharded activations | Trains |
+| `moma` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains with tied embeddings (MoMa keeps `model.num_experts = 0`), with the expert hidden dim divisible by `tp` |
+| `cross_attention` | Rejected: the cross-attention blocks have no SequenceParallel plan | Trains, with both cross-attention head counts and the MLP hidden dim divisible by `tp` |
+| A plugin's arch | Rejected | Rejected until its config class turns `supports_tensor_parallel` on |
 
-With SequenceParallel off the plan shards the transformer blocks, and the
-cross-attention blocks and MoMa's expert groups stay whole on every TP rank,
-as MoE experts do. See
+`mot` keeps `supports_tensor_parallel` off; the other three turn it on.
+With SequenceParallel off the plan shards the transformer blocks, the
+cross-attention blocks and every MoMa expert, while each MoMa router stays
+whole and takes the routing noise of the TP group's first rank (see
+[What gets sharded](#what-gets-sharded)). See
 [Validation rules § VLM architectures under tensor parallelism](../configuration/validation-rules.md#vlm-architectures-under-tensor-parallelism).
 
 ## TP across vs within nodes

@@ -8,7 +8,10 @@ run instead (see [Three actions](#three-actions)). The skipped step still
 counts as a step (see
 [What a skipped step still does](#what-a-skipped-step-still-does)). If
 too many consecutive NaNs pile up, the loop stops so a human can roll
-back to an earlier checkpoint.
+back to an earlier checkpoint. Every skipped step first runs the
+`on_nan_step` training hooks, the step that trips that stop included,
+so a hook can alert or try a recovery policy of its own (see
+[Hooks § `NaNStepContext`](../training/hooks.md#nanstepcontext)).
 
 ## Wiring
 
@@ -18,15 +21,19 @@ nan_detector = NaNDetector(
     action=config.train.nan_action, max_consecutive=config.train.nan_max_consecutive
 )
 ...
+nan_detector.state.consecutive_nans = ckpt_mgr.restored_extra.get("consecutive_nans", 0)
+...
 # Inside the training loop, after backward:
 if not nan_detector.check_loss(result.loss, step, grad_norm=result.grad_norm):
     optimizer.zero_grad()
-    if nan_detector.rollback_recommended:    # stops without a checkpoint; no rollback
+    stop = nan_detector.rollback_recommended
+    hook_runner.on_nan_step(NaNStepContext(step=step + 1, ...))   # on every skipped step
+    if stop:                                 # stops without a checkpoint; no rollback
         logger.error(f"Too many consecutive NaNs at step {step}: stopping ...")
         break
-    _advance_lr_schedule(session)            # scheduler.step(), then the phase lr_scale
     step += 1
     _apply_step_transitions(session, step)   # FreezeStages and data phases due at step
+    _advance_lr_schedule(session)            # scheduler.step(), then the phase lr_scale
     if _shutdown_if_requested(               # saves only finite weights
         session, step, tokens_seen, saved_this_step=False, nan_skipped=True
     ):
@@ -67,35 +74,31 @@ tick except the shutdown check are dropped:
 
 | Work | On a skipped step |
 |------|-------------------|
-| Optimizer update | Skipped. Gradients are zeroed and the sigmoid routers' expert counts dropped; weights, optimizer state and the routers' balancing state stay as they were. |
+| Optimizer update | Skipped. Gradients are zeroed and the sigmoid routers' expert counts dropped; weights, optimizer state and the routers' balancing state stay as they were, unless an `on_nan_step` hook changes them. |
 | `tokens_seen`, metrics, `on_step_end` hooks | Skipped. |
-| LR schedule | Advanced: `scheduler.step()`, then the active phase's `lr_scale`, so warmup and decay stay on the step counter. |
+| `on_nan_step` hooks | Run on every rank, once the gradients are zeroed and before everything below (see [Hooks § `NaNStepContext`](../training/hooks.md#nanstepcontext)). |
 | `FreezeStage` and data phases due at the new step | Applied. A `FreezeStage` waits behind the same async-save fence as on a finite step. |
+| LR schedule | Advanced: `scheduler.step()`, then the `lr_scale` of the phase active at the new step, so warmup and decay stay on the step counter. |
 | Shutdown check | Run. A pending SIGTERM / SIGUSR1 writes the emergency checkpoint at the new step, unless the weights are not finite (see [A shutdown after a bad update](#a-shutdown-after-a-bad-update)), then the loop stops. |
 | Eval, NCCL health check, scheduled checkpoint | Skipped until their next interval. |
 | Profiler step | Skipped; the profiler steps on the next finite step. |
 
 The checkpoint holds the weights as the skipped step left them, and the
-schedule, freeze state, data phase and data position are all those of
-the new step, so resuming from that emergency checkpoint continues as
-the uninterrupted run would have, with two exceptions:
+schedule, freeze state, data phase, data position and consecutive-NaN
+count are all those of the new step, so resuming from that emergency
+checkpoint continues as the uninterrupted run would have, and stops at
+the step it stops at (see [State tracking](#state-tracking)).
 
-- **Partway through a run of NaN steps.** The consecutive-NaN count is
-  not checkpointed, so the resumed run counts from zero and allows a
-  full `max_consecutive` more before it stops. Tracked in
-  [#480](https://github.com/KempnerInstitute/KempnerForge/issues/480).
-- **Before the run's first optimizer update.** The checkpoint holds no
-  optimizer state, so the resumed optimizer keeps the LR the scheduler
-  set at step 0 (0 under the default warmup) for its first update. That
-  update still advances the optimizer's moments and step count, so the
-  resumed run does not rejoin the uninterrupted one, though its LR
-  follows the schedule from the next step on. Tracked in
-  [#481](https://github.com/KempnerInstitute/KempnerForge/issues/481).
+A checkpoint written before the run's first optimizer update holds no
+optimizer state. The resumed optimizer starts fresh, as the
+uninterrupted run's still is at that step, and at the LR the restored
+schedule sets for the step, times the active phase's `lr_scale`.
 
 Two edge cases:
 
-- **The NaN that trips the stop.** `rollback_recommended` is checked first,
-  so that step ends the run without a checkpoint, even with a shutdown
+- **The NaN that trips the stop.** Its `on_nan_step` hooks run, with
+  `rollback_recommended` True, and then the step ends the run before
+  anything else, so it writes no checkpoint, even with a shutdown
   pending (see [Rollback recommendation](#rollback-recommendation)).
 - **A fresh run whose first step is skipped.** PyTorch warns
   "Detected call of `lr_scheduler.step()` before `optimizer.step()`".
@@ -166,14 +169,14 @@ on the next step.
 bad_loss = not _is_finite(loss)
 bad_grad_norm = grad_norm is not None and not _is_finite(grad_norm)
 local_nan = bad_loss or bad_grad_norm
-any_nan = _any_rank_flagged(local_nan)
+any_nan = _any_rank_flagged(local_nan, self._vote_group())
 
-# _any_rank_flagged(flag)
+# _any_rank_flagged(flag, group)
 if not dist.is_initialized():
     return flag
 device = "cuda" if torch.cuda.is_available() else "cpu"
 reduced = torch.tensor([1.0 if flag else 0.0], device=device)
-dist.all_reduce(reduced)
+dist.all_reduce(reduced, group=group)
 return reduced.item() > 0
 ```
 
@@ -182,6 +185,29 @@ Four bytes per step — dwarfed by the gradient all-reduce. The
 flag above zero on every rank. The flag goes on the current CUDA device
 when CUDA is available, so NCCL reduces it, and on the CPU otherwise,
 so a gloo process group without CUDA (a CPU-only test) reduces it too.
+
+With CUDA, `group` is `None`, the default process group. Under the
+default `cpu:gloo,cuda:nccl` backend its NCCL side reduces the flag,
+while DCP's async save runs its collectives on its gloo side, or on the
+stage group under pipeline parallelism, from a background thread, so the
+two do not meet. Without CUDA both would be gloo collectives on the
+default group, and a check made while a save is in flight could pair
+with one of the save's on another rank and deadlock. So without CUDA the
+detector votes over a gloo group of its own, with PyTorch's default
+timeout, made for the current default process group: when the detector
+is constructed, or at its first check under a default group it has made
+none for, as when the process group starts after the detector, or is
+destroyed and started again. Every later check under that default group
+reuses it. Making a group is collective, so without CUDA every rank must
+construct the detector, or make that first check, in the same order
+relative to the other groups the ranks create. The group is left to
+process-group teardown, as the checkpoint manager's is. The detector
+refers to it, and to the default group it was made under, only weakly,
+so a detector that outlives its process group does not keep that
+process group alive. A live group would keep its store's server
+listening, and a new process group started through `env://` on the
+same port would reuse that server, with the old group's keys still in
+it.
 
 If `any_nan` is true but `local_nan` is false, the log line mentions
 "detected on another rank" so you can correlate which rank blew up from
@@ -204,6 +230,19 @@ rollback: when it reaches `max_consecutive` (default 5 in the class;
 the training loop's detector takes `train.nan_max_consecutive`, default
 10), `rollback_recommended` flips to `True`.
 
+A checkpoint saves `consecutive_nans` in its `train_state.pt` when it is
+not zero, which only an emergency checkpoint written partway through a
+run of NaN steps does, and `run_training` restores it whenever a load
+reads `train_state.pt`: an auto-resume, or a `checkpoint.load_path` warm
+start that is not weights-only. A run resumed partway through a run of
+NaN steps therefore stops at the step the uninterrupted run stops at.
+Every rank counts the same steps, since the NaN flag is reduced over the
+ranks (see [Cross-rank sync](#cross-rank-sync)), and every rank restores
+the count rank 0 saved, so the ranks still stop together. A checkpoint
+without the count, such as one saved before it was recorded, resumes it
+at zero. The other fields are diagnostics that no stop reads, and they
+start over in each process.
+
 `nan_steps` is a diagnostic — a post-hoc "which steps actually failed"
 list. Capped at 100 entries to bound memory on pathological runs.
 
@@ -225,7 +264,9 @@ automatically:
 
 ```python
 # training/loop.py::run_training_loop
-if nan_detector.rollback_recommended:
+stop = nan_detector.rollback_recommended
+hook_runner.on_nan_step(NaNStepContext(..., rollback_recommended=stop))
+if stop:
     logger.error(
         f"Too many consecutive NaNs at step {step}: stopping without a "
         "checkpoint. Nothing rolls back on its own; to roll back, resubmit "
@@ -234,6 +275,10 @@ if nan_detector.rollback_recommended:
     )
     break
 ```
+
+The `on_nan_step` hooks run before the stop and see
+`rollback_recommended` True, so a hook can alert or record what it
+needs, but it cannot keep the run going.
 
 Rolling back is manual: resubmit with a new, empty `checkpoint.dir` and
 `checkpoint.load_path` pointing at an earlier `step_N` directory; with
@@ -305,6 +350,11 @@ every rank must call it.
 
 ## Limitations
 
+- **No automatic recovery.** On `rollback_recommended` the loop stops;
+  it neither rolls back to a checkpoint nor lowers the LR on its own.
+  An `on_nan_step` hook can try a policy of its own, such as lowering
+  the LR or restoring weights it kept (see
+  [Hooks § What the hook may change](../training/hooks.md#what-the-hook-may-change)).
 - **No gradient scan in the hot path.** `check_gradients` exists but
   isn't wired in. Add it if you're hunting a specific gradient
   pathology, on every rank; expect a small per-step cost (one
@@ -324,3 +374,5 @@ every rank must call it.
   startup and after any NCCL failure.
 - [Checkpointing § Auto-resume](../checkpointing/auto-resume.md#loading-a-specific-step) —
   how to roll back to an earlier checkpoint.
+- [Hooks § `NaNStepContext`](../training/hooks.md#nanstepcontext): the
+  hook every skipped step runs, and what it may change.

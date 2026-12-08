@@ -4,9 +4,15 @@ Ranks are simulated with explicit ``num_replicas`` and ``rank``; the gloo tests 
 real process group through ``CheckpointManager``. The resize tests compare the samples
 consumed before and after a resume against the epoch's global order: together they
 must be one prefix of it, with no sample skipped and none read twice. The mixture,
-legacy, state and warm-start tests check refusals and what a resume restores. The
+legacy, state and warm-start tests check refusals and what a resume restores. The reload
+tests load again after a load that kept a position: a load that restores none drops it.
+The loop tests resume through ``run_training_loop``, which refuses to start while the
+position a restore kept is still waiting for ``apply_dataloader_state``. The
 changed-topology tests auto-resume each rank's per-rank state, as the training entry
-does, with and without ``checkpoint.ignore_rank_state_mismatch``.
+does, with and without ``checkpoint.ignore_rank_state_mismatch``. The gather tests make
+the gather of every rank's check of the position fail, as on a rank that waited in it
+past the group's timeout: a rank keeps the error its own check would raise, and logs why
+its check refused where a refusal would only restart the data.
 """
 
 from __future__ import annotations
@@ -25,10 +31,24 @@ import torch.distributed as dist
 from kempnerforge.config.schema import DataConfig
 from kempnerforge.data.dataloader import DataPositionError, StatefulDataLoader
 from kempnerforge.data.sampler import DistributedSampler, MixtureSampler
-from tests.gloo_ranks import gloo_group, spawn
+from kempnerforge.metrics.logger import _RankFilter
+from kempnerforge.training.hooks import HookRunner, TrainingHook
+from tests.gloo_ranks import (
+    gloo_group,
+    mark,
+    run_to_outcomes,
+    spawn,
+    wait_for_outcome,
+    write_outcome,
+)
 
 SEED = 42
 _CONFIG = DataConfig(num_workers=0, pin_memory=False)
+GATHER_TIMEOUT_S = 5
+CHECK_NOT_AGREED = "Checking the saved data position could not be agreed across ranks: "
+CHECK_SUCCEEDED_HERE = (
+    "Checking the saved data position succeeded on this rank but could not be agreed across ranks"
+)
 
 
 class _Indices(torch.utils.data.Dataset):
@@ -415,6 +435,256 @@ def test_auto_resume_refuses_a_position_that_cannot_carry_over(tmp_path):
         manager.apply_dataloader_state(_loader(_Indices(4_096), 2, 0, 4))
 
 
+def _failing_check(kind: str):
+    """A ``check_state`` that raises at once: ``FileNotFoundError`` for ``"failed"``, as for a
+    data file this rank cannot see, and ``DataPositionError`` for ``"refused"``, as when this
+    rank sees a data file at another size."""
+
+    def check_state(state: dict) -> None:
+        if kind == "failed":
+            raise FileNotFoundError(2, "No such file or directory", "train-00001.jsonl")
+        raise DataPositionError("The data changed since the save: a data file changed size")
+
+    return check_state
+
+
+def _restore_on_a_changed_topology(tmp_path: Path):
+    """Auto-resume ``tmp_path / "saved"``, saved on one rank, as rank 0 of two.
+
+    ``checkpoint.ignore_rank_state_mismatch`` lets the exact resume onto the changed
+    topology and carries the saved data position over to it.
+    """
+    from kempnerforge.checkpoint.manager import CheckpointManager
+    from kempnerforge.config.checkpoint import CheckpointConfig
+
+    config = CheckpointConfig(dir=str(tmp_path / "saved"), ignore_rank_state_mismatch=True)
+    model = torch.nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    manager = CheckpointManager(config, model, optimizer)
+    manager._world_size = 2
+    assert manager.load(exact_resume=True)[0] == 3
+    assert manager._pending_dataloader_carried
+    return manager
+
+
+_RESTORES = {
+    "resume": lambda tmp_path: _restore(tmp_path, warm_start=False),
+    "warm_start": lambda tmp_path: _restore(tmp_path, warm_start=True),
+    "carried": _restore_on_a_changed_topology,
+}
+
+
+@pytest.mark.parametrize("kind", ["failed", "refused"])
+@pytest.mark.parametrize("start", ["resume", "warm_start", "carried"])
+def test_a_failed_gather_keeps_a_ranks_own_error_and_logs_a_refusal_that_does_not_raise(
+    tmp_path, caplog, monkeypatch, start, kind
+):
+    """The gather of the checks raises, as on a rank of two that waited in it past the
+    group's timeout. A check that failed is this rank's own error after any restore, and so
+    is a refusal on a resume: the rank raises it, with the gather's failure in a note, and
+    logs nothing. After a warm start, or on a position that
+    ``checkpoint.ignore_rank_state_mismatch`` carried onto a changed topology, a refusal only
+    restarts the data when the gather completes, so a rank whose check refused logs why as a
+    warning that says the run stops, then raises the gather's failure, with a note naming the
+    check, as a rank whose check passed does. Only that rank knows why, so the warning must
+    pass the training log's rank-0 filter on the other ranks.
+
+    The ``kempnerforge`` logger stops propagation once configured, so the test lets records
+    reach ``caplog`` after the restore.
+    """
+    from kempnerforge.checkpoint import manager as manager_module
+
+    _save_loader_state(tmp_path / "saved", _legacy_state(1, 100))
+    manager = _RESTORES[start](tmp_path)
+    failure = RuntimeError("Timed out waiting 5000ms for recv operation to complete")
+
+    def all_gather_object(object_list, obj, group=None):
+        raise failure
+
+    monkeypatch.setattr(manager_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(manager_module.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(manager_module.dist, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+    loader = _loader(_Indices(4_096), 2, 0, 4)
+    loader.check_state = _failing_check(kind)
+    restarts = kind == "refused" and start != "resume"
+    own = FileNotFoundError if kind == "failed" else DataPositionError
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"),
+        pytest.raises(RuntimeError if restarts else own) as caught,
+    ):
+        manager.apply_dataloader_state(loader)
+    logged = [record.getMessage() for record in caplog.records]
+    if restarts:
+        assert caught.value is failure
+        assert failure.__notes__ == [CHECK_SUCCEEDED_HERE]
+        assert logged == [
+            "The saved data position does not carry over to this run on rank 0, and sharing "
+            "the ranks' checks of it failed, so the run stops: The data changed since the "
+            "save: a data file changed size"
+        ]
+        monkeypatch.setenv("RANK", "1")
+        assert _RankFilter(rank=0).filter(caplog.records[0]), "the training log would drop it"
+    else:
+        assert caught.value.__notes__ == [f"{CHECK_NOT_AGREED}RuntimeError: {failure}"]
+        assert logged == []
+
+
+_RELOADS = ["weights_only", "no_train_state", "no_position"]
+
+
+def _reload(tmp_path: Path, second: str):
+    """A manager that kept the data position of one load, then loaded again as ``second``.
+
+    The first load reads ``saved/step_3``, 10 batches of 4 into ``_Indices(4_096)``, with no
+    loader, so the position stays pending. The second restores no position: it loads that
+    step's weights alone (``weights_only``), the step after it lost ``train_state.pt``
+    (``no_train_state``), or a step saved without a loader (``no_position``).
+    """
+    from kempnerforge.checkpoint.manager import CheckpointManager
+    from kempnerforge.config.checkpoint import CheckpointConfig
+
+    _, state = _run(_Indices(4_096), 1, 4, steps=10)
+    _save_loader_state(tmp_path / "saved", state)
+    model = torch.nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path / "new_run")), model, optimizer)
+    step_dir = tmp_path / "saved" / "step_3"
+    assert manager.load(path=str(step_dir))[0] == 3
+    assert manager.has_pending_dataloader_state
+    if second == "weights_only":
+        manager.load(path=str(step_dir), exclude_keys=["optimizer", "train_state"])
+    elif second == "no_train_state":
+        (step_dir / "train_state.pt").unlink()
+        manager.load(path=str(step_dir), exclude_keys=["optimizer"])
+    else:
+        plain = CheckpointConfig(dir=str(tmp_path / "plain"))
+        CheckpointManager(plain, model, optimizer).save(step=5)
+        assert manager.load(path=str(tmp_path / "plain" / "step_5"))[0] == 5
+    return manager
+
+
+@pytest.mark.parametrize("second", _RELOADS)
+def test_a_load_that_restores_no_position_drops_the_one_an_earlier_load_kept(tmp_path, second):
+    """Each load starts with no kept position, so the loop does not refuse a run whose last
+    load restored none."""
+    assert not _reload(tmp_path, second).has_pending_dataloader_state
+
+
+@pytest.mark.parametrize("second", _RELOADS)
+def test_a_load_that_restores_no_position_leaves_the_loader_at_its_first_sample(tmp_path, second):
+    """``apply_dataloader_state`` does not hand the loader the earlier checkpoint's position."""
+    manager = _reload(tmp_path, second)
+    loader = _loader(_Indices(4_096), 1, 0, 4)
+    manager.apply_dataloader_state(loader)
+    fresh = _loader(_Indices(4_096), 1, 0, 4)
+    assert next(iter(loader)).tolist() == next(iter(fresh)).tolist()
+
+
+class _Rows(torch.utils.data.Dataset):
+    """Row ``i`` holds the tokens ``i, i + 1, ...`` of a 16-token vocabulary, so no two
+    rows are alike."""
+
+    def __len__(self) -> int:
+        return 16
+
+    def __getitem__(self, i: int) -> dict[str, torch.Tensor]:
+        tokens = (torch.arange(5) + i) % 16
+        return {"input_ids": tokens[:-1], "labels": tokens[1:]}
+
+
+class _Begun(TrainingHook):
+    """Counts the runs that reached ``on_train_begin``."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def on_train_begin(self, config) -> None:
+        self.calls += 1
+
+
+def _session(run_dir: Path, max_steps: int, *, with_loader: bool = True):
+    """A loop session that trains ``test_train_entry``'s tiny text model to ``max_steps``
+    on ``_Rows``, or on random tokens without ``with_loader``, saving every 2 steps
+    through a real ``CheckpointManager`` in ``run_dir``.
+
+    Returns the session and the list that collects the input ids of every batch the
+    model reads.
+    """
+    from kempnerforge.checkpoint.manager import CheckpointManager
+    from kempnerforge.training.data_pipeline import DataPipeline
+    from tests.unit.test_train_entry import make_config, make_session
+
+    config = make_config(max_steps=max_steps)
+    config.checkpoint.dir = str(run_dir)
+    loader = _loader(_Rows(), 1, 0, 2) if with_loader else None
+    session = make_session(config, data=DataPipeline(dataloader=loader))
+    session.checkpointer = CheckpointManager(config.checkpoint, session.model, session.optimizer)
+    read: list[list[list[int]]] = []
+    session.model.register_forward_pre_hook(lambda _module, inputs: read.append(inputs[0].tolist()))
+    return session, read
+
+
+def _resume(session) -> tuple[int, int]:
+    """Restore the checkpoint in the session's ``checkpoint.dir`` as the training entry does,
+    which leaves the saved data position pending."""
+    from kempnerforge.training.entry import restore_checkpoint
+
+    return restore_checkpoint(
+        session.config, session.model, session.scheduler, session.checkpointer
+    )
+
+
+def test_a_resume_that_never_applies_the_saved_position_stops_before_its_first_step(tmp_path):
+    """Its loader would start at the first sample and train on batches the saved run read,
+    so the loop raises on its start, naming the call left out, before any hook runs, and
+    reads no batch."""
+    from kempnerforge.training.loop import run_training_loop
+
+    run_training_loop(_session(tmp_path, max_steps=2)[0])
+    resumed, read = _session(tmp_path, max_steps=4)
+    begun = _Begun()
+    resumed.hooks = HookRunner([begun])
+    step, tokens_seen = _resume(resumed)
+    with pytest.raises(RuntimeError, match=r"Call apply_dataloader_state\(loader\)"):
+        run_training_loop(resumed, step=step, tokens_seen=tokens_seen)
+
+    assert resumed.checkpointer.has_pending_dataloader_state
+    assert (step, read, begun.calls) == (2, [], 0)
+    assert sorted(p.name for p in tmp_path.glob("step_*")) == ["step_2"]
+
+
+def test_a_resume_that_applies_the_saved_position_continues_the_data(tmp_path):
+    from kempnerforge.training.loop import run_training_loop
+
+    full, full_read = _session(tmp_path / "full", max_steps=4)
+    run_training_loop(full)
+    stopped, stopped_read = _session(tmp_path / "split", max_steps=2)
+    run_training_loop(stopped)
+    resumed, resumed_read = _session(tmp_path / "split", max_steps=4)
+    step, tokens_seen = _resume(resumed)
+    resumed.checkpointer.apply_dataloader_state(resumed.data.dataloader)
+
+    assert run_training_loop(resumed, step=step, tokens_seen=tokens_seen)[0] == 4
+    assert stopped_read + resumed_read == full_read
+    assert resumed_read != full_read[:2]
+
+
+def test_a_run_without_a_loader_starts_with_a_saved_position_pending(tmp_path):
+    """A run on random tokens reads no data position, so the one its restore kept does not
+    stop it."""
+    from kempnerforge.training.loop import run_training_loop
+
+    run_training_loop(_session(tmp_path, max_steps=2)[0])
+    resumed, read = _session(tmp_path, max_steps=4, with_loader=False)
+    step, tokens_seen = _resume(resumed)
+
+    assert run_training_loop(resumed, step=step, tokens_seen=tokens_seen)[0] == 4
+    assert len(read) == 2
+    assert resumed.checkpointer.has_pending_dataloader_state
+
+
 def _save_or_resume(
     rank: int, world: int, port: int, root: str, batch: int, steps: int, out: str, resume: bool
 ) -> None:
@@ -667,3 +937,68 @@ def test_the_saved_layout_restores_each_ranks_own_state(four_rank_checkpoints, l
             if "ignore_rank_state_mismatch" in w or "data position" in w.lower()
         ]
         assert about_the_position == [], about_the_position
+
+
+def _check_with_rank_0_late(
+    rank: int, world: int, port: int, kind: str, root: str, out_dir: str
+) -> None:
+    """One rank of a 2-rank gloo job in which rank 1's check of the kept position fails at once.
+
+    Both ranks save step 1 with a loader and load it, which keeps the loader's position. Rank
+    1's check then raises as ``_failing_check(kind)`` does, and rank 0 applies the position
+    only once rank 1 has written its outcome, so rank 1's wait in the gather of the checks
+    runs past the manager group's ``GATHER_TIMEOUT_S`` first. Writes how
+    ``apply_dataloader_state`` ended on this rank: a line for the error and one for each of
+    its notes.
+    """
+    from kempnerforge.checkpoint.manager import CheckpointManager
+    from kempnerforge.config.checkpoint import CheckpointConfig
+
+    with gloo_group(rank, world, port):
+        model = torch.nn.Linear(2, 2)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        config = CheckpointConfig(dir=root)
+        manager = CheckpointManager(config, model, optimizer, group_timeout_sec=GATHER_TIMEOUT_S)
+        loader = _loader(_Indices(64), world, rank, 4)
+        manager.save(step=1, dataloader=loader)
+        manager.load()
+        if rank == 1:
+            loader.check_state = _failing_check(kind)
+        mark(out_dir, rank)
+        if rank == 0:
+            wait_for_outcome(out_dir, 1)
+        try:
+            manager.apply_dataloader_state(loader)
+            outcome = "applied"
+        except Exception as e:
+            outcome = "\n".join([f"{type(e).__name__}: {e}", *getattr(e, "__notes__", ())])
+        write_outcome(out_dir, rank, outcome)
+
+
+@pytest.mark.timeout(360)
+@pytest.mark.parametrize(
+    ("kind", "own_error"),
+    [
+        ("failed", "FileNotFoundError: [Errno 2] No such file or directory: 'train-00001.jsonl'"),
+        ("refused", "DataPositionError: The data changed since the save: a data file changed size"),
+    ],
+    ids=["failed", "refused"],
+)
+def test_a_check_that_failed_or_refused_raises_its_own_error_when_the_gather_times_out(
+    tmp_path, kind, own_error
+):
+    """Rank 1's check of the kept position fails at once, and rank 0 checks only once rank 1's
+    wait in the gather of the checks has timed out. Rank 1 still raises its own error, with
+    the gather's failure in a note, and rank 0's error notes the check that could not be
+    agreed. The ranks get 240 s to reach the check, 45 s in it and 60 s to exit; the 360 s
+    timeout covers all three and the 5 s grace period for stopping the ranks."""
+    outcomes = run_to_outcomes(
+        _check_with_rank_0_late,
+        2,
+        (kind, str(tmp_path / "ckpt")),
+        tmp_path / "outcomes",
+        part="apply_dataloader_state with rank 0 late to the gather",
+        part_s=45,
+    )
+    assert outcomes[1].startswith(f"{own_error}\n{CHECK_NOT_AGREED}"), outcomes[1]
+    assert outcomes[0].endswith(f"\n{CHECK_SUCCEEDED_HERE}"), outcomes[0]

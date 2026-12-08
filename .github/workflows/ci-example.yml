@@ -6,6 +6,7 @@ on:
     paths:
       - "examples/vlm/**"
       - "examples/image_understanding/**"
+      - "examples/assembled_run/**"
       - "kempnerforge/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -15,6 +16,7 @@ on:
     paths:
       - "examples/vlm/**"
       - "examples/image_understanding/**"
+      - "examples/assembled_run/**"
       - "kempnerforge/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -34,6 +36,7 @@ jobs:
     outputs:
       vlm: ${{ steps.filter.outputs.vlm }}
       image_understanding: ${{ steps.filter.outputs.image_understanding }}
+      assembled_run: ${{ steps.filter.outputs.assembled_run }}
     steps:
       - uses: actions/checkout@v5
       - uses: dorny/paths-filter@v3
@@ -51,6 +54,9 @@ jobs:
             image_understanding:
               - *core
               - "examples/image_understanding/**"
+            assembled_run:
+              - *core
+              - "examples/assembled_run/**"
 
   vlm-tests:
     needs: changes
@@ -61,7 +67,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.14"
-      - run: uv sync --group video
+      - run: uv sync --extra video
       # Example tests are outside the root `testpaths`, so they are named here by path.
       # The eval integration tier needs the real, undeclared lmms-eval and must not
       # share a session with the unit tier's injected fake `lmms_eval`; manual only.
@@ -78,3 +84,15 @@ jobs:
           python-version: "3.14"
       - run: uv sync
       - run: uv run pytest examples/image_understanding/tests -v --timeout=60
+
+  assembled-run-tests:
+    needs: changes
+    if: needs.changes.outputs.assembled_run == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+      - run: uv sync
+      - run: uv run pytest examples/assembled_run/tests -v --timeout=60

@@ -60,7 +60,9 @@ def setup_distributed(config: JobConfig) -> RuntimeContext:
     """Validate the config for the world size, then initialize the process group + device mesh.
 
     On CUDA the config is also checked for masks the flash SDPA backend cannot take (see
-    ``JobConfig.check_flash_attention_masks``).
+    ``JobConfig.check_flash_attention_masks``). One process runs on CPU when CUDA is not
+    available, with no process group or mesh; several processes need a CUDA GPU each (see
+    ``init_distributed``).
     """
     rank, local_rank, world_size = get_world_info()
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")

@@ -9,20 +9,31 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "torch>=2.12",
-    "wandb",
-    "tensorboard",
-    "transformers",
-    "datasets",
-    "tokenizers",
+    "wandb>=0.17.2",
+    "tensorboard>=2.17.1",
+    "transformers>=5.4.0",
+    "datasets>=3.5.1",
+    "tokenizers>=0.22.1",
     "torchao>=0.18.0",
-    "pyyaml",
+    "pyyaml>=6.0.1",
+    "pillow>=10.0.0",
+    "numpy>=1.26.1",
+    "pyarrow>=15.0.0",
+    "pandas>=2.1.2",
     # Databricks-hosted experiment tracking; lazy-imported in metrics/mlflow/.
     # mlflow-skinny = the tracking client (no pandas; it still pulls fastapi/uvicorn);
     # psutil+nvidia-ml-py = system metrics.
     "mlflow-skinny>=3.1",
-    "databricks-sdk>=0.20",
-    "psutil",
-    "nvidia-ml-py",
+    "databricks-sdk>=0.103.0",
+    "psutil>=5.9.4",
+    "nvidia-ml-py>=11.470.66",
+]
+
+[project.optional-dependencies]
+video = [
+    # PyAV bundles FFmpeg; optional so non-video installs stay lean. Required
+    # only to decode clips (lazy-imported in kempnerforge/data/video_io.py).
+    "av>=17.1.0",
 ]
 
 [dependency-groups]
@@ -49,9 +60,8 @@ docs = [
     "sphinx-autobuild>=2024.4",
 ]
 video = [
-    # PyAV bundles FFmpeg; optional so non-video installs stay lean. Required
-    # only to decode clips (lazy-imported in kempnerforge/data/video_io.py).
-    "av>=17.1.0",
+    # The video extra under its old group name, so `uv sync --group video` still installs it.
+    "kempnerforge[video]",
 ]
 eval = [
     # MlflowClient.log_table needs it; the VLM eval harness's MLflow publishing is its direct user.
@@ -64,6 +74,18 @@ build-backend = "hatchling.build"
 
 [tool.uv]
 default-groups = ["dev"]
+# The build backend, the packages it needs and the editables package it installs for an
+# editable build, at the versions `uv sync` and `uv pip install -e .` build kempnerforge with;
+# CONTRIBUTING.md (Dependencies) says how to move them.
+build-constraint-dependencies = [
+    "editables==0.6",
+    "hatchling==1.33.0",
+    "packaging==26.4",
+    "pathspec==1.1.1",
+    "pluggy==1.7.0",
+    "tomlkit==0.15.3",
+    "trove-classifiers==2026.9.21.13",
+]
 
 [[tool.uv.index]]
 name = "pytorch-cu130"

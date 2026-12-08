@@ -45,7 +45,10 @@ import math
 from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor
 
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.model.attention import Attention
@@ -87,11 +90,27 @@ class ExpertChoiceSigmoidRouter(nn.Module):
     experts (the residual stream carries the unmodified token through
     when no expert picks it).
 
+    Under tensor parallelism each rank holds a shard of every expert and the
+    shards' outputs are summed, so every rank of the group must pick the same
+    tokens. ``apply_tensor_parallel`` sets ``noise_mesh`` to the 1-D
+    tensor-parallel mesh, and in training each rank then adds the two Gumbel
+    samples that the mesh's first rank drew, received stacked in one
+    functional broadcast that ``torch.compile`` can trace. The choice does
+    not depend on the ranks' random number streams staying aligned. With or
+    without the mesh the samples are added one at a time, as
+    ``logits + G' - G''`` from left to right, so the noised logits round the
+    same way either way. The router holds the mesh rather than its process
+    group, which ``copy.deepcopy`` cannot copy.
+
     ``capacity_factor`` controls ``k_e`` as ``k_e = ceil(c_e * N)`` where
     ``N`` is the number of tokens of this modality in the current batch.
     The paper's default ``c_e = 1/|E^M|`` gives ``k_e ≈ N/|E^M|`` so each
     expert sees the average load (perfect balance under EC routing).
+
+    ``muon_exempt`` leaves the gate to Muon's AdamW fallback unless ``optimizer.muon_router``.
     """
+
+    muon_exempt = "router"
 
     def __init__(
         self,
@@ -115,6 +134,7 @@ class ExpertChoiceSigmoidRouter(nn.Module):
         self.capacity_factor = capacity_factor
         self.gumbel_noise = gumbel_noise
         self.expert_counts: torch.Tensor = torch.zeros(num_experts)
+        self.noise_mesh: DeviceMesh | None = None
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Route tokens to experts via expert-choice.
@@ -141,7 +161,12 @@ class ExpertChoiceSigmoidRouter(nn.Module):
 
         logits = self.gate(x)
         if self.training and self.gumbel_noise:
-            logits = logits + _gumbel_like(logits) - _gumbel_like(logits)
+            first = _gumbel_like(logits)
+            second = _gumbel_like(logits)
+            if self.noise_mesh is not None:
+                both = funcol.broadcast(torch.stack((first, second)), 0, self.noise_mesh)
+                first, second = both.unbind(0)
+            logits = logits + first - second
         scores = torch.sigmoid(logits)
 
         k_e = max(1, math.ceil(self.capacity_factor * n_tokens))
@@ -315,7 +340,9 @@ class MoMaFFN(nn.Module):
             assigned by any expert get zeros (the outer residual skip
             preserves them). A modality with no routed token adds a
             zero-valued term from its experts, so their parameters get zero
-            rather than missing gradients and FSDP2 ranks stay in step.
+            rather than missing gradients and FSDP2 ranks stay in step. The
+            term sums each parameter's local shard, which under tensor
+            parallelism is a plain tensor like ``x``.
         """
         if x.dim() != 3:
             raise ValueError(f"MoMaFFN.forward expects (B, S, D); got shape {tuple(x.shape)}")
@@ -345,7 +372,8 @@ class MoMaFFN(nn.Module):
                 idx = mod_idx.index_select(0, keep)
             if idx.numel() == 0:
                 params = self.experts[m].parameters()
-                anchor = sum((p.sum() for p in params), out.new_zeros(())) * 0
+                local = (p.to_local() if isinstance(p, DTensor) else p for p in params)
+                anchor = sum((t.sum() for t in local), out.new_zeros(())) * 0
                 out = out + anchor.to(out.dtype)
                 continue
             x_m = x_flat.index_select(0, idx)

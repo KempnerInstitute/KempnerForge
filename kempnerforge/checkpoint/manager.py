@@ -1,7 +1,12 @@
 """Checkpoint manager for distributed checkpointing.
 
 Uses PyTorch Distributed Checkpoint (DCP) for model and optimizer state,
-which supports automatic resharding (save with N GPUs, load with M GPUs).
+which supports automatic resharding: a checkpoint saved on N GPUs loads on M,
+under another ``dp_shard``, ``dp_replicate`` (HSDP), ``tp`` or ``ep`` layout,
+with the model and optimizer state as saved. A stage checkpoint loads only at
+the pipeline degree it was saved with (see ``SavedLayout``), and a checkpoint
+of an MoE model only into the expert layout, packed or not, that saved it (see
+``check_saved_experts``).
 
 Non-distributed state (scheduler, dataloader, training meta, RNG) is saved
 separately as a torch file written by rank 0 and broadcast from rank 0 on
@@ -46,18 +51,21 @@ import stat
 import threading
 import time
 import uuid
+import warnings
 from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping, Sequence
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, Protocol, TypeGuard, cast
+from typing import IO, Any, Protocol, TypeGuard, cast
 
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import _CHECKPOINT_PREFIX
 from torch.distributed.checkpoint import DefaultLoadPlanner, DefaultSavePlanner
-from torch.distributed.checkpoint.metadata import STATE_DICT_TYPE, Metadata
+from torch.distributed.checkpoint._nested_dict import flatten_state_dict
+from torch.distributed.checkpoint._traverse import traverse_state_dict_v_2_3
+from torch.distributed.checkpoint.metadata import STATE_DICT_TYPE, Metadata, TensorStorageMetadata
 from torch.distributed.checkpoint.state_dict import (
     get_model_state_dict,
     get_optimizer_state_dict,
@@ -72,6 +80,17 @@ from kempnerforge.checkpoint.expert_layout import (
     expert_layout,
     moe_layers,
     state_dict_name,
+)
+from kempnerforge.checkpoint.layout import (
+    METADATA_FILE,
+    PP_DEGREE_KEY,
+    TRAIN_STATE_FILE,
+    SavedLayout,
+    _holds_optimizer,
+    _incomplete_reason,
+    is_complete_checkpoint,
+    saved_layout,
+    stage_dir,
 )
 from kempnerforge.checkpoint.ownership import claim_checkpoint_dir, release_checkpoint_dir
 from kempnerforge.checkpoint.state import (
@@ -93,25 +112,25 @@ from kempnerforge.data.dataloader import (
     StatefulDataLoader,
     StreamingDataLoader,
 )
-from kempnerforge.distributed.utils import agree_across_ranks
-from kempnerforge.resilience.elastic import _dcp_durable
+from kempnerforge.distributed.utils import agree_across_ranks, run_keeping_own_error
 
 logger = logging.getLogger(__name__)
 
-_TRAIN_STATE_FILE = "train_state.pt"
-_METADATA_FILE = "metadata.json"
-_DCP_METADATA_FILE = ".metadata"
+_TRAIN_STATE_FILE = TRAIN_STATE_FILE
+_METADATA_FILE = METADATA_FILE
 _OPTIM_STATE_PREFIX = "optimizer.state."
 _OPTIM_PARAM_GROUPS_PREFIX = "optimizer.param_groups."
 _NEVER_STEPPED_KEY = "optimizer_never_stepped"
 _NEVER_STEPPED_PREFIX = f"{_NEVER_STEPPED_KEY}."
 _OPTIM_PREFIX = "optimizer."
+_MODEL_PREFIX = "model."
 _UNRECORDED_WEIGHT_DECAY_SCOPE = "exclude_norms_and_biases"
 _TRANSIENT_REMOVE_ERRNOS = frozenset({errno.ENOTEMPTY, errno.EBUSY, errno.ENOENT})
 _REMOVE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4)
 TrackingSource = Callable[[], list[dict[str, str]]]
 CheckpointRecord = Callable[[str, dict[str, str]], None]
 _MetadataOutcome = tuple[dict[str, Any] | None, str | None]
+_FreezeExpectation = list[dict[str, Any]] | Callable[[int], list[dict[str, Any]]]
 
 
 class CheckpointRegistrar(Protocol):
@@ -418,46 +437,15 @@ def _params_recorded_never_stepped(fqns: set[str], saved_keys: Iterable[str]) ->
     return recorded
 
 
-def _holds_optimizer(saved_keys: Iterable[str]) -> bool:
-    """Return whether a checkpoint's keys include the optimizer entry, in either layout."""
-    return any(key == "optimizer" or key.startswith(_OPTIM_PREFIX) for key in saved_keys)
-
-
-def missing_train_state(ckpt_dir: Path) -> bool:
-    """Whether checkpoint ``ckpt_dir`` holds optimizer state but no ``train_state.pt``.
-
-    ``save()`` writes ``train_state.pt`` with the DCP shards (after them in a synchronous save,
-    while an async save's shards still flush), so such a checkpoint is a save that stopped
-    before both were written, or one that lost the file, and ``load()`` refuses to
-    resume it. A checkpoint without optimizer state, such as an ``hf-to-dcp`` import, needs no
-    ``train_state.pt``. The DCP ``.metadata`` of ``ckpt_dir``, or of each ``pp{k}`` stage, is
-    read only when the file is absent. One that cannot be read is logged and counted as holding
-    no optimizer state, which leaves the load to report it.
-    """
-    if (ckpt_dir / _TRAIN_STATE_FILE).exists():
-        return False
-    if (ckpt_dir / _DCP_METADATA_FILE).exists():
-        dcp_dirs = [ckpt_dir]
-    elif ckpt_dir.is_dir():
-        dcp_dirs = sorted(
-            d
-            for d in ckpt_dir.iterdir()
-            if d.is_dir() and d.name.startswith("pp") and (d / _DCP_METADATA_FILE).exists()
-        )
-    else:
-        return False
-    for dcp_dir in dcp_dirs:
-        try:
-            saved_keys = dcp.FileSystemReader(str(dcp_dir)).read_metadata().state_dict_metadata
-        except Exception as e:
-            logger.warning(
-                f"Could not read {dcp_dir / _DCP_METADATA_FILE} to tell whether it holds "
-                f"optimizer state: {e}"
-            )
-            continue
-        if _holds_optimizer(saved_keys):
-            return True
-    return False
+def _weights_route(ckpt_dir: Path) -> str:
+    """How to carry the weights of a stage checkpoint into a run of another layout."""
+    return (
+        f"To carry its weights over, export them with scripts/convert_checkpoint.py dcp-to-hf "
+        f"--dcp-dir {ckpt_dir} --dtype float32, which assembles every stage, import the export "
+        f"with hf-to-dcp, which writes a checkpoint saved without pipeline parallelism, and set "
+        f"checkpoint.load_path to that: a run at any pipeline degree, or none, starts from its "
+        f"weights with a fresh optimizer, at step 0."
+    )
 
 
 def _dcp_keys(dcp_dir: Path) -> dict[str, Any]:
@@ -465,15 +453,131 @@ def _dcp_keys(dcp_dir: Path) -> dict[str, Any]:
     return dcp.FileSystemReader(str(dcp_dir)).read_metadata().state_dict_metadata
 
 
-def _read_metadata(ckpt_dir: Path) -> dict[str, Any]:
-    """Return the JSON object a checkpoint's ``metadata.json`` holds, empty when it has none.
+def _flat_as_planned(state: STATE_DICT_TYPE, index: Callable[[], Iterable[str]]) -> dict[str, Any]:
+    """``state`` keyed as DCP's load planner reads it from the DCP index ``index`` returns.
+
+    ``DefaultLoadPlanner`` reads the whole state in the key layout DCP has flattened nested
+    entries to since torch 2.4, or, when the index holds a key that only the layout of torch
+    2.3 and earlier gives the state, in that layout, which keeps each nested entry that holds
+    no tensor whole. ``index`` is called only when that older layout gives the state a key the
+    current one does not.
 
     Raises:
-        ValueError: ``metadata.json`` exists but cannot be read, or does not hold a JSON object.
+        ValueError: The state flattens to the same key twice in the current layout.
+    """
+    current, _ = flatten_state_dict(state)
+    earlier: dict[str, Any] = {}
+
+    def keep(path: tuple[str | int, ...], value: Any) -> None:
+        earlier.setdefault(".".join(map(str, path)), value)
+
+    traverse_state_dict_v_2_3(state, keep)
+    only_earlier = earlier.keys() - current.keys()
+    if only_earlier and not only_earlier.isdisjoint(index()):
+        return earlier
+    return current
+
+
+def _held_model_entries(
+    state: STATE_DICT_TYPE, every_rank: Iterable[str], index: Callable[[], Iterable[str]]
+) -> dict[str, tuple[int, ...] | None]:
+    """The entries a load reads into the model, keyed as DCP's load planner reads them.
+
+    ``state`` is the whole state the load reads, its ``"model"`` entry and any other, which
+    the planner keys in one layout, picked against the DCP index ``index`` returns (see
+    ``_flat_as_planned``). Each entry of the model is listed under its key with its global
+    shape, None for one that is not a tensor, and so is each name in ``every_rank``.
+
+    Raises:
+        ValueError: The state flattens to the same key twice.
+    """
+    held: dict[str, tuple[int, ...] | None] = {}
+    for key, value in _flat_as_planned(state, index).items():
+        if key.startswith(_MODEL_PREFIX):
+            held[key] = tuple(value.shape) if isinstance(value, torch.Tensor) else None
+    for name in every_rank:
+        held.setdefault(f"{_MODEL_PREFIX}{name}", None)
+    return held
+
+
+def _model_misfit(
+    held: Mapping[str, tuple[int, ...] | None], saved: Mapping[str, Any]
+) -> tuple[list[str], list[str], list[str]]:
+    """Compare the model entries a load reads from a DCP index with what the index holds.
+
+    ``held`` maps the key DCP's load planner reads each entry under to its global shape, None
+    for an entry that is not a tensor (see ``_held_model_entries``); ``saved`` is the index's
+    ``state_dict_metadata``.
+
+    Returns:
+        The model keys of the index that no held entry takes, sorted; a description of each
+        held tensor the index holds at another size, in key order; and the keys of the held
+        tensors the index does not hold, sorted.
+    """
+    extra = sorted(key for key in saved if key.startswith(_MODEL_PREFIX) and key not in held)
+    resized = []
+    missing = []
+    for key, shape in sorted(held.items()):
+        if shape is None:
+            continue
+        if key not in saved:
+            missing.append(key)
+            continue
+        meta = saved[key]
+        if isinstance(meta, TensorStorageMetadata) and tuple(meta.size) != shape:
+            resized.append(f"{key} (saved {list(meta.size)}, this run {list(shape)})")
+    return extra, resized, missing
+
+
+def _misfit_message(
+    where: Path,
+    extra: Sequence[str],
+    resized: Sequence[str],
+    missing: Sequence[str],
+    offer_override: bool,
+) -> str:
+    """Why the DCP index in ``where`` does not fit the model a load would read into it.
+
+    ``offer_override`` names ``checkpoint.ignore_extra_model_tensors`` as the way to load the
+    tensors the model shares with the checkpoint, for a load whose indexes hold every tensor
+    it reads, each at its size.
+    """
+    found = []
+    if extra:
+        found.append(
+            f"{len(extra)} model tensors this run's model does not have, such as {list(extra[:5])}"
+        )
+    if resized:
+        examples = ", ".join(resized[:5])
+        found.append(f"{len(resized)} model tensors of another size, such as {examples}")
+    clauses = [f"holds {' and '.join(found)}"] if found else []
+    if missing:
+        clauses.append(
+            f"lacks {len(missing)} model tensors this run loads, such as {list(missing[:5])}"
+        )
+    route = ""
+    if offer_override:
+        route = (
+            ", or, to start this model from the tensors it shares with the checkpoint and leave "
+            "the others unread, set checkpoint.ignore_extra_model_tensors = true"
+        )
+    return (
+        f"{where} {' and '.join(clauses)}, so it was saved from another model than this run "
+        "builds (another model config, plugins list or component), and nothing is loaded. Resume "
+        f"or warm start it with the model it was saved from{route}."
+    )
+
+
+def _read_metadata(ckpt_dir: Path) -> dict[str, Any]:
+    """Return the JSON object a checkpoint's ``metadata.json`` holds.
+
+    Raises:
+        ValueError: ``metadata.json`` is absent or cannot be read, or does not hold a JSON
+            object.
     """
     metadata_path = ckpt_dir / _METADATA_FILE
     if not metadata_path.exists():
-        return {}
+        raise ValueError(f"{ckpt_dir} has no {_METADATA_FILE}")
     try:
         meta = json.loads(metadata_path.read_text())
     except (OSError, ValueError) as e:
@@ -481,6 +585,17 @@ def _read_metadata(ckpt_dir: Path) -> dict[str, Any]:
     if not isinstance(meta, dict):
         raise ValueError(f"{metadata_path} does not hold a JSON object")
     return meta
+
+
+def _metadata_outcome(ckpt_dir: Path) -> _MetadataOutcome:
+    """A read of a checkpoint's ``metadata.json``: the JSON object it holds, or why there is
+    none, as ``(None, reason)``, the file being absent, unreadable or not a JSON object."""
+    try:
+        return _read_metadata(ckpt_dir), None
+    except ValueError as e:
+        return None, str(e)
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
 
 
 def _recorded_weight_decay_scope(meta: Mapping[str, Any], metadata_path: Path) -> str:
@@ -499,6 +614,26 @@ def _recorded_weight_decay_scope(meta: Mapping[str, Any], metadata_path: Path) -
             f"{WEIGHT_DECAY_SCOPES}"
         )
     return scope
+
+
+def _recorded_step(meta: Mapping[str, Any]) -> int | None:
+    """The step a checkpoint's metadata ``meta`` records, None unless a non-negative integer."""
+    step = meta.get("step")
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        return None
+    return step
+
+
+def _fresh_optimizer_route(ckpt_dir: Path) -> str:
+    """How to continue from ``ckpt_dir`` with a fresh optimizer, as a refusal names it."""
+    return (
+        f"continue from the checkpoint with a fresh optimizer: "
+        f"checkpoint.load_path={str(ckpt_dir)!r} with "
+        f'checkpoint.exclude_from_loading=["optimizer"] (add "train_state" to also restart the '
+        f"step, schedule and data position) and a checkpoint.dir that holds no checkpoint, "
+        f"since training auto-resumes from a checkpoint there in place of load_path, optimizer "
+        f"state included."
+    )
 
 
 @contextlib.contextmanager
@@ -645,11 +780,32 @@ class _NeverSteppedStatePlanner(DefaultLoadPlanner):
     ) -> None:
         optim_state = state_dict.get("optimizer")
         if optim_state is not None and metadata is not None:
-            fqns = set(optim_state["state"])
-            self.never_stepped = _params_recorded_never_stepped(fqns, metadata.state_dict_metadata)
-            for fqn in self.never_stepped | (self.left_out & fqns):
+            self.never_stepped, unread = self._unread(optim_state, metadata.state_dict_metadata)
+            for fqn in unread:
                 del optim_state["state"][fqn]
         super().set_up_planner(state_dict, metadata, is_coordinator)
+
+    def read_state(self, state_dict: STATE_DICT_TYPE, saved_keys: Iterable[str]) -> STATE_DICT_TYPE:
+        """``state_dict`` as ``set_up_planner`` leaves it to read from an index of ``saved_keys``.
+
+        ``state_dict`` itself is left as it is.
+
+        Raises:
+            ValueError: A parameter the save recorded as never stepped has saved state too.
+        """
+        optim_state = state_dict.get("optimizer")
+        if optim_state is None:
+            return state_dict
+        _, unread = self._unread(optim_state, saved_keys)
+        kept = {fqn: value for fqn, value in optim_state["state"].items() if fqn not in unread}
+        return {**state_dict, "optimizer": {**optim_state, "state": kept}}
+
+    def _unread(
+        self, optim_state: Mapping[str, Any], saved_keys: Iterable[str]
+    ) -> tuple[set[str], set[str]]:
+        fqns = set(optim_state["state"])
+        never_stepped = _params_recorded_never_stepped(fqns, saved_keys)
+        return never_stepped, never_stepped | (self.left_out & fqns)
 
 
 def _restore_never_stepped(
@@ -791,9 +947,12 @@ def _check_saved_state_matches(
             f"{where} holds another optimizer's state for {len(moved)} parameters: "
             f"{moved[:8]}. {first} was saved with "
             f"{sorted(saved[first])} and is now kept with {sorted(kept[first])}: its optimizer "
-            "changed since the save, e.g. optimizer.name or optimizer.muon_router changed, "
-            "or Muon used to orthogonalize it before it routed parameters by module. "
-            "To continue from these weights with a fresh optimizer, set "
+            "changed since the save, e.g. optimizer.name, optimizer.muon_router or "
+            "optimizer.muon_packed_experts changed, or Muon used to orthogonalize it before "
+            "it routed parameters by module. A packed-MoE Muon checkpoint saved before "
+            "optimizer.muon_packed_experts existed holds AdamW state for the packed expert "
+            "weights: set optimizer.muon_packed_experts = false to resume it as it was saved. "
+            "To continue from these weights with a fresh optimizer instead, set "
             "checkpoint.load_path to this checkpoint and checkpoint.exclude_from_loading = "
             '["optimizer"], with a checkpoint.dir that holds no checkpoint yet.'
         )
@@ -943,6 +1102,229 @@ def _fit_saved_optimizer(
     return taken
 
 
+def _saved_param_groups(dcp_dir: Path, saved_keys: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Read every optimizer param group of the DCP checkpoint in ``dcp_dir``, in saved order.
+
+    Each group holds its saved settings and ``params``, the names of the parameters it held.
+    ``saved_keys`` is the checkpoint's index. The read is this rank's alone, outside any
+    process group, so no other rank waits on it.
+    """
+    entries = {
+        key: torch.empty(meta.size, dtype=meta.properties.dtype)
+        if isinstance(meta, TensorStorageMetadata)
+        else None
+        for key, meta in saved_keys.items()
+        if key.startswith(_OPTIM_PARAM_GROUPS_PREFIX)
+    }
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "torch.distributed is disabled", UserWarning)
+        dcp.load(entries, checkpoint_id=str(dcp_dir), no_dist=True)
+    groups: dict[int, dict[str, Any]] = {}
+    for key, value in entries.items():
+        index, _, name = key.removeprefix(_OPTIM_PARAM_GROUPS_PREFIX).partition(".")
+        groups.setdefault(int(index), {})[name] = value
+    return [groups.get(index, {}) for index in range(max(groups, default=-1) + 1)]
+
+
+def _stage_group_refusal(where: Path, found: str) -> RuntimeError:
+    """Why a pipeline stage refuses the optimizer state of ``where``, saved without PP."""
+    return RuntimeError(
+        f"{where} was saved without pipeline parallelism, and {found}. Each param group of a "
+        "pipeline stage takes the settings of the saved group that holds its parameters, so "
+        "every group must hold parameters of one saved group, and no two groups of the same "
+        "one: build the stage's optimizer as the checkpoint's was built (the same optimizer, "
+        f"weight_decay_scope and parameters trained), or {_fresh_optimizer_route(where)}"
+    )
+
+
+def _stage_group_sources(
+    stage_groups: Sequence[Sequence[str]],
+    saved_groups: Sequence[Mapping[str, Any]],
+    left_out: Container[str],
+    where: Path,
+) -> list[int]:
+    """The saved param group each param group of a pipeline stage loads its settings from.
+
+    ``where`` was saved without pipeline parallelism, so its groups are the whole model's, and
+    a stage's group holds part of one, not always at that group's position: Muon keeps no empty
+    group, so a stage that holds neither the token embedding nor the output head has no AdamW
+    group of theirs before its group of norms. Each group of the stage takes the saved group
+    that lists its parameters, and a group that holds none, or only names in ``left_out``, the
+    saved group in its own position when that one is empty.
+
+    Args:
+        stage_groups: The parameter names of each of the stage's param groups.
+        saved_groups: The checkpoint's param groups (see ``_saved_param_groups``).
+        left_out: Names the saved optimizer did not hold, which no saved group lists.
+        where: The checkpoint directory, named in the errors.
+
+    Returns:
+        The position of the saved group that each of the stage's groups takes.
+
+    Raises:
+        RuntimeError: No saved group lists some of a group's parameters, several list them, two
+            of the stage's groups take the same saved group, or a group without such parameters
+            has no empty saved group in its position.
+    """
+    holders = {
+        name: index for index, group in enumerate(saved_groups) for name in group.get("params", ())
+    }
+    sources: list[int] = []
+    for index, names in enumerate(stage_groups):
+        held = [name for name in names if name not in left_out]
+        unlisted = [name for name in held if name not in holders]
+        found = sorted({holders[name] for name in held if name in holders})
+        if unlisted:
+            raise _stage_group_refusal(
+                where,
+                f"none of the checkpoint's param groups lists {len(unlisted)} parameters of "
+                f"this stage's param group {index}, such as {unlisted[:5]}",
+            )
+        if len(found) > 1:
+            raise _stage_group_refusal(
+                where,
+                f"the parameters of this stage's param group {index} are in the checkpoint's "
+                f"param groups {found}",
+            )
+        if not found:
+            if index >= len(saved_groups) or saved_groups[index].get("params"):
+                raise _stage_group_refusal(
+                    where,
+                    f"this stage's param group {index} holds no parameter the saved optimizer "
+                    f"held, and the checkpoint has no empty param group {index}",
+                )
+            found = [index]
+        if found[0] in sources:
+            raise _stage_group_refusal(
+                where,
+                f"this stage's param groups {sources.index(found[0])} and {index} both hold "
+                f"parameters of the checkpoint's param group {found[0]}",
+            )
+        sources.append(found[0])
+    return sources
+
+
+def _keys_for_stage(saved_keys: Mapping[str, Any], sources: Sequence[int]) -> dict[str, Any]:
+    """``saved_keys`` with the param group at each of ``sources`` renumbered as the stage's group.
+
+    The group at ``sources[k]`` is listed as group ``k``, and a group no group of the stage takes
+    is not listed, so the checks of ``_fit_saved_optimizer`` read the checkpoint as holding the
+    stage's param groups.
+    """
+    renumbered = {str(source): str(index) for index, source in enumerate(sources)}
+    keys: dict[str, Any] = {}
+    for key, meta in saved_keys.items():
+        if not key.startswith(_OPTIM_PARAM_GROUPS_PREFIX):
+            keys[key] = meta
+            continue
+        group, _, name = key.removeprefix(_OPTIM_PARAM_GROUPS_PREFIX).partition(".")
+        if group in renumbered:
+            keys[f"{_OPTIM_PARAM_GROUPS_PREFIX}{renumbered[group]}.{name}"] = meta
+    return keys
+
+
+def _stage_view(
+    dcp_dir: Path,
+    saved_keys: Mapping[str, Any],
+    stage_groups: Sequence[Sequence[str]],
+    left_out: Container[str],
+    saved_modules: Sequence[str | None] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], Sequence[str | None] | None]:
+    """How a pipeline stage loads the optimizer of a checkpoint saved without PP.
+
+    Reads the checkpoint's param groups (see ``_saved_param_groups``) and gives each of the
+    stage's groups the saved group that holds its parameters (see ``_stage_group_sources``).
+
+    Args:
+        dcp_dir: The checkpoint, saved without pipeline parallelism.
+        saved_keys: Its DCP index.
+        stage_groups: The parameter names of each of the stage's param groups.
+        left_out: Names the saved optimizer did not hold.
+        saved_modules: The module each saved group names, as its ``metadata.json`` records
+            them, or None.
+
+    Returns:
+        The param groups the stage loads, each the saved group one of its groups takes, with
+        every setting saved, of which ``_keep_stage_settings`` keeps the stage group's own, and
+        the stage's own parameters of the names saved; ``saved_keys`` with those groups
+        renumbered in the stage's order (see ``_keys_for_stage``); and ``saved_modules`` in
+        that order, or as given when it does not name one module per saved group.
+
+    Raises:
+        RuntimeError: The stage's groups cannot take saved groups (see
+            ``_stage_group_sources``).
+    """
+    saved_groups = _saved_param_groups(dcp_dir, saved_keys)
+    sources = _stage_group_sources(stage_groups, saved_groups, left_out, dcp_dir)
+    names = {name for group in stage_groups for name in group}
+    loaded = [
+        {
+            **saved_groups[source],
+            "params": [name for name in saved_groups[source].get("params", ()) if name in names],
+        }
+        for source in sources
+    ]
+    if saved_modules is not None and len(saved_modules) == len(saved_groups):
+        saved_modules = [saved_modules[source] for source in sources]
+    return loaded, _keys_for_stage(saved_keys, sources), saved_modules
+
+
+def _keep_stage_settings(
+    template_groups: Sequence[Mapping[str, Any]], loaded: list[dict[str, Any]], where: Path
+) -> None:
+    """Keep in each param group a pipeline stage loads the settings of its own group alone.
+
+    ``loaded`` holds the saved group each of the stage's groups takes (see ``_stage_view``),
+    in the order of ``template_groups``, the stage's own groups once ``_fit_saved_optimizer``
+    has dropped the keys their checkpoint predates (see ``_drop_legacy_group_keys``). A load
+    without pipeline parallelism reads each group through its own group's keys, so a setting
+    the save lacks fails it and one only the save has stays unread; a stage's load does the
+    same here.
+
+    Raises:
+        RuntimeError: A saved group lacks a setting of the stage's group that takes it.
+    """
+    for index, (group, taken) in enumerate(zip(template_groups, loaded, strict=True)):
+        missing = sorted(set(group) - set(taken))
+        if missing:
+            raise RuntimeError(
+                f"{where} was saved without pipeline parallelism, and the saved param group "
+                f"this stage's param group {index} takes has no {missing}, which this "
+                "stage's group has, as when the optimizer gained a setting since the save. "
+                "Build the stage's optimizer as the checkpoint's was built, or "
+                f"{_fresh_optimizer_route(where)}"
+            )
+        loaded[index] = {key: taken[key] for key in group}
+
+
+def _check_stage_state_saved(
+    names: Iterable[str], saved_keys: Iterable[str], left_out: Container[str], where: Path
+) -> None:
+    """Refuse a stage's load of a checkpoint without state or a record for one of ``names``.
+
+    A checkpoint written before the save recorded the parameters held without state has
+    neither for a parameter that never stepped. DCP's read of the stage's shards would fail
+    on that stage alone, so the stage refuses it here instead, while every rank still agrees,
+    before any read. Names in ``left_out`` are the ones a freeze stage unfreezes, which
+    resume without state.
+
+    Raises:
+        RuntimeError: The checkpoint holds neither optimizer state nor a never-stepped record
+            for a name in ``names`` outside ``left_out``.
+    """
+    unsaved = sorted(
+        name for name in _params_the_save_left_out(names, saved_keys) if name not in left_out
+    )
+    if unsaved:
+        raise RuntimeError(
+            f"{where} was saved without pipeline parallelism, and holds neither optimizer "
+            f"state nor a never-stepped record for {len(unsaved)} parameters of this stage, "
+            f"such as {unsaved[:5]}, as a checkpoint saved before that record was kept holds "
+            "a parameter that never stepped, so the read would fail on this stage alone. "
+            f"Instead, {_fresh_optimizer_route(where)}"
+        )
+
+
 def _load_train_state(path: Path) -> dict[str, Any]:
     """Load ``train_state.pt`` under an explicit trust boundary.
 
@@ -997,8 +1379,15 @@ def _string_fields(fields: object) -> bool:
     )
 
 
-def _replace_file(path: Path, text: str) -> None:
-    """Replace ``path`` with ``text`` atomically: a temp file beside it, then a rename over it.
+def _replace_file(path: Path, content: str | Callable[[IO[bytes]], object]) -> None:
+    """Replace ``path`` atomically: a temp file beside it, synced, then a rename over it.
+
+    ``content`` is the text to write, or a function that writes the bytes into the open temp
+    file, as ``partial(torch.save, obj)`` does. The temp file, ``.<name>.<32 hex digits>.tmp``,
+    is flushed and fsynced before the rename, so a crash or a kill leaves the old file or the new
+    one, never a torn one. The rename survives a crash once the caller syncs the directory (see
+    ``_sync_dir``). A write that raises removes the temp file; one that a ``SIGKILL`` cuts short
+    leaves it, for ``_remove_stale_temp_files`` to remove.
 
     An existing file keeps its mode, and its replacement is never readable more widely while it is
     written; a new one gets the mode a plain write would give it.
@@ -1010,16 +1399,113 @@ def _replace_file(path: Path, text: str) -> None:
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "wb") as f:
             if mode is not None:
                 os.fchmod(f.fileno(), mode)
-            f.write(text)
+            if isinstance(content, str):
+                f.write(content.encode())
+            else:
+                content(f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+_DIR_SYNC_REFUSALS = frozenset(
+    {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EBADF}
+)
+
+
+def _sync_dir(directory: Path) -> None:
+    """fsync ``directory``, so the names renamed or created in it survive a crash; never raises.
+
+    Best effort: a filesystem that refuses to sync a directory, with ``EINVAL`` or ``ENOTSUP``
+    for example, is logged at debug level, and any other error as a warning, since what the
+    sync makes durable has happened either way.
+    """
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        log = logger.debug if e.errno in _DIR_SYNC_REFUSALS else logger.warning
+        log(f"Could not fsync directory {directory}: {e}")
+
+
+def _sync_checkpoint_dirs(ckpt_dir: Path) -> None:
+    """``_sync_dir`` each stage directory of ``ckpt_dir``, then ``ckpt_dir``; never raises.
+
+    DCP renames its ``.metadata`` into place and creates its shards without syncing their
+    directory, ``ckpt_dir`` or under pipeline parallelism each ``pp{k}`` in it, and rank 0
+    renames ``train_state.pt`` and ``metadata.json`` into ``ckpt_dir`` without syncing it.
+    """
+    with contextlib.suppress(OSError):
+        for stage in [d for d in ckpt_dir.iterdir() if d.name.startswith("pp") and d.is_dir()]:
+            _sync_dir(stage)
+    _sync_dir(ckpt_dir)
+
+
+_STEP_DIR_NAME = re.compile(r"step_([0-9]+)")
+
+
+def _step_dirs(base: Path) -> list[tuple[int, Path]]:
+    """The checkpoint directories in ``base``, as ``(step, path)`` pairs sorted by step.
+
+    Only a directory whose whole name is ``step_`` followed by ASCII digits counts, so an entry
+    such as ``step_best`` or ``step_3_old`` is never read as a step.
+    """
+    found: list[tuple[int, Path]] = []
+    for entry in base.iterdir():
+        match = _STEP_DIR_NAME.fullmatch(entry.name)
+        if match is not None and entry.is_dir():
+            found.append((int(match.group(1)), entry))
+    return sorted(found)
+
+
+_LATEST_TEMP_NAME = re.compile(r"latest\..+-[0-9]+-[0-9a-f]{32}\.tmp")
+_SIDECAR_TEMP_NAME = re.compile(
+    rf"\.(?:{re.escape(_TRAIN_STATE_FILE)}|{re.escape(_METADATA_FILE)})\.[0-9a-f]{{32}}\.tmp"
+)
+
+
+def _remove_stale_temp_files(base: Path) -> None:
+    """Remove the temp files that saves killed mid-write left in ``base``; never raises.
+
+    A ``SIGKILL``, or a node going down, stops ``_replace_file`` before it removes its temp file
+    and ``_commit_latest`` before it removes its temp link. Only those names are removed:
+    ``.train_state.pt.<hex>.tmp`` and ``.metadata.json.<hex>.tmp`` at the top of each ``step_N``
+    directory (see ``_step_dirs``), and ``latest.<host>-<pid>-<hex>.tmp`` in ``base``, each logged
+    at INFO. A ``step_N`` that is a link is skipped, since it can lead into another run's
+    directory. A directory that cannot be listed, or a file that cannot be removed, is logged as a
+    warning and the rest are swept. Only the run that owns ``base`` may call this, since a live
+    save of another run would lose its temp file.
+    """
+    try:
+        step_dirs = [d for _, d in _step_dirs(base) if not d.is_symlink()]
+    except OSError as e:
+        logger.warning(f"Could not list {base} for the temp files of killed saves: {e}")
+        return
+    listings = [(base, _LATEST_TEMP_NAME)] + [(d, _SIDECAR_TEMP_NAME) for d in step_dirs]
+    stale: list[Path] = []
+    for directory, name in listings:
+        try:
+            stale += [path for path in directory.iterdir() if name.fullmatch(path.name)]
+        except OSError as e:
+            logger.warning(f"Could not list {directory} for the temp files of killed saves: {e}")
+    for path in stale:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            logger.warning(f"Could not remove {path}, left by a killed save: {e}")
+            continue
+        logger.info(f"Removed {path}, a temp file left by a save that was killed")
 
 
 def _remove_tree(path: Path, lock: threading.Lock, delays: Iterator[float]) -> None:
@@ -1087,6 +1573,17 @@ class CheckpointManager:
         config: Checkpoint configuration.
         model: The model (FSDP-wrapped or plain).
         optimizer: The optimizer.
+        pp_rank: This rank's pipeline stage, None without pipeline parallelism. Each stage
+            saves its DCP shards in ``pp{pp_rank}/`` of the checkpoint (see
+            ``kempnerforge.checkpoint.layout``), through ``process_group``.
+        pp_size: The run's pipeline degree, which needs ``pp_rank``. Every save then records
+            it in ``metadata.json`` as ``pp``. A load refuses, with a ``ValueError`` on every
+            rank before anything is loaded, a stage checkpoint of another degree: one that
+            records its degree, or, saved before the record existed, holds another number of
+            stage directories. Without it, the degree is neither recorded nor compared. A
+            pipeline-parallel run loads its stage's model weights and optimizer state from a
+            checkpoint saved without pipeline parallelism, and a run without pipeline
+            parallelism refuses a stage checkpoint (see ``load``).
         dp_info: This rank's ``(dp_rank, dp_size)``, the data partition its
             loader reads. Recorded with the per-rank loader/RNG state and
             checked on load, so a resume under a different data-parallel
@@ -1097,8 +1594,9 @@ class CheckpointManager:
             rank raises ``ValueError`` on every rank, before anything is loaded, when the
             checkpoint was saved under a different scope. A checkpoint that holds no optimizer
             state, such as a converted one or one saved before the first step, loads under any
-            scope with a fresh optimizer. A checkpoint that does not record a scope counts as
-            ``"exclude_norms_and_biases"``.
+            scope with a fresh optimizer. A checkpoint whose ``metadata.json`` records no scope
+            counts as ``"exclude_norms_and_biases"``, and one without the file is refused, since
+            it records nothing.
         lr_multipliers: The run's ``optimizer.lr_multipliers``. When set, every save records
             a non-empty one in ``metadata.json``, with the patterns of its modules and, without
             pipeline parallelism, the module each optimizer param group names. A load of a
@@ -1106,7 +1604,7 @@ class CheckpointManager:
             rank when it restores the checkpoint's optimizer state on any rank, before anything
             is loaded, or the scheduler state in its ``train_state.pt``, before anything from
             that file is restored. A load that restores neither, such as a weights-only warm
-            start (``exclude_keys=["optimizer", "train_state"]``), goes ahead without reading
+            start (``exclude_keys=["optimizer", "train_state"]``), goes ahead without checking
             the record. A checkpoint that records none counts as saved without multipliers.
             One whose ``metadata.json`` cannot be read, or holds an invalid record, is refused
             the same way when multipliers are set; without them it loads as one saved without
@@ -1120,7 +1618,9 @@ class CheckpointManager:
             Required for every module ``lr_multipliers`` lists.
         group_timeout_sec: Collective timeout of the gloo group the manager creates to order
             its saves across ranks, ``distributed.nccl_timeout_sec`` in training. None leaves
-            PyTorch's default.
+            PyTorch's default. It also bounds the agreement that follows each wait for an
+            async write, so with ``checkpoint.wait_timeout_sec`` a rank that never reaches it
+            cannot hold the others there longer.
     """
 
     def __init__(
@@ -1135,12 +1635,18 @@ class CheckpointManager:
         lr_multipliers: Mapping[str, float] | None = None,
         module_patterns: Mapping[str, Sequence[str]] | None = None,
         group_timeout_sec: float | None = None,
+        pp_size: int | None = None,
     ) -> None:
         self._dp_info = dp_coordinates(dp_info) if dp_info is not None else None
         if dp_info is not None and self._dp_info is None:
             raise ValueError(
                 f"dp_info must be (dp_rank, dp_size) ints with 0 <= dp_rank < dp_size, "
                 f"got {dp_info!r}"
+            )
+        if pp_size is not None and (pp_rank is None or not 0 <= pp_rank < pp_size):
+            raise ValueError(
+                f"pp_size needs a pp_rank with 0 <= pp_rank < pp_size, got pp_rank={pp_rank!r} "
+                f"and pp_size={pp_size!r}"
             )
         self.config = config
         self.model = model
@@ -1152,9 +1658,12 @@ class CheckpointManager:
         self.base_dir = Path(config.dir)
         self._rank = dist.get_rank() if dist.is_initialized() else 0
         self._world_size = dist.get_world_size() if dist.is_initialized() else 1
-        self._async_ckpt = AsyncCheckpointer(mode=config.async_mode)
+        self._async_ckpt = AsyncCheckpointer(
+            mode=config.async_mode, wait_timeout_sec=config.wait_timeout_sec
+        )
         self._process_group = process_group
         self._pp_rank = pp_rank
+        self._pp_size = pp_size
         self._weight_decay_scope = weight_decay_scope
         self._lr_multipliers = None if lr_multipliers is None else dict(lr_multipliers)
         listed = sorted(self._lr_multipliers or ())
@@ -1168,6 +1677,8 @@ class CheckpointManager:
         self._pending_dataloader_carried = False
         self._pending_dataloader_missing = False
         self._restored_extra: dict[str, Any] = {}
+        self._restored_optimizer = False
+        self._resumed_step: int | None = None
         self._pending_finalize: tuple[int, Path] | None = None
         self._inflight_dir: Path | None = None
         self._tracking_source: TrackingSource | None = None
@@ -1193,9 +1704,36 @@ class CheckpointManager:
         """DCP shard directory for a checkpoint (per-stage subdir under PP)."""
         return ckpt_dir / f"pp{self._pp_rank}" if self._pp_rank is not None else ckpt_dir
 
-    def _dcp_complete(self, ckpt_dir: Path) -> bool:
-        """True once DCP has written its `.metadata` (all shards durable)."""
-        return (self._dcp_dir(ckpt_dir) / _DCP_METADATA_FILE).exists()
+    def _shard_dir(self, ckpt_dir: Path, layout: SavedLayout | None) -> Path:
+        """The directory this rank reads ``ckpt_dir``'s DCP shards from, given its saved layout.
+
+        ``layout`` is the one rank 0 found (see ``_agreed_load_dir``), so every rank takes the
+        same branch. A flat checkpoint is read at its top, also by a pipeline stage, which
+        loads its own layers and their optimizer state from it, and a stage checkpoint in this
+        rank's ``pp{k}/``. With no layout, the shards are read where this run's own layout keeps
+        them.
+
+        Raises:
+            ValueError: ``layout`` is a stage layout, and this run has no pipeline parallelism
+                or a pipeline degree, ``pp_size``, other than the checkpoint's.
+        """
+        if layout is None:
+            return self._dcp_dir(ckpt_dir)
+        if layout.flat:
+            return ckpt_dir
+        if self._pp_rank is None:
+            raise ValueError(
+                f"{ckpt_dir} was {layout.describe()}, and this run has no pipeline parallelism, "
+                f"so it reads one DCP index at the top of the checkpoint. "
+                f"{_weights_route(ckpt_dir)}"
+            )
+        if self._pp_size is not None and layout.stages != self._pp_size:
+            raise ValueError(
+                f"{ckpt_dir} was {layout.describe()}, and this run has pp={self._pp_size}: each "
+                f"stage reads the stage directory of its own number, and another degree gives "
+                f"each stage other layers. {_weights_route(ckpt_dir)}"
+            )
+        return stage_dir(ckpt_dir, self._pp_rank)
 
     def _commit_latest(self, step: int, ckpt_dir: Path) -> None:
         """Atomically point `latest` at a now-durable checkpoint, register it, then prune.
@@ -1206,9 +1744,12 @@ class CheckpointManager:
         one the checkpoint is committed, so an error while pruning is logged and
         the next commit prunes again. The new link is made under a temporary name of
         this host, process and call, so no other writer shares it, and is removed if
-        the rename fails.
+        the rename fails. The checkpoint's directories are synced before the rename, so
+        what DCP and ``_write_train_state`` put there survives a crash once `latest` names
+        it, and the base directory after it, so the rename does (see ``_sync_dir``).
         """
         latest = self._latest_link()
+        _sync_checkpoint_dirs(ckpt_dir)
         tag = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex}"
         tmp_link = latest.with_name(f"{latest.name}.{tag}.tmp")
         tmp_link.symlink_to(ckpt_dir.name)
@@ -1217,6 +1758,7 @@ class CheckpointManager:
         except BaseException:
             tmp_link.unlink(missing_ok=True)
             raise
+        _sync_dir(latest.parent)
         logger.info(f"Checkpoint committed: {ckpt_dir} (step={step})")
         self._register_committed(step, ckpt_dir)
         try:
@@ -1229,12 +1771,15 @@ class CheckpointManager:
 
         Rank 0 records the run in ``<dir>/.owner`` (see ``claim_checkpoint_dir``), and
         every rank raises when that fails, so two live runs never share the directory.
-        Every rank must call this.
+        Once the directory is this run's, rank 0 removes the temp files that saves killed
+        mid-write left in it (see ``_remove_stale_temp_files``). Every rank must call this.
         """
         claims: list[str] = []
         error: BaseException | None = None
         if self._rank == 0:
             error = _attempt(lambda: claims.append(claim_checkpoint_dir(self.base_dir)))
+            if error is None:
+                error = _attempt(_remove_stale_temp_files, self.base_dir)
         self.agree(error, "Checkpoint directory claim")
         self._claim = claims[0] if claims else None
 
@@ -1245,7 +1790,10 @@ class CheckpointManager:
             self._claim = None
 
     def _drain_pending_finalize(
-        self, overwriting: Path | None = None, error: BaseException | None = None
+        self,
+        overwriting: Path | None = None,
+        error: BaseException | None = None,
+        agreed: bool = False,
     ) -> BaseException | None:
         """Commit a deferred async checkpoint once its flush is durable.
 
@@ -1259,6 +1807,10 @@ class CheckpointManager:
         save's flush is rewriting, is dropped uncommitted and unregistered;
         that save's own deferred commit points `latest` at it and registers it.
 
+        With ``agreed`` the ranks have already agreed that every rank's flush
+        ended well, as ``save()`` does before its own write (see
+        ``_agree_to_write``), so no stage agreement runs.
+
         Returns the error this rank still has to report: ``error``, or the one
         rank 0's commit raised.
         """
@@ -1266,7 +1818,8 @@ class CheckpointManager:
             return error
         step, ckpt_dir = self._pending_finalize
         self._pending_finalize = None
-        self._await_every_stage(error)
+        if not agreed:
+            self._await_every_stage(error)
         if self._rank == 0 and error is None and ckpt_dir != overwriting:
             return _attempt(self._commit_latest, step, ckpt_dir)
         return error
@@ -1291,10 +1844,86 @@ class CheckpointManager:
         """
         agree_across_ranks(error, what, group=self._sync_group)
 
+    def _agree_to_write(
+        self, error: BaseException | None, flush_error: BaseException | None
+    ) -> None:
+        """Agree, before any rank dispatches a save's DCP write, that every rank can make it.
+
+        Every rank passes what its part of the save raised so far: ``error`` from creating
+        the checkpoint's directories or building the state DCP writes (see
+        ``_prepare_save``), and ``flush_error`` from the wait for its previous async write.
+        One all-reduce on the manager's gloo group tells every rank which ranks failed, and
+        whether any rank's previous write did, so a failure on one rank stops every rank
+        before DCP's collectives, which that rank would never join.
+
+        On a failure every rank first settles the checkpoint still waiting for its
+        ``latest`` commit: rank 0 commits it when every rank's write of it ended well, and
+        it is dropped when any rank's failed, or was still running when the wait for it ran
+        out of ``checkpoint.wait_timeout_sec`` (``CheckpointWriteTimeout``). Then a rank with
+        an error re-raises its own, and every other rank raises a ``RuntimeError`` naming the
+        ranks that failed (see ``agree``). If the all-reduce itself raises, that checkpoint
+        stays pending, and a rank with an error still raises its own, with the all-reduce's
+        failure in a note (see ``run_keeping_own_error``).
+        """
+        own = error if error is not None else flush_error
+        if error is not None and flush_error is not None:
+            logger.warning(
+                f"The previous async checkpoint write also failed on this rank: "
+                f"{type(flush_error).__name__}: {_error_text(flush_error)}"
+            )
+        failed: list[int] = []
+        flush_failed = flush_error is not None
+        if dist.is_initialized():
+            flags = torch.zeros(2, dist.get_world_size(self._sync_group), dtype=torch.int32)
+            rank = dist.get_rank(self._sync_group)
+            flags[0, rank] = int(own is not None)
+            flags[1, rank] = int(flush_failed)
+            run_keeping_own_error(
+                lambda: dist.all_reduce(flags, group=self._sync_group), own, "Checkpoint save"
+            )
+            failed = flags[0].nonzero().flatten().tolist()
+            flush_failed = bool(flags[1].any())
+        if own is None and not failed:
+            return
+        if flush_failed:
+            self._pending_finalize = None
+        else:
+            commit_error = self._drain_pending_finalize(agreed=True)
+            if commit_error is not None:
+                logger.warning(
+                    f"Could not commit the previous checkpoint after a save failed before its "
+                    f"write: {type(commit_error).__name__}: {_error_text(commit_error)}"
+                )
+        if own is not None:
+            raise own
+        raise RuntimeError(f"Checkpoint save failed on ranks {failed}")
+
+    def _prepare_save(
+        self, ckpt_dir: Path, dcp_dir: Path
+    ) -> tuple[dict[str, Any], ExpertLayout | None]:
+        """Create ``ckpt_dir`` and ``dcp_dir``; return the state DCP writes there, and its layout.
+
+        This rank's part of ``save()`` before the write. It makes no collective call, so the
+        ranks agree on its outcome once (see ``_agree_to_write``). Under expert parallelism
+        each rank's experts are placed among all of them (see ``ExpertLayout``), and the
+        layout that placed them comes back with the state; otherwise the layout is ``None``.
+        """
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        dcp_dir.mkdir(parents=True, exist_ok=True)
+        dcp_state: dict[str, Any] = {"model": get_model_state_dict(self.model)}
+        if any(optimizer.state for optimizer in self.checkpointed_optimizers):
+            optim_state = get_optimizer_state_dict(self.model, self.checkpointed_optimizers)
+            dcp_state["optimizer"] = optim_state
+            dcp_state[_NEVER_STEPPED_KEY] = _never_stepped_record(optim_state)
+        layout = expert_layout(self.model)
+        if layout is not None:
+            dcp_state = layout.to_global(dcp_state)
+        return dcp_state, layout
+
     def _present_experts(
         self,
         dcp_state: dict[str, Any],
-        load_from: Path | None = None,
+        load_from: Path,
         saved_keys: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], ExpertLayout | None]:
         """``dcp_state`` as the checkpoint holds it, and the layout that translated it.
@@ -1302,26 +1931,172 @@ class CheckpointManager:
         Under expert parallelism each rank's experts are placed among all of them (see
         ``ExpertLayout``); otherwise ``dcp_state`` comes back with ``None``. Before a load
         from ``load_from``, a checkpoint whose MoE layers hold fewer experts than the
-        model's is refused (see ``check_saved_experts``), reading its DCP index unless
-        ``saved_keys`` holds it. Every rank must call this: they agree on the outcome
-        before DCP's collectives, so a rank that fails raises on every rank.
+        model's, or hold them in the other expert layout, packed or not, is refused (see
+        ``check_saved_experts``), reading its DCP index unless ``saved_keys`` holds it. Every
+        rank must call this: they agree on the outcome before DCP's collectives, so a rank
+        that fails raises on every rank.
         """
         layout = expert_layout(self.model)
-        check = load_from is not None and any(True for _ in moe_layers(self.model))
+        check = any(True for _ in moe_layers(self.model))
         if layout is None and not check:
             return dcp_state, None
 
         def present() -> dict[str, Any]:
             if check:
-                assert load_from is not None
                 saved = saved_keys or _dcp_keys(load_from)
                 check_saved_experts(self.model, saved, load_from)
             return layout.to_global(dcp_state) if layout is not None else dcp_state
 
         presented: list[dict[str, Any]] = []
-        what = "Checkpoint save" if load_from is None else "Checkpoint load"
-        self.agree(_attempt(lambda: presented.append(present())), what)
+        self.agree(_attempt(lambda: presented.append(present())), "Checkpoint load")
         return presented[0], layout
+
+    def _check_model_fits(
+        self,
+        dcp_state: STATE_DICT_TYPE,
+        every_rank: Iterable[str],
+        dcp_dir: Path,
+        restaged: bool,
+        saved_keys: Mapping[str, Any],
+        planner: _NeverSteppedStatePlanner,
+    ) -> None:
+        """Refuse, on every rank before any tensor is read, a checkpoint of another model.
+
+        ``dcp_state`` is the state a load reads from ``dcp_dir``, as the checkpoint holds it
+        (see ``_present_experts``), ``planner`` the planner it reads it with, and
+        ``every_rank`` names, as the checkpoint does, the experts that every expert-parallel
+        rank of this rank's layers holds. Every rank sends rank 0 the index it reads with the
+        global shape of each model entry, keyed as DCP's load planner reads the state it is
+        left with (see ``_NeverSteppedStatePlanner.read_state``) from that index (see
+        ``_held_model_entries``), which takes the index from ``saved_keys``, this rank's read
+        of ``dcp_dir``, or reads it when that is empty and the planner's layout depends on it.
+        Rank 0 reads each index once, or takes ``saved_keys``, and compares it with what the
+        ranks that read it load together: every expert-parallel rank's experts and, when
+        ``restaged``, every pipeline stage's layers. A model tensor the index holds that none
+        of them loads, as a deeper model's layer, a tensor of another size, or a tensor a rank
+        loads that the index lacks, as the router of an MoE layer that the checkpoint holds as
+        a dense one, refuses the load, and rank 0 broadcasts the verdict, so every rank raises
+        the same error or goes on. A pipeline stage that loads a checkpoint saved without
+        pipeline parallelism outside a process group holds only its own layers, so the tensors
+        the index holds beyond them are not counted. With
+        ``checkpoint.ignore_extra_model_tensors``, rank 0 warns of the tensors no rank loads,
+        which stay unread, and only a size change or a tensor an index lacks refuses. A refusal
+        names that flag only when the indexes hold every tensor the ranks load, each at its
+        size, so the flag would let the load through.
+
+        A rank that cannot list its entries still enters every collective, sending why in
+        their place, and rank 0 still broadcasts a verdict when comparing them fails, with why
+        in its place: the rank that failed raises its own error and every other rank a
+        ``RuntimeError`` naming it. If one of these collectives itself raises, a rank with an
+        error still raises its own, as rank 0 does its refusal, with the collective's failure
+        in a note (see ``run_keeping_own_error``).
+
+        Raises:
+            ValueError: The checkpoint does not fit the model.
+            Exception: On a rank that could not list its entries, or on rank 0 when comparing
+                them failed, that error.
+            RuntimeError: On every other rank, naming the ranks that failed; on every rank when
+                rank 0 could not read an index.
+        """
+        local_error: Exception | None = None
+        held: dict[str, tuple[int, ...] | None] | str
+        try:
+            held = _held_model_entries(
+                planner.read_state(dcp_state, saved_keys),
+                every_rank,
+                lambda: saved_keys or _dcp_keys(dcp_dir),
+            )
+        except Exception as e:
+            local_error = e
+            held = f"{type(e).__name__}: {_error_text(e)}"
+        mine = (str(dcp_dir), held)
+        distributed = dist.is_initialized()
+        gathered: list[Any] | None = [mine]
+        if distributed:
+            gathered = [None] * dist.get_world_size(self._sync_group) if self._rank == 0 else None
+            run_keeping_own_error(
+                lambda: dist.gather_object(mine, gathered, dst=0, group=self._sync_group),
+                local_error,
+                "Checkpoint load",
+            )
+        outcome: list[Exception | None] = [None]
+        comparison_error: Exception | None = None
+        if gathered is not None:
+            try:
+                known = {str(dcp_dir): saved_keys} if saved_keys else {}
+                outcome[0] = self._model_misfit_error(gathered, known, restaged and not distributed)
+            except Exception as e:
+                comparison_error = e
+                outcome[0] = RuntimeError(
+                    "Rank 0 could not compare the checkpoint with this run's model: "
+                    f"{type(e).__name__}: {_error_text(e)}"
+                )
+        if distributed:
+            own = local_error if local_error is not None else comparison_error
+            run_keeping_own_error(
+                lambda: dist.broadcast_object_list(outcome, src=0, group=self._sync_group),
+                own if own is not None else outcome[0],
+                "Checkpoint load",
+            )
+        for error in (local_error, comparison_error, outcome[0]):
+            if error is not None:
+                raise error
+
+    def _model_misfit_error(
+        self,
+        gathered: Sequence[tuple[str, Mapping[str, tuple[int, ...] | None] | str]],
+        known: Mapping[str, Mapping[str, Any]],
+        lone_stage: bool,
+    ) -> Exception | None:
+        """Rank 0's verdict for ``_check_model_fits``: the error every rank raises, or None.
+
+        ``gathered`` holds, by rank, each rank's index and the shapes of the model entries it
+        loads from it, or why it could not list them; ``known`` holds the indexes already read,
+        by directory. With ``lone_stage`` the entries are one pipeline stage's part of the
+        model the index holds, so tensors none of them loads are expected and not counted.
+        """
+        failed = {rank: held for rank, (_, held) in enumerate(gathered) if isinstance(held, str)}
+        if failed:
+            first = min(failed)
+            return RuntimeError(
+                f"Comparing the model with the checkpoint failed on ranks {sorted(failed)}: "
+                f"rank {first}: {failed[first]}"
+            )
+        listed = [(index, held) for index, held in gathered if not isinstance(held, str)]
+        held_by_index: dict[str, dict[str, tuple[int, ...] | None]] = {}
+        for index, held in listed:
+            merged = held_by_index.setdefault(index, {})
+            for key, shape in held.items():
+                if merged.get(key) is None:
+                    merged[key] = shape
+        verdicts: list[tuple[str, list[str], list[str], list[str]]] = []
+        for index, held in held_by_index.items():
+            try:
+                saved = known.get(index) or _dcp_keys(Path(index))
+            except Exception as e:
+                return RuntimeError(
+                    f"Rank 0 could not read the DCP index in {index} to compare it with this "
+                    f"run's model: {type(e).__name__}: {_error_text(e)}"
+                )
+            extra, resized, missing = _model_misfit(held, saved)
+            verdicts.append((index, [] if lone_stage else extra, resized, missing))
+        complete = not any(resized or missing for _, _, resized, missing in verdicts)
+        ignore_extra = self.config.ignore_extra_model_tensors
+        if complete and ignore_extra:
+            for index, extra, _, _ in verdicts:
+                if extra:
+                    logger.warning(
+                        f"{index} holds {len(extra)} model tensors this run's model does not "
+                        f"have, such as {extra[:5]}; they are left unread, since "
+                        "checkpoint.ignore_extra_model_tensors is set"
+                    )
+            return None
+        refusals = [
+            _misfit_message(Path(index), [] if ignore_extra else extra, resized, missing, complete)
+            for index, extra, resized, missing in verdicts
+            if (extra and not ignore_extra) or resized or missing
+        ]
+        return ValueError(" ".join(refusals)) if refusals else None
 
     def set_tracking_source(self, source: TrackingSource | None) -> None:
         """Record the logging runs ``source`` reports in every later ``metadata.json``.
@@ -1380,12 +2155,14 @@ class CheckpointManager:
         """``meta`` as JSON, plus the run's ``weight_decay_scope`` when the manager has one, its
         ``lr_multipliers`` and their ``lr_module_patterns`` when it has a non-empty one, with
         the module of each checkpointed param group as ``lr_group_modules`` when every rank
-        holds rank 0's groups, as without pipeline parallelism, and the live tracking runs when
-        the source can supply them.
+        holds rank 0's groups, as without pipeline parallelism, the pipeline degree as ``pp``
+        when the manager has one, and the live tracking runs when the source can supply them.
 
         Everything that depends on the source sits inside one guard: it runs on rank 0 alone,
         so a raise here would strand the other ranks. A bad source costs the ``tracking`` key.
         """
+        if self._pp_size is not None:
+            meta = {**meta, PP_DEGREE_KEY: self._pp_size}
         if self._weight_decay_scope is not None:
             meta = {**meta, "weight_decay_scope": self._weight_decay_scope}
         if self._lr_multipliers:
@@ -1434,9 +2211,9 @@ class CheckpointManager:
 
         The registrar's ``record``: callable from any thread, and it never raises. The file is read
         and replaced atomically under the sidecar lock, so a reader always sees a whole file and an
-        amend never overwrites a newer save of the step. Only an existing record in that step's own
-        sidecar is amended: a checkpoint removed since, or saved without that backend's record, is
-        skipped quietly.
+        amend never overwrites a newer save of the step, and its directory is synced after, so the
+        amend survives a crash. Only an existing record in that step's own sidecar is amended: a
+        checkpoint removed since, or saved without that backend's record, is skipped quietly.
         """
         path = ckpt_dir / _METADATA_FILE
         try:
@@ -1459,25 +2236,29 @@ class CheckpointManager:
                     for entry in tracking
                 ]
                 _replace_file(path, json.dumps(meta, indent=2))
+                _sync_dir(ckpt_dir)
         except Exception as e:
             logger.warning(
                 "Could not record the %s fields in %s: %s", backend, path, _error_text(e)
             )
 
     def _gather_rank_states(
-        self, dataloader: Any | None
+        self, dataloader: Any | None, error: BaseException | None
     ) -> tuple[dict[str, Any] | None, BaseException | None]:
         """Collect every rank's own loader/RNG payload into a versioned envelope.
 
         Collective: every rank calls it once per ``save()``, whatever its own part of
-        the save has raised so far. Uses the dedicated gloo group so the gather cannot
-        interleave with DCP collectives an in-flight async flush is issuing on the
-        default group from its background thread. Each rank captures and serializes
-        its payload before the gather, and a rank whose capture raises enters the
-        gather with no payload, so no rank is left waiting in it. Entries are keyed by
-        each payload's own global rank rather than by gather position, so the envelope
-        is correct under any group ordering. Each rank's ``dp_info`` rides along to
-        record the data-parallel layout.
+        the save has raised so far, which it passes as ``error``. Uses the dedicated gloo
+        group so the gather cannot interleave with DCP collectives an in-flight async
+        flush is issuing on the default group from its background thread. Each rank
+        captures and serializes its payload before the gather, and a rank whose capture
+        raises enters the gather with no payload, so no rank is left waiting in it.
+        Entries are keyed by each payload's own global rank rather than by gather
+        position, so the envelope is correct under any group ordering. Each rank's
+        ``dp_info`` rides along to record the data-parallel layout. If the gather itself
+        raises, a rank with ``error``, or else with an error from its own capture, still
+        raises that error, with the gather's failure in a note (see
+        ``run_keeping_own_error``).
 
         Returns:
             The envelope and ``None``; or ``None`` and the error this rank reports:
@@ -1495,7 +2276,11 @@ class CheckpointManager:
         gathered: list[Any] = [mine]
         if dist.is_initialized():
             gathered = [None] * self._world_size
-            dist.all_gather_object(gathered, mine, group=self._sync_group)
+            run_keeping_own_error(
+                lambda: dist.all_gather_object(gathered, mine, group=self._sync_group),
+                error if error is not None else capture_error,
+                "Checkpoint save",
+            )
         if capture_error is not None:
             return None, capture_error
         failed = sorted(int(rank) for rank, _, data in gathered if data is None)
@@ -1664,6 +2449,13 @@ class CheckpointManager:
     ) -> None:
         """Save a checkpoint at the given step.
 
+        A save of a step that is already saved writes into the same ``step_N``. Its
+        ``train_state.pt`` and ``metadata.json`` are replaced atomically, but DCP rewrites the
+        shard files in place, so a save killed during that write can leave a checkpoint that
+        does not load, under a ``latest`` that may name it. The training loop saves each step
+        at most once per run, and a run whose load resumed step 0 (see ``resumed_step``) does
+        not save step 0 again.
+
         An optimizer that evaluates at another point than it trains at, as schedule-free
         AdamW does, has the model saved at its evaluation point, the averaged weights ``x``,
         so every reader of the model entry alone gets them; the parameters are back at the
@@ -1679,11 +2471,21 @@ class CheckpointManager:
         so adding one means moving the swap back after staging completes.
 
         Under expert parallelism each EP rank holds a copy of every weight outside the
-        routed experts, and the copies can drift apart on GPU (#482). DCP writes each
-        chunk that several ranks hold from one of them, by default the one with the least
-        to write so far, which could join chunks of different copies into one tensor. An
-        EP save writes each such chunk from its lowest rank instead, so the checkpoint
-        holds one EP rank's copy whole.
+        routed experts. The training step keeps the copies equal, but a model stepped
+        without ``average_non_expert_grads_`` can hold copies that differ in the last
+        bits. DCP writes each chunk that several ranks hold from one of them, by default
+        the one with the least to write so far, which could join chunks of different
+        copies into one tensor. An EP save writes each such chunk from its lowest rank
+        instead, so the checkpoint holds one EP rank's copy whole.
+
+        Before any rank dispatches the write, every rank creates the checkpoint's directories,
+        builds the state DCP writes and waits for its previous async write, and the ranks
+        agree on the outcome (see ``_agree_to_write``). A failure on one rank, such as a full
+        disk at ``mkdir``, then raises on every rank at once: no rank writes this step, and
+        ``latest`` never names it. With ``checkpoint.wait_timeout_sec``, a previous write
+        still running when the wait for it runs out is such a failure: that rank raises
+        ``CheckpointWriteTimeout``, the previous checkpoint is never committed, and its
+        write stays pending.
 
         Args:
             step: Current training step.
@@ -1693,40 +2495,32 @@ class CheckpointManager:
             extra: Additional metadata.
         """
         ckpt_dir = self._checkpoint_dir(step)
-
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        self._inflight_dir = ckpt_dir
-
-        dcp_dir = ckpt_dir / f"pp{self._pp_rank}" if self._pp_rank is not None else ckpt_dir
-        dcp_dir.mkdir(parents=True, exist_ok=True)
+        dcp_dir = self._dcp_dir(ckpt_dir)
 
         with _evaluation_point(self.optimizer):
-            dcp_state: dict[str, Any] = {"model": get_model_state_dict(self.model)}
-            if any(optimizer.state for optimizer in self.checkpointed_optimizers):
-                optim_state = get_optimizer_state_dict(self.model, self.checkpointed_optimizers)
-                dcp_state["optimizer"] = optim_state
-                dcp_state[_NEVER_STEPPED_KEY] = _never_stepped_record(optim_state)
-            dcp_state, layout = self._present_experts(dcp_state)
+            prepared: list[tuple[dict[str, Any], ExpertLayout | None]] = []
+            error = _attempt(lambda: prepared.append(self._prepare_save(ckpt_dir, dcp_dir)))
+            flush_error = _attempt(self._async_ckpt.wait)
+            self._agree_to_write(error, flush_error)
+            dcp_state, layout = prepared[0]
+            self._inflight_dir = ckpt_dir
             save = self._async_ckpt.save
             if layout is not None:
                 save = partial(save, planner=DefaultSavePlanner(dedup_save_to_lowest_rank=True))
-            flush_error = _attempt(self._async_ckpt.wait)
-            error = flush_error
-            if flush_error is None:
-                error = _attempt(
-                    save,
-                    dcp_state,
-                    checkpoint_id=str(dcp_dir),
-                    process_group=self._process_group,
-                )
+            error = _attempt(
+                save,
+                dcp_state,
+                checkpoint_id=str(dcp_dir),
+                process_group=self._process_group,
+            )
 
         sync_mode = self.config.async_mode == AsyncCheckpointMode.disabled
 
-        drain_error = self._drain_pending_finalize(overwriting=ckpt_dir, error=flush_error)
+        drain_error = self._drain_pending_finalize(overwriting=ckpt_dir, agreed=True)
         if drain_error is not None:
             error = drain_error
 
-        per_rank, gather_error = self._gather_rank_states(dataloader)
+        per_rank, gather_error = self._gather_rank_states(dataloader, error)
         if error is None:
             error = gather_error
 
@@ -1764,6 +2558,11 @@ class CheckpointManager:
     ) -> None:
         """Write ``train_state.pt`` and ``metadata.json`` into ``ckpt_dir``: rank 0's save() part.
 
+        Each replaces its file atomically (see ``_replace_file``), so a save killed while it
+        writes them, a save of a step that is already saved included, leaves the files it found.
+        ``_commit_latest`` syncs ``ckpt_dir`` before `latest` names it, so both renames survive a
+        crash once the checkpoint is committed.
+
         ``extra["vlm_freeze"]``, when present, is recorded in ``metadata.json`` as given:
         ``canonical_freeze_meta`` has already sorted and deduplicated it, so the comparison
         on load does not depend on order. ``extra["plugins"]``, when present, is recorded
@@ -1780,7 +2579,7 @@ class CheckpointManager:
             extra=extra,
             per_rank=per_rank,
         )
-        torch.save(train_state, ckpt_dir / _TRAIN_STATE_FILE)
+        _replace_file(ckpt_dir / _TRAIN_STATE_FILE, partial(torch.save, train_state))
         meta: dict[str, Any] = {"step": step, "tokens_seen": tokens_seen}
         for key in ("vlm_freeze", "plugins"):
             if extra is not None and key in extra:
@@ -1797,14 +2596,36 @@ class CheckpointManager:
         """
         return self._async_ckpt.is_pending or self._pending_finalize is not None
 
+    @property
+    def flushing(self) -> bool:
+        """Whether this rank's background write of the pending async save is still running.
+
+        Never blocks. False with synchronous saves, and once the write has ended, whether
+        it succeeded or failed. The training loop reduces it over every rank at each step
+        and, once no rank's write is still running, calls ``wait()``, which moves
+        ``latest`` to the save then rather than at the next save.
+        """
+        return self._async_ckpt.is_flushing
+
     def wait(self) -> None:
         """Block until any pending async checkpoint save completes.
 
         Once the flush is durable, commit its deferred `latest` symlink +
-        cleanup. The training loop calls this after the loop exits, so the
-        final checkpoint's `latest` is committed before process teardown.
-        A flush that failed on any rank raises on every rank, and nothing is
-        committed.
+        cleanup. The training loop calls this at the first step boundary at
+        which no rank's write is still running (see ``flushing``), and after
+        the loop exits, so the final checkpoint's `latest` is committed before
+        process teardown. A flush that failed on any rank raises on every
+        rank, and nothing is committed.
+
+        With ``checkpoint.wait_timeout_sec``, a write still running when the
+        wait for it runs out raises ``CheckpointWriteTimeout`` on that rank,
+        and the agreement that follows on the manager's gloo group, whose
+        timeout is ``group_timeout_sec``, raises on every other rank. Under PP
+        that checkpoint is not committed. Without PP rank 0 commits it before
+        the agreement when its own wait saw the write end, as for any flush,
+        which one DCP write over every rank allows only once every rank's
+        write has ended. The write stays pending on a rank that timed out, so
+        its next wait or save waits for it again.
         """
         error = _attempt(self._async_ckpt.wait)
         self.agree(self._drain_pending_finalize(error=error))
@@ -1822,31 +2643,26 @@ class CheckpointManager:
         Also commits the deferred `latest` symlink for that save, so a
         transition (or any caller draining the queue) leaves `latest`
         pointed at the now-durable checkpoint. A flush that failed on any
-        rank raises on every rank, and nothing is committed.
+        rank raises on every rank, and nothing is committed. One still
+        running when ``checkpoint.wait_timeout_sec`` runs out raises on every
+        rank too (see ``wait``).
         """
         error = _attempt(self._async_ckpt.wait)
         self.agree(self._drain_pending_finalize(error=error))
 
     def peek_saved_step(self, path: str | None = None) -> int | None:
-        """Read ``step`` from a candidate checkpoint's metadata.json.
+        """Read ``step`` from a candidate checkpoint's ``metadata.json``, on this rank alone.
 
-        Returns ``None`` if no checkpoint resolves or the metadata is
-        missing/unreadable. Used by the training loop on resume to
-        compute the expected freeze list (which depends on
-        ``saved_step``) before calling ``load``.
+        Returns ``None`` if no checkpoint resolves, or its ``metadata.json`` is absent, cannot
+        be read, does not hold a JSON object, or records no step that is a non-negative
+        integer. ``load`` does not use it: a load takes the step its checks need from rank 0's
+        read of the checkpoint it settles on (see ``vlm_freeze_expected``).
         """
         ckpt_dir = self._resolve_load_path(path)
         if ckpt_dir is None:
             return None
-        metadata_path = ckpt_dir / _METADATA_FILE
-        if not metadata_path.exists():
-            return None
-        try:
-            saved_meta = json.loads(metadata_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return None
-        step = saved_meta.get("step")
-        return int(step) if step is not None else None
+        meta, _ = _metadata_outcome(ckpt_dir)
+        return None if meta is None else _recorded_step(meta)
 
     def load(
         self,
@@ -1854,7 +2670,7 @@ class CheckpointManager:
         scheduler: Any | None = None,
         dataloader: Any | None = None,
         exclude_keys: list[str] | None = None,
-        vlm_freeze_expected: list[dict[str, Any]] | None = None,
+        vlm_freeze_expected: _FreezeExpectation | None = None,
         fresh_if_unheld: Iterable[str] = (),
         warm_start: bool = False,
         exact_resume: bool = False,
@@ -1869,7 +2685,10 @@ class CheckpointManager:
             path: Checkpoint path. If None, loads from ``config.load_path``
                 or the ``latest`` symlink.
             scheduler: LR scheduler to restore.
-            dataloader: Stateful dataloader to restore.
+            dataloader: Stateful dataloader to restore. Without one, the saved data
+                position is kept until ``apply_dataloader_state`` takes it (see
+                ``has_pending_dataloader_state``). Each load first drops a position an
+                earlier load kept.
             exclude_keys: State to skip: the DCP keys ``"model"`` and
                 ``"optimizer"`` (e.g. ``["optimizer"]`` for fine-tuning), or
                 ``["optimizer", "train_state"]`` for a weights-only warm start
@@ -1879,11 +2698,16 @@ class CheckpointManager:
                 schedule, data order and freeze. ``"train_state"`` in any other
                 combination raises ``ValueError``.
             vlm_freeze_expected: Canonical freeze metadata (output of
-                ``canonical_freeze_meta``) for the current run's VLMConfig.
-                When both the saved metadata and this argument are set,
-                a mismatch raises ``ValueError`` unless the checkpoint
-                config has ``ignore_freeze_mismatch=True``, in which case
-                the load proceeds with a warning.
+                ``canonical_freeze_meta``) for the current run's VLMConfig, or a
+                function that gives it for a step, such as ``freeze_meta_at_step``
+                with that config, which is called with the step the checkpoint's
+                ``metadata.json`` records. It is compared with the freeze that file
+                records, both from rank 0's read of the checkpoint the load settles
+                on (see ``_check_vlm_freeze``), so every rank raises or goes on
+                together; every rank must pass it or none. A mismatch raises
+                ``ValueError`` unless the checkpoint config has
+                ``ignore_freeze_mismatch=True``, in which case the load proceeds
+                with a warning.
             fresh_if_unheld: Names of parameters the saved optimizer may not hold,
                 the ones a freeze stage unfreezes after the build froze them. One
                 with neither saved state nor a never-stepped record resumes with
@@ -1907,7 +2731,8 @@ class CheckpointManager:
                 topology, or a checkpoint with no per-rank state, then keeps
                 the saved data position where the loader can place it and
                 restarts the random streams. Every
-                rank must pass the same value. False (a ``load_path`` warm
+                rank must pass the same value. Such a load that restores a train
+                state records its step as ``resumed_step``. False (a ``load_path`` warm
                 start, evaluation, any other load) restores the single-copy
                 ``rng``/``dataloader`` keys (rank 0's) on every rank with no
                 topology check. The weights-only ``exclude_keys`` pair reads no
@@ -1915,8 +2740,13 @@ class CheckpointManager:
                 train-state broadcasts or the layout gather, and with
                 ``exact_resume`` it raises. Every load takes the checkpoint rank 0 resolves
                 (see ``_agreed_load_dir``); an exact resume that reads DCP shards falls back,
-                when not every stage directory there holds them all, to the newest
-                ``step_N`` beside it whose does. Any other load takes its checkpoint as is.
+                when that checkpoint is not a complete save (see ``is_complete_checkpoint``),
+                to the newest ``step_N`` beside it that is. Any other load takes its
+                checkpoint as is.
+                Whichever it takes, a load that reads DCP shards reads them as the layout
+                rank 0 found there: a pipeline stage loads its model weights and optimizer
+                state from a checkpoint saved without pipeline parallelism too (see
+                ``_shard_dir``).
             plugins_expected: The run's ``plugins`` list, compared with the one the
                 checkpoint's ``metadata.json`` records before any state is read (see
                 ``_check_plugins``). Every rank must pass the same value. A weights-only
@@ -1938,20 +2768,62 @@ class CheckpointManager:
                 list (see ``plugins_expected``); or, on an exact resume, its per-rank state
                 does not fit this run's topology and
                 ``checkpoint.ignore_rank_state_mismatch`` is off (see ``exact_resume``).
+                Also, for a load that reads DCP shards, before any is read: the checkpoint
+                was saved under pipeline parallelism and this run has none, or another
+                pipeline degree (see ``pp_size`` in ``__init__``). Each message names both
+                layouts and the way to carry the weights over. And, for a load that reads
+                the model, before any tensor is read: the checkpoint holds model tensors this
+                run's model does not have, unless ``checkpoint.ignore_extra_model_tensors``
+                is set, or one of another size, or lacks one this run loads (see
+                ``_check_model_fits``). It also records another VLM freeze (see
+                ``vlm_freeze_expected``).
             RuntimeError: The saved optimizer state does not fit this run's optimizers, as
                 when a name in ``fresh_if_unheld`` with neither saved state nor a
                 never-stepped record is listed in the saved param groups, or no saved
                 param group fits it, or the checkpoint holds fewer param groups than the
-                optimizer and the missing ones are not groups of such names.
+                optimizer and the missing ones are not groups of such names; or, for a
+                pipeline stage that loads a checkpoint saved without pipeline parallelism, no
+                saved param group lists some of the parameters of one of the stage's groups,
+                as when the stage trains parameters the saved run did not, or several do, or
+                two of its groups hold parameters of the same saved group, or a group holding
+                none of the saved run's parameters has no empty saved group in its position
+                (see ``_stage_group_sources``); or a saved group lacks a setting of the
+                stage's group that takes it (see ``_keep_stage_settings``); or the checkpoint
+                holds neither state nor a never-stepped record for one of the stage's
+                parameters (see ``_check_stage_state_saved``). Also, on every rank, when rank
+                0 could not read a DCP index to compare it with the model.
+                Also when DCP's read of the shards failed, on every rank that does not raise
+                the ``CheckpointException``, naming the ranks that do.
+            torch.distributed.checkpoint.CheckpointException: DCP's read of the shards failed
+                on a rank that read them with this one: any rank without pipeline parallelism,
+                a rank of this one's stage under it.
+
+        A pipeline stage that loads the optimizer state of a checkpoint saved without pipeline
+        parallelism finds the whole model's param groups there, not always at the positions
+        of its own: Muon keeps no empty group, so a stage without the token embedding and the
+        output head has a group fewer. The stage reads the saved groups first and gives each
+        of its groups, from the saved group that lists its parameters, the settings its own
+        group has (see ``_stage_view``); DCP then reads the per-parameter state of the
+        stage's parameters alone.
 
         A load that restores optimizer state refuses it on every rank together, before any
         state is loaded: each rank checks its own part of the checkpoint, and one all-reduce
         on the manager's gloo group, which every rank enters, has the other ranks raise a
-        ``RuntimeError`` naming the ranks that refused. A second such all-reduce follows DCP's
-        load, once each rank has restored the state of the parameters its checkpoint left
-        out or never stepped, and before any state is set; every rank enters it too, also a
-        pipeline stage whose checkpoint holds no optimizer state.
+        ``RuntimeError`` naming the ranks that refused. Every load that reads DCP shards ends
+        the read with a second such all-reduce, before any state is set, once each rank has
+        restored the state of the parameters its checkpoint left out or never stepped. Every
+        rank enters it, also a pipeline stage whose checkpoint holds no optimizer state, so a
+        read that fails on one stage, which DCP reports to that stage's ranks alone, raises on
+        every rank at once. A load of the model without optimizer state, of a model whose
+        modules derive buffers from the other state, reads the DCP index for them under one
+        more such all-reduce (see ``_agreed_dcp_keys``).
         """
+        self._restored_optimizer = False
+        self._resumed_step = None
+        self._pending_dataloader_state = None
+        self._pending_dataloader_warm_start = False
+        self._pending_dataloader_carried = False
+        self._pending_dataloader_missing = False
         if exclude_keys is not None:
             validate_exclude_keys(exclude_keys, "exclude_keys")
         if exact_resume and is_weights_only(exclude_keys):
@@ -1964,7 +2836,9 @@ class CheckpointManager:
         will_load_dcp = (
             exclude_keys is None or "model" not in exclude_keys or "optimizer" not in exclude_keys
         )
-        ckpt_dir = self._agreed_load_dir(path, fall_back=exact_resume and will_load_dcp)
+        ckpt_dir, ckpt_layout, metadata_read = self._agreed_load_dir(
+            path, fall_back=exact_resume and will_load_dcp
+        )
         if ckpt_dir is None:
             requested = path if path is not None else self.config.load_path
             if requested:
@@ -1974,6 +2848,13 @@ class CheckpointManager:
             return 0, 0, {}
 
         logger.info(f"Loading checkpoint: {ckpt_dir}")
+        dcp_dir = self._shard_dir(ckpt_dir, ckpt_layout if will_load_dcp else None)
+        restaged = (
+            will_load_dcp
+            and self._pp_rank is not None
+            and ckpt_layout is not None
+            and ckpt_layout.flat
+        )
         load_train_state = not is_weights_only(exclude_keys)
         if not load_train_state and vlm_freeze_expected is not None:
             logger.warning(
@@ -1981,55 +2862,14 @@ class CheckpointManager:
                 "applies the new run's freeze"
             )
 
-        if vlm_freeze_expected is not None and load_train_state:
-            metadata_path = ckpt_dir / _METADATA_FILE
-            if metadata_path.exists():
-                try:
-                    saved_meta = json.loads(metadata_path.read_text())
-                except (OSError, json.JSONDecodeError) as e:
-                    logger.warning(f"Could not read {metadata_path}: {e}")
-                    saved_meta = {}
-                saved_vlm_freeze = saved_meta.get("vlm_freeze")
-                if saved_vlm_freeze is not None:
-                    saved_filt, expected_filt = _intersect_freeze_meta_by_module(
-                        saved_vlm_freeze, vlm_freeze_expected
-                    )
-                    if saved_filt != expected_filt:
-                        dropped_from_saved = sorted(
-                            {e["module"] for e in saved_vlm_freeze}
-                            - {e["module"] for e in saved_filt}
-                        )
-                        dropped_from_expected = sorted(
-                            {e["module"] for e in vlm_freeze_expected}
-                            - {e["module"] for e in expected_filt}
-                        )
-                        cross_arch_note = ""
-                        if dropped_from_saved or dropped_from_expected:
-                            cross_arch_note = (
-                                f" (cross-arch keys ignored: "
-                                f"saved-only={dropped_from_saved}, "
-                                f"current-only={dropped_from_expected})"
-                            )
-                        msg = (
-                            f"VLM freeze mismatch at {ckpt_dir}: "
-                            f"saved={saved_filt}, current={expected_filt}"
-                            f"{cross_arch_note}"
-                        )
-                        if getattr(self.config, "ignore_freeze_mismatch", False):
-                            logger.warning(
-                                msg + "; proceeding because checkpoint.ignore_freeze_mismatch=True"
-                            )
-                        else:
-                            raise ValueError(
-                                msg + " (set checkpoint.ignore_freeze_mismatch=true to override)"
-                            )
-
         metadata: _MetadataOutcome | None = None
+        if vlm_freeze_expected is not None and load_train_state:
+            metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
+            self._check_vlm_freeze(metadata, ckpt_dir, vlm_freeze_expected)
         if plugins_expected is not None and load_train_state:
-            metadata = self._broadcast_metadata(ckpt_dir)
+            if metadata is None:
+                metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
             self._check_plugins(metadata, ckpt_dir, plugins_expected)
-
-        dcp_dir = ckpt_dir / f"pp{self._pp_rank}" if self._pp_rank is not None else ckpt_dir
 
         load_model = exclude_keys is None or "model" not in exclude_keys
         optimizer_requested = exclude_keys is None or "optimizer" not in exclude_keys
@@ -2044,7 +2884,7 @@ class CheckpointManager:
             self._weight_decay_scope is not None or self._lr_multipliers is not None
         ):
             if metadata is None:
-                metadata = self._broadcast_metadata(ckpt_dir)
+                metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
             if self._weight_decay_scope is not None:
                 self._check_weight_decay_scope(metadata, ckpt_dir)
             if self._lr_multipliers is not None:
@@ -2067,7 +2907,7 @@ class CheckpointManager:
         if load_model:
             dcp_state["model"] = get_model_state_dict(self.model)
             if derived_buffer_owners(self.model):
-                model_keys = saved_keys if load_optim else _dcp_keys(dcp_dir)
+                model_keys = saved_keys if optimizer_requested else self._agreed_dcp_keys(dcp_dir)
                 derived = drop_derived_model_keys(dcp_state["model"], self.model, model_keys)
             if derived:
                 logger.info(
@@ -2079,6 +2919,7 @@ class CheckpointManager:
         template_groups: list[list[str]] = []
         unsaved_groups: list[tuple[int, dict[str, Any]]] = []
         taken_scheduled: list[int] = []
+        stage_groups: list[dict[str, Any]] = []
         if load_optim and not train_state_exists:
             check_error = FileNotFoundError(
                 f"Cannot resume {ckpt_dir}: it holds optimizer state but no {_TRAIN_STATE_FILE}, "
@@ -2101,21 +2942,33 @@ class CheckpointManager:
                 scheduler, torch.optim.lr_scheduler.LambdaLR
             )
             fitted: list[list[tuple[int, dict[str, Any]]]] = []
-            check_error = _attempt(
-                lambda: fitted.append(
-                    _fit_saved_optimizer(
-                        template,
-                        owners,
-                        self.optimizer if positional else None,
-                        left_out,
-                        saved_keys,
-                        dcp_dir,
-                        bool(self._lr_multipliers),
-                        saved_modules,
-                        expert_layout(self.model),
+
+            def fit() -> list[tuple[int, dict[str, Any]]]:
+                keys: Collection[str] = saved_keys
+                modules: Sequence[str | None] | None = saved_modules
+                if restaged:
+                    names = [list(group["params"]) for group in template["param_groups"]]
+                    groups, keys, modules = _stage_view(
+                        dcp_dir, saved_keys, names, left_out, saved_modules
                     )
+                    stage_groups.extend(groups)
+                taken = _fit_saved_optimizer(
+                    template,
+                    owners,
+                    self.optimizer if positional else None,
+                    left_out,
+                    keys,
+                    dcp_dir,
+                    bool(self._lr_multipliers),
+                    modules,
+                    expert_layout(self.model),
                 )
-            )
+                if restaged:
+                    _keep_stage_settings(template["param_groups"], stage_groups, dcp_dir)
+                    _check_stage_state_saved(template["state"], saved_keys, left_out, dcp_dir)
+                return taken
+
+            check_error = _attempt(lambda: fitted.append(fit()))
             unsaved_groups = fitted[0] if fitted else []
             taken_scheduled = [
                 positions[index][1]
@@ -2127,36 +2980,48 @@ class CheckpointManager:
             self.agree(check_error, "Checkpoint load")
 
         layout: ExpertLayout | None = None
+        read_error: BaseException | None = None
         restore_error: BaseException | None = None
         if dcp_state:
+            local_names = list(dcp_state.get("model", ()))
             dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
             saved_left_out, saved_template_groups = left_out, template_groups
             if layout is not None:
                 saved_left_out = set(layout.global_names(left_out))
                 saved_template_groups = [layout.group_names(names) for names in template_groups]
             planner = _NeverSteppedStatePlanner(saved_left_out)
-            dcp.load(
+            if restaged and load_optim:
+                del dcp_state["optimizer"]["param_groups"]
+            if load_model:
+                every_rank = layout.group_names(local_names) if layout is not None else ()
+                self._check_model_fits(
+                    dcp_state, every_rank, dcp_dir, restaged, saved_keys, planner
+                )
+            read_error = _attempt(
+                dcp.load,
                 dcp_state,
                 checkpoint_id=str(dcp_dir),
                 process_group=self._process_group,
                 planner=planner,
             )
 
-            if load_optim:
+            if load_optim and read_error is None:
                 optim_state = cast("dict[str, Any]", dcp_state["optimizer"])
+                if restaged:
+                    optim_state["param_groups"] = stage_groups
 
                 def restore_unsaved() -> None:
                     _restore_never_stepped(optim_state, planner.never_stepped, dcp_dir)
                     _restore_left_out(optim_state, saved_template_groups, saved_left_out, dcp_dir)
 
                 restore_error = _attempt(restore_unsaved)
-            if planner.never_stepped:
+            if planner.never_stepped and read_error is None:
                 logger.info(
                     f"{len(planner.never_stepped)} parameters the saved optimizer held were never "
                     f"stepped and resume without state: {sorted(planner.never_stepped)[:8]}"
                 )
-        if optimizer_requested:
-            self.agree(restore_error, "Checkpoint load")
+        if will_load_dcp:
+            self.agree(read_error if read_error is not None else restore_error, "Checkpoint load")
         if dcp_state:
             if layout is not None:
                 dcp_state = layout.to_local(dcp_state)
@@ -2199,7 +3064,7 @@ class CheckpointManager:
                 and "scheduler" in train_state
             ):
                 if metadata is None:
-                    metadata = self._broadcast_metadata(ckpt_dir)
+                    metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
                 self._check_lr_multipliers(metadata, ckpt_dir)
             held_position = "dataloader" in train_state
             carried = False
@@ -2223,6 +3088,8 @@ class CheckpointManager:
             )
             if scheduler is not None and "scheduler" in train_state and taken_scheduled:
                 _rate_taken_groups(self.optimizer, scheduler, taken_scheduled)
+            if exact_resume:
+                self._resumed_step = step
             logger.info(f"Resumed from step {step}, {tokens_seen:,} tokens seen")
         else:
             step, tokens_seen, extra = 0, 0, {}
@@ -2240,6 +3107,7 @@ class CheckpointManager:
         elif fresh_optimizer:
             logger.info(f"{dcp_dir} holds no optimizer state; the optimizer starts fresh")
         self._restored_extra = dict(extra)
+        self._restored_optimizer = load_optim
         return step, tokens_seen, extra
 
     def _train_state_exists(self, path: Path) -> bool:
@@ -2254,6 +3122,20 @@ class CheckpointManager:
         exists_flag = [path.exists() if self._rank == 0 else False]
         dist.broadcast_object_list(exists_flag, src=0)
         return bool(exists_flag[0])
+
+    def _agreed_dcp_keys(self, dcp_dir: Path) -> dict[str, Any]:
+        """Return the keys this rank's DCP index in ``dcp_dir`` lists; every rank calls this.
+
+        One all-reduce on the manager's gloo group, which every rank enters even when its own
+        read failed, follows the read (see ``agree``), so no rank waits for one that raised.
+
+        Raises:
+            Exception: Whatever this rank's read of its DCP index raised.
+            RuntimeError: On every other rank, naming the ranks whose read failed.
+        """
+        read: list[dict[str, Any]] = []
+        self.agree(_attempt(lambda: read.append(_dcp_keys(dcp_dir))), "Checkpoint load")
+        return read[0]
 
     def _read_saved_keys(self, dcp_dir: Path) -> tuple[dict[str, Any], bool]:
         """Return the keys this rank's DCP index in ``dcp_dir`` lists, and whether any rank's
@@ -2286,7 +3168,9 @@ class CheckpointManager:
         Every rank passes the error its read of its index raised, or ``None``, and whether its
         index holds optimizer state. After one all-reduce on the manager's gloo group a rank
         with an error re-raises it, and every other rank raises a ``RuntimeError`` naming the
-        ranks that failed. Without an initialized process group, ``error`` is raised if set.
+        ranks that failed. If the all-reduce itself raises, a rank with an error still raises
+        it, with the all-reduce's failure in a note (see ``run_keeping_own_error``). Without an
+        initialized process group, ``error`` is raised if set.
         """
         if not dist.is_initialized():
             if error is not None:
@@ -2296,7 +3180,9 @@ class CheckpointManager:
         rank = dist.get_rank(self._sync_group)
         flags[0, rank] = int(error is not None)
         flags[1, rank] = int(holds)
-        dist.all_reduce(flags, group=self._sync_group)
+        run_keeping_own_error(
+            lambda: dist.all_reduce(flags, group=self._sync_group), error, "Checkpoint load"
+        )
         if error is not None:
             raise error
         failed = flags[0].nonzero().flatten().tolist()
@@ -2335,22 +3221,20 @@ class CheckpointManager:
         assert state is not None
         return state
 
-    def _broadcast_metadata(self, ckpt_dir: Path) -> _MetadataOutcome:
+    def _broadcast_metadata(
+        self, ckpt_dir: Path, read: _MetadataOutcome | None = None
+    ) -> _MetadataOutcome:
         """Return rank 0's read of the checkpoint's ``metadata.json`` on every rank: the JSON
         object it holds, or why rank 0 could not read one.
 
-        Every rank calls this or none does. Rank 0 alone reads the file and broadcasts the
-        outcome once, so every check of a load decides from the same record on every rank and
-        none is left waiting on the broadcast.
+        Every rank calls this or none does. Rank 0 alone reads the file, or takes ``read``, the
+        read ``_agreed_load_dir`` made for the same load, and broadcasts the outcome once, so
+        every check of a load decides from the same record on every rank and none is left
+        waiting on the broadcast.
         """
         outcome: list[_MetadataOutcome] = [(None, None)]
         if self._rank == 0 or not dist.is_initialized():
-            try:
-                outcome[0] = (_read_metadata(ckpt_dir), None)
-            except ValueError as e:
-                outcome[0] = (None, str(e))
-            except Exception as e:
-                outcome[0] = (None, f"{type(e).__name__}: {e}")
+            outcome[0] = read if read is not None else _metadata_outcome(ckpt_dir)
         if dist.is_initialized():
             dist.broadcast_object_list(outcome, src=0)
         return outcome[0]
@@ -2403,15 +3287,73 @@ class CheckpointManager:
             "build no part of the model, set checkpoint.ignore_plugins_mismatch = true."
         )
 
+    def _check_vlm_freeze(
+        self,
+        metadata: _MetadataOutcome,
+        ckpt_dir: Path,
+        expected: _FreezeExpectation,
+    ) -> None:
+        """Refuse a checkpoint whose recorded VLM freeze differs from the run's.
+
+        ``metadata`` is what ``_broadcast_metadata`` returned on every rank, so every rank
+        compares the same record and raises or goes on together, and rank 0 alone warns.
+        ``expected`` is the run's canonical freeze metadata, or a function that gives it for a
+        step, called with the step the record holds. Only the modules both freezes name are
+        compared (see ``_intersect_freeze_meta_by_module``). A record that cannot be read, a
+        checkpoint without one included, or that holds no step for ``expected`` to take, is not
+        compared, with a warning; one that records no freeze is not compared.
+
+        Raises:
+            ValueError: The freezes differ and ``checkpoint.ignore_freeze_mismatch`` is off.
+        """
+        meta, error = metadata
+        saved = None if meta is None else meta.get("vlm_freeze")
+        step = None if meta is None else _recorded_step(meta)
+        if meta is not None and saved is not None and callable(expected) and step is None:
+            error = f"its {_METADATA_FILE} records step={meta.get('step')!r}, which is not a step"
+        if error is not None:
+            if self._rank == 0:
+                logger.warning(f"The VLM freeze is not compared with {ckpt_dir}: {error}")
+            return
+        if saved is None:
+            return
+        wanted = expected(cast(int, step)) if callable(expected) else expected
+        saved_filt, expected_filt = _intersect_freeze_meta_by_module(saved, wanted)
+        if saved_filt == expected_filt:
+            return
+        dropped_from_saved = sorted(
+            {e["module"] for e in saved} - {e["module"] for e in saved_filt}
+        )
+        dropped_from_expected = sorted(
+            {e["module"] for e in wanted} - {e["module"] for e in expected_filt}
+        )
+        cross_arch_note = ""
+        if dropped_from_saved or dropped_from_expected:
+            cross_arch_note = (
+                f" (cross-arch keys ignored: saved-only={dropped_from_saved}, "
+                f"current-only={dropped_from_expected})"
+            )
+        msg = (
+            f"VLM freeze mismatch at {ckpt_dir}: saved={saved_filt}, current={expected_filt}"
+            f"{cross_arch_note}"
+        )
+        if getattr(self.config, "ignore_freeze_mismatch", False):
+            if self._rank == 0:
+                logger.warning(msg + "; proceeding because checkpoint.ignore_freeze_mismatch=True")
+            return
+        raise ValueError(msg + " (set checkpoint.ignore_freeze_mismatch=true to override)")
+
     def _check_weight_decay_scope(self, metadata: _MetadataOutcome, ckpt_dir: Path) -> None:
         """Refuse a checkpoint saved under a weight-decay scope other than this manager's.
 
         ``metadata`` is what ``_broadcast_metadata`` returned on every rank, so every rank
-        raises or proceeds together.
+        raises or proceeds together. A checkpoint without ``metadata.json``, as one whose save
+        stopped before writing it or a copy that lost it, records no scope, so it is refused
+        like one whose record cannot be read, never taken for the legacy scope.
 
         Raises:
-            ValueError: The checkpoint's scope differs from this manager's, or its
-                ``metadata.json`` does not hold a valid scope record.
+            ValueError: The checkpoint's scope differs from this manager's, or it has no
+                ``metadata.json`` holding a valid scope record.
         """
         meta, error = metadata
         saved: str | None = None
@@ -2421,18 +3363,20 @@ class CheckpointManager:
             except ValueError as e:
                 error = str(e)
         if error is not None:
-            raise ValueError(f"Cannot check the weight_decay_scope of {ckpt_dir}: {error}")
+            raise ValueError(
+                f"Cannot check the weight_decay_scope of {ckpt_dir}: {error}. A checkpoint's "
+                f"{_METADATA_FILE} records the scope its optimizer state was saved under, which "
+                f"decides the optimizer's param groups, so that state is not loaded without a "
+                f"valid record. Restore the file as the save wrote it, or "
+                f"{_fresh_optimizer_route(ckpt_dir)}"
+            )
         if saved != self._weight_decay_scope:
             raise ValueError(
                 f"{ckpt_dir} was saved with optimizer.weight_decay_scope={saved!r}, but this "
                 f"run uses {self._weight_decay_scope!r}. The scope decides the optimizer's "
                 f"param groups, so the saved optimizer state cannot be loaded into this run's "
-                f"groups. Resume with weight_decay_scope={saved!r}, or continue from the "
-                f"checkpoint with a fresh optimizer: checkpoint.load_path={str(ckpt_dir)!r} "
-                f'with checkpoint.exclude_from_loading=["optimizer"] (add "train_state" to '
-                f"also restart the step, schedule and data position) and a checkpoint.dir "
-                f"that holds no checkpoint, since training auto-resumes from a checkpoint "
-                f"there in place of load_path, optimizer state included."
+                f"groups. Resume with weight_decay_scope={saved!r}, or "
+                f"{_fresh_optimizer_route(ckpt_dir)}"
             )
 
     def _check_lr_multipliers(
@@ -2501,12 +3445,50 @@ class CheckpointManager:
         """
         return dict(self._restored_extra)
 
+    @property
+    def restored_optimizer(self) -> bool:
+        """Whether the last ``load()`` restored this rank's optimizer state, its rates included.
+
+        False before a load, and after one that left the optimizer out or found no optimizer
+        state in the checkpoint, as one saved before the first update holds none.
+        """
+        return self._restored_optimizer
+
+    @property
+    def resumed_step(self) -> int | None:
+        """The step of the train state the last ``load()`` restored on an exact resume.
+
+        None before a load, and after a load that resumed no step: a warm start or any other
+        load without ``exact_resume``, a weights-only load, a load of a checkpoint without
+        ``train_state.pt``, and one that found no checkpoint. Every rank reads the same value,
+        since every rank loads the checkpoint rank 0 resolves and takes the step from the train
+        state rank 0 broadcasts. ``run_training_loop`` does not save step 0 again when it is 0.
+        """
+        return self._resumed_step
+
+    @property
+    def has_pending_dataloader_state(self) -> bool:
+        """Whether ``load()`` kept a data position that ``apply_dataloader_state`` has not taken.
+
+        A load given no ``dataloader`` keeps the position its train state holds, and
+        ``apply_dataloader_state`` takes it whatever loader it is given, even one that cannot
+        hold a position. Each load first drops a position an earlier load kept, so a load that
+        restores none, such as a weights-only warm start or a load of a step without
+        ``train_state.pt``, leaves none pending. ``run_training_loop`` raises while a position
+        is pending and the session has a data loader, since that loader would start at its
+        first sample.
+        """
+        return self._pending_dataloader_state is not None
+
     def apply_dataloader_state(self, dataloader: Any) -> None:
         """Apply any dataloader state stashed during load().
 
-        Training loops call load() before constructing the dataloader (since
-        the dataloader depends on phase/annealing state that load() restores).
-        This method applies the stashed state once the loader exists.
+        A load given no ``dataloader`` keeps the saved position (see
+        ``has_pending_dataloader_state``), since a run can build its loader after the
+        restore, as ``run_training`` does: it builds the data after the model, whose
+        ``tokens_per_image`` a VLM run's data reads, and after the restore. Call this after
+        ``load()`` and before the loader's first batch; ``run_training_loop`` raises if a
+        position is still pending when it starts and the session has a data loader.
 
         No-op if no state is pending, or if the loader does not support
         ``load_state_dict`` (e.g., a plain torch DataLoader). A
@@ -2529,6 +3511,13 @@ class CheckpointManager:
         that holds no data position, such as a streaming checkpoint saved before
         streaming positions were recorded, leaves a stateful loader at its first
         sample, with a warning.
+
+        If sharing the verdicts itself fails, as on a rank that waited in it past
+        the group's timeout, a rank whose check failed, or refused where a refusal
+        raises, still raises its own error, with that failure in a note (see
+        ``run_keeping_own_error``). After a ``warm_start`` load, or on a carried
+        position, a rank whose check refused logs why as a warning in its own log,
+        then raises that failure, as a rank whose check passed does.
         """
         missing, self._pending_dataloader_missing = self._pending_dataloader_missing, False
         if self._pending_dataloader_state is None:
@@ -2565,7 +3554,9 @@ class CheckpointManager:
                 return
             logger.info("Applied stashed dataloader state")
             return
-        refusals, world = self._position_refusals(dataloader, state)
+        refusals, world = self._position_refusals(
+            dataloader, state, refusal_raises=not (warm_start or carried)
+        )
         if refusals:
             mine = refusals.get(self._rank)
             first = min(refusals)
@@ -2591,7 +3582,7 @@ class CheckpointManager:
         logger.info("Applied stashed dataloader state")
 
     def _position_refusals(
-        self, dataloader: Any, state: dict[str, Any]
+        self, dataloader: Any, state: dict[str, Any], *, refusal_raises: bool
     ) -> tuple[dict[int, str], int]:
         """Why each rank's loader cannot place ``state``, gathered on every rank.
 
@@ -2602,7 +3593,14 @@ class CheckpointManager:
         too, so every rank raises together. Collective on the dedicated gloo group;
         ``apply_dataloader_state`` calls it whenever a position is pending for one of
         the loaders that check it, which the broadcast train state and the
-        configured loader decide alike on every rank.
+        configured loader decide alike on every rank. ``refusal_raises`` says whether
+        a refusal raises ``DataPositionError``, as on a resume, rather than restarting
+        the data. If the gather itself raises, as on a rank that waited in it past the
+        group's timeout, a rank whose check failed, or refused where ``refusal_raises``,
+        still raises that error, with the gather's failure in a note, and any other
+        rank raises the gather's failure, with a note naming the check (see
+        ``run_keeping_own_error``). A rank whose check refused where ``refusal_raises``
+        is false logs why as a warning in its own log first.
 
         Returns:
             Global rank -> why its loader cannot place the position (empty when
@@ -2611,20 +3609,42 @@ class CheckpointManager:
         Raises:
             Exception: On a rank whose check failed other than with
                 ``DataPositionError``, that error; ``RuntimeError`` on every other rank.
+            DataPositionError: If the gather itself raises, on a rank whose check
+                refused where ``refusal_raises``.
+            BaseException: If the gather itself raises, on a rank whose check passed, or
+                refused where ``refusal_raises`` is false, what the gather raised, with a
+                note naming the check.
         """
         failure: Exception | None = None
+        refusal: DataPositionError | None = None
         verdict: tuple[str, str] | None = None
         try:
             dataloader.check_state(state)
         except DataPositionError as e:
             verdict = ("refused", str(e))
+            if refusal_raises:
+                refusal = DataPositionError(str(e))
         except Exception as e:
             failure = e
             verdict = ("failed", f"{type(e).__name__}: {_error_text(e)}")
         verdicts: dict[int, tuple[str, str] | None] = {self._rank: verdict}
         if dist.is_initialized():
             gathered: list[Any] = [None] * dist.get_world_size(self._sync_group)
-            dist.all_gather_object(gathered, verdict, group=self._sync_group)
+            try:
+                run_keeping_own_error(
+                    lambda: dist.all_gather_object(gathered, verdict, group=self._sync_group),
+                    failure if failure is not None else refusal,
+                    "Checking the saved data position",
+                )
+            except BaseException:
+                if not refusal_raises and verdict is not None and verdict[0] == "refused":
+                    logger.warning(
+                        f"The saved data position does not carry over to this run on rank "
+                        f"{self._rank}, and sharing the ranks' checks of it failed, so the run "
+                        f"stops: {verdict[1]}",
+                        extra={"every_rank": True},
+                    )
+                raise
             verdicts = dict(enumerate(gathered))
         if failure is not None:
             raise failure
@@ -2661,21 +3681,31 @@ class CheckpointManager:
 
         return None
 
-    def _agreed_load_dir(self, path: str | None, fall_back: bool) -> Path | None:
-        """Return the checkpoint rank 0 resolves for a load, on every rank.
+    def _agreed_load_dir(
+        self, path: str | None, fall_back: bool
+    ) -> tuple[Path | None, SavedLayout | None, _MetadataOutcome | None]:
+        """Return the checkpoint rank 0 resolves for a load, and its layout, on every rank.
 
         Rank 0 resolves ``path`` (see ``_resolve_load_path``), following symlinks, and, with
-        ``fall_back`` (an exact resume that reads DCP shards), takes the newest ``step_N``
-        beside it whose every stage directory holds them when that one's do not (see
-        ``_newest_saved_beside``). It broadcasts its choice, or why it could not make one, so
-        every rank loads the same directory, or returns or raises together, whatever its own
-        view of the filesystem. Every rank must call this.
+        ``fall_back`` (an exact resume that reads DCP shards), takes the newest complete
+        ``step_N`` beside it when that one is not a complete save (see
+        ``_newest_saved_beside``). It then reads the chosen checkpoint's ``metadata.json``, and
+        how the checkpoint lays out its DCP shards (see ``saved_layout``), None for one that
+        holds no DCP index. It broadcasts the directory and the layout, or why it could not
+        choose, so every rank loads the same directory as the same layout, or returns or raises
+        together, whatever its own view of the filesystem. Every rank must call this.
+
+        Returns:
+            The directory and the layout, both None when no checkpoint resolves, and on rank 0
+            its read of ``metadata.json`` (see ``_broadcast_metadata``), None on every other
+            rank, so the whole load decides from one read of the record.
 
         Raises:
             Exception: On rank 0, what resolving the checkpoint raised.
             RuntimeError: On every other rank, naming rank 0's error.
         """
-        outcome: list[dict[str, str | None]] = [{"dir": None, "error": None}]
+        outcome: list[dict[str, Any]] = [{"dir": None, "layout": None, "error": None}]
+        read: _MetadataOutcome | None = None
         error: Exception | None = None
         if self._rank == 0 or not dist.is_initialized():
             try:
@@ -2683,11 +3713,23 @@ class CheckpointManager:
                 if resolved is not None:
                     resolved = resolved.resolve()
                 if resolved is not None and fall_back:
-                    resolved = self._newest_saved_beside(resolved).resolve()
-                outcome[0] = {"dir": None if resolved is None else str(resolved), "error": None}
+                    resolved = self._newest_saved_beside(resolved, self._pp_size).resolve()
+                layout = None
+                if resolved is not None:
+                    read = _metadata_outcome(resolved)
+                    layout = saved_layout(resolved, read[0] or {})
+                outcome[0] = {
+                    "dir": None if resolved is None else str(resolved),
+                    "layout": layout,
+                    "error": None,
+                }
             except Exception as e:
                 error = e
-                outcome[0] = {"dir": None, "error": f"{type(e).__name__}: {_error_text(e)}"}
+                outcome[0] = {
+                    "dir": None,
+                    "layout": None,
+                    "error": f"{type(e).__name__}: {_error_text(e)}",
+                }
         if dist.is_initialized():
             dist.broadcast_object_list(outcome, src=0)
         if error is not None:
@@ -2695,34 +3737,38 @@ class CheckpointManager:
         chosen, reason = outcome[0]["dir"], outcome[0]["error"]
         if reason is not None:
             raise RuntimeError(f"Rank 0 could not pick the checkpoint to load: {reason}")
-        return None if chosen is None else Path(chosen)
+        if chosen is None:
+            return None, None, None
+        return Path(chosen), outcome[0]["layout"], read
 
     @staticmethod
-    def _newest_saved_beside(resolved: Path) -> Path:
-        """``resolved``, or the newest ``step_N`` beside it with all its shards if it lacks some.
+    def _newest_saved_beside(resolved: Path, num_stages: int | None = None) -> Path:
+        """``resolved``, or the newest ``step_N`` beside it that is complete if it is not.
 
-        A checkpoint's shards are all there when its ``.metadata`` is, or every ``pp{k}`` stage
-        directory in it holds one (``_dcp_durable`` without a pipeline degree, so a stage that
-        never created its directory is not noticed). A switch is logged, so resume degrades to
-        the last good step instead of failing in ``dcp.load`` with "metadata is None";
-        ``resolved`` comes back when no step beside it qualifies.
+        A checkpoint is complete when ``is_complete_checkpoint`` accepts it with ``num_stages``,
+        the run's pipeline degree, and with the train state an exact resume restores: the rule
+        ``resolve_resume_path`` applies, so the two never disagree on a checkpoint. A switch is
+        logged, so resume degrades to the last complete step instead of failing in
+        ``dcp.load`` with "metadata is None" or on the missing train state; ``resolved`` comes
+        back when no step beside it qualifies.
         """
-        if _dcp_durable(resolved):
+        reason = _incomplete_reason(resolved, num_stages)
+        if reason is None:
             return resolved
         saved = {
             int(number): d
             for d in resolved.parent.iterdir()
             if d.name.startswith("step_")
             and (number := d.name.removeprefix("step_")).isdigit()
-            and _dcp_durable(d)
+            and is_complete_checkpoint(d, num_stages)
         }
         if not saved:
             return resolved
         fallback = saved[max(saved)]
         logger.warning(
-            f"Not every stage's DCP shards in {resolved} are durable, so the save that wrote it "
-            f"was likely cut short. Resuming from {fallback} instead, the newest checkpoint "
-            f"beside it whose save every stage completed."
+            f"{resolved} is not a complete save ({reason}), so the save that wrote it was "
+            f"likely cut short, or it lost a file since. Resuming from {fallback} instead, the "
+            f"newest checkpoint beside it whose save completed."
         )
         return fallback
 
@@ -2762,23 +3808,24 @@ class CheckpointManager:
         (``CheckpointConfig.is_dynamic_milestone``), so the dense early-dynamics
         checkpoints survive even with a finite ``keep_last_n``. A save drains
         ``_pending_finalize``, which runs this cleanup, only after its own
-        flush is dispatched, so ``_inflight_dir`` is what keeps a checkpoint
-        that is not among the newest, as after a rewind, from being deleted
-        while it is written.
+        flush is dispatched, or when it fails before writing anything, so
+        ``_inflight_dir`` is what keeps a checkpoint that is not among the
+        newest, as after a rewind, from being deleted while it is written.
 
         A directory that NFS briefly keeps non-empty is retried after 0.05, 0.1,
         0.2 and 0.4 s, waits that all the removals of one cleanup share, so a
         cleanup requests at most 0.75 s of retry sleep. One that still cannot be
         removed is logged and left for the next cleanup.
+
+        Only the directories named ``step_<N>`` are checkpoints here (see ``_step_dirs``):
+        another entry, such as ``step_best`` or ``step_3_old``, is neither counted toward
+        ``keep_last_n`` nor removed.
         """
         keep = self.config.keep_last_n
         if keep <= 0:
             return
 
-        ckpt_dirs = sorted(
-            (d for d in self.base_dir.iterdir() if d.is_dir() and d.name.startswith("step_")),
-            key=lambda d: int(d.name.split("_")[1]),
-        )
+        ckpt_dirs = _step_dirs(self.base_dir)
 
         protected: set[Path] = set()
         latest = self._latest_link()
@@ -2789,13 +3836,13 @@ class CheckpointManager:
         if self._inflight_dir is not None:
             protected.add(self._inflight_dir.resolve())
 
-        for d in ckpt_dirs:
-            if self.config.is_dynamic_milestone(int(d.name.split("_")[1])):
+        for step, d in ckpt_dirs:
+            if self.config.is_dynamic_milestone(step):
                 protected.add(d.resolve())
 
         to_remove = ckpt_dirs[:-keep] if len(ckpt_dirs) > keep else []
         delays = iter(_REMOVE_RETRY_DELAYS)
-        for d in to_remove:
+        for _, d in to_remove:
             if d.resolve() in protected:
                 continue
             try:

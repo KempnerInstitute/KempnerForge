@@ -65,8 +65,9 @@ a token (`HF_TOKEN` or `hf auth login`) before the first run.
 A name in `vlm.freeze` or in a `FreezeStage` is a module alias of `vlm.module_patterns`
 (`transformer`, `vision_encoder` and `adapter` by default) or a parameter pattern, which
 holds a dot or one of `*?[`, such as `transformer.layers.1.*`. A bare word that is neither
-fails when the config loads; the TOML is checked before CLI overrides apply, so fix it in
-the TOML. A pattern that matches no parameter fails when the model is built.
+fails when the config loads. The check reads the TOML with the CLI overrides laid over it,
+so the alias a spec names may be a `module_patterns` key set on the command line.
+A pattern that matches no parameter fails when the model is built.
 
 Paths in these configs are placeholders (`data_root = "path-to-webvid-10m"`) —
 point them at your own data and output directories, or override on the CLI.
@@ -86,7 +87,7 @@ uv run python examples/vlm/train.py examples/vlm/configs/vlm_debug.toml \
     --train.max_steps=20 --checkpoint.dir=/your/run/dir
 ```
 
-Video needs PyAV: `uv sync --group video`.
+Video needs PyAV: `uv sync --extra video`.
 
 Tests: see [Tests](#tests) (they are outside the core
 `testpaths`, so run them by path).
@@ -105,7 +106,7 @@ uv run torchrun --nproc_per_node=4 examples/vlm/train.py \
 # Quick smoke: random encoder (no weight download), a few clips, few steps
 uv run torchrun --nproc_per_node=2 examples/vlm/train.py \
     examples/vlm/configs/vlm_video_webvid.toml \
-    --vision_encoder.type=random --vision_encoder.num_tokens=196 \
+    --vision_encoder.type=random --vision_encoder.path= --vision_encoder.num_tokens=196 \
     --vision_encoder.feature_dim=768 --video.max_samples=256 --train.max_steps=20
 ```
 
@@ -221,14 +222,14 @@ example and is imported only by `eval.py` (or the tests), so
 `import kempnerforge` works without lmms-eval installed.
 
 **Video evaluation** additionally needs the `av` (PyAV) video-decoding
-dependency, which ships in the optional `video` group:
+dependency, which ships in the optional `video` extra:
 
 ```bash
-uv sync --group video
+uv sync --extra video
 ```
 
 PyAV's manylinux wheel bundles FFmpeg, so no system FFmpeg or CUDA libraries are
-required. (Image-only evaluation does not need this group.)
+required. (Image-only evaluation does not need this extra.)
 
 ### Usage
 
@@ -282,9 +283,9 @@ standard error and sample count) and `scores.json` are uploaded to the same run 
 `eval/step_<N>/<UTC timestamp>/`, one directory per evaluation, so repeated or concurrent
 evaluations never overwrite each other. No run is started, ended or edited.
 
-Publishing is on by default and `--no-publish` turns it off. It needs the `eval` dependency
-group (`uv sync --group eval`, plus `video` for video tasks; the MLflow client installs with
-KempnerForge) and credentials for the run's tracking server, by any of the routes in
+Publishing is on by default and `--no-publish` turns it off. It needs pandas and the MLflow
+client, which install with KempnerForge (`uv sync`, plus `--extra video` for video tasks), and
+credentials for the run's tracking server, by any of the routes in
 [MLflow backend § Authentication](../../docs/metrics-and-profiling/mlflow.md#authentication).
 Publishing authenticates the way training does, so a route that trains also publishes, except
 `user:token@` credentials in the tracking URI, which checkpoints never record.
@@ -310,7 +311,7 @@ tests.
 When `--config` is a **video checkpoint** (its TOML has a `[video]` section), the
 harness evaluates lmms-eval *video* `generate_until` tasks: each request's video
 is decoded into frames and fed to the model as a single clip. This needs the `av`
-video group (see [Install lmms-eval](#install-lmms-eval)).
+video extra (see [Install lmms-eval](#install-lmms-eval)).
 
 ```bash
 uv run python examples/vlm/eval.py \

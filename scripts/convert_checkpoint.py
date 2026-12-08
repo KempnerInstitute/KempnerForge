@@ -27,13 +27,16 @@ import logging
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed.checkpoint as dcp
 
 from kempnerforge.checkpoint.expert_layout import check_saved_experts
+from kempnerforge.checkpoint.layout import DCP_INDEX_FILE, SavedLayout, saved_layout, stage_dirs
 from kempnerforge.checkpoint.manager import derived_buffer_owners, drop_derived_model_keys
 from kempnerforge.config.loader import load_config
+from kempnerforge.config.model import CORE_MODEL_TYPE
 from kempnerforge.config.schema import Activation, ModelConfig, NormType
 from kempnerforge.model.transformer import Transformer
 
@@ -162,13 +165,77 @@ def _pack_experts(state: dict[str, torch.Tensor], model_state: dict[str, torch.T
             state[kf_key] = torch.stack([state.pop(name).t() for name in names])
 
 
-def _detect_pp_stages(dcp_path: Path) -> list[Path]:
-    """Detect pipeline-parallel stage subdirectories (pp0/, pp1/, ...)."""
-    pp_dirs = sorted(
-        (d for d in dcp_path.iterdir() if d.is_dir() and d.name.startswith("pp")),
-        key=lambda d: int(d.name[2:]),
-    )
-    return pp_dirs
+def _stage_model_keys(
+    dcp_path: Path, layout: SavedLayout, stages: list[Path]
+) -> dict[Path, dict[str, Any]]:
+    """Each stage directory's model entries, as its own DCP index lists them.
+
+    Raises:
+        ValueError: A stage has no DCP index, or two stages hold the same model tensor.
+    """
+    unsaved = [d.name for d in stages if not (d / DCP_INDEX_FILE).exists()]
+    if unsaved:
+        raise ValueError(
+            f"{dcp_path} was {layout.describe()}, but {unsaved} hold no DCP index "
+            f"({DCP_INDEX_FILE}): the save of those stages did not complete, so the model "
+            "cannot be exported whole."
+        )
+    indexes = {d: dcp.FileSystemReader(str(d)).read_metadata().state_dict_metadata for d in stages}
+    owners: dict[str, Path] = {}
+    for d, index in indexes.items():
+        for key in index:
+            if key.startswith("model.") and owners.setdefault(key, d) != d:
+                raise ValueError(
+                    f"{dcp_path} was {layout.describe()}, but {owners[key].name} and {d.name} "
+                    f"both hold {key}: a stage holds only its own layers, so the directories "
+                    "come from different saves, and the export cannot tell which is this "
+                    "checkpoint's."
+                )
+    return {
+        d: {key: meta for key, meta in index.items() if key.startswith("model.")}
+        for d, index in indexes.items()
+    }
+
+
+def _load_stages(
+    model: Transformer, tied: bool, dcp_path: Path, layout: SavedLayout, stages: list[Path]
+) -> None:
+    """Load a pipeline-parallel checkpoint into ``model``, each stage from its own DCP index.
+
+    Each stage directory gives the model tensors its own index lists. The union of the indexes
+    is checked as a flat checkpoint's index is: for the experts it holds (see
+    ``check_saved_experts``) and for derived buffers it predates (see
+    ``drop_derived_model_keys``).
+
+    Raises:
+        ValueError: ``tied``, since a pipeline-parallel run never ties the token embedding to
+            the output head and its checkpoint holds both; a stage has no DCP index; two stages
+            hold the same model tensor; or the stages together lack a tensor of ``model``.
+    """
+    if tied:
+        raise ValueError(
+            f"{dcp_path} was {layout.describe()}, and the model config sets tie_embeddings = "
+            "true: a pipeline-parallel run never ties the token embedding to the output head, "
+            "so its checkpoint holds the two separately. Export it with tie_embeddings = false, "
+            "as it was trained."
+        )
+    keys = _stage_model_keys(dcp_path, layout, stages)
+    saved = {key: meta for index in keys.values() for key, meta in index.items()}
+    check_saved_experts(model, saved, dcp_path)
+    template = model.state_dict()
+    drop_derived_model_keys(template, model, saved)
+    uncovered = sorted(key for key in template if f"model.{key}" not in saved)
+    if uncovered:
+        raise ValueError(
+            f"{dcp_path} was {layout.describe()}, and none of its stages holds {len(uncovered)} "
+            f"tensors of the model: {uncovered[:8]}. A stage directory is missing, or the model "
+            "config is not the one the checkpoint was trained with."
+        )
+    for d, index in keys.items():
+        part = {"model": {key: value for key, value in template.items() if f"model.{key}" in index}}
+        dcp.load(part, checkpoint_id=str(d))
+        template.update(part["model"])
+    model.load_state_dict(template)
 
 
 def dcp_to_hf(
@@ -180,7 +247,12 @@ def dcp_to_hf(
 ) -> None:
     """Convert a DCP checkpoint to HuggingFace safetensors format.
 
-    Handles both standard and pipeline-parallel checkpoints (pp0/, pp1/, ...).
+    Handles both standard and pipeline-parallel checkpoints (pp0/, pp1/, ...); see
+    ``kempnerforge.checkpoint.layout``. Each stage of a pipeline-parallel checkpoint gives
+    the tensors its own DCP index lists, and the export is the one a checkpoint of the same
+    weights saved without pipeline parallelism gives. One whose stages do not hold every
+    tensor of the model, or hold one twice, is refused, and so is a ``model_config`` that
+    ties the embeddings, since a pipeline-parallel run never ties them.
     A dense model is written as a Llama checkpoint and an MoE model as a Mixtral
     checkpoint, with packed experts split into one tensor per expert; a model that
     its architecture cannot hold is refused before anything is read or written,
@@ -210,13 +282,11 @@ def dcp_to_hf(
 
     model = Transformer(model_config)
 
-    pp_dirs = _detect_pp_stages(dcp_path)
-    if pp_dirs:
-        logger.info(f"Detected {len(pp_dirs)} PP stages: {[d.name for d in pp_dirs]}")
-        for pp_path in pp_dirs:
-            stage_state = {"model": model.state_dict()}
-            dcp.load(stage_state, checkpoint_id=str(pp_path))
-            model.load_state_dict(stage_state["model"], strict=False)
+    layout = saved_layout(dcp_path)
+    if layout is not None and not layout.flat:
+        stages = stage_dirs(dcp_path, layout)
+        logger.info(f"Loading {len(stages)} pipeline stages: {[d.name for d in stages]}")
+        _load_stages(model, model_config.tie_embeddings, dcp_path, layout, stages)
     else:
         saved = dcp.FileSystemReader(dcp_dir).read_metadata().state_dict_metadata
         check_saved_experts(model, saved, dcp_dir)
@@ -266,7 +336,18 @@ def hf_to_dcp(
         hf_dir: Path to HF model directory or HF model ID.
         dcp_dir: Output directory for DCP checkpoint.
         model_config: Model configuration matching the HF model architecture.
+
+    Raises:
+        ValueError: ``model_config.model_type`` names a model other than the built-in
+            ``Transformer``, whose tensors the import writes, before anything is read.
     """
+    if model_config.model_type != CORE_MODEL_TYPE:
+        raise ValueError(
+            f"model_type={model_config.model_type!r}: hf-to-dcp writes the built-in "
+            "Transformer's tensors, so a checkpoint for the model registered under that name "
+            f"would miss the tensors only it has. Convert with model_type = {CORE_MODEL_TYPE!r} "
+            "when that model holds exactly the built-in Transformer's tensors."
+        )
     hf_path = Path(hf_dir)
 
     hf_state = _load_hf_local(hf_path) if hf_path.exists() else _load_hf_hub(hf_dir)
@@ -406,10 +487,18 @@ def _architecture_problems(config: ModelConfig) -> list[str]:
     transformers builds a dense export as Llama and an MoE export as Mixtral: both have
     SwiGLU MLPs or experts, RMSNorm and no query or key norm, and Mixtral routes with
     softmax top-k in every layer, with no shared experts. Weights of any other part
-    would be dropped or left at their random init.
+    would be dropped or left at their random init. The export reads the checkpoint into
+    the built-in ``Transformer``, so a ``model_type`` that names another registered
+    model is one such setting too.
     """
     arch = "Mixtral" if config.is_moe else "Llama"
     problems = []
+    if config.model_type != CORE_MODEL_TYPE:
+        problems.append(
+            f"model_type={config.model_type!r}: the export reads the checkpoint into the "
+            "built-in Transformer, so weights only the model registered under that name has "
+            "are not exported"
+        )
     if config.is_moe and config.moe_shared_experts > 0:
         problems.append(f"moe_shared_experts={config.moe_shared_experts}: Mixtral has none")
     if config.is_moe and config.moe_frequency > 1:
@@ -442,10 +531,11 @@ def _build_hf_config(
 
     Raises:
         ValueError: ``dim`` is not divisible by ``n_heads``, or, with
-            ``check_architecture``, the model has what its architecture lacks: MLPs or
-            experts that are not SwiGLU, LayerNorm, or a query and key norm, and for an
-            MoE model shared experts, dense layers between its MoE layers, or a router
-            other than softmax top-k.
+            ``check_architecture``, the model has what its architecture lacks: a
+            ``model_type`` other than the built-in ``Transformer``'s, MLPs or experts
+            that are not SwiGLU, LayerNorm, or a query and key norm, and for an MoE model
+            shared experts, dense layers between its MoE layers, or a router other than
+            softmax top-k.
     """
     if config.dim % config.n_heads != 0:
         raise ValueError(

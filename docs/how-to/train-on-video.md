@@ -59,7 +59,7 @@ seq_len = 576                # at most model.max_seq_len
 tokenizer_path = "<tokenizer>"
 
 [vision_encoder]
-type = "siglip2"              # a registered encoder ("random" needs no weights)
+type = "siglip2"              # a registered encoder ("random" needs no weights and takes no path)
 path = "<pretrained-weights>" # the weights a pretrained encoder loads
 
 [adapter]
@@ -110,7 +110,8 @@ CSV manifests under `raw/<dataset_name>/data/<split>/partitions/` and `.mp4`
 files under `raw/videos/<split>/`.
 
 Decoding uses **PyAV**, an **optional** dependency (its wheel bundles FFmpeg, so
-no system FFmpeg is required): install it with `uv sync --group video`. It is
+no system FFmpeg is required): install it with `uv sync --extra video`, or ask
+for `kempnerforge[video]` in a project that depends on KempnerForge. It is
 imported lazily, so the package imports without `av` and only actual decoding
 requires it.
 
@@ -126,7 +127,7 @@ uv run torchrun --nproc_per_node=4 <train-script> <video-config>.toml
 
 # Quick smoke: random encoder (no weight download), a few clips, few steps
 uv run torchrun --nproc_per_node=2 <train-script> <video-config>.toml \
-    --vision_encoder.type=random --vision_encoder.num_tokens=196 \
+    --vision_encoder.type=random --vision_encoder.path= --vision_encoder.num_tokens=196 \
     --vision_encoder.feature_dim=768 --video.max_samples=256 --train.max_steps=20
 ```
 

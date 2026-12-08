@@ -179,6 +179,13 @@ Grouped GEMM consumes these directly via
 `grouped_expert_forward_packed` — no per-step `torch.stack` over the
 `ModuleList`, and FSDP2 wraps three tensors instead of `3 × E`.
 
+`init_weights` then draws the packed tensors as it draws unpacked
+experts: one expert at a time, with `down_w` at the residual scale
+`init_std / sqrt(2 * n_layers)`, so from one seed a packed model starts
+with the weights of the unpacked one (see
+[Model § Weight initialization](../architecture/model.md#weight-initialization)
+for the one build where it does not).
+
 Measured impact (see
 [Benchmark § MoE Expert Packing](https://github.com/KempnerInstitute/KempnerForge/tree/main/benchmarks/moe_packed)):
 
@@ -195,6 +202,21 @@ as E grows. Peak memory is approximately the same.
 **Default is off** because EP integration (slicing packed weights
 along the expert axis) is newer than the unpacked path. Flip it on for
 MoE runs with ≥ 16 experts.
+
+Under [Muon](../training/optimizers.md#packed-experts) the packed
+weights get Muon one expert's slice at a time, as unpacked experts get
+it, so turning packing on keeps the experts' optimizer.
+`optimizer.muon_packed_experts = false` leaves them to Muon's AdamW
+fallback instead.
+
+A checkpoint keeps the layout it was saved with: packed experts are
+saved as `up_w` and `down_w`, with `gate_w` for SwiGLU experts, and
+unpacked ones as `experts.{i}.*`, so a checkpoint loads only with the
+`moe_packed_experts` that saved it. A load of the other layout is
+refused before any tensor is read, naming the setting the checkpoint
+was saved with. To switch a run's layout, carry the weights over with
+`dcp-to-hf` and `hf-to-dcp` (see
+[Resharding § What it lets you change](../checkpointing/resharding.md#what-it-lets-you-change)).
 
 ## Output combine
 

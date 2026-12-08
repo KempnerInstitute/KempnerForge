@@ -17,6 +17,7 @@ Currently shipped:
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 import torch
@@ -40,12 +41,20 @@ class VisionEncoder(nn.Module):
         raise NotImplementedError
 
 
+def _image_hash(image: torch.Tensor) -> int:
+    """Return a 64-bit hash of the bytes of one contiguous CPU float32 image."""
+    digest = hashlib.blake2b(image.numpy().tobytes(), digest_size=8).digest()
+    return int.from_bytes(digest, "little")
+
+
 class RandomVisionEncoder(VisionEncoder):
     """Deterministic random-token stub.
 
-    The output is computed from a hash of ``pixel_values.sum()`` so the
-    same image produces the same tokens across calls; independent of
-    model weights so it works under FSDP2 without sharding a real encoder.
+    Each image's tokens come from a generator seeded with ``seed`` plus a
+    hash of that image's float32 values, so the same image produces the same
+    tokens at any batch size, batch position or CPU thread count, and on any
+    device; independent of model weights so it works under FSDP2 without
+    sharding a real encoder.
 
     Used in tests and in VLM smoke configs.
     """
@@ -59,7 +68,7 @@ class RandomVisionEncoder(VisionEncoder):
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         B = pixel_values.shape[0]
-        per_image = pixel_values.flatten(1).sum(dim=1)
+        images = pixel_values.detach().to(device="cpu", dtype=torch.float32).contiguous()
         anchor = self.get_buffer("_anchor")
         out = torch.empty(
             B,
@@ -70,7 +79,7 @@ class RandomVisionEncoder(VisionEncoder):
         )
         for i in range(B):
             gen = torch.Generator(device="cpu")
-            gen.manual_seed(int(self._seed) + int(per_image[i].item() * 1e6))
+            gen.manual_seed((int(self._seed) + _image_hash(images[i])) % 2**64)
             out[i] = torch.randn(
                 self.num_tokens,
                 self.feature_dim,
@@ -109,6 +118,8 @@ class _HFVisionEncoder(VisionEncoder):
     ``has_cls_token`` flag tells the encoder which architecture it wraps so
     ``num_tokens`` reflects the actual forward output shape, and the
     ``strip_cls`` flag controls whether to drop position 0 before returning.
+    ``drop_pooling_head`` removes the tower's attention-pooling head (SigLIP's
+    ``head``), which HF runs for a pooled output this encoder discards.
     """
 
     def __init__(
@@ -116,6 +127,7 @@ class _HFVisionEncoder(VisionEncoder):
         path: str,
         strip_cls: bool = False,
         has_cls_token: bool = True,
+        drop_pooling_head: bool = False,
         feature_dim: int | None = None,
     ) -> None:
         super().__init__()
@@ -138,6 +150,11 @@ class _HFVisionEncoder(VisionEncoder):
             )
         model = AutoModel.from_pretrained(path)
         vision_tower = getattr(model, "vision_model", model)
+        if drop_pooling_head:
+            if not getattr(vision_tower, "use_head", False):
+                raise ValueError(f"{path} has no pooling head to drop")
+            vision_tower.use_head = False
+            del vision_tower.head
         self.vision_tower = vision_tower
         self._strip_cls = strip_cls
         self._has_cls_token = has_cls_token
@@ -174,10 +191,17 @@ def _build_siglip2(
     path: str,
     num_tokens: int | None = None,
     feature_dim: int | None = None,
+    drop_pooling_head: bool = False,
     **_: Any,
 ) -> VisionEncoder:
     """Builder for a SigLIP2 vision tower. SigLIP2 has no CLS token."""
-    enc = _HFVisionEncoder(path, strip_cls=False, has_cls_token=False, feature_dim=feature_dim)
+    enc = _HFVisionEncoder(
+        path,
+        strip_cls=False,
+        has_cls_token=False,
+        feature_dim=feature_dim,
+        drop_pooling_head=drop_pooling_head,
+    )
     if num_tokens is not None:
         enc.num_tokens = num_tokens
     return enc

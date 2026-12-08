@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 WEIGHT_DECAY_SCOPES = ("exclude_norms_and_biases", "all")
 MUON_ADJUST_LR_MODES = ("original", "match_rms_adamw", "spectral_unclamped")
 MUON_ORTHOGONALIZE_MODES = ("local", "exact")
+MUON_NS_DTYPES = ("fp32", "bf16")
 
 
 def checked_lr_multipliers(multipliers: object) -> dict[str, float]:
@@ -51,7 +52,9 @@ class OptimizerConfig:
     muon_nesterov: bool = False
     muon_adjust_lr: str = "original"
     muon_orthogonalize: str = "local"
+    muon_ns_dtype: str = "fp32"
     muon_router: bool = False
+    muon_packed_experts: bool = True
     schedule_free_warmup_steps: int = 0
     weight_decay_scope: str = "exclude_norms_and_biases"
     lr_multipliers: dict[str, float] = field(default_factory=dict)
@@ -80,6 +83,10 @@ class OptimizerConfig:
             raise ValueError(
                 f"muon_orthogonalize must be one of {MUON_ORTHOGONALIZE_MODES}, "
                 f"got {self.muon_orthogonalize!r}"
+            )
+        if self.muon_ns_dtype not in MUON_NS_DTYPES:
+            raise ValueError(
+                f"muon_ns_dtype must be one of {MUON_NS_DTYPES}, got {self.muon_ns_dtype!r}"
             )
         if self.schedule_free_warmup_steps < 0:
             raise ValueError("schedule_free_warmup_steps must be non-negative")

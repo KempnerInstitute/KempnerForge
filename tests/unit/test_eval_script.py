@@ -118,6 +118,39 @@ class TestEvalScriptCheckpoint:
 
         assert loads == [{"path": str(run / "step_20"), "exclude_keys": ["optimizer"]}]
 
+    def test_eval_takes_a_bf16_gradient_reduce_on_one_gpu(self, tmp_path, monkeypatch):
+        """A training config that reduces gradients in bf16 evaluates on one GPU: eval reduces
+        no gradient, so it skips the training-only refusal."""
+        script = _eval_script()
+        run = tmp_path / "run"
+        _saved(run / "step_10", train_state=True)
+        config_path = tmp_path / "eval.toml"
+        config_path.write_text("")
+
+        class RecordingManager:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def load(self, **kwargs):
+                raise _Picked
+
+        monkeypatch.setattr(script, "get_world_info", lambda: (0, 0, 1))
+        monkeypatch.setattr(script, "init_distributed", lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            script, "build_parallel_model", lambda *args, **kwargs: torch.nn.Linear(2, 2)
+        )
+        monkeypatch.setattr(script, "CheckpointManager", RecordingManager)
+        argv = [
+            str(config_path),
+            f"--checkpoint.dir={run}",
+            f"--eval.dataset_path={tmp_path}",
+            "--train.grad_reduce_dtype=bf16",
+        ]
+        monkeypatch.setattr(sys, "argv", ["eval.py", *argv])
+
+        with pytest.raises(_Picked):
+            script.main()
+
     def test_eval_averages_the_loss_over_the_data_parallel_groups(self, tmp_path, monkeypatch):
         """``run_eval`` gets the data-parallel groups of the job's mesh, so the loss the
         script prints covers every rank's share of the eval set, not rank 0's alone."""

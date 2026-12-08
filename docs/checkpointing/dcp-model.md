@@ -21,21 +21,29 @@ dcp_state = {
     "optimizer":               optim_state,
     "optimizer_never_stepped": _never_stepped_record(optim_state),
 }
-dcp_state, layout = self._present_experts(dcp_state)
+layout = expert_layout(self.model)
+if layout is not None:
+    dcp_state = layout.to_global(dcp_state)
 save = self._async_ckpt.save
 if layout is not None:
     save = partial(save, planner=DefaultSavePlanner(dedup_save_to_lowest_rank=True))
 save(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
 ```
 
-`_present_experts` returns the state as it is unless a layer splits its
-experts with expert parallelism. Then it places each rank's experts,
-and their optimizer state, among all of the layer's experts, so the
-checkpoint holds every expert; `load` does the same before DCP and
-undoes it after. Such a save also writes each chunk that several ranks
-hold from its lowest rank, so the EP ranks' copies of the other weights
-are not mixed. See
+`expert_layout` is `None` unless a layer splits its experts with expert
+parallelism. Then `to_global` places each rank's experts, and their
+optimizer state, among all of the layer's experts, so the checkpoint
+holds every expert; `load` does the same before DCP and undoes it
+after. Such a save also writes each chunk that several ranks hold from
+its lowest rank, so the EP ranks' copies of the other weights are not
+mixed. See
 [Expert parallelism § Checkpoints](../distributed/expert-parallelism.md#checkpoints).
+
+Every rank creates the step's directory and builds this state before
+any rank calls `save`, and the ranks first agree that every one of them
+did, so a rank that fails here fails the save on every rank before
+DCP's collectives (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)).
 
 `checkpointed_optimizers` is the optimizer plus any inner optimizers it
 hands parameters to — see [Inner optimizers](#inner-optimizers).
@@ -103,10 +111,11 @@ metadata. Those go in `train_state.pt` alongside —
 
 `get_optimizer_state_dict` keeps only an optimizer's own `state` and
 `param_groups`; any other key its `state_dict()` returns is dropped.
-Muon hands every parameter but the hidden `nn.Linear` weights — the
-embedding and output head, conv kernels, packed expert weights, MoE
-router gates unless `optimizer.muon_router` is set, norms and biases —
-to an inner `torch.optim.AdamW` that its own `param_groups` do not list, so
+Muon hands every parameter it does not orthogonalize (the embedding and
+output head, conv kernels, packed expert weights when
+`optimizer.muon_packed_experts` is off, MoE router gates unless
+`optimizer.muon_router` is set, norms and biases) to an inner
+`torch.optim.AdamW` that its own `param_groups` do not list, so
 passing Muon alone would leave that AdamW's moments out of the
 checkpoint and restart them from zero on every resume.
 
@@ -163,8 +172,21 @@ checkpoints/step_1000/
 │   └── __*_0.distcp
 ├── pp2/                           ← ...
 ├── pp3/                           ← last stage (final norm + output head)
+├── metadata.json                  ← records "pp": 4
 └── train_state.pt                 ← one per checkpoint, written by global rank 0
 ```
+
+`metadata.json` records the degree as `pp`, and a load compares it
+with the run's before it reads any shard: a stage checkpoint loads
+only at the `pp` it was saved with, and a PP run loads each stage's
+own layers from a checkpoint saved without PP, with their optimizer
+state: each of the stage's param groups takes the settings of the
+saved group that lists its parameters, since the saved groups are the
+whole model's. The
+module `kempnerforge/checkpoint/layout.py` reads a checkpoint's
+layout; see
+[Resharding § PP](resharding.md#pp-the-one-special-case) for what each
+mismatch does and how to move weights to another `pp`.
 
 Each stage also gets a process group of its own ranks: every rank at
 the same `pp` coordinate, whatever the other mesh dimensions are (all
@@ -201,7 +223,14 @@ wraps DCP's `save` / `async_save` behind a mode flag:
 Every `save()` call first does `self.wait()` — the previous async
 save must fully complete before starting a new one. This avoids
 holding two CPU snapshots at once and avoids racing on the same
-directory.
+directory. `wait()` lets go of a save only once it returns or raises
+the write's own error, so a save whose write failed raises its error
+once, from the first `wait()` or `save()` that finds it, and the next
+`save()` writes again. A wait interrupted, as by `KeyboardInterrupt`,
+keeps the save pending, also when the write has already ended: a write
+that is still running is not dropped and still reads as flushing (see
+below), and the next `wait()` raises the error of a write that failed,
+so `latest` never names its step.
 
 With `"async_with_pinned_mem"`, the first save allocates and pins a CPU
 copy of the rank's state. Later saves refill the copy of every tensor whose
@@ -217,8 +246,59 @@ the slowest rank stalled for 0.67 s on the first pinned save and 0.13 to
 0.18 s on later ones, against about 0.6 s for `"async"`.
 
 `dcp.async_save()` returns a future, and `wait()` calls its `.result()`,
-which blocks until the background writer has flushed to disk. Training calls `ckpt_mgr.wait()` once before shutdown
-(`training/loop.py::run_training_loop`) to flush any pending save.
+which blocks until the background writer has flushed to disk, then moves
+`latest` to the save. The training loop does not leave that to the next
+save: at the end of every step its shutdown vote also all-reduces each
+rank's `CheckpointManager.flushing`, which reads the future's `done()`
+without blocking, and at the first step at which no rank is still
+writing, every rank calls `ckpt_mgr.wait()`, which no longer blocks on
+the write (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)). The
+loop calls `ckpt_mgr.wait()` once more before shutdown
+(`training/loop.py::run_training_loop`) to flush a save still pending.
+
+### A bounded wait
+
+The waits that can block on a write are the next `save()`'s, a freeze
+stage's `flush_pending_save()`, the loop's final `wait()` and a
+shutdown's. Each lasts as long as the write takes, so a write that hangs,
+as on a stalled filesystem, stops the run with no error.
+`checkpoint.wait_timeout_sec` bounds each of them. On a rank whose write
+is still running when it runs out, the wait raises
+`CheckpointWriteTimeout`, a `TimeoutError` whose message names the
+checkpoint being written (its `step_N` directory, or `step_N/ppK` under
+pipeline parallelism) and the timeout. The agreement that already
+follows each wait (see
+[Auto-resume § Symlink updates](auto-resume.md#symlink-updates)) then
+raises a `RuntimeError` naming those ranks on every other rank, so the
+ranks fail together. That agreement runs on the manager's gloo group,
+whose collectives time out after `distributed.nccl_timeout_sec`, so a
+rank that never reaches it cannot hold the others longer, and the
+timeout adds no collective. Keep `checkpoint.wait_timeout_sec` below
+`distributed.nccl_timeout_sec`. A rank whose own wait has ended, such as
+one on a pipeline stage whose write did not hang, waits in that
+agreement for the ranks still waiting, so a longer timeout lets the
+agreement time out first, and the ranks fail with gloo timeout errors
+instead of `CheckpointWriteTimeout`.
+
+The write's thread cannot be stopped. It keeps running, and its save
+stays pending: the next wait or save waits for the same write again
+instead of starting a second one beside it. `save()`, and every wait
+under pipeline parallelism, agree on the timeout before rank 0 commits,
+so `latest` never moves to that step, even if the write ends later.
+Without pipeline parallelism, `wait()` and `flush_pending_save()` let
+rank 0 commit before their agreement, as for any flush, so rank 0 still
+moves `latest` there when its own wait ended well. DCP's write is then
+one collective that ends on rank 0 only once every rank's write has
+ended, so `latest` never names a step whose write did not finish.
+
+A process that gets the error should exit. Python waits for the write's
+thread when the process exits, so a write that never ends still holds
+the process until a shutdown's forced-exit timer (see
+[SLURM preemption § Forced-exit timer](../resilience/slurm-preemption.md#forced-exit-timer))
+or the launcher ends it. Set the timeout above the longest write you
+expect, since a write that is only slow fails the run the same way once
+it passes. Left unset, every wait lasts as long as the write.
 
 ## Process groups
 
@@ -243,8 +323,20 @@ dcp_state = {
     "model":     get_model_state_dict(self.model),
     "optimizer": get_optimizer_state_dict(self.model, self.checkpointed_optimizers),
 }
+local_names = list(dcp_state["model"])
 dcp_state, layout = self._present_experts(dcp_state, dcp_dir, saved_keys)
-dcp.load(dcp_state, checkpoint_id=str(dcp_dir), process_group=self._process_group)
+saved_left_out = set(layout.global_names(left_out)) if layout is not None else left_out
+planner = _NeverSteppedStatePlanner(saved_left_out)
+every_rank = layout.group_names(local_names) if layout is not None else ()
+self._check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys, planner)
+read_error = _attempt(
+    dcp.load,
+    dcp_state,
+    checkpoint_id=str(dcp_dir),
+    process_group=self._process_group,
+    planner=planner,
+)
+self.agree(read_error, "Checkpoint load")
 if layout is not None:
     dcp_state = layout.to_local(dcp_state)
 set_model_state_dict(self.model, dcp_state["model"])
@@ -259,6 +351,30 @@ gives the setters this rank's names and tensors back. For any model with
 MoE layers it first refuses a checkpoint that holds fewer experts than
 the model. See
 [Expert parallelism § Checkpoints](../distributed/expert-parallelism.md#checkpoints).
+
+Before `dcp.load` reads anything, `_check_model_fits` compares the model
+entry with the checkpoint's DCP index, which lists each tensor's global
+size. Every rank sends rank 0 the index it reads and the shape of each
+model tensor it loads, keyed as DCP's load planner will read the state
+from that index, with the names of every expert-parallel rank's experts;
+rank 0 reads each index once and broadcasts one verdict, so every rank
+refuses alike a checkpoint that holds a model tensor none of them loads,
+or one of another size, or that lacks one a rank loads, before any rank's
+`dcp.load` could fail on it alone. The planner reads the whole state in
+one key layout: the one torch flattens nested entries to since 2.4, or,
+when the index holds a key that only the layout of torch 2.3 and earlier
+gives the state, that layout, which keeps a nested entry holding no
+tensor whole. A saved tensor that only the other layout keys is never
+read, so it counts as one no rank loads. See
+[Resharding § What to check if resharding fails](resharding.md#what-to-check-if-resharding-fails).
+
+Under pipeline parallelism each stage reads its `pp{i}/` shards through
+its own group, so DCP reports a read that fails, as on a shard cut short,
+to that stage's ranks alone. Every rank therefore agrees on the read's
+outcome on the manager's gloo group before any state is set: the ranks
+DCP reported the failure to raise its error, and every other rank a
+`RuntimeError` naming them, instead of waiting for them in a later
+collective.
 
 A Muon checkpoint saved before the inner AdamW was checkpointed is the
 one exception: the load passes Muon alone — see
@@ -314,11 +430,15 @@ orthogonalized before it routed parameters by module has a saved
 `momentum_buffer` where its AdamW now keeps `exp_avg`, `exp_avg_sq` and
 `step`. The same holds for any other parameter that change moved, such
 as a vision tower's position table or an MQA key projection, for a
-router gate when `optimizer.muon_router` changes, and for every
+router gate when `optimizer.muon_router` changes, for the packed expert
+weights when `optimizer.muon_packed_experts` changes, and for every
 parameter when `optimizer.name` changes. The load compares the template's state
 entries with the checkpoint's metadata before reading anything and fails
 naming those parameters, instead of leaving `dcp.load` to stop at the
-first missing key. Continuing from the weights takes the same warm start,
+first missing key. A packed-MoE Muon checkpoint saved before
+`optimizer.muon_packed_experts` existed holds AdamW state for the packed
+expert weights, so it resumes as it was saved with that option off.
+Continuing from the weights takes the same warm start,
 from a `checkpoint.dir` that holds no checkpoint yet. A parameter saved
 with only part of the state its optimizer keeps now fails the same way,
 before anything is read: a `schedule_free_adamw` checkpoint written

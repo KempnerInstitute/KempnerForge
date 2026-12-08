@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import shlex
 import sys
 import tomllib
 from collections.abc import Iterator
@@ -87,6 +88,21 @@ def test_vlm_video_webvid_toml() -> None:
     assert config.adapter is not None
     assert config.vlm is not None
     assert [(f.module, f.frozen) for f in config.vlm.freeze] == [("vision_encoder", True)]
+
+
+def test_the_readme_video_smoke_command_loads() -> None:
+    """The README's quick video smoke swaps the preset's SigLIP2 encoder for the random one,
+    which reads no path, so its overrides clear the path as well."""
+    readme = (EXAMPLE_ROOT / "README.md").read_text()
+    after = readme.split("# Quick smoke: random encoder", 1)[1]
+    command = shlex.split(after.split("\n", 1)[1].split("```", 1)[0].replace("\\\n", " "))
+    toml = next(token for token in command if token.endswith(".toml"))
+    config = load_config(
+        str(EXAMPLE_ROOT.parents[1] / toml), cli_args=command[command.index(toml) + 1 :]
+    )
+    assert config.vision_encoder is not None
+    assert (config.vision_encoder.type, config.vision_encoder.path) == ("random", "")
+    config.validate(world_size=2)
 
 
 def test_vlm_7b_siglip2_toml() -> None:
@@ -212,7 +228,8 @@ def test_an_arch_override_to_the_presets_own_arch_loads(path: Path) -> None:
 
 
 def test_cross_attention_moe_preset_keeps_expert_parallelism() -> None:
-    """The guards name arches, so the cross-attention MoE preset still validates with EP."""
+    """Cross-attention turns on ``supports_expert_parallel``, so the cross-attention MoE preset
+    still validates with EP."""
     config = load_config(str(CONFIG_DIR / "vlm_debug_moe.toml"), cli_args=["--distributed.ep=2"])
     config.validate(world_size=2)
 

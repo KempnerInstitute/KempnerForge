@@ -84,8 +84,10 @@ def get_dp_mesh(device_mesh: DeviceMesh) -> DeviceMesh:
         )
 
 
-def default_mp_policy(param_dtype: torch.dtype = torch.bfloat16) -> MixedPrecisionPolicy:
-    """Mixed-precision policy: param_dtype compute, fp32 gradient reduction.
+def default_mp_policy(
+    param_dtype: torch.dtype = torch.bfloat16, reduce_dtype: torch.dtype = torch.float32
+) -> MixedPrecisionPolicy:
+    """Mixed-precision policy: ``param_dtype`` compute, ``reduce_dtype`` gradient reduction.
 
     ``cast_forward_inputs=True`` ensures FSDP2 casts input tensors to the
     declared ``param_dtype`` at each wrapped module's forward boundary.
@@ -97,7 +99,7 @@ def default_mp_policy(param_dtype: torch.dtype = torch.bfloat16) -> MixedPrecisi
     """
     return MixedPrecisionPolicy(
         param_dtype=param_dtype,
-        reduce_dtype=torch.float32,
+        reduce_dtype=reduce_dtype,
         cast_forward_inputs=True,
     )
 
@@ -493,7 +495,10 @@ def apply_fsdp2(
         reshard_after_forward: Whether to free gathered params after forward.
             True = always reshard (saves memory, default).
             False = keep gathered (useful when PP needs params across microbatches).
-            int = rate-limit the number of concurrent all-gathers.
+            int = the world size to reshard to after forward, a divisor of the
+            ``dp_shard`` size: each unit stays sharded over groups of that many
+            ranks, so the backward all-gather runs within a group, at more memory
+            than True.
     """
     if not has_dp_mesh(device_mesh):
         logger.info("No DP dimensions in mesh; skipping FSDP2")
@@ -659,6 +664,26 @@ def _set_encoder_precision(
     encoder.forward = _ComputeInDtype(encoder, dtype, device_type)
 
 
+def _encoder_mp_policy(
+    mp_policy: MixedPrecisionPolicy | None, vision_config
+) -> MixedPrecisionPolicy | None:
+    """The encoder's own FSDP2 policy, or ``None`` to share ``mp_policy`` unchanged.
+
+    The encoder shares ``mp_policy`` unless ``vision_encoder.mixed_precision`` or a bf16
+    ``vision_encoder.grad_reduce_dtype`` is set; then it computes in ``mixed_precision``,
+    else in ``mp_policy``'s dtype, and reduces in ``grad_reduce_dtype``.
+    """
+    compute = vision_config.compute_dtype
+    if compute is None and vision_config.grad_reduce_dtype == "fp32":
+        return None
+    policy = mp_policy or default_mp_policy()
+    return MixedPrecisionPolicy(
+        param_dtype=compute if compute is not None else policy.param_dtype,
+        reduce_dtype=vision_config.reduce_dtype,
+        cast_forward_inputs=True,
+    )
+
+
 def _build_vlm(
     model_config,
     vision_config,
@@ -673,6 +698,7 @@ def _build_vlm(
     compile_model: bool,
     fp8: bool,
     frames_per_clip: int = 1,
+    encoder_mp_policy: MixedPrecisionPolicy | None = None,
 ) -> torch.nn.Module:
     """Build a VLM wrapper with parallelism applied in the correct order.
 
@@ -689,8 +715,10 @@ def _build_vlm(
       5. FSDP2 is applied component-by-component (transformer blocks,
          transformer root, adapter, and vision encoder unless no step of
          the run trains it, or, for an encoder without parameters, unless the
-         build freeze freezes it). With ``vision_config.mixed_precision`` set,
-         the encoder's unit gets its own policy that computes in that dtype.
+         build freeze freezes it). The encoder's unit takes
+         ``encoder_mp_policy`` when given; otherwise, with
+         ``vision_config.mixed_precision`` or a bf16 ``grad_reduce_dtype`` set,
+         it gets its own policy that computes and reduces in those dtypes.
       6. Meta subtrees are materialized (transformer / adapter), the
          vision encoder is moved to ``device``, and the transformer and
          adapter are cast to ``param_dtype``. The vision encoder's
@@ -708,7 +736,7 @@ def _build_vlm(
     from kempnerforge.distributed.expert_parallel import apply_expert_parallel
     from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
     from kempnerforge.model.adapter import build_adapter
-    from kempnerforge.model.transformer import Transformer
+    from kempnerforge.model.transformer import Transformer, check_core_model_type
     from kempnerforge.model.vlm import VLMWrapper, _is_encoder_frozen, build_modality_strategy
     from kempnerforge.training.freeze import (
         apply_freeze_specs,
@@ -719,6 +747,7 @@ def _build_vlm(
     assert vlm_config is not None, "_build_vlm requires vlm_config to be set"
     assert vision_config is not None, "_build_vlm requires vision_config to be set"
     assert adapter_config is not None, "_build_vlm requires adapter_config to be set"
+    check_core_model_type(model_config, "build_parallel_model with a VLM config")
     tp_enabled = device_mesh is not None and "tp" in device_mesh.mesh_dim_names  # type: ignore[reportOperatorIssue]
 
     encoder_builder = registry.get_vision_encoder(vision_config.type)
@@ -726,6 +755,7 @@ def _build_vlm(
         vision_config.path,
         num_tokens=vision_config.num_tokens if vision_config.num_tokens > 0 else None,
         feature_dim=vision_config.feature_dim if vision_config.feature_dim > 0 else None,
+        **({"drop_pooling_head": True} if vision_config.drop_pooling_head else {}),
     )
     in_dim = vision_config.feature_dim or encoder.feature_dim
 
@@ -771,8 +801,18 @@ def _build_vlm(
             mp_policy,
             encoder_frozen=encoder_frozen,
             encoder_mp_policy=(
-                default_mp_policy(encoder_dtype) if encoder_dtype is not None else None
+                encoder_mp_policy
+                if encoder_mp_policy is not None
+                else _encoder_mp_policy(mp_policy, vision_config)
             ),
+        )
+    if vision_config.grad_reduce_dtype != "fp32" and not isinstance(
+        wrapper.vision_encoder, FSDPModule
+    ):
+        raise ValueError(
+            f"vision_encoder.grad_reduce_dtype = {vision_config.grad_reduce_dtype!r} has no "
+            "effect: FSDP2 does not wrap the encoder (no data-parallel mesh, or no step of the "
+            "run trains it). Leave it 'fp32'."
         )
 
     if tp_enabled:
@@ -835,6 +875,7 @@ def build_parallel_model(
     vlm_config=None,
     ac_mode: ActivationCheckpointing = ActivationCheckpointing.none,
     mp_policy: MixedPrecisionPolicy | None = None,
+    encoder_mp_policy: MixedPrecisionPolicy | None = None,
     param_dtype: torch.dtype = torch.bfloat16,
     compile_model: bool = False,
     fp8: bool = False,
@@ -862,12 +903,20 @@ def build_parallel_model(
         vlm_config: VLMConfig. None for a pure text-only run.
         ac_mode: Activation checkpointing mode.
         mp_policy: FSDP2 mixed-precision policy. Defaults to bf16 params + fp32 reduce.
+        encoder_mp_policy: A trainable vision encoder's FSDP2 policy. ``None`` gives it
+            ``mp_policy`` unchanged, unless ``vision_config`` sets ``mixed_precision`` or a
+            bf16 ``grad_reduce_dtype``, which give it its own policy.
         param_dtype: Dtype for model parameters.
         compile_model: Whether to torch.compile the model.
         fp8: Whether to enable Float8 mixed precision (torchao).
 
     Returns:
         The parallelized model, ready for training.
+
+    Raises:
+        ValueError: With ``vlm_config``, ``model_config.model_type`` names a model other
+            than core's ``Transformer``, which the VLM wrapper holds (see
+            ``check_core_model_type``).
     """
     if vlm_config is not None:
         return _build_vlm(
@@ -883,6 +932,7 @@ def build_parallel_model(
             compile_model=compile_model,
             fp8=fp8,
             frames_per_clip=frames_per_clip,
+            encoder_mp_policy=encoder_mp_policy,
         )
 
     from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel

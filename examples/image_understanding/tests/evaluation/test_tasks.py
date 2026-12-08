@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import re
+import tomllib
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from typing import Any, Optional
@@ -16,6 +17,9 @@ from image_text.testbed import ImageTextRows, chartqa, coco_captions, docvqa, te
 from PIL import Image
 
 SAMPLE = Path(__file__).resolve().parents[2] / "configs" / "eval_tasks.toml"
+TRAINING_MIXTURE = (
+    Path(__file__).resolve().parents[2] / "mixtures" / "stage2_testbed_finevision_pixmo_text.toml"
+)
 
 TASK = """\
 [[tasks]]
@@ -145,24 +149,47 @@ class TestLoadTasks:
 
 
 class TestSampleFile:
-    def test_it_holds_the_five_tasks_and_their_caps(self) -> None:
+    def test_it_holds_vqav2_the_boards_tasks_realworldqa_and_mathvista_with_caps(self) -> None:
         assert [
             (task.name, task.reader, task.scorer, task.max_new_tokens)
             for task in load_tasks(SAMPLE)
         ] == [
+            ("coco-captions", "coco_captions", "cider", 100),
+            ("flickr30k", "coco_captions", "cider", 100),
             ("vqav2", "vqav2", "vqa_accuracy", 10),
             ("textvqa", "textvqa", "vqa_accuracy", 75),
             ("docvqa", "docvqa", "anls", 50),
             ("chartqa-human", "chartqa", "relaxed_accuracy", 50),
             ("chartqa-machine", "chartqa", "relaxed_accuracy", 50),
+            ("aokvqa", "aokvqa", "exact_vqa_accuracy", 10),
+            ("pixmo-pointing", "pixmo_points_eval", "points_in_masks", 75),
+            ("pixmo-counting", "pixmo_count_eval", "count_accuracy", 20),
+            ("gsm8k", "gsm8k", "final_number", 256),
+            ("mmlu", "mmlu", "choice_letter", 10),
+            ("realworldqa", "realworldqa", "realworldqa_accuracy", 16),
+            ("mathvista-testmini", "mathvista", "mathvista_accuracy", 100),
         ]
 
     def test_its_paths_are_placeholders(self) -> None:
+        own = {"mathvista": {"annotation_file"}, "realworldqa": {"dataset_dir"}}
         for task in load_tasks(SAMPLE):
-            assert set(task.reader_args) == {"annotation_file", "image_root"}
-            for value in task.reader_args.values():
+            text_only = task.reader in ("gsm8k", "mmlu")
+            default = {"annotation_file"} if text_only else {"annotation_file", "image_root"}
+            paths = {key: value for key, value in task.reader_args.items() if key != "prompt"}
+            assert set(paths) == own.get(task.reader, default)
+            for value in paths.values():
                 assert Path(value).parent == SAMPLE.parent
                 assert Path(value).name.startswith("path-to-")
+
+    def test_the_caption_tasks_ask_for_a_caption_as_training_does(self) -> None:
+        sources = tomllib.loads(TRAINING_MIXTURE.read_text())["source"]
+        (trained,) = [source["prompt"] for source in sources if source["reader"] == "coco_captions"]
+        asked = {
+            task.name: task.reader_args.get("prompt")
+            for task in load_tasks(SAMPLE)
+            if task.reader == "coco_captions" or "prompt" in task.reader_args
+        }
+        assert asked == {"coco-captions": trained, "flickr30k": trained}
 
 
 def _relative_task(annotation_file: str, image_root: str) -> str:
