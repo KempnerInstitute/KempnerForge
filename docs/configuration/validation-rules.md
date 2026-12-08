@@ -677,6 +677,13 @@ When `distributed.tp > 1`:
   counts too (see
   [VLM architectures under tensor parallelism](#vlm-architectures-under-tensor-parallelism))
 
+With sequence parallelism on (`distributed.pp = 1`, a dense model with
+untied embeddings), `train.seq_len % distributed.tp == 0` too: sequence
+parallelism gives every tp rank an equal slice of each sequence between
+blocks. Without the check, a bf16 run fails on every rank in its first
+forward, and an FP8 run fails only on the ranks whose slice is short while
+the others wait in a collective.
+
 ### FP8 + TP + PP
 
 ```

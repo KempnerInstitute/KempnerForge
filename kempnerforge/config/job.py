@@ -598,6 +598,17 @@ class JobConfig:
                     f"n_kv_heads ({self.model.n_kv_heads}) must be divisible by "
                     f"tp ({self.distributed.tp})"
                 )
+            if (
+                self.distributed.pp == 1
+                and self.model.tp_sequence_parallel
+                and self.train.seq_len % self.distributed.tp != 0
+            ):
+                raise ValueError(
+                    f"train.seq_len ({self.train.seq_len}) must be divisible by "
+                    f"tp ({self.distributed.tp}): tensor parallelism runs this model with "
+                    "sequence parallelism, which gives every tp rank an equal slice of each "
+                    "sequence between blocks. Change train.seq_len or distributed.tp."
+                )
             if isinstance(self.vlm, CrossAttentionConfig):
                 ca_heads = self.vlm.resolved_heads(self.model.n_heads)
                 for name, heads in zip(("n_heads", "n_kv_heads"), ca_heads, strict=True):
