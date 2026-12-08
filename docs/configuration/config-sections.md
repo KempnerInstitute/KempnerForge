@@ -481,7 +481,9 @@ again once the encoder has reported its token count.
   [Validation rules](validation-rules.md#vlm-architectures-under-tensor-parallelism)).
   Under `cross_attention`, both resolved cross-attention head counts and
   the FFN width (`model.ffn_hidden_dim`, or the width derived from
-  `model.dim` when it is unset) must also divide by `tp`.
+  `model.dim` when it is unset) must also divide by `tp`. Under `moma`,
+  the expert width (`model.computed_expert_ffn_hidden_dim`) must divide by
+  `tp`, since every expert is split across the `tp` ranks.
 - `distributed.ep > 1` is refused for an arch whose config class keeps
   `supports_expert_parallel` off (`mot`, `moma`, and an arch a plugin
   registers with a class derived directly from `VLMConfig`, until that
@@ -550,7 +552,7 @@ generate (`is_generative` is `False`). MoMa needs `model.num_experts = 0` and
 | `moma_modalities` | `tuple[str, ...]` | `("image", "text")` | modality groups; at least two, `"image"` and `"text"` among them, without repeats |
 | `moma_experts_per_modality` | `dict[str, int]` | `{"image": 4, "text": 4}` | experts in each group: a positive count for every modality and no other keys |
 | `moma_capacity_factor` | `float` | `0.0` | each expert picks `ceil(factor × n)` of its group's `n` tokens in a batch, at least one and at most `n`; `0` → `1 / (experts in the group)`, the balanced load; must be `≥ 0` |
-| `moma_gumbel_noise` | `bool` | `True` | add Gumbel noise to the router logits in training |
+| `moma_gumbel_noise` | `bool` | `True` | add Gumbel noise to the router logits in training; under tensor parallelism every rank adds the noise of its group's first rank |
 
 ### `[[vlm.freeze]]`: `FreezeSpec`
 

@@ -224,11 +224,12 @@
         "tests/unit/test_vision_config.py::TestHFEncoderPath",
         "tests/unit/test_video_config.py::TestJobConfigVideoWiring",
         "tests/unit/test_config.py::TestCrossAttentionUnderTensorParallelism",
+        "tests/unit/test_config.py::TestMoMaUnderTensorParallelism",
         "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn"
       ]
     },
     "kempnerforge/config/vlm.py": {
-      "purpose": "VLM (vision-language model) configuration. Discriminated union over `arch`: joint_decoder | cross_attention | mot. Each subclass registered via @registry.register_vlm_config",
+      "purpose": "VLM (vision-language model) configuration. Discriminated union over `arch`: joint_decoder | cross_attention | mot | moma. Each subclass registered via @registry.register_vlm_config",
       "classes": {
         "FreezeSpec": {
           "purpose": "Single freeze directive (module alias or fnmatch pattern, frozen flag; a pattern holds a dot or one of *?[, see is_parameter_pattern, and VLMConfig refuses a bare word that is no alias). Consumed by training/freeze.py"
@@ -267,6 +268,15 @@
             "resolved_image_heads(model_n_heads, model_n_kv_heads) -> (n_heads, n_kv_heads)",
             "tensor_parallel_refusal and expert_parallel_refusal (properties: MoT keeps both capabilities off)"
           ]
+        },
+        "MoMaConfig(VLMConfig)": {
+          "purpose": "Mixture of Modality-Aware Experts (Lin et al. 2024): shared Q/K/V/O + per-modality expert-choice MoE FFN groups. arch='moma'",
+          "methods": [
+            "__post_init__()",
+            "residual_stream_image_tokens() -> num_tokens",
+            "effective_capacity_factor(modality) -> float",
+            "supports_tensor_parallel -> True (property: the plan splits every expert; the expert width must divide by tp) and expert_parallel_refusal (property: MoMa keeps expert parallelism off)"
+          ]
         }
       },
       "functions": [
@@ -278,7 +288,8 @@
       "registry": [
         "@registry.register_vlm_config('joint_decoder')",
         "@registry.register_vlm_config('cross_attention')",
-        "@registry.register_vlm_config('mot')"
+        "@registry.register_vlm_config('mot')",
+        "@registry.register_vlm_config('moma')"
       ],
       "tested_by": [
         "tests/unit/test_vlm_config.py::TestVLMConfigValidation",
@@ -289,7 +300,8 @@
         "tests/unit/test_vlm_config.py::TestModelConfigWithVLM",
         "tests/unit/test_vlm_config.py::TestParallelismCapabilities",
         "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn",
-        "tests/unit/test_freeze.py::TestFreezeNames"
+        "tests/unit/test_freeze.py::TestFreezeNames",
+        "tests/unit/test_moma.py::TestMoMaConfig"
       ]
     },
     "kempnerforge/config/loader.py": {
@@ -427,6 +439,49 @@
         "tests/unit/test_model.py::TestMoT",
         "tests/integration/test_vlm_mot.py",
         "tests/distributed/test_vlm_mot_fsdp.py"
+      ]
+    },
+    "kempnerforge/model/moma.py": {
+      "classes": {
+        "ExpertChoiceSigmoidRouter": {
+          "purpose": "Expert-choice + sigmoid router for one modality group (Lin et al. 2024): each expert picks its top-k_e tokens by sigmoid score, with optional Gumbel noise in training, added one sample at a time (logits + G' - G'', left to right). With noise_mesh set (apply_tensor_parallel sets the 1-D TP mesh), every rank adds the two samples of the mesh's first rank, received stacked in one functional broadcast, the same way; muon_exempt = 'router'",
+          "properties": [
+            "expert_counts",
+            "noise_mesh"
+          ],
+          "methods": [
+            "forward(x) -> (topk_scores, topk_indices)"
+          ]
+        },
+        "ExpertChoiceMoE": {
+          "purpose": "A router and num_experts MLPs (build_mlp) for one modality group; each token gets the score-weighted outputs of the experts that picked it",
+          "methods": [
+            "forward(x)"
+          ]
+        },
+        "MoMaFFN": {
+          "purpose": "One ExpertChoiceMoE per modality, dispatched by modality_ids; padded positions stay out of the routing, and a modality with no routed token adds a zero term over its experts' local shards, so they get zero rather than missing gradients",
+          "methods": [
+            "forward(x, modality_ids, key_padding_mask)"
+          ]
+        },
+        "MoMaBlock": {
+          "purpose": "Pre-norm block: shared Attention + MoMaFFN",
+          "methods": [
+            "forward(x, rope_cos, rope_sin, modality_ids, *, attn_mask, key_padding_mask)"
+          ]
+        }
+      },
+      "functions": [
+        "_gumbel_like(x)"
+      ],
+      "tested_by": [
+        "tests/unit/test_moma.py::TestExpertChoiceSigmoidRouter",
+        "tests/unit/test_moma.py::TestExpertChoiceMoE",
+        "tests/unit/test_moma.py::TestMoMaFFN",
+        "tests/unit/test_moma.py::TestMoMaBlock",
+        "tests/unit/test_moma.py::TestTransformerWithMoMaConfig",
+        "tests/unit/test_moma.py::TestMoMaTensorParallel"
       ]
     },
     "kempnerforge/model/vision.py": {
@@ -1394,10 +1449,10 @@
     },
     "kempnerforge/distributed/tensor_parallel.py": {
       "functions": [
-        "apply_tensor_parallel(model, device_mesh)",
+        "apply_tensor_parallel(model, device_mesh) (gives each MoMa router the TP mesh as its noise_mesh)",
         "get_tp_mesh(device_mesh) -> DeviceMesh | None",
         "_build_block_tp_plan(block, *, sequence_parallel) -> dict",
-        "_build_mlp_tp_plan(mlp, *, sequence_parallel) -> dict",
+        "_build_mlp_tp_plan(mlp, *, sequence_parallel, prefix='mlp') -> dict (no entries for an MoEMLP; every expert's projections, with replicated layouts, for a MoMaFFN)",
         "_build_cross_attention_tp_plan(block) -> dict"
       ],
       "tested_by": [
@@ -2021,6 +2076,7 @@
           "TestProfilingConfig(1)",
           "TestJobConfig(16)",
           "TestCrossAttentionUnderTensorParallelism(4)",
+          "TestMoMaUnderTensorParallelism(2)",
           "TestTomlLoading(12)",
           "TestCliOverrides(11)",
           "TestScalarCoercion(13)",
@@ -2031,7 +2087,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 212
+        "count": 214
       },
       "tests/unit/test_training.py": {
         "classes": [
@@ -2514,15 +2570,15 @@
         "classes": [
           "TestMoMaConfig(14)",
           "TestMoMaStrategy(3)",
-          "TestExpertChoiceSigmoidRouter(11)",
+          "TestExpertChoiceSigmoidRouter(12)",
           "TestExpertChoiceMoE(7)",
           "TestMoMaFFN(12)",
           "TestMoMaBlock(4)",
           "TestTransformerWithMoMaConfig(8)",
-          "TestMoMaTensorParallel(1)"
+          "TestMoMaTensorParallel(3)"
         ],
         "note": "Also module-level functions: the experts honor moe_expert_ffn_multiplier, padded positions stay out of expert-choice routing, a fully masked modality's experts get zero rather than missing gradients, and k_e follows the paper's formula (4)",
-        "count": 64
+        "count": 67
       },
       "tests/unit/test_vlm.py": {
         "classes": [
