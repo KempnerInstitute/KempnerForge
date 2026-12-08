@@ -45,9 +45,15 @@ def _sampler(replicas: int, rank: int, **options) -> MixtureSampler:
     return MixtureSampler(CUMULATIVE, WEIGHTS, replicas, rank, seed=SEED, **options)
 
 
-def _dealt(shares: list[list[int]]) -> list[int]:
-    """The ranks' samples read round-robin, as the global order deals them."""
-    return [share[i] for i in range(len(shares[0])) for share in shares]
+def _dealt(shares: list[list[int]], position: int = 0) -> list[int]:
+    """The ranks' samples in the global order, for a pass that starts at ``position``.
+
+    Rank ``r`` reads positions ``r``, ``r + len(shares)``, ... of the order, so the
+    first round from ``position`` starts at rank ``position % len(shares)``.
+    """
+    first = position % len(shares)
+    rotated = shares[first:] + shares[:first]
+    return [share[i] for i in range(len(rotated[0])) for share in rotated]
 
 
 def _loaders(replicas: int, state: dict | None = None) -> list[StatefulDataLoader]:
@@ -65,8 +71,13 @@ def _loaders(replicas: int, state: dict | None = None) -> list[StatefulDataLoade
     return loaders
 
 
-def _read(loaders: list[StatefulDataLoader], steps: int | None = None) -> list[int]:
-    """``steps`` batches on every rank, or the rest of the epoch, read round-robin."""
+def _read(
+    loaders: list[StatefulDataLoader], steps: int | None = None, position: int = 0
+) -> list[int]:
+    """``steps`` batches on every rank, or the rest of the epoch, in the global order.
+
+    ``position`` is where the loaders' pass starts in the epoch's global order.
+    """
     iterators = [iter(loader) for loader in loaders]
     if steps is None:
         shares = [[i for batch in iterator for i in batch.tolist()] for iterator in iterators]
@@ -75,7 +86,7 @@ def _read(loaders: list[StatefulDataLoader], steps: int | None = None) -> list[i
             [i for _ in range(steps) for i in next(iterator).tolist()] for iterator in iterators
         ]
     assert len({len(share) for share in shares}) == 1
-    return _dealt(shares)
+    return _dealt(shares, position)
 
 
 @pytest.mark.parametrize("drop_last", [True, False])
@@ -137,7 +148,7 @@ def _changed_run(replicas: int, resume_at: int | None = None, state: dict | None
     if state is not None:
         for loader in loaders:
             loader.sampler.update_weights([4.0, 1.0, 0.0])
-        return _read(loaders), None
+        return _read(loaders, position=state["global_position"]), None
     head = _read(loaders, steps=200 // (BATCH * replicas))
     for loader in loaders:
         loader.sampler.update_weights([4.0, 1.0, 0.0])
@@ -158,6 +169,43 @@ def test_a_resume_after_a_weight_change_continues_on_another_data_parallel_size(
     assert [position for position, _ in state["sampler"]["epoch_weights"]] == [0, 200]
     assert before + rest == full
     assert not any(i >= 400 for i in full[200:])
+
+
+_UNALIGNED = [(3, 995), (7, 970)]
+
+
+@pytest.mark.parametrize(("after", "end"), _UNALIGNED)
+def test_a_resume_at_a_position_the_new_size_does_not_divide_continues_the_run(after, end):
+    """Saved on 4 ranks at sample 620, resumed on 3 or 7 ranks, neither of which divides 620.
+
+    Rank ``r`` reads positions ``r``, ``r + after``, ... of the global order, so the
+    first round from 620 starts at rank ``620 % after`` and the ranks below it
+    start one round later. The samples read before the save and after the resume
+    are the uninterrupted run's first ``end``, in its order: none read twice, none
+    skipped, until each rank has less than a batch left.
+    """
+    full = _read(_loaders(4))
+    loaders = _loaders(4)
+    before = _read(loaders, steps=31)
+    state = loaders[0].state_dict()
+
+    rest = _read(_loaders(after, state), position=620)
+
+    assert state["global_position"] == 620 and 620 % after
+    assert before + rest == full[:end]
+
+
+@pytest.mark.parametrize(("after", "end"), _UNALIGNED)
+def test_a_resume_after_a_weight_change_at_a_position_the_new_size_does_not_divide(after, end):
+    """The same, for a run whose weights changed at sample 200, before the save at 620."""
+    full, _ = _changed_run(4)
+    before, state = _changed_run(4, resume_at=620)
+    assert state is not None
+
+    rest, _ = _changed_run(after, state=state)
+
+    assert [position for position, _ in state["sampler"]["epoch_weights"]] == [0, 200]
+    assert before + rest == full[:end]
 
 
 def test_a_resume_in_a_later_epoch_follows_that_epochs_order():

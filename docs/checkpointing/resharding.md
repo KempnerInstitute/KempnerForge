@@ -338,11 +338,13 @@ and scheduler intact, and the data continues from the same sample:
 the saved position counts the samples of the epoch's order that the
 16 ranks consumed, and each of the 64 ranks resumes at its first
 sample past that count. The RNG streams restart from the run's seeds,
-since each of the 16 ranks saved streams of its own. With a weighted
-mixture, a streamed dataset or a checkpoint saved before the loader
-recorded its batch size, the data restarts from its first sample, with
-a warning. Without that last flag the resume stops instead, naming the
-saved and current world sizes.
+since each of the 16 ranks saved streams of its own. A weighted
+mixture continues the same way, in its epoch's global order. With a
+streamed dataset, a checkpoint saved before the loader recorded its
+batch size, or a mixture checkpoint saved before mixtures used one
+global order, the data restarts from its first sample, with a warning.
+Without that last flag the resume stops instead, naming the saved and
+current world sizes.
 
 The other thing that changes is the effective batch size: 4× the DP
 ranks means 4× the batch per step. Adjust `grad_accum_steps` downward

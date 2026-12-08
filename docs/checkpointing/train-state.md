@@ -101,11 +101,11 @@ the layout gather.
 
 Dataloader cursors and RNG streams are rank-local: pipeline stages
 seed `seed + pp_rank`, CUDA streams diverge during training, and a
-stateful loader's state can be its own rank's, such as a mixture's
-position in this rank's list of samples. The gather spans every
-rank of every pipeline stage, so each stage resumes its own streams
-rather than stage 0's. The `per_rank` envelope records each rank's
-payload:
+stateful loader's state can be its own rank's, such as the pass and
+the batch count this rank reached in its part of a streamed dataset.
+The gather spans every rank of every pipeline stage, so each stage
+resumes its own streams rather than stage 0's. The `per_rank`
+envelope records each rank's payload:
 
 - `version`: schema version, currently `1`. A newer version than
   the running code understands refuses to load.
