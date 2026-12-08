@@ -16,7 +16,7 @@ uses InfiniBand.
 | 4 | 1 | FSDP=4 | [`7b.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b.toml) (`dp_shard=-1`) | Single-node baseline; highest MFU |
 | 12 | 3 | TP=4 × FSDP=3 | [`7b_12gpu_tp4.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_12gpu_tp4.toml) | TP within node, FSDP across — uncommon GPU count |
 | 16 | 4 | FSDP=16 | [`7b_16gpu_adamw.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_adamw.toml) | Long preemptible runs (`7b_requeue.sh`) |
-| 16 | 4 | FSDP=16, FP8 | [`7b_16gpu_fp8.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_fp8.toml) | FP8 compute with bf16 masters; `tp=1` required |
+| 16 | 4 | FSDP=16, FP8 | [`7b_16gpu_fp8.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_fp8.toml) | FP8 compute with bf16 masters and the FSDP2 float8 all-gather, which needs `tp=1` |
 | 16 | 4 | FSDP=16, Muon | [`7b_16gpu_muon.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_muon.toml) | Muon + z-loss + chunked CE integration test |
 | 32 | 8 | FSDP=32 | [`7b_32gpu_fsdp.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_32gpu_fsdp.toml) | Simple multi-node baseline |
 
