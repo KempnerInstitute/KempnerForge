@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -30,7 +31,7 @@ from convert_checkpoint import (
 
 from kempnerforge.checkpoint.manager import derive_buffers, derived_buffer_owners
 from kempnerforge.config.loader import load_config
-from kempnerforge.config.schema import ModelConfig
+from kempnerforge.config.schema import ModelConfig, MoEConfig
 from kempnerforge.distributed.pipeline_parallel import build_stage_module
 from kempnerforge.model.router import SigmoidTopKRouter
 from kempnerforge.model.transformer import Transformer
@@ -653,9 +654,7 @@ class TestBuildHFConfig:
             n_layers=8,
             n_heads=8,
             vocab_size=32000,
-            num_experts=8,
-            moe_top_k=2,
-            moe_aux_loss_weight=0.01,
+            moe=MoEConfig(num_experts=8, top_k=2, aux_loss_weight=0.01),
         )
         hf_cfg = _build_hf_config(mc)
 
@@ -673,12 +672,11 @@ class TestBuildHFConfig:
             n_layers=2,
             n_heads=2,
             vocab_size=256,
-            num_experts=4,
-            moe_expert_ffn_multiplier=0.5,
+            moe=MoEConfig(num_experts=4, expert_ffn_multiplier=0.5),
         )
         assert mc.computed_expert_ffn_hidden_dim != mc.computed_ffn_hidden_dim
         assert _build_hf_config(mc)["intermediate_size"] == mc.computed_expert_ffn_hidden_dim
-        dense = replace(mc, num_experts=0)
+        dense = replace(mc, moe=replace(mc.moe, num_experts=0))
         assert _build_hf_config(dense)["intermediate_size"] == mc.computed_ffn_hidden_dim
 
     def test_head_dim_is_exported(self):
@@ -701,8 +699,7 @@ class TestBuildHFConfig:
             n_kv_heads=2,
             head_dim_override=32,
             vocab_size=256,
-            num_experts=4,
-            moe_top_k=2,
+            moe=MoEConfig(num_experts=4, top_k=2),
         )
         assert _build_hf_config(mc)["head_dim"] == 32
 
@@ -944,9 +941,10 @@ class TestExportValues:
             assert torch.equal(weights[name], tensor.detach().to(dtype)), name
 
 
-def _moe_config(**overrides) -> ModelConfig:
+def _moe_config(moe: dict[str, Any] | None = None, **overrides: Any) -> ModelConfig:
     """A small MoE model that differs from Mixtral's defaults where an export could slip:
-    grouped-query attention, an expert width other than the dense width, and rope_theta."""
+    grouped-query attention, an expert width other than the dense width, and rope_theta.
+    ``moe`` sets ``MoEConfig`` fields and ``overrides`` the other ``ModelConfig`` fields."""
     fields = {
         "dim": 64,
         "n_layers": 2,
@@ -954,13 +952,11 @@ def _moe_config(**overrides) -> ModelConfig:
         "n_kv_heads": 2,
         "vocab_size": 256,
         "max_seq_len": 64,
-        "num_experts": 4,
-        "moe_top_k": 2,
-        "moe_expert_ffn_multiplier": 1.5,
         "rope_theta": 10000.0,
     }
     fields.update(overrides)
-    return ModelConfig(**fields)
+    experts = {"num_experts": 4, "top_k": 2, "expert_ffn_multiplier": 1.5, **(moe or {})}
+    return ModelConfig(**fields, moe=MoEConfig(**experts))
 
 
 def _as_unpacked(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -991,7 +987,7 @@ class TestMixtralExport:
     @pytest.mark.parametrize("packed", [False, True])
     def test_transformers_loads_every_weight_and_matches_the_logits(self, tmp_path, packed):
         transformers = pytest.importorskip("transformers")
-        config = _moe_config(moe_packed_experts=packed)
+        config = _moe_config(moe={"packed_experts": packed})
         source = _random_dcp(tmp_path / "dcp", config, std=0.05).eval()
         dcp_to_hf(str(tmp_path / "dcp"), str(tmp_path / "hf"), config, dtype=torch.float32)
         model, info = transformers.AutoModelForCausalLM.from_pretrained(
@@ -1009,22 +1005,24 @@ class TestMixtralExport:
     def test_packed_experts_are_written_one_tensor_per_expert(self, tmp_path, dtype):
         """A packed model writes the names an unpacked one does, each expert's slice of the
         packed weight transposed to the (out, in) layout of a linear layer."""
-        config = _moe_config(moe_packed_experts=True)
+        config = _moe_config(moe={"packed_experts": True})
         source = _random_dcp(tmp_path / "dcp", config)
         dcp_to_hf(str(tmp_path / "dcp"), str(tmp_path / "hf"), config, dtype=dtype)
         weights = load_file(tmp_path / "hf" / "model.safetensors")
-        unpacked = Transformer(replace(config, moe_packed_experts=False)).state_dict()
+        unpacked = Transformer(
+            replace(config, moe=replace(config.moe, packed_experts=False))
+        ).state_dict()
         assert weights.keys() == {_kf_to_hf_key(name) for name in unpacked}
         for i, block in source.layers.items():
             for proj, mixtral in (("gate", "w1"), ("down", "w2"), ("up", "w3")):
                 packed = block.mlp.get_parameter(f"{proj}_w")
-                for j in range(config.num_experts):
+                for j in range(config.moe.num_experts):
                     name = f"model.layers.{i}.block_sparse_moe.experts.{j}.{mixtral}.weight"
                     assert torch.equal(weights[name], packed[j].t().to(dtype)), name
 
     @pytest.mark.parametrize("packed", [False, True])
     def test_hf_to_dcp_reads_an_export_back(self, tmp_path, packed):
-        config = _moe_config(moe_packed_experts=packed)
+        config = _moe_config(moe={"packed_experts": packed})
         source = _random_dcp(tmp_path / "dcp", config)
         dcp_to_hf(str(tmp_path / "dcp"), str(tmp_path / "hf"), config, dtype=torch.float32)
         back = _read_back(tmp_path / "hf", tmp_path / "back", config)
@@ -1033,12 +1031,12 @@ class TestMixtralExport:
 
     @pytest.mark.parametrize("packed", [False, True], ids=["to_packed", "to_unpacked"])
     def test_an_export_imports_into_the_other_expert_layout(self, tmp_path, packed):
-        """The route a refused load of the other ``moe_packed_experts`` names: export under the
+        """The route a refused load of the other ``moe.packed_experts`` names: export under the
         layout that saved the checkpoint, import under the other, and every weight carries."""
-        config = _moe_config(moe_packed_experts=packed)
+        config = _moe_config(moe={"packed_experts": packed})
         source = _random_dcp(tmp_path / "dcp", config)
         dcp_to_hf(str(tmp_path / "dcp"), str(tmp_path / "hf"), config, dtype=torch.float32)
-        other = replace(config, moe_packed_experts=not packed)
+        other = replace(config, moe=replace(config.moe, packed_experts=not packed))
         back = _read_back(tmp_path / "hf", tmp_path / "back", other)
         unpacked = _as_unpacked(dict(source.state_dict()))
         assert _as_unpacked(back).keys() == unpacked.keys()
@@ -1066,11 +1064,11 @@ class TestMixtralExport:
     @pytest.mark.parametrize(
         "overrides,named",
         [
-            ({"moe_shared_experts": 1}, "moe_shared_experts=1: Mixtral has none"),
-            ({"moe_frequency": 2}, "moe_frequency=2: every Mixtral layer is an MoE layer"),
+            ({"moe": {"shared_experts": 1}}, "moe.shared_experts=1: Mixtral has none"),
+            ({"moe": {"frequency": 2}}, "moe.frequency=2: every Mixtral layer is an MoE layer"),
             (
-                {"moe_router": "sigmoid_topk"},
-                "moe_router='sigmoid_topk': Mixtral routes with softmax top-k",
+                {"moe": {"router": "sigmoid_topk"}},
+                "moe.router='sigmoid_topk': Mixtral routes with softmax top-k",
             ),
             ({"activation": "gelu"}, "activation='gelu': Mixtral experts are SwiGLU"),
             ({"norm_type": "layernorm"}, "norm_type='layernorm': Mixtral norms are RMSNorm"),
@@ -1106,22 +1104,24 @@ class TestMixtralExport:
             assert torch.equal(back[name], tensor), name
 
     def test_capacity_warns_that_transformers_drops_no_tokens(self, tmp_path, caplog):
-        config = _moe_config(moe_capacity_factor=1.25)
+        config = _moe_config(moe={"capacity_factor": 1.25})
         _random_dcp(tmp_path / "dcp", config)
         with caplog.at_level(logging.WARNING, logger="convert_checkpoint"):
             dcp_to_hf(str(tmp_path / "dcp"), str(tmp_path / "hf"), config, dtype=torch.float32)
-        assert "moe_capacity_factor=1.25: transformers has no expert capacity" in caplog.text
+        assert "moe.capacity_factor=1.25: transformers has no expert capacity" in caplog.text
         assert (tmp_path / "hf" / "model.safetensors").exists()
 
     def test_every_refused_setting_is_named(self):
-        config = _moe_config(moe_shared_experts=2, moe_router="sigmoid_topk")
-        with pytest.raises(ValueError, match="moe_shared_experts=2.*; moe_router='sigmoid_topk'"):
+        config = _moe_config(moe={"shared_experts": 2, "router": "sigmoid_topk"})
+        with pytest.raises(
+            ValueError, match=r"moe\.shared_experts=2.*; moe\.router='sigmoid_topk'"
+        ):
             _build_hf_config(config)
 
     def test_without_the_check_a_model_exports_for_hf_to_dcp(self, tmp_path, caplog):
         """A DeepSeek-style model exports with a warning that names what Mixtral lacks, and
         hf-to-dcp reads every weight back, as the resharding round trip needs."""
-        config = _moe_config(moe_router="sigmoid_topk", moe_shared_experts=1, moe_frequency=2)
+        config = _moe_config(moe={"router": "sigmoid_topk", "shared_experts": 1, "frequency": 2})
         source = _random_dcp(tmp_path / "dcp", config)
         with caplog.at_level(logging.WARNING, logger="convert_checkpoint"):
             dcp_to_hf(
@@ -1131,7 +1131,7 @@ class TestMixtralExport:
                 dtype=torch.float32,
                 check_architecture=False,
             )
-        assert "moe_shared_experts=1: Mixtral has none" in caplog.text
+        assert "moe.shared_experts=1: Mixtral has none" in caplog.text
         assert "read it only with hf-to-dcp" in caplog.text
         back = _read_back(tmp_path / "hf", tmp_path / "back", config)
         for name, tensor in source.state_dict().items():
@@ -1139,7 +1139,7 @@ class TestMixtralExport:
 
     def test_the_cli_flag_turns_the_check_off(self, tmp_path, monkeypatch):
         toml = tmp_path / "job.toml"
-        toml.write_text(_TINY_TOML + "num_experts = 2\nmoe_shared_experts = 1\n")
+        toml.write_text(_TINY_TOML + "\n[model.moe]\nnum_experts = 2\nshared_experts = 1\n")
         _tiny_dcp(tmp_path / "dcp", load_config(toml, cli_args=[]).model)
         argv = ["convert_checkpoint.py", "dcp-to-hf", "--config", str(toml)]
         argv += ["--dcp-dir", str(tmp_path / "dcp"), "--hf-dir", str(tmp_path / "hf")]
@@ -1284,9 +1284,7 @@ class TestSigmoidRouterMasters:
         n_heads=2,
         vocab_size=64,
         max_seq_len=16,
-        num_experts=4,
-        moe_top_k=2,
-        moe_router="sigmoid_topk",
+        moe=MoEConfig(num_experts=4, top_k=2, router="sigmoid_topk"),
     )
 
     def _save(self, path: Path, *, with_masters: bool) -> list[SigmoidTopKRouter]:
@@ -1295,7 +1293,9 @@ class TestSigmoidRouterMasters:
         routers = [m for m in model.modules() if isinstance(m, SigmoidTopKRouter)]
         generator = torch.Generator().manual_seed(0)
         for router in routers:
-            router.balance(torch.randint(1, 50, (self.CONFIG.num_experts,), generator=generator))
+            router.balance(
+                torch.randint(1, 50, (self.CONFIG.moe.num_experts,), generator=generator)
+            )
         state = model.state_dict()
         if not with_masters:
             state = {k: v for k, v in state.items() if not k.endswith("_bits")}
@@ -1461,7 +1461,9 @@ class TestPipelineParallelExport:
 
     def test_stages_short_of_experts_are_refused(self, tmp_path):
         """The experts are counted over every stage's index, as over a flat checkpoint's."""
-        saved = _moe_config(num_experts=2)
+        saved = _moe_config(moe={"num_experts": 2})
         _stage_dcp(tmp_path / "staged", Transformer(saved), saved, 2)
         with pytest.raises(ValueError, match=r"holds 2 of the 4 experts of 2 MoE layers"):
-            dcp_to_hf(str(tmp_path / "staged"), str(tmp_path / "hf"), _moe_config(num_experts=4))
+            dcp_to_hf(
+                str(tmp_path / "staged"), str(tmp_path / "hf"), _moe_config(moe={"num_experts": 4})
+            )

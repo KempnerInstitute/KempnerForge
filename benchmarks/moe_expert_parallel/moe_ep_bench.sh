@@ -12,7 +12,7 @@ COMMON="--metrics.log_interval=1 --metrics.enable_wandb=false --metrics.enable_t
 
 STEPS=20
 
-MOE_MODEL="--model.dim=2048 --model.n_layers=24 --model.n_heads=16 --model.n_kv_heads=4 --model.vocab_size=128256 --model.ffn_dim_multiplier=1.3 --model.max_seq_len=4096 --model.rope_theta=500000.0 --model.num_experts=8 --model.moe_top_k=2 --model.moe_frequency=1 --model.moe_router=softmax_topk --model.moe_aux_loss_weight=0.01 --model.moe_capacity_factor=0.0"
+MOE_MODEL="--model.dim=2048 --model.n_layers=24 --model.n_heads=16 --model.n_kv_heads=4 --model.vocab_size=128256 --model.ffn_dim_multiplier=1.3 --model.max_seq_len=4096 --model.rope_theta=500000.0 --model.moe.num_experts=8 --model.moe.top_k=2 --model.moe.frequency=1 --model.moe.router=softmax_topk --model.moe.aux_loss_weight=0.01 --model.moe.capacity_factor=0.0"
 
 TRAIN="--train.seed=42 --train.grad_clip_norm=1.0 --optimizer.lr=3e-4 --optimizer.fused=true --scheduler.warmup_steps=5"
 

@@ -30,7 +30,7 @@ from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.adapter import AdapterConfig
 from kempnerforge.config.checkpoint import CheckpointConfig
 from kempnerforge.config.job import JobConfig
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.training import TrainConfig
 from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import FreezeSpec, FreezeStage, VLMConfig
@@ -40,7 +40,7 @@ from kempnerforge.training.freeze import freeze_meta_at_step
 from tests.gloo_ranks import gloo_group, spawn
 
 MODEL = ModelConfig(dim=32, n_layers=4, n_heads=4, vocab_size=64, max_seq_len=16)
-MOE = replace(MODEL, num_experts=4, moe_top_k=2)
+MOE = replace(MODEL, moe=MoEConfig(num_experts=4, top_k=2))
 FP32 = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
 STEP = 3
 TOKENS = 96

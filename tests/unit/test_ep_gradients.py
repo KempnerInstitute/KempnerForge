@@ -23,7 +23,7 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor
 
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.distributed.expert_parallel import (
     apply_expert_parallel,
@@ -47,13 +47,13 @@ PACKED_EXPERT = (".mlp.up_w", ".mlp.down_w", ".mlp.gate_w")
 LAYOUTS = {
     "ep2": (("dp_shard", "ep"), (1, 2), {}),
     "ep4": (("dp_shard", "ep"), (1, 4), {}),
-    "dp_shard2_ep2_packed": (("dp_shard", "ep"), (2, 2), {"moe_packed_experts": True}),
+    "dp_shard2_ep2_packed": (("dp_shard", "ep"), (2, 2), {"moe": {"packed_experts": True}}),
     "dp_shard2_ep2_packed_gelu": (
         ("dp_shard", "ep"),
         (2, 2),
-        {"moe_packed_experts": True, "activation": "gelu"},
+        {"moe": {"packed_experts": True}, "activation": "gelu"},
     ),
-    "dp_shard2_ep2_shared": (("dp_shard", "ep"), (2, 2), {"moe_shared_experts": 1}),
+    "dp_shard2_ep2_shared": (("dp_shard", "ep"), (2, 2), {"moe": {"shared_experts": 1}}),
     "dp_replicate2_ep2": (("dp_replicate", "dp_shard", "ep"), (2, 1, 2), {}),
     "ep2_tp2": (("dp_shard", "ep", "tp"), (1, 2, 2), {}),
 }
@@ -145,16 +145,11 @@ def _loss(model: torch.nn.Module, rows: torch.Tensor, config: ModelConfig) -> to
 
 
 def _config(overrides: dict) -> ModelConfig:
+    """The test model with ``overrides``, whose ``moe`` table sets ``MoEConfig`` fields."""
+    rest = {key: value for key, value in overrides.items() if key != "moe"}
+    moe = {"num_experts": 4, "top_k": 2, "router_z_loss_weight": 1e-3, **overrides.get("moe", {})}
     return ModelConfig(
-        dim=64,
-        n_layers=2,
-        n_heads=4,
-        vocab_size=128,
-        max_seq_len=SEQ,
-        num_experts=4,
-        moe_top_k=2,
-        moe_router_z_loss_weight=1e-3,
-        **overrides,
+        dim=64, n_layers=2, n_heads=4, vocab_size=128, max_seq_len=SEQ, moe=MoEConfig(**moe), **rest
     )
 
 
@@ -169,7 +164,7 @@ def _build(
         config, torch.device("cpu"), mesh, mp_policy=FP32, param_dtype=torch.float32
     )
     reference = Transformer(config)
-    reference.load_state_dict(_unsharded(model, mesh, config.num_experts, grads=False))
+    reference.load_state_dict(_unsharded(model, mesh, config.moe.num_experts, grads=False))
     return model, reference, mesh
 
 
@@ -207,7 +202,7 @@ def _step(
 
 def _assert_grads_match(step: _Step) -> None:
     """Every gradient against one process's, to fp32 rounding of its largest entry."""
-    num_experts = step.reference.config.num_experts
+    num_experts = step.reference.config.moe.num_experts
     got = _unsharded(step.model, step.mesh, num_experts, grads=True)
     for name, p in step.reference.named_parameters():
         assert p.grad is not None, name
@@ -277,7 +272,7 @@ def _check_without_ep(rank, world, port, names, sizes, overrides) -> None:
 
 
 def _check_gradient_scale(rank, world, port, names, sizes, overrides) -> None:
-    """With ``moe_gradient_scale`` the loss and gradients still match one process."""
+    """With ``moe.gradient_scale`` the loss and gradients still match one process."""
     with _group(rank, world, port):
         step = _step(names, sizes, overrides)
         assert abs(step.loss - step.reference_loss) <= 1e-6 * abs(step.reference_loss), (
@@ -287,7 +282,7 @@ def _check_gradient_scale(rank, world, port, names, sizes, overrides) -> None:
 
 
 def _check_gradient_scale_modes(rank, world, port, names, sizes, overrides) -> None:
-    """``moe_gradient_scale`` follows the training mode, as in one process.
+    """``moe.gradient_scale`` follows the training mode, as in one process.
 
     Training mode scales the expert outputs with or without gradients and eval mode
     never does, so the logits match in all four combinations.
@@ -331,13 +326,17 @@ class TestExpertParallelGradients:
         "sizes", [pytest.param((2, 2), id="dp_shard2_ep2"), pytest.param((1, 4), id="ep4")]
     )
     def test_gradient_scale_matches_one_process(self, sizes):
-        """``moe_gradient_scale`` averages the load over all experts, as without EP."""
-        _spawn(_check_gradient_scale, ("dp_shard", "ep"), sizes, {"moe_gradient_scale": True})
+        """``moe.gradient_scale`` averages the load over all experts, as without EP."""
+        scale = {"moe": {"gradient_scale": True}}
+        _spawn(_check_gradient_scale, ("dp_shard", "ep"), sizes, scale)
 
     def test_gradient_scale_follows_training_mode(self):
         """Training and eval, each with and without gradients, match one process."""
         _spawn(
-            _check_gradient_scale_modes, ("dp_shard", "ep"), (1, 2), {"moe_gradient_scale": True}
+            _check_gradient_scale_modes,
+            ("dp_shard", "ep"),
+            (1, 2),
+            {"moe": {"gradient_scale": True}},
         )
 
 
@@ -369,7 +368,7 @@ def _check_muon_packed_experts(rank, world, port, names, sizes, orthogonalize) -
     """A Muon step with ``muon_packed_experts`` leaves every weight Muon steps as one process's
     step does, the packed experts moved well past the tolerance."""
     with _group(rank, world, port):
-        step = _step(names, sizes, {"moe_packed_experts": True})
+        step = _step(names, sizes, {"moe": {"packed_experts": True}})
         config = OptimizerConfig(
             name="muon",
             lr=0.02,
@@ -384,7 +383,7 @@ def _check_muon_packed_experts(rank, world, port, names, sizes, orthogonalize) -
             assert any(group.get("batched") for group in optimizer.param_groups)
             optimizer.step()
         on_muon = {p for group in optimizers[1].param_groups for p in group["params"]}
-        got = _unsharded(step.model, step.mesh, step.reference.config.num_experts, grads=False)
+        got = _unsharded(step.model, step.mesh, step.reference.config.moe.num_experts, grads=False)
         for name, p in step.reference.named_parameters():
             if p not in on_muon:
                 continue
@@ -519,7 +518,7 @@ class TestEPCopiesAveraged:
             pytest.param(
                 ("dp_shard", "ep"),
                 (2, 2),
-                {"moe_packed_experts": True, "moe_shared_experts": 1},
+                {"moe": {"packed_experts": True, "shared_experts": 1}},
                 True,
                 None,
                 id="dp_shard2_ep2_packed_shared",

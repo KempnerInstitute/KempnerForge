@@ -5315,9 +5315,9 @@ class TinyMoTMoEModel(TinyMoEModel):
 
 def _moe_config(z_weight=0.0, aux_weight=0.1, **kw):
     config = make_config(**kw)
-    config.model.num_experts = 4
-    config.model.moe_aux_loss_weight = aux_weight
-    config.model.moe_router_z_loss_weight = z_weight
+    config.model.moe.num_experts = 4
+    config.model.moe.aux_loss_weight = aux_weight
+    config.model.moe.router_z_loss_weight = z_weight
     return config
 
 
@@ -5353,7 +5353,7 @@ def _sigmoid_moe_session(**train_kwargs):
     from kempnerforge.model.transformer import Transformer
 
     config = _moe_config(**train_kwargs)
-    config.model.moe_router = "sigmoid_topk"
+    config.model.moe.router = "sigmoid_topk"
     torch.manual_seed(0)
     model = Transformer(config.model)
     trainable = [p for p in model.parameters() if p.requires_grad]
@@ -5391,7 +5391,7 @@ class TestRouterBalancing:
         emas = [router.expert_ema.clone() for router in routers]
         run_training_loop(session)
         tc = session.config.train
-        per_step = 2 * tc.batch_size * tc.seq_len * session.config.model.moe_top_k
+        per_step = 2 * tc.batch_size * tc.seq_len * session.config.model.moe.top_k
         assert calls == [[per_step] * len(routers)] * 3
         assert events == ["optimizer", "balance", "scheduler"] * 3
         assert all(not router.pending_counts.any() for router in routers)

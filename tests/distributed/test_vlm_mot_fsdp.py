@@ -32,7 +32,7 @@ import torch.distributed as dist
 
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.adapter import AdapterConfig
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.schema import CheckpointConfig, OptimizerConfig
 from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import FreezeSpec, JointDecoderConfig, MoTConfig
@@ -69,9 +69,9 @@ def _tiny_mot_cfg(
             vocab_size=256,
             max_seq_len=128,
             ffn_hidden_dim=128,
-            num_experts=4 if moe else 0,
-            moe_top_k=2 if moe else 2,
-            moe_frequency=2 if moe else 1,
+            moe=MoEConfig(
+                num_experts=4 if moe else 0, top_k=2 if moe else 2, frequency=2 if moe else 1
+            ),
         ),
         VisionEncoderConfig(type="random", feature_dim=feature_dim, num_tokens=num_image_tokens),
         AdapterConfig(),

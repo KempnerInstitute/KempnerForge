@@ -7,6 +7,7 @@ import logging
 import pytest
 import torch
 
+from kempnerforge.config.model import MoEConfig
 from kempnerforge.config.schema import TrainConfig
 
 
@@ -117,8 +118,7 @@ class TestApplyFloat8:
             n_layers=2,
             n_heads=4,
             vocab_size=256,
-            num_experts=4,
-            moe_top_k=2,
+            moe=MoEConfig(num_experts=4, top_k=2),
         )
         return Transformer(mc)
 
@@ -181,9 +181,7 @@ class TestApplyFloat8:
                 n_layers=2,
                 n_heads=4,
                 vocab_size=256,
-                num_experts=16,
-                moe_top_k=2,
-                moe_shared_experts=1,
+                moe=MoEConfig(num_experts=16, top_k=2, shared_experts=1),
             )
         )
         moe = {

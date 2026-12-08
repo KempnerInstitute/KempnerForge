@@ -15,7 +15,7 @@ gathered, and a load into them loads the model and optimizer.
 
 ``check_saved_experts`` refuses a checkpoint that holds fewer experts than the model, as
 one saved with ``ep > 1`` before this layout existed does, and one that holds them in the
-other layout, packed or one tensor per expert (``model.moe_packed_experts``), whose names the
+other layout, packed or one tensor per expert (``model.moe.packed_experts``), whose names the
 model does not have.
 """
 
@@ -458,10 +458,10 @@ def _other_layout_message(where: object, layer: str, moe: MoEMLP) -> str:
     saved_flag, model_flag = str(saved_packed).lower(), str(moe.packed_experts).lower()
     return (
         f"{where} holds the experts of {layer or 'the model'} {held}: it was saved with "
-        f"model.moe_packed_experts = {saved_flag}, and this model is built with "
-        f"model.moe_packed_experts = {model_flag}. The two layouts name the expert weights, "
+        f"model.moe.packed_experts = {saved_flag}, and this model is built with "
+        f"model.moe.packed_experts = {model_flag}. The two layouts name the expert weights, "
         f"and their optimizer state, differently, so a checkpoint loads only into the layout "
-        f"that saved it. Load it with model.moe_packed_experts = {saved_flag}, or carry its "
+        f"that saved it. Load it with model.moe.packed_experts = {saved_flag}, or carry its "
         f"weights over: scripts/convert_checkpoint.py dcp-to-hf with that setting, then "
         f"hf-to-dcp with this model's, which starts from them at step 0 with a fresh optimizer."
     )
@@ -478,7 +478,7 @@ def check_saved_experts(model: torch.nn.Module, saved: Mapping[str, Any], where:
     every rank that rank's experts, and at another ``ep`` it fails on the experts it
     lacks, so it is refused here with what it holds. A layer saved with packed experts
     keeps them in ``up_w`` and ``down_w``, and ``gate_w`` under SwiGLU, and one saved without
-    in ``experts.{i}``, so a checkpoint saved with the other ``model.moe_packed_experts``
+    in ``experts.{i}``, so a checkpoint saved with the other ``model.moe.packed_experts``
     holds none of the names the model loads, which DCP would report as missing keys; it is
     refused here, naming the setting it was saved with. A layer the checkpoint holds no
     expert of in either layout, as a dense checkpoint's, is left to the load.

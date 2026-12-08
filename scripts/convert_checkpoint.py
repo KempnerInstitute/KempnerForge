@@ -499,14 +499,14 @@ def _architecture_problems(config: ModelConfig) -> list[str]:
             "built-in Transformer, so weights only the model registered under that name has "
             "are not exported"
         )
-    if config.is_moe and config.moe_shared_experts > 0:
-        problems.append(f"moe_shared_experts={config.moe_shared_experts}: Mixtral has none")
-    if config.is_moe and config.moe_frequency > 1:
+    if config.is_moe and config.moe.shared_experts > 0:
+        problems.append(f"moe.shared_experts={config.moe.shared_experts}: Mixtral has none")
+    if config.is_moe and config.moe.frequency > 1:
         problems.append(
-            f"moe_frequency={config.moe_frequency}: every Mixtral layer is an MoE layer"
+            f"moe.frequency={config.moe.frequency}: every Mixtral layer is an MoE layer"
         )
-    if config.is_moe and config.moe_router != "softmax_topk":
-        problems.append(f"moe_router={config.moe_router!r}: Mixtral routes with softmax top-k")
+    if config.is_moe and config.moe.router != "softmax_topk":
+        problems.append(f"moe.router={config.moe.router!r}: Mixtral routes with softmax top-k")
     if config.activation != Activation.silu:
         mlps = "experts" if config.is_moe else "MLPs"
         problems.append(f"activation={str(config.activation)!r}: {arch} {mlps} are SwiGLU")
@@ -570,18 +570,18 @@ def _build_hf_config(
             "load it with those parts dropped or left random, so read it only with hf-to-dcp"
         )
     if config.is_moe:
-        if config.moe_capacity_factor > 0:
+        if config.moe.capacity_factor > 0:
             logger.warning(
-                f"moe_capacity_factor={config.moe_capacity_factor}: transformers has no expert "
+                f"moe.capacity_factor={config.moe.capacity_factor}: transformers has no expert "
                 "capacity, so the export drops no tokens where KempnerForge, in training and "
                 "evaluation, drops those past an expert's capacity"
             )
         hf_config["intermediate_size"] = config.computed_expert_ffn_hidden_dim
         hf_config["architectures"] = ["MixtralForCausalLM"]
         hf_config["model_type"] = "mixtral"
-        hf_config["num_local_experts"] = config.num_experts
-        hf_config["num_experts_per_tok"] = config.moe_top_k
-        hf_config["router_aux_loss_coef"] = config.moe_aux_loss_weight
+        hf_config["num_local_experts"] = config.moe.num_experts
+        hf_config["num_experts_per_tok"] = config.moe.top_k
+        hf_config["router_aux_loss_coef"] = config.moe.aux_loss_weight
     else:
         hf_config["architectures"] = ["LlamaForCausalLM"]
         hf_config["model_type"] = "llama"

@@ -1,0 +1,357 @@
+"""Tests for the MoE settings nested in ``ModelConfig.moe`` and the shim for their flat names.
+
+The 13 MoE fields used to be flat on ``ModelConfig`` (``num_experts``, ``moe_top_k``, ...).
+They now live in ``MoEConfig``, the ``[model.moe]`` table. The flat names still load from a
+TOML, the command line, a saved config or keywords, and still read as attributes, each with
+a warning; a layer that sets a field both ways, to different values, is refused.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import re
+import tomllib
+import warnings
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from kempnerforge.config.job import JobConfig
+from kempnerforge.config.loader import _instantiate_from_dict, load_config
+from kempnerforge.config.model import ModelConfig
+from kempnerforge.model.transformer import Transformer
+from kempnerforge.training.loop import add_moe_losses
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+RENAMED = {
+    "num_experts": "num_experts",
+    "moe_top_k": "top_k",
+    "moe_frequency": "frequency",
+    "moe_router": "router",
+    "moe_shared_experts": "shared_experts",
+    "moe_aux_loss_weight": "aux_loss_weight",
+    "moe_capacity_factor": "capacity_factor",
+    "moe_sequence_aux_loss_weight": "sequence_aux_loss_weight",
+    "moe_gradient_scale": "gradient_scale",
+    "moe_bias_schedule": "bias_schedule",
+    "moe_packed_experts": "packed_experts",
+    "moe_expert_ffn_multiplier": "expert_ffn_multiplier",
+    "moe_router_z_loss_weight": "router_z_loss_weight",
+}
+
+SMALL = {"dim": 64, "n_layers": 4, "n_heads": 4, "vocab_size": 128, "max_seq_len": 32}
+
+EVERY_FIELD = {
+    "num_experts": 4,
+    "top_k": 3,
+    "frequency": 2,
+    "router": "sigmoid_topk",
+    "shared_experts": 1,
+    "aux_loss_weight": 0.02,
+    "capacity_factor": 1.25,
+    "sequence_aux_loss_weight": 0.003,
+    "gradient_scale": True,
+    "bias_schedule": "cosine_decay",
+    "packed_experts": True,
+    "expert_ffn_multiplier": 0.5,
+    "router_z_loss_weight": 0.001,
+}
+"""A value other than the default for every ``MoEConfig`` field."""
+
+FLAT_EVERY_FIELD = {flat: EVERY_FIELD[name] for flat, name in RENAMED.items()}
+
+OLD_SAVED_MODEL = """{
+  "dim": 64, "n_layers": 4, "n_heads": 4, "n_kv_heads": 4, "head_dim_override": 0,
+  "vocab_size": 128, "ffn_dim_multiplier": 1.0, "ffn_hidden_dim": null,
+  "norm_type": "rmsnorm", "norm_eps": 1e-05, "activation": "silu", "max_seq_len": 32,
+  "rope_theta": 10000.0, "tie_embeddings": false, "qk_norm": false, "init_std": 0.02,
+  "model_type": "transformer", "sdpa_backend": "auto", "attention_backend": "sdpa",
+  "num_experts": 4, "moe_top_k": 2, "moe_frequency": 1, "moe_router": "softmax_topk",
+  "moe_shared_experts": 0, "moe_aux_loss_weight": 0.01, "moe_capacity_factor": 0.0,
+  "moe_sequence_aux_loss_weight": 0.0, "moe_gradient_scale": false,
+  "moe_bias_schedule": "constant", "moe_packed_experts": false,
+  "moe_expert_ffn_multiplier": 1.0, "moe_router_z_loss_weight": 0.0
+}"""
+"""``json.dumps(dataclasses.asdict(model_config))`` of a 4-expert model, as a config saved
+before the MoE fields moved into ``ModelConfig.moe`` holds it."""
+
+
+def _toml_value(value: object) -> str:
+    """``value`` written as a TOML value."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return json.dumps(value) if isinstance(value, str) else repr(value)
+
+
+def _write(tmp_path: Path, name: str, tables: dict[str, dict[str, object]]) -> Path:
+    """A TOML file ``name`` with one table per item of ``tables``."""
+    path = tmp_path / name
+    path.write_text(
+        "\n".join(
+            f"[{table}]\n" + "".join(f"{k} = {_toml_value(v)}\n" for k, v in body.items())
+            for table, body in tables.items()
+        )
+    )
+    return path
+
+
+def _moe_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
+    """The messages of the warnings about flat MoE names among ``caught``."""
+    flat = re.compile(r"\b(num_experts|moe_[a-z_]+)\b")
+    return [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, (FutureWarning, DeprecationWarning))
+        and flat.search(str(w.message))
+    ]
+
+
+def _load(*args, **kwargs) -> tuple[JobConfig, list[str]]:
+    """``load_config(*args, **kwargs)`` and the flat-MoE warnings it gave."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        config = load_config(*args, **kwargs)
+    return config, _moe_warnings(caught)
+
+
+class TestNestedMoEConfig:
+    """``[model.moe]`` and ``--model.moe.<field>`` set ``ModelConfig.moe``."""
+
+    def test_a_nested_toml_table_sets_the_moe_fields(self, tmp_path):
+        path = _write(tmp_path, "nested.toml", {"model": SMALL, "model.moe": EVERY_FIELD})
+        config, flat = _load(path, cli_args=[])
+        assert dataclasses.asdict(config.model.moe) == EVERY_FIELD
+        assert config.model.is_moe
+        assert flat == []
+
+    def test_nested_overrides_replace_one_field_and_keep_the_rest(self, tmp_path):
+        path = _write(tmp_path, "nested.toml", {"model.moe": {"num_experts": 4, "top_k": 2}})
+        args = ["--model.moe.top_k=1", "--model.moe.router=sigmoid_topk"]
+        config, flat = _load(path, cli_args=args)
+        moe = config.model.moe
+        assert (moe.num_experts, moe.top_k, moe.router) == (4, 1, "sigmoid_topk")
+        assert flat == []
+
+    def test_a_dict_round_trips_through_asdict(self):
+        config = ModelConfig(**SMALL, moe=dict(EVERY_FIELD))
+        assert type(config.moe).__name__ == "MoEConfig"
+        assert ModelConfig(**dataclasses.asdict(config)) == config
+
+    def test_the_moe_checks_run_in_moe_config(self):
+        from kempnerforge.config.model import MoEConfig
+
+        refusal = r"^moe\.top_k \(3\) must be <= moe\.num_experts \(2\)$"
+        with pytest.raises(ValueError, match=refusal):
+            MoEConfig(num_experts=2, top_k=3)
+        with pytest.raises(ValueError, match=refusal):
+            load_config(cli_args=["--model.moe.num_experts=2", "--model.moe.top_k=3"])
+        assert MoEConfig(num_experts=0, top_k=3).top_k == 3
+
+    def test_an_unknown_nested_key_names_moe_config(self):
+        with pytest.raises(ValueError, match=r"Unknown config keys in MoEConfig: \['topk'\]"):
+            load_config(cli_args=["--model.moe.topk=2"])
+
+    @pytest.mark.parametrize(("experts", "is_moe"), [(0, False), (2, True)])
+    def test_is_moe_reads_moe_num_experts(self, experts, is_moe):
+        config = ModelConfig(**SMALL, moe={"num_experts": experts, "top_k": 1})
+        assert config.is_moe is is_moe
+
+
+class TestFlatMoEKeys:
+    """The flat names still work, with a warning, and conflict with the nested ones."""
+
+    def test_the_flat_names_map_onto_moe_config(self):
+        from kempnerforge.config.model import FLAT_MOE_KEYS, MoEConfig
+
+        assert FLAT_MOE_KEYS == RENAMED
+        assert set(RENAMED.values()) == {f.name for f in dataclasses.fields(MoEConfig)}
+        assert not set(RENAMED) & {f.name for f in dataclasses.fields(ModelConfig)}
+
+    def test_flat_toml_keys_load_with_one_warning(self, tmp_path):
+        flat_path = _write(tmp_path, "flat.toml", {"model": {**SMALL, **FLAT_EVERY_FIELD}})
+        nested_path = _write(tmp_path, "nested.toml", {"model": SMALL, "model.moe": EVERY_FIELD})
+        flat, messages = _load(flat_path, cli_args=[])
+        assert flat == load_config(nested_path, cli_args=[])
+        assert len(messages) == 1
+        for key, name in RENAMED.items():
+            assert f"model.{key} -> model.moe.{name}" in messages[0]
+        assert "[model.moe]" in messages[0]
+
+    def test_flat_command_line_keys_load_with_one_warning(self):
+        args = ["--model.num_experts=4", "--model.moe_top_k=1", "--model.moe_router=sigmoid_topk"]
+        config, messages = _load(cli_args=args)
+        moe = config.model.moe
+        assert (moe.num_experts, moe.top_k, moe.router) == (4, 1, "sigmoid_topk")
+        assert len(messages) == 1
+        assert "model.moe_top_k -> model.moe.top_k" in messages[0]
+
+    def test_one_warning_names_the_flat_keys_of_both_layers(self, tmp_path):
+        path = _write(tmp_path, "flat.toml", {"model": {"num_experts": 4}})
+        config, messages = _load(path, cli_args=["--model.moe_top_k=1"])
+        assert (config.model.moe.num_experts, config.model.moe.top_k) == (4, 1)
+        assert len(messages) == 1
+        assert "model.num_experts -> model.moe.num_experts" in messages[0]
+        assert "model.moe_top_k -> model.moe.top_k" in messages[0]
+
+    @pytest.mark.parametrize(
+        ("toml", "args"),
+        [
+            pytest.param({"model": {"num_experts": 4, "moe_top_k": 2}}, ["--model.moe.top_k=1"]),
+            pytest.param({"model.moe": {"num_experts": 4, "top_k": 2}}, ["--model.moe_top_k=1"]),
+        ],
+        ids=["flat-toml-nested-override", "nested-toml-flat-override"],
+    )
+    def test_an_override_of_either_form_replaces_the_toml_value(self, tmp_path, toml, args):
+        config, _ = _load(_write(tmp_path, "job.toml", toml), cli_args=args)
+        assert (config.model.moe.num_experts, config.model.moe.top_k) == (4, 1)
+
+    def test_an_old_saved_config_rebuilds_with_the_warning(self):
+        saved = json.loads(OLD_SAVED_MODEL)
+        with pytest.warns(FutureWarning, match=r"model\.moe_top_k -> model\.moe\.top_k") as caught:
+            model = _instantiate_from_dict(ModelConfig, saved)
+        assert len(_moe_warnings(caught.list)) == 1
+        expected = ModelConfig(**SMALL, moe={"num_experts": 4, "top_k": 2})
+        assert model == expected
+        with pytest.warns(FutureWarning, match=r"model\.num_experts -> model\.moe\.num_experts"):
+            job = _instantiate_from_dict(JobConfig, {"model": saved})
+        assert job.model == expected
+        with pytest.warns(DeprecationWarning, match=r"moe_top_k -> moe\.top_k"):
+            assert ModelConfig(**saved) == expected
+
+    @pytest.mark.parametrize(
+        ("tables", "args"),
+        [
+            pytest.param({"model": {"moe_top_k": 4}, "model.moe": {"top_k": 2}}, [], id="toml"),
+            pytest.param({}, ["--model.moe_top_k=4", "--model.moe.top_k=2"], id="command-line"),
+        ],
+    )
+    def test_both_forms_with_different_values_are_refused(self, tmp_path, tables, args):
+        path = _write(tmp_path, "job.toml", tables) if tables else None
+        refusal = (
+            r"^model\.moe_top_k = 4 and model\.moe\.top_k = 2 set the same field: "
+            r"model\.moe_top_k is the deprecated name of model\.moe\.top_k, so set "
+            r"model\.moe\.top_k alone$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            load_config(path, cli_args=args)
+
+    def test_both_forms_with_one_value_load(self, tmp_path):
+        path = _write(tmp_path, "job.toml", {"model": {"moe_top_k": 1}, "model.moe": {"top_k": 1}})
+        config, messages = _load(path, cli_args=["--model.moe.num_experts=2"])
+        assert (config.model.moe.num_experts, config.model.moe.top_k) == (2, 1)
+        assert len(messages) == 1
+
+    def test_keywords_and_moe_with_different_values_are_refused(self):
+        from kempnerforge.config.model import MoEConfig
+
+        with pytest.raises(ValueError, match=r"^moe_top_k = 4 and moe\.top_k = 2 set the same"):
+            ModelConfig(moe=MoEConfig(top_k=2), moe_top_k=4)
+        with pytest.raises(ValueError, match=r"^num_experts = 8 and moe\.num_experts = 0 set"):
+            dataclasses.replace(ModelConfig(), num_experts=8)
+
+    def test_flat_keywords_build_the_nested_config_with_a_warning(self):
+        with pytest.warns(DeprecationWarning, match="Pass moe=MoEConfig") as caught:
+            flat = ModelConfig(**SMALL, **FLAT_EVERY_FIELD)
+        assert len(_moe_warnings(caught.list)) == 1
+        assert flat == ModelConfig(**SMALL, moe=dict(EVERY_FIELD))
+
+    @pytest.mark.parametrize(("key", "name"), list(RENAMED.items()))
+    def test_an_old_attribute_name_reads_moe_with_a_warning(self, key, name):
+        config = ModelConfig(**SMALL, moe=dict(EVERY_FIELD))
+        message = rf"^ModelConfig\.{key} is deprecated and will be removed; read "
+        with pytest.warns(DeprecationWarning, match=message + rf"ModelConfig\.moe\.{name}"):
+            assert getattr(config, key) == EVERY_FIELD[name]
+
+    def test_an_old_attribute_name_is_read_only(self):
+        config = ModelConfig(**SMALL)
+        with pytest.raises(AttributeError, match=r"set ModelConfig\.moe\.num_experts$"):
+            config.num_experts = 4
+        assert config.moe.num_experts == 0
+
+
+class TestShippedConfigs:
+    """Every config the repo ships writes the MoE fields in ``[model.moe]``."""
+
+    @staticmethod
+    def _flat_in(model: object) -> list[str]:
+        return sorted(set(RENAMED) & set(model)) if isinstance(model, dict) else []
+
+    def test_every_shipped_toml_uses_the_nested_form(self):
+        folders = ("configs", "examples", "benchmarks", "plugins", "scripts", "tests")
+        paths = [path for folder in folders for path in (REPO_ROOT / folder).rglob("*.toml")]
+        assert len(paths) > 20
+        flat = {}
+        for path in paths:
+            with open(path, "rb") as f:
+                model = tomllib.load(f).get("model")
+            if keys := self._flat_in(model):
+                flat[str(path.relative_to(REPO_ROOT))] = keys
+        assert flat == {}
+
+    @pytest.mark.parametrize(
+        "preset",
+        [
+            "configs/model/moe_small.toml",
+            "configs/train/debug_moe.toml",
+            "configs/train/moe_24gpu.toml",
+            "configs/train/moe_8gpu_stress.toml",
+            "configs/train/moe_ep_32gpu.toml",
+            "examples/vlm/configs/vlm_debug_moe.toml",
+        ],
+    )
+    def test_an_moe_preset_loads_without_a_warning(self, preset):
+        config, messages = _load(REPO_ROOT / preset, cli_args=[])
+        assert config.model.is_moe and config.model.moe.num_experts >= 4
+        assert messages == []
+
+
+def _train_one_step(model_config: ModelConfig) -> tuple[torch.Tensor, dict, dict]:
+    """The loss of one training step from seed 0, and the weights before and after it.
+
+    The step makes the training loop's MoE calls: ``set_moe_step``, the auxiliary and
+    router z-loss terms (``add_moe_losses``), and ``balance_routers`` after the update.
+    """
+    torch.manual_seed(0)
+    model = Transformer(model_config)
+    before = {name: value.clone() for name, value in model.state_dict().items()}
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    generator = torch.Generator().manual_seed(1)
+    tokens = torch.randint(0, model_config.vocab_size, (2, 17), generator=generator)
+    model.set_moe_step(1, 10)
+    logits = model(tokens[:, :-1])
+    loss = F.cross_entropy(logits.flatten(0, 1).float(), tokens[:, 1:].flatten())
+    loss = add_moe_losses(loss, model, model_config)
+    loss.backward()
+    optimizer.step()
+    model.balance_routers()
+    return loss.detach(), before, model.state_dict()
+
+
+class TestFlatAndNestedTrainAlike:
+    """A model built from the flat names is the one the nested fields build, bit for bit."""
+
+    def test_flat_and_nested_configs_give_one_model_and_one_training_step(self, tmp_path):
+        flat_path = _write(tmp_path, "flat.toml", {"model": {**SMALL, **FLAT_EVERY_FIELD}})
+        nested_path = _write(tmp_path, "nested.toml", {"model": SMALL, "model.moe": EVERY_FIELD})
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            warnings.simplefilter("ignore", DeprecationWarning)
+            configs = [
+                load_config(flat_path, cli_args=[]).model,
+                load_config(nested_path, cli_args=[]).model,
+                ModelConfig(**SMALL, **FLAT_EVERY_FIELD),
+            ]
+        loss, before, after = _train_one_step(configs[1])
+        assert configs[1].moe.packed_experts and configs[1].moe.router == "sigmoid_topk"
+        for config in (configs[0], configs[2]):
+            other_loss, other_before, other_after = _train_one_step(config)
+            assert torch.equal(other_loss, loss)
+            for weights, other in ((before, other_before), (after, other_after)):
+                assert weights.keys() == other.keys()
+                for name, value in weights.items():
+                    assert torch.equal(other[name], value), name
+        assert any(not torch.equal(after[name], before[name]) for name in before)

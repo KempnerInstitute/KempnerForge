@@ -570,7 +570,7 @@ class JobConfig:
                 and self.model.tp_sequence_parallel
             ):
                 ways = (
-                    "tied embeddings give (MoMa keeps model.num_experts = 0)"
+                    "tied embeddings give (MoMa keeps model.moe.num_experts = 0)"
                     if isinstance(self.vlm, MoMaConfig)
                     else "an MoE model or tied embeddings give"
                 )
@@ -624,7 +624,7 @@ class JobConfig:
                         f"tp ({self.distributed.tp}): tensor parallelism splits the hidden dim "
                         "of each MoMa expert across the tp ranks. It is model.ffn_hidden_dim "
                         "(or the width derived from model.dim) times "
-                        "model.moe_expert_ffn_multiplier, rounded to a multiple of 16."
+                        "model.moe.expert_ffn_multiplier, rounded to a multiple of 16."
                     )
 
         if self.train.is_fp8 and self.distributed.tp > 1:
@@ -674,10 +674,10 @@ class JobConfig:
                     f"{self.vlm.expert_parallel_refusal} Set distributed.ep = 1."
                 )
             if not self.model.is_moe:
-                raise ValueError("ep > 1 requires an MoE model (num_experts > 0)")
-            if self.model.num_experts % self.distributed.ep != 0:
+                raise ValueError("ep > 1 requires an MoE model (moe.num_experts > 0)")
+            if self.model.moe.num_experts % self.distributed.ep != 0:
                 raise ValueError(
-                    f"num_experts ({self.model.num_experts}) must be divisible by "
+                    f"moe.num_experts ({self.model.moe.num_experts}) must be divisible by "
                     f"ep ({self.distributed.ep})"
                 )
 
@@ -731,11 +731,11 @@ class JobConfig:
                 )
 
             if isinstance(self.vlm, MoMaConfig):
-                if self.model.num_experts > 0:
+                if self.model.moe.num_experts > 0:
                     raise ValueError(
-                        "MoMa + model.num_experts > 0 is rejected. MoMa derives expert "
+                        "MoMa + model.moe.num_experts > 0 is rejected. MoMa derives expert "
                         "counts per modality from vlm.moma_experts_per_modality; set "
-                        "model.num_experts=0 (the dense-LLM default) when using arch='moma'."
+                        "model.moe.num_experts=0 (the dense-LLM default) when using arch='moma'."
                     )
                 if self.train.compile_model:
                     import logging

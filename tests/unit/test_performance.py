@@ -7,7 +7,7 @@ import math
 import pytest
 import torch
 
-from kempnerforge.config.schema import ModelConfig, ProfilingConfig
+from kempnerforge.config.schema import ModelConfig, MoEConfig, ProfilingConfig
 from kempnerforge.metrics.memory import (
     format_memory_stats,
     get_memory_stats,
@@ -70,7 +70,7 @@ class TestMFU:
         """MoE MFU counts only top_k experts per token, not all experts."""
         base = dict(dim=256, n_layers=4, n_heads=4, vocab_size=1000, max_seq_len=128)
         dense = ModelConfig(**base)
-        moe = ModelConfig(**base, num_experts=8, moe_top_k=2)
+        moe = ModelConfig(**base, moe=MoEConfig(num_experts=8, top_k=2))
 
         dense_flops = estimate_model_flops_per_token(dense)
         moe_flops = estimate_model_flops_per_token(moe)
@@ -81,18 +81,18 @@ class TestMFU:
     def test_moe_shared_experts_add_flops(self):
         """Shared experts add to MoE active flops."""
         base = dict(dim=256, n_layers=4, n_heads=4, vocab_size=1000, max_seq_len=128)
-        moe_no_shared = ModelConfig(**base, num_experts=8, moe_top_k=2, moe_shared_experts=0)
-        moe_shared = ModelConfig(**base, num_experts=8, moe_top_k=2, moe_shared_experts=1)
+        moe_no_shared = ModelConfig(**base, moe=MoEConfig(num_experts=8, top_k=2, shared_experts=0))
+        moe_shared = ModelConfig(**base, moe=MoEConfig(num_experts=8, top_k=2, shared_experts=1))
 
         assert estimate_model_flops_per_token(moe_shared) > estimate_model_flops_per_token(
             moe_no_shared
         )
 
     def test_moe_frequency_affects_flops(self):
-        """moe_frequency=2 → half the layers are MoE, less active flops than frequency=1."""
+        """moe.frequency=2 → half the layers are MoE, less active flops than frequency=1."""
         base = dict(dim=256, n_layers=4, n_heads=4, vocab_size=1000, max_seq_len=128)
-        all_moe = ModelConfig(**base, num_experts=8, moe_top_k=2, moe_frequency=1)
-        half_moe = ModelConfig(**base, num_experts=8, moe_top_k=2, moe_frequency=2)
+        all_moe = ModelConfig(**base, moe=MoEConfig(num_experts=8, top_k=2, frequency=1))
+        half_moe = ModelConfig(**base, moe=MoEConfig(num_experts=8, top_k=2, frequency=2))
 
         assert estimate_model_flops_per_token(all_moe) > estimate_model_flops_per_token(half_moe)
 
@@ -104,8 +104,7 @@ class TestMFU:
             n_heads=4,
             vocab_size=1000,
             max_seq_len=128,
-            num_experts=4,
-            moe_top_k=2,
+            moe=MoEConfig(num_experts=4, top_k=2),
         )
         flops_short = estimate_model_flops_per_token(config, seq_len=64)
         flops_long = estimate_model_flops_per_token(config, seq_len=256)
@@ -170,7 +169,7 @@ def _built_flops_per_token(model: Transformer, seq_len: int) -> int:
 
 
 class TestMFUMoEExperts:
-    """The MoE term counts the experts a model builds: ``moe_top_k`` routed and every
+    """The MoE term counts the experts a model builds: ``moe.top_k`` routed and every
     shared one at the expert FFN width, with dense layers at the dense width."""
 
     @pytest.mark.parametrize(
@@ -184,11 +183,13 @@ class TestMFUMoEExperts:
             n_heads=4,
             vocab_size=256,
             max_seq_len=64,
-            num_experts=4,
-            moe_top_k=2,
-            moe_shared_experts=shared,
-            moe_expert_ffn_multiplier=multiplier,
-            moe_frequency=frequency,
+            moe=MoEConfig(
+                num_experts=4,
+                top_k=2,
+                shared_experts=shared,
+                expert_ffn_multiplier=multiplier,
+                frequency=frequency,
+            ),
         )
         model = Transformer(config)
         assert estimate_model_flops_per_token(config, seq_len=64) == _built_flops_per_token(
@@ -205,9 +206,7 @@ class TestEstimatesCountTheBuiltMLP:
     @staticmethod
     def _config(activation: str, moe: bool) -> ModelConfig:
         experts = (
-            {"num_experts": 4, "moe_top_k": 2, "moe_shared_experts": 1, "moe_frequency": 2}
-            if moe
-            else {}
+            MoEConfig(num_experts=4, top_k=2, shared_experts=1, frequency=2) if moe else MoEConfig()
         )
         return ModelConfig(
             dim=64,
@@ -216,7 +215,7 @@ class TestEstimatesCountTheBuiltMLP:
             vocab_size=256,
             max_seq_len=64,
             activation=activation,
-            **experts,
+            moe=experts,
         )
 
     @pytest.mark.parametrize("moe", [False, True])
@@ -281,8 +280,7 @@ class TestMFUDecoupledHeadDim:
                 head_dim_override=32,
                 vocab_size=256,
                 max_seq_len=256,
-                num_experts=4,
-                moe_top_k=2,
+                moe=MoEConfig(num_experts=4, top_k=2),
             )
             assert cfg.is_moe
             return estimate_model_flops_per_token(cfg, seq_len=s)

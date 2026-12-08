@@ -16,6 +16,7 @@ from kempnerforge.config.schema import (
     DistributedConfig,
     JobConfig,
     ModelConfig,
+    MoEConfig,
     TrainConfig,
     VisionEncoderConfig,
 )
@@ -264,8 +265,7 @@ def _parallel_job(
             n_heads=4,
             vocab_size=256,
             max_seq_len=128,
-            num_experts=num_experts,
-            moe_top_k=1,
+            moe=MoEConfig(num_experts=num_experts, top_k=1),
             tie_embeddings=tie_embeddings,
         ),
         train=TrainConfig(seq_len=64),

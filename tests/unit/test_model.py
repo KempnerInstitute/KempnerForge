@@ -13,7 +13,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 
-from kempnerforge.config.schema import ModelConfig
+from kempnerforge.config.schema import ModelConfig, MoEConfig
 from kempnerforge.config.vlm import MoTConfig
 from kempnerforge.distributed.parallel import apply_fsdp2
 from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
@@ -1415,12 +1415,7 @@ class TestInitWeights:
             {},
             {"qk_norm": True},
             {"norm_type": "layernorm"},
-            {
-                "num_experts": 4,
-                "moe_top_k": 2,
-                "moe_frequency": 1,
-                "moe_router": "sigmoid_topk",
-            },
+            {"moe": MoEConfig(num_experts=4, top_k=2, frequency=1, router="sigmoid_topk")},
         ],
         ids=["dense", "qk_norm", "layernorm", "sigmoid_router"],
     )
@@ -1468,18 +1463,17 @@ class TestInitWeights:
         init_weights(model, _INIT_CONFIG)
 
 
-_PACKED_INIT = dict(
-    dim=64, n_layers=8, n_heads=4, vocab_size=128, max_seq_len=16, num_experts=4, moe_top_k=2
-)
+_PACKED_INIT = dict(dim=64, n_layers=8, n_heads=4, vocab_size=128, max_seq_len=16)
+_PACKED_EXPERTS = dict(num_experts=4, top_k=2)
 _PACKED_PROJECTIONS = {"gate_w": "gate_proj", "up_w": "up_proj", "down_w": "down_proj"}
 _LAYOUT_CASES = pytest.mark.parametrize(
     "overrides",
     [
         {},
         {"activation": "gelu"},
-        {"moe_router": "sigmoid_topk"},
-        {"moe_shared_experts": 1},
-        {"moe_frequency": 2},
+        {"moe": {"router": "sigmoid_topk"}},
+        {"moe": {"shared_experts": 1}},
+        {"moe": {"frequency": 2}},
     ],
     ids=["swiglu", "gelu", "sigmoid_router", "shared_expert", "every_other_layer"],
 )
@@ -1488,7 +1482,8 @@ _LAYOUT_CASES = pytest.mark.parametrize(
 def _both_layouts(
     *, meta: bool = False, vlm_config: MoTConfig | None = None, **overrides
 ) -> tuple[Transformer, Transformer]:
-    """An unpacked and a packed model, each built from seed 0.
+    """An unpacked and a packed model, each built from seed 0; the ``moe`` table of
+    ``overrides`` sets ``MoEConfig`` fields.
 
     With ``meta``, each is built on the meta device, materialized with ``to_empty``, filled
     with NaN so a weight that init skips shows, and initialized with ``init_weights_and_freqs``.
@@ -1496,7 +1491,9 @@ def _both_layouts(
     extra = {"vlm_config": vlm_config, "num_image_tokens": 4} if vlm_config else {}
     models = []
     for packed in (False, True):
-        config = ModelConfig(**{**_PACKED_INIT, **overrides}, moe_packed_experts=packed)
+        experts = {**_PACKED_EXPERTS, **overrides.get("moe", {}), "packed_experts": packed}
+        rest = {key: value for key, value in overrides.items() if key != "moe"}
+        config = ModelConfig(**{**_PACKED_INIT, **rest}, moe=MoEConfig(**experts))
         torch.manual_seed(0)
         if not meta:
             models.append(Transformer(config, **extra))
@@ -1533,7 +1530,7 @@ def _assert_same_weights(unpacked: Transformer, packed: Transformer) -> None:
 def _check_sharded_meta_build(rank: int, world: int, port: int) -> None:
     with gloo_group(rank, world, port):
         torch.manual_seed(0)
-        config = ModelConfig(**_PACKED_INIT, moe_packed_experts=True)
+        config = ModelConfig(**_PACKED_INIT, moe=MoEConfig(**_PACKED_EXPERTS, packed_experts=True))
         with torch.device("meta"):
             model = Transformer(config)
         apply_fsdp2(model, init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",)))
@@ -1576,7 +1573,9 @@ class TestPackedExpertInit:
 
     def test_a_meta_build_gets_the_same_weights(self):
         """An unsharded meta-device build: ``to_empty``, then ``init_weights_and_freqs``."""
-        unpacked, packed = _both_layouts(meta=True, moe_router="sigmoid_topk", moe_shared_experts=1)
+        unpacked, packed = _both_layouts(
+            meta=True, moe={"router": "sigmoid_topk", "shared_experts": 1}
+        )
         _assert_same_weights(unpacked, packed)
         residual = packed.config.init_std / math.sqrt(2.0 * packed.config.n_layers)
         for name, moe in _moe_layers(packed):
@@ -1588,7 +1587,8 @@ class TestPackedExpertInit:
 
     def test_a_meta_model_stays_on_the_meta_device(self):
         with torch.device("meta"):
-            model = Transformer(ModelConfig(**_PACKED_INIT, moe_packed_experts=True))
+            experts = MoEConfig(**_PACKED_EXPERTS, packed_experts=True)
+            model = Transformer(ModelConfig(**_PACKED_INIT, moe=experts))
         init_weights(model, model.config)
         assert all(p.is_meta for p in model.parameters())
 
