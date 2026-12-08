@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
+import math
 import os
 import random
 import re
 import stat
 import threading
+import time
 from concurrent.futures import Future
 from pathlib import Path
 
@@ -3125,6 +3128,9 @@ def _no_space(*args: object, **kwargs: object) -> None:
     raise OSError(28, "No space left on device")
 
 
+TIMED_OUT = "Timed out waiting 5000ms for recv operation to complete"
+
+
 class TestAFailedSaveCommitsNothing:
     """A part of a save that raises reaches the caller, and that save is never committed."""
 
@@ -3358,6 +3364,62 @@ class TestAFailedSaveCommitsNothing:
             assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
         assert not mgr.has_pending_save
 
+    def _save_step_2_as_its_agreement_fails(self, tmp_path, monkeypatch, flush_error=None):
+        """Save step 1 as rank 0 of two, then have the all-reduce of the agreement before step
+        2's write, the first collective of that save, raise as on a rank that waited in it past
+        the group's timeout. ``flush_error`` fails step 1's flush.
+
+        Returns the manager, the checkpoint ids the saves were dispatched to, and the failure.
+        """
+        mgr = self._mgr(tmp_path, AsyncCheckpointMode.async_)
+        dispatched = self._flushes(monkeypatch, flush_error)
+        _fake_world_of_two(mgr, monkeypatch)
+        mgr.save(step=1)
+        failure = RuntimeError(TIMED_OUT)
+
+        def all_reduce(flags: torch.Tensor, group: object = None) -> None:
+            raise failure
+
+        monkeypatch.setattr("kempnerforge.checkpoint.manager.dist.all_reduce", all_reduce)
+        return mgr, dispatched, failure
+
+    @pytest.mark.parametrize("failed", ["its_part", "its_flush"])
+    def test_a_rank_whose_part_failed_keeps_its_error_when_the_agreement_fails(
+        self, tmp_path, monkeypatch, failed
+    ):
+        """The agreement before step 2's write fails. The rank still raises what its part of
+        the save raised, the error creating its step directory or the one its flush of step 1
+        ended with, with the all-reduce's failure in a note. Step 2 is never dispatched, and
+        step 1 not committed."""
+        flush_error = OSError(5, "Input/output error") if failed == "its_flush" else None
+        mgr, dispatched, _ = self._save_step_2_as_its_agreement_fails(
+            tmp_path, monkeypatch, flush_error
+        )
+        if failed == "its_part":
+            self._no_space_for(monkeypatch, "step_2")
+        with pytest.raises(OSError) as raised:
+            mgr.save(step=2)
+        assert raised.value.errno == (5 if failed == "its_flush" else 28)
+        assert raised.value.__notes__ == [
+            f"Checkpoint save could not be agreed across ranks: RuntimeError: {TIMED_OUT}"
+        ]
+        assert dispatched == [str(tmp_path / "step_1")]
+        assert not (tmp_path / "latest").exists()
+
+    def test_a_rank_whose_part_succeeded_names_the_save_when_the_agreement_fails(
+        self, tmp_path, monkeypatch
+    ):
+        """The agreement before step 2's write fails on a rank whose part of the save
+        succeeded: it raises the all-reduce's failure, with a note naming the save."""
+        mgr, dispatched, failure = self._save_step_2_as_its_agreement_fails(tmp_path, monkeypatch)
+        with pytest.raises(RuntimeError) as raised:
+            mgr.save(step=2)
+        assert raised.value is failure
+        assert failure.__notes__ == [
+            "Checkpoint save succeeded on this rank but could not be agreed across ranks"
+        ]
+        assert dispatched == [str(tmp_path / "step_1")]
+
     def test_a_failed_part_after_a_failed_flush_raises_the_part_and_logs_the_flush(
         self, tmp_path, monkeypatch
     ):
@@ -3454,6 +3516,289 @@ class TestAFailedSaveCommitsNothing:
         mgr.wait()
         assert (tmp_path / "latest").resolve() == (tmp_path / "step_1").resolve()
         assert any("No space left" in message for message in warned), warned
+
+
+def _held_on_rank_one(rank: int, release: threading.Event):
+    """A ``dcp.async_save`` whose write runs on rank 1 until ``release`` is set, and ends at
+    once on any other rank."""
+
+    def async_save(state_dict, checkpoint_id, process_group=None):
+        written: Future[None] = Future()
+        if rank == 1:
+
+            def write() -> None:
+                release.wait()
+                written.set_result(None)
+
+            threading.Thread(target=write, daemon=True).start()
+        else:
+            written.set_result(None)
+        return written
+
+    return async_save
+
+
+def _save_past_a_hung_write(rank: int, world: int, port: int, ckpt_dir: str) -> None:
+    """Save step 1 while rank 1's write hangs, then step 2: both ranks raise, at once."""
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    release = threading.Event()
+    config = CheckpointConfig(
+        dir=ckpt_dir, async_mode=AsyncCheckpointMode.async_, wait_timeout_sec=1.0
+    )
+    latest = Path(ckpt_dir) / "latest"
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
+        model = torch.nn.Linear(4, 4)
+        manager = CheckpointManager(config, model, torch.optim.SGD(model.parameters(), lr=0.1))
+        with patch.object(dcp, "async_save", _held_on_rank_one(rank, release)):
+            manager.save(step=1)
+            if rank == 1:
+                raised, match = CheckpointWriteTimeout, "step_1"
+            else:
+                raised, match = RuntimeError, r"Checkpoint save failed on ranks \[1\]"
+            start = time.monotonic()
+            with pytest.raises(raised, match=match):
+                manager.save(step=2)
+            assert time.monotonic() - start < 20
+            assert not latest.exists()
+            assert manager.has_pending_save == (rank == 1)
+            release.set()
+            manager.wait()
+            assert not manager.has_pending_save
+            assert not latest.exists()
+            manager.save(step=3)
+            manager.wait()
+        assert latest.resolve() == (Path(ckpt_dir) / "step_3").resolve()
+
+
+def _wait_past_a_hung_stage_write(rank: int, world: int, port: int, ckpt_dir: str) -> None:
+    """Each rank saves a pipeline stage of its own, and rank 1's write of step 1 hangs: the
+    wait raises on both ranks, and step 1 is never committed."""
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+    from kempnerforge.checkpoint.manager import CheckpointManager
+
+    release = threading.Event()
+    config = CheckpointConfig(
+        dir=ckpt_dir, async_mode=AsyncCheckpointMode.async_, wait_timeout_sec=1.0
+    )
+    latest = Path(ckpt_dir) / "latest"
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
+        stages = [dist.new_group([r], backend="gloo") for r in range(world)]
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        manager = CheckpointManager(
+            config, model, optimizer, process_group=stages[rank], pp_rank=rank, pp_size=world
+        )
+        with patch.object(dcp, "async_save", _held_on_rank_one(rank, release)):
+            manager.save(step=1)
+            if rank == 1:
+                stage = Path(ckpt_dir) / "step_1" / "pp1"
+                raised, match = CheckpointWriteTimeout, re.escape(f"write of {stage} did not end")
+            else:
+                raised, match = RuntimeError, r"Checkpoint save failed on ranks \[1\]"
+            with pytest.raises(raised, match=match):
+                manager.wait()
+            assert not latest.exists()
+            release.set()
+            manager.wait()
+            assert not latest.exists()
+            manager.save(step=3)
+            manager.wait()
+        assert latest.resolve() == (Path(ckpt_dir) / "step_3").resolve()
+
+
+class TestWaitTimeout:
+    """``checkpoint.wait_timeout_sec`` bounds each wait for an async write.
+
+    A write still running when the wait runs out raises ``CheckpointWriteTimeout``, naming
+    its checkpoint, instead of blocking the run with no error. The save stays pending, so
+    no second write starts while it runs, and ``latest`` never names a step whose write did
+    not finish.
+    """
+
+    @pytest.fixture
+    def held(self, monkeypatch):
+        """Make each ``dcp.async_save`` a write that runs on a thread until the event is set.
+
+        Yields the event and the checkpoint ids the saves were dispatched to.
+        """
+        release = threading.Event()
+        dispatched: list[str] = []
+
+        def async_save(state_dict, checkpoint_id, process_group=None):
+            dispatched.append(checkpoint_id)
+            written: Future[None] = Future()
+
+            def write() -> None:
+                release.wait()
+                written.set_result(None)
+
+            threading.Thread(target=write, daemon=True).start()
+            return written
+
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", async_save)
+        yield release, dispatched
+        release.set()
+
+    @staticmethod
+    def _mgr(tmp_path, wait_timeout_sec):
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        model = torch.nn.Linear(4, 4)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        config = CheckpointConfig(
+            dir=str(tmp_path),
+            async_mode=AsyncCheckpointMode.async_,
+            wait_timeout_sec=wait_timeout_sec,
+        )
+        return CheckpointManager(config, model, opt)
+
+    def test_a_wait_that_runs_out_names_the_write_and_keeps_it_pending(self, held, tmp_path):
+        """The wait raises after about the timeout, naming the checkpoint, the timeout and
+        the writer thread still running; once the write ends, the next wait drains it. The
+        error is imported from the package, which exports it."""
+        from kempnerforge.checkpoint import CheckpointWriteTimeout
+
+        release, _ = held
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_, wait_timeout_sec=0.5)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_7"))
+        start = time.monotonic()
+        with pytest.raises(CheckpointWriteTimeout) as raised:
+            ckpt.wait()
+        assert 0.4 < time.monotonic() - start < 30
+        assert isinstance(raised.value, TimeoutError)
+        message = str(raised.value)
+        assert f"write of {tmp_path / 'step_7'} did not end" in message
+        assert "within checkpoint.wait_timeout_sec=0.5 s" in message
+        assert "writer thread is still running" in message
+        assert ckpt.is_pending and ckpt.is_flushing
+        release.set()
+        ckpt.wait()
+        assert not ckpt.is_pending
+
+    def test_a_save_behind_a_write_that_runs_out_dispatches_nothing(self, held, tmp_path):
+        """No second write starts while the first is still running."""
+        from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+
+        release, dispatched = held
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_, wait_timeout_sec=0.2)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        with pytest.raises(CheckpointWriteTimeout, match="step_1"):
+            ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        assert dispatched == [str(tmp_path / "step_1")]
+        assert ckpt.is_pending
+        release.set()
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_2"))
+        ckpt.wait()
+        assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_2")]
+        assert not ckpt.is_pending
+
+    def test_without_a_timeout_a_wait_lasts_as_long_as_the_write(self, monkeypatch, tmp_path):
+        """Unset, the wait passes no timeout and returns once the write ends, as before."""
+        from unittest.mock import MagicMock
+
+        written: Future[None] = Future()
+        result = written.result
+        timeouts: list[float | None] = []
+
+        def recorded(timeout: float | None = None) -> object:
+            timeouts.append(timeout)
+            return result(timeout)
+
+        monkeypatch.setattr(written, "result", recorded)
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=written)
+        )
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        threading.Timer(0.3, written.set_result, args=(None,)).start()
+        ckpt.wait()
+        assert written.done() and timeouts == [None]
+        assert not ckpt.is_pending
+
+    def test_a_timeout_error_the_write_raised_is_its_own_error(self, monkeypatch, tmp_path):
+        """A write that ends with a ``TimeoutError`` raises it as is, once, like any error."""
+        from unittest.mock import MagicMock
+
+        from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+
+        failed: Future[None] = Future()
+        failed.set_exception(TimeoutError("object store request timed out"))
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.async_save.dcp.async_save", MagicMock(return_value=failed)
+        )
+        ckpt = AsyncCheckpointer(mode=AsyncCheckpointMode.async_, wait_timeout_sec=5.0)
+        ckpt.save({"model": {}}, checkpoint_id=str(tmp_path / "step_1"))
+        with pytest.raises(TimeoutError, match="object store request timed out") as raised:
+            ckpt.wait()
+        assert not isinstance(raised.value, CheckpointWriteTimeout)
+        assert not ckpt.is_pending
+        ckpt.wait()
+
+    @pytest.mark.parametrize("value", [0.0, -1.0, math.nan, math.inf])
+    def test_the_timeout_must_be_a_positive_finite_number(self, value):
+        with pytest.raises(ValueError, match="wait_timeout_sec must be a finite number"):
+            AsyncCheckpointer(mode=AsyncCheckpointMode.async_, wait_timeout_sec=value)
+
+    def test_a_save_behind_a_hung_write_raises_and_commits_nothing(self, held, tmp_path):
+        """``save()`` raises instead of blocking, writes nothing of its own step, and never
+        commits the hung step, even once its write ends; the next save commits as usual."""
+        from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+
+        release, dispatched = held
+        mgr = self._mgr(tmp_path, 0.5)
+        mgr.save(step=1)
+        start = time.monotonic()
+        with pytest.raises(CheckpointWriteTimeout, match="step_1"):
+            mgr.save(step=2)
+        assert time.monotonic() - start < 30
+        assert dispatched == [str(tmp_path / "step_1")]
+        assert not (tmp_path / "latest").exists()
+        assert not (tmp_path / "step_2" / "train_state.pt").exists()
+        assert mgr.has_pending_save and mgr.flushing
+        release.set()
+        mgr.wait()
+        assert not mgr.has_pending_save
+        assert not (tmp_path / "latest").exists()
+        mgr.save(step=3)
+        mgr.wait()
+        assert dispatched == [str(tmp_path / "step_1"), str(tmp_path / "step_3")]
+        assert (tmp_path / "latest").resolve() == (tmp_path / "step_3").resolve()
+
+    @pytest.mark.parametrize("drain", ["wait", "flush_pending_save"])
+    def test_a_drain_that_runs_out_raises_and_commits_nothing(self, held, tmp_path, drain):
+        from kempnerforge.checkpoint.async_save import CheckpointWriteTimeout
+
+        release, _ = held
+        mgr = self._mgr(tmp_path, 0.5)
+        mgr.save(step=1)
+        with pytest.raises(CheckpointWriteTimeout, match="step_1"):
+            getattr(mgr, drain)()
+        assert not (tmp_path / "latest").exists()
+        assert mgr.has_pending_save and mgr.flushing
+        release.set()
+        mgr.wait()
+        assert not mgr.has_pending_save
+        assert not (tmp_path / "latest").exists()
+
+    def test_every_rank_raises_when_a_peers_write_runs_out(self, tmp_path):
+        """The agreement after the wait carries the timeout to the other rank, which raises
+        naming it rather than waiting; both stay in step for the next wait and save."""
+        spawn(_save_past_a_hung_write, 2, str(tmp_path))
+
+    def test_a_hung_stage_write_fails_every_stage_and_commits_nothing(self, tmp_path):
+        """Under PP the error names the stage directory, ``step_N/ppK``, and the stage
+        agreement in ``wait()`` makes every rank raise before rank 0 can commit."""
+        spawn(_wait_past_a_hung_stage_write, 2, str(tmp_path))
 
 
 class TestDurableTrainState:
@@ -4348,6 +4693,7 @@ class TestMuonResume:
 
     DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     MODEL_CONFIG = ModelConfig(dim=64, n_layers=2, n_heads=2, vocab_size=4096, max_seq_len=64)
+    PACKED_MOE = dataclasses.replace(MODEL_CONFIG, num_experts=4, moe_packed_experts=True)
 
     def _build(self, seed, **overrides):
         torch.manual_seed(seed)
@@ -4548,6 +4894,74 @@ class TestMuonResume:
         )
         with pytest.raises(RuntimeError, match=re.escape("['layers.0.mlp.router.gate.weight']")):
             manager.load()
+
+    @pytest.mark.parametrize(
+        ("saved_with", "resumed_with"),
+        [(False, None), (True, False)],
+        ids=["off_then_default", "on_then_off"],
+    )
+    def test_resume_with_muon_packed_experts_flipped_fails_naming_them(
+        self, tmp_path, saved_with, resumed_with
+    ):
+        """Flipping muon_packed_experts across a resume, as the default does for a checkpoint
+        saved with the packed experts on AdamW, fails naming them, the setting that resumes
+        such a checkpoint, and the warm start."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        def build(flag: bool | None) -> tuple[Transformer, torch.optim.Optimizer]:
+            model = Transformer(self.PACKED_MOE).to(self.DEVICE)
+            options = {} if flag is None else {"muon_packed_experts": flag}
+            config = OptimizerConfig(name="muon", lr=1e-3, fused=False, **options)
+            return model, build_optimizer(model, config)
+
+        self._save_stepped(*build(saved_with), tmp_path)
+        model, optimizer = build(resumed_with)
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, optimizer)
+        weights = ("up_w", "down_w", "gate_w")
+        packed = sorted(f"layers.{i}.mlp.{w}" for i in range(2) for w in weights)
+        moved = f"holds another optimizer's state for 6 parameters: {packed}"
+        with pytest.raises(RuntimeError, match=re.escape(moved)) as raised:
+            manager.load()
+        assert "set optimizer.muon_packed_experts = false to resume it" in str(raised.value)
+        assert 'checkpoint.exclude_from_loading = ["optimizer"]' in str(raised.value)
+
+    @pytest.mark.parametrize("muon_packed_experts", [True, False])
+    def test_resume_with_packed_experts_matches_an_uninterrupted_run(
+        self, tmp_path, muon_packed_experts
+    ):
+        """The packed experts resume on the optimizer they were saved on, Muon's batched groups
+        or, with muon_packed_experts off, the inner AdamW, and the run continues bit for bit."""
+        from kempnerforge.checkpoint.manager import CheckpointManager
+
+        def build(seed: int) -> tuple[Transformer, Muon]:
+            torch.manual_seed(seed)
+            model = Transformer(self.PACKED_MOE).to(self.DEVICE)
+            options = OptimizerConfig(
+                name="muon", lr=1e-3, fused=False, muon_packed_experts=muon_packed_experts
+            )
+            optimizer = build_optimizer(model, options)
+            assert isinstance(optimizer, Muon)
+            return model, optimizer
+
+        batches = self._batches(5)
+        ref_model, ref_opt = build(seed=0)
+        self._train(ref_model, ref_opt, batches)
+
+        model, opt = build(seed=0)
+        self._train(model, opt, batches[:2])
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model, opt).save(step=2)
+
+        model2, opt2 = build(seed=1)
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), model2, opt2).load()
+        groups = [group.get("batched", False) for group in opt2.param_groups]
+        assert groups == [group.get("batched", False) for group in opt.param_groups]
+        assert (True in groups) is muon_packed_experts
+        self._assert_same_state(opt, opt2, "Muon")
+        self._assert_same_state(opt._adam, opt2._adam, "inner AdamW")
+
+        self._train(model2, opt2, batches[2:])
+        for (name, ref), p in zip(ref_model.named_parameters(), model2.parameters(), strict=True):
+            assert torch.equal(ref, p), f"{name} diverged from the uninterrupted run"
 
     def test_checkpoint_saved_before_orthogonalize_resumes_as_local(self, tmp_path):
         """A checkpoint saved before ``orthogonalize`` existed resumes with "local" and matches."""
@@ -6311,6 +6725,52 @@ class TestWeightDecayScopeOnResume:
         with pytest.raises(FileNotFoundError):
             manager.load(path=str(step_dir))
         assert self._past_the_path(calls) == [("all_reduce", "GLOO_GROUP", [[0, 1], [0, 0]])]
+
+    @staticmethod
+    def _all_reduce_fails(monkeypatch) -> RuntimeError:
+        """Make every all-reduce raise the returned error, as on a rank that waited in it past
+        the group's timeout."""
+        import kempnerforge.checkpoint.manager as mgr_mod
+
+        failure = RuntimeError(TIMED_OUT)
+
+        def all_reduce(flags, group=None):
+            raise failure
+
+        monkeypatch.setattr(mgr_mod.dist, "all_reduce", all_reduce)
+        return failure
+
+    def test_a_rank_that_cannot_read_its_index_keeps_its_error_when_the_all_reduce_fails(
+        self, tmp_path, monkeypatch
+    ):
+        """The all-reduce itself raises: the rank still raises its read's error, with the
+        all-reduce's failure in a note."""
+        step_dir = self._save(tmp_path, "adamw", DEFAULT_SCOPE)
+        (step_dir / ".metadata").unlink()
+        _, _, manager = self._resume(tmp_path, "adamw", DEFAULT_SCOPE)
+        self._as_rank(monkeypatch, manager, 1)
+        self._all_reduce_fails(monkeypatch)
+        with pytest.raises(FileNotFoundError) as raised:
+            manager.load(path=str(step_dir))
+        assert raised.value.__notes__ == [
+            f"Checkpoint load could not be agreed across ranks: RuntimeError: {TIMED_OUT}"
+        ]
+
+    def test_a_rank_that_read_its_index_names_the_load_when_the_all_reduce_fails(
+        self, tmp_path, monkeypatch
+    ):
+        """The all-reduce itself raises on a rank whose read succeeded: it raises that failure,
+        with a note naming the load."""
+        self._save(tmp_path, "adamw", DEFAULT_SCOPE)
+        _, _, manager = self._resume(tmp_path, "adamw", DEFAULT_SCOPE)
+        self._as_rank(monkeypatch, manager, 0)
+        failure = self._all_reduce_fails(monkeypatch)
+        with pytest.raises(RuntimeError) as raised:
+            manager.load()
+        assert raised.value is failure
+        assert failure.__notes__ == [
+            "Checkpoint load succeeded on this rank but could not be agreed across ranks"
+        ]
 
     def test_a_single_process_raises_its_own_read_failure(self, tmp_path):
         """Without a process group a failed read of the DCP index raises as it is."""

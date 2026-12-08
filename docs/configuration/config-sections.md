@@ -94,7 +94,7 @@ Architecture hyperparameters and MoE knobs.
 | `moe_sequence_aux_loss_weight` | `float` | `0.0` | sequence-level balance loss (0 = off) |
 | `moe_gradient_scale` | `bool` | `False` | per-expert gradient normalization |
 | `moe_bias_schedule` | `str` | `"constant"` | `"constant"`, `"cosine_decay"`, `"linear_warmup"` |
-| `moe_packed_experts` | `bool` | `False` | pack expert weights into one tensor per projection |
+| `moe_packed_experts` | `bool` | `False` | pack expert weights into one tensor per projection; initialized as unpacked experts are, so from one seed both layouts start with the same weights outside tensor-parallel builds (see [Model § Weight initialization](../architecture/model.md#weight-initialization)) |
 | `moe_expert_ffn_multiplier` | `float` | `1.0` | expert FFN hidden width relative to dense (`0.5` → fine-grained) |
 | `moe_router_z_loss_weight` | `float` | `0.0` | router-logit z-loss coefficient (`0` = off) |
 
@@ -155,6 +155,7 @@ are shared (AdamW/Lion) or optimizer-specific.
 | `muon_orthogonalize` | `"local" \| "exact"` | `"local"` | Newton–Schulz on each rank's shard, or on the full matrix |
 | `muon_ns_dtype` | `"fp32" \| "bf16"` | `"fp32"` | dtype Newton–Schulz iterates in; the momentum and the applied update keep the parameter dtype, so with bf16 parameters (the default without `train.fp32_master_weights`) `"bf16"` changes only that precision, and with fp32 parameters it also halves the `"exact"` all-to-alls; see [Optimizers § Muon](../training/optimizers.md#muon) |
 | `muon_router` | `bool` | `False` | Orthogonalize MoE router gates with Muon instead of its AdamW fallback |
+| `muon_packed_experts` | `bool` | `True` | Orthogonalize packed expert weights (`model.moe_packed_experts`) with Muon, one expert at a time as unpacked experts are, instead of its AdamW fallback. A resume across a change is refused, so a packed-MoE Muon checkpoint saved before the option existed resumes with `False`; see [Optimizers § Packed experts](../training/optimizers.md#packed-experts) |
 | `schedule_free_warmup_steps` | `int` | `0` | internal warmup for schedule-free |
 | `weight_decay_scope` | `"exclude_norms_and_biases" \| "all"` | `"exclude_norms_and_biases"` | which parameters are decayed; `"all"` decays every parameter, as `torch.optim.AdamW` does by default. A resume that restores optimizer state saved under the other scope is refused |
 | `lr_multipliers` | `dict[str, float]` | `{}` | per-module learning rates: each `vlm.module_patterns` module listed trains at `lr` times its multiplier, in its own param groups (see [Optimizers § Per-module learning rates](../training/optimizers.md#per-module-learning-rates)). A resume that restores optimizer or scheduler state saved with other multipliers, or other patterns for their modules, is refused |
@@ -302,6 +303,7 @@ DCP-based checkpointing.
 | `interval` | `int` | `1000` | save every N steps (outside any `dyn_ckpt_window`) |
 | `dyn_ckpt_window` | `DynamicCheckpointWindow \| None` | `None` | optional dense save phase; see [`[checkpoint.dyn_ckpt_window]`](#checkpointdyn_ckpt_window-dynamiccheckpointwindow) |
 | `async_mode` | `"disabled" \| "async" \| "async_with_pinned_mem"` | `"disabled"` | DCP async-save mode |
+| `wait_timeout_sec` | `float \| None` | `None` | seconds each wait for an async save's background write may take; a write still running then raises `CheckpointWriteTimeout`, naming its checkpoint, the save fails on every rank, and `latest` never names a step whose write did not finish. Keep it below `distributed.nccl_timeout_sec`. `None` waits as long as the write takes. Needs an async `async_mode` (see [DCP model § A bounded wait](../checkpointing/dcp-model.md#a-bounded-wait)) |
 | `keep_last_n` | `int` | `3` | retain the most recent N checkpoints (`<= 0` keeps all); steps saved by `dyn_ckpt_window` are always kept |
 | `load_path` | `str \| None` | `None` | checkpoint for training to start from while `dir` holds none (a warm start); once `dir` has a checkpoint, auto-resume loads that instead and rank 0 warns that `load_path` is not used, unless it names that checkpoint. `scripts/eval.py` and `scripts/generate.py` load `load_path` first |
 | `export_dtype` | `"float32" \| "bfloat16"` | `"bfloat16"` | dtype for HF exports via `scripts/convert_checkpoint.py dcp-to-hf` when its `--dtype` flag is not given; the flag wins and also takes `float16` (see [HuggingFace conversion](../checkpointing/hf-conversion.md#dtypes)) |
@@ -479,7 +481,9 @@ again once the encoder has reported its token count.
   [Validation rules](validation-rules.md#vlm-architectures-under-tensor-parallelism)).
   Under `cross_attention`, both resolved cross-attention head counts and
   the FFN width (`model.ffn_hidden_dim`, or the width derived from
-  `model.dim` when it is unset) must also divide by `tp`.
+  `model.dim` when it is unset) must also divide by `tp`. Under `moma`,
+  the expert width (`model.computed_expert_ffn_hidden_dim`) must divide by
+  `tp`, since every expert is split across the `tp` ranks.
 - `distributed.ep > 1` is refused for an arch whose config class keeps
   `supports_expert_parallel` off (`mot`, `moma`, and an arch a plugin
   registers with a class derived directly from `VLMConfig`, until that
@@ -548,7 +552,7 @@ generate (`is_generative` is `False`). MoMa needs `model.num_experts = 0` and
 | `moma_modalities` | `tuple[str, ...]` | `("image", "text")` | modality groups; at least two, `"image"` and `"text"` among them, without repeats |
 | `moma_experts_per_modality` | `dict[str, int]` | `{"image": 4, "text": 4}` | experts in each group: a positive count for every modality and no other keys |
 | `moma_capacity_factor` | `float` | `0.0` | each expert picks `ceil(factor × n)` of its group's `n` tokens in a batch, at least one and at most `n`; `0` → `1 / (experts in the group)`, the balanced load; must be `≥ 0` |
-| `moma_gumbel_noise` | `bool` | `True` | add Gumbel noise to the router logits in training |
+| `moma_gumbel_noise` | `bool` | `True` | add Gumbel noise to the router logits in training; under tensor parallelism every rank adds the noise of its group's first rank |
 
 ### `[[vlm.freeze]]`: `FreezeSpec`
 
@@ -701,7 +705,7 @@ type that uses it may sit in different layers: a TOML with
 
 Video input for a VLM run: the job trains on clips, each decoded into frames
 that the vision encoder and adapter process like images. Requires `[vlm]`,
-and so `[vision_encoder]`. Decoding needs PyAV (`uv sync --group video`); see
+and so `[vision_encoder]`. Decoding needs PyAV (`uv sync --extra video`); see
 [Train on video](../how-to/train-on-video.md).
 [`kempnerforge/config/video.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/video.py).
 

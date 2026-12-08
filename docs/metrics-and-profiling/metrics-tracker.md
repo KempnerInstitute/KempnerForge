@@ -201,7 +201,8 @@ def log_eval(self, metrics: dict[str, float], step: int) -> None:
 
 Eval metrics don't touch the smoothing table — they're reported raw. The
 training loop calls `log_eval` after `run_eval`, and separately for per-module
-learning rates, MoE and per-dataset breakdowns, and checkpoint times:
+learning rates, MoE and per-dataset breakdowns, checkpoint times and the
+shutdown vote's time:
 
 ```python
 # training/loop.py
@@ -211,6 +212,7 @@ tracker.log_eval(ds_metrics, step)      # loss/<name>, data/<name>/tokens
 tracker.log_eval(data_metrics, step)    # VLM: data/text_tokens_trained, data/image_tokens, data/text_tokens, data/documents_seen
 tracker.log_eval(eval_metrics, step)    # eval loss
 tracker.log_eval(save_metrics, step)    # checkpoint/save_sec, checkpoint/wait_sec
+tracker.log_eval(vote_metrics, step)    # distributed/shutdown_vote_ms
 ```
 
 The eval loss and the per-source metrics are reduced over the same
@@ -222,6 +224,17 @@ save, logged only when one is pending: at the end of the run, when a
 shutdown finds this step already saved, and when a freeze stage
 flushes. Neither is in `step_time`, except a freeze stage's flush,
 which runs inside its step.
+
+`distributed/shutdown_vote_ms` is the mean time, in milliseconds, of the
+shutdown votes (see
+[SLURM preemption](../resilience/slurm-preemption.md#why-cooperative-not-sysexit))
+since the last logged step, a step skipped for a NaN loss included. The
+loop times the vote's all-reduce alone with `time.perf_counter`, with no
+synchronization added, and logs the mean after the vote of each step
+whose metrics were logged. It is rank 0's time from entering the
+all-reduce to leaving it, so it includes any wait for a rank that reached
+the vote later, and it is not in `step_time`. A single process has no
+process group, so its vote reduces nothing and is not logged.
 
 A VLM run's data metrics are each summed over the data-parallel ranks:
 `data/text_tokens_trained` counts the supervised text tokens of the step,

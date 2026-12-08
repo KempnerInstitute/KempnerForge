@@ -33,7 +33,10 @@ class OutputHead(nn.Module):
     """Linear output projection from hidden dim to vocab size.
 
     Produces logits (no softmax). Can optionally share weights with an embedding layer.
+    ``muon_exempt`` leaves its weight to Muon's AdamW fallback.
     """
+
+    muon_exempt = "always"
 
     def __init__(self, dim: int, vocab_size: int) -> None:
         super().__init__()

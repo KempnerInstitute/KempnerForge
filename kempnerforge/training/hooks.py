@@ -11,6 +11,12 @@ and a reduction of it, such as ``norm()``, stays partial: ``item()`` reads this
 rank's share until ``full_tensor()`` reduces it over the ranks. That call is a
 collective, so every rank must run the same hooks.
 
+``on_nan_step`` runs on each step skipped for a NaN/Inf loss or gradient norm, on
+every rank, after the loop has cleared that step's gradients and before it stops
+on ``rollback_recommended``. Its context holds the live model, optimizer and
+scheduler, so a hook can try a recovery policy there, such as resetting optimizer
+state or lowering the scheduler's base rates.
+
 Usage::
 
     import wandb
@@ -57,6 +63,28 @@ class StepContext:
     optimizer: torch.optim.Optimizer
 
 
+@dataclass
+class NaNStepContext:
+    """Context passed to hooks on each step skipped for a NaN/Inf loss or gradient norm.
+
+    ``step`` is the number ``StepContext.step`` would have given the step. ``loss`` and
+    ``grad_norm`` are this rank's, as the step body reported them, not averaged over the
+    ranks; on at least one rank one of them is not finite. ``consecutive_nans`` counts the
+    skipped steps in a row, this one included. ``rollback_recommended`` is True when that
+    count has reached ``train.nan_max_consecutive``: the loop then stops once the hooks
+    return, without counting the step or saving a checkpoint.
+    """
+
+    step: int
+    consecutive_nans: int
+    rollback_recommended: bool
+    loss: float
+    grad_norm: float
+    model: torch.nn.Module
+    optimizer: torch.optim.Optimizer
+    scheduler: torch.optim.lr_scheduler.LRScheduler
+
+
 class TrainingHook:
     """Base class for training hooks. Override only the methods you need."""
 
@@ -65,6 +93,9 @@ class TrainingHook:
 
     def on_step_end(self, ctx: StepContext) -> None:
         """Called after each optimizer step and its metrics, before its gradients are cleared."""
+
+    def on_nan_step(self, ctx: NaNStepContext) -> None:
+        """Called on each step skipped for a NaN/Inf loss or gradient norm, after zero_grad()."""
 
     def on_eval_end(self, metrics: dict[str, float], step: int) -> None:
         """Called after each evaluation round completes."""
@@ -93,6 +124,12 @@ class HookRunner:
             return
         for hook in self.hooks:
             hook.on_step_end(ctx)
+
+    def on_nan_step(self, ctx: NaNStepContext) -> None:
+        if not self.hooks:
+            return
+        for hook in self.hooks:
+            hook.on_nan_step(ctx)
 
     def on_eval_end(self, metrics: dict[str, float], step: int) -> None:
         if not self.hooks:

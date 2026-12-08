@@ -616,6 +616,16 @@ class JobConfig:
                         f"tp ({self.distributed.tp}): tensor parallelism splits the hidden dim "
                         "of each cross-attention block's MLP across the tp ranks"
                     )
+            if isinstance(self.vlm, MoMaConfig):
+                expert = self.model.computed_expert_ffn_hidden_dim
+                if expert % self.distributed.tp != 0:
+                    raise ValueError(
+                        f"model.computed_expert_ffn_hidden_dim ({expert}) must be divisible by "
+                        f"tp ({self.distributed.tp}): tensor parallelism splits the hidden dim "
+                        "of each MoMa expert across the tp ranks. It is model.ffn_hidden_dim "
+                        "(or the width derived from model.dim) times "
+                        "model.moe_expert_ffn_multiplier, rounded to a multiple of 16."
+                    )
 
         if self.train.is_fp8 and self.distributed.tp > 1:
             raise ValueError(

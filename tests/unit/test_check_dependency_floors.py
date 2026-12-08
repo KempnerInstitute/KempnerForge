@@ -42,6 +42,26 @@ PYPROJECT = {
     },
 }
 
+SELF_REFERENCING = {
+    "project": {
+        "name": "Example",
+        "dependencies": ["torch>=2.12"],
+        "optional-dependencies": {
+            "video": ["av>=17.1.0"],
+            "all": ["example[video]", "rich>=14"],
+            "loop": ["example[all,loop]"],
+            "plots": ["matplotlib>=3.8"],
+        },
+    },
+    "dependency-groups": {
+        "video": ["example[video]"],
+        "both": ["example[video,plots]"],
+        "plain": ["example"],
+        "elsewhere": ['example[video]; python_version < "3.0"'],
+        "broken": ["example[nope]"],
+    },
+}
+
 
 def _texts(requirements: list[Requirement]) -> list[str]:
     return [str(requirement) for requirement in requirements]
@@ -79,6 +99,29 @@ class TestDeclaredRequirements:
         groups = {"a": [{"include-group": "b"}], "b": [{"include-group": "a"}]}
         with pytest.raises(floors_script.UsageError, match="'a' includes itself"):
             floors_script.declared_requirements({"dependency-groups": groups}, groups=["a"])
+
+    def test_a_requirement_on_the_project_stands_for_the_extras_it_names(self):
+        """The ``video`` group lists ``kempnerforge[video]``, so it checks the extra's bounds."""
+        by_group = floors_script.declared_requirements(SELF_REFERENCING, groups=["video"])
+        by_extra = floors_script.declared_requirements(SELF_REFERENCING, extras=["video"])
+        assert _texts(by_group) == _texts(by_extra) == ["torch>=2.12", "av>=17.1.0"]
+
+    def test_extras_that_name_each_other_are_each_read_once(self):
+        requirements = floors_script.declared_requirements(SELF_REFERENCING, extras=["loop"])
+        assert _texts(requirements) == ["torch>=2.12", "av>=17.1.0", "rich>=14"]
+
+    @pytest.mark.parametrize("group", ["plain", "elsewhere"])
+    def test_a_self_reference_without_an_extra_or_whose_marker_fails_adds_nothing(self, group):
+        requirements = floors_script.declared_requirements(SELF_REFERENCING, groups=[group])
+        assert _texts(requirements) == ["torch>=2.12"]
+
+    def test_a_self_reference_to_an_extra_it_does_not_declare_is_refused(self):
+        with pytest.raises(floors_script.UsageError, match="no extra 'nope'"):
+            floors_script.declared_requirements(SELF_REFERENCING, groups=["broken"])
+
+    def test_a_self_reference_reads_each_extra_it_names(self):
+        requirements = floors_script.declared_requirements(SELF_REFERENCING, groups=["both"])
+        assert _texts(requirements) == ["torch>=2.12", "matplotlib>=3.8", "av>=17.1.0"]
 
 
 class TestLowerBound:
@@ -190,6 +233,25 @@ video = ["av>=17.1.0"]
             "All 3 declared dependencies are installed at their lower bounds.",
         ]
 
+    @pytest.mark.parametrize("args", [["--extra", "video"], ["--group", "video"]])
+    def test_a_group_that_names_the_extra_checks_what_the_extra_does(
+        self, tmp_path, monkeypatch, capsys, args
+    ):
+        """CI checks ``--extra video``; the ``video`` group lists that extra and checks the same."""
+        text = (
+            '[project]\nname = "example"\ndependencies = ["torch>=2.12"]\n\n'
+            '[project.optional-dependencies]\nvideo = ["av>=17.1.0"]\n\n'
+            '[dependency-groups]\nvideo = ["example[video]"]\n'
+        )
+        path = _write(tmp_path, text)
+        monkeypatch.setattr(floors_script, "installed_version", self.INSTALLED.get)
+        assert floors_script.main(["--pyproject", str(path), *args]) == 0
+        assert capsys.readouterr().out.splitlines() == [
+            "av: installed 17.1.0, at its lower bound",
+            "torch: installed 2.12.0+cu130, at its lower bound",
+            "All 2 declared dependencies are installed at their lower bounds.",
+        ]
+
     @pytest.mark.parametrize(
         ("args", "message"),
         [
@@ -217,7 +279,7 @@ video = ["av>=17.1.0"]
 
 
 class TestThisRepo:
-    """The bounds the floor leg checks: the runtime dependencies and the ``video`` group."""
+    """The bounds the floor leg checks: the runtime dependencies and the ``video`` extra."""
 
     DISTRIBUTIONS = {
         "PIL": "pillow",
@@ -236,9 +298,11 @@ class TestThisRepo:
     }
 
     @staticmethod
-    def _bounds() -> dict[str, Version | None]:
+    def _bounds(
+        groups: tuple[str, ...] = (), extras: tuple[str, ...] = ("video",)
+    ) -> dict[str, Version | None]:
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        return floors_script.floors(floors_script.declared_requirements(pyproject, ["video"]))
+        return floors_script.floors(floors_script.declared_requirements(pyproject, groups, extras))
 
     @staticmethod
     def _imported() -> set[str]:
@@ -254,6 +318,11 @@ class TestThisRepo:
 
     def test_every_dependency_declares_a_lower_bound(self):
         assert [name for name, bound in self._bounds().items() if bound is None] == []
+
+    def test_the_video_group_checks_what_the_video_extra_does(self):
+        """``--group video`` still installs the extra, so the check reads it the same way."""
+        assert "av" in self._bounds()
+        assert self._bounds(groups=("video",), extras=()) == self._bounds()
 
     def test_every_library_kempnerforge_imports_is_declared(self):
         """numpy, pyarrow and pandas were imported but came in only as dependencies of datasets."""

@@ -48,11 +48,14 @@ from kempnerforge.training.loop import (
     vlm_step,
 )
 from kempnerforge.training.runtime import RuntimeContext
-from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, write_outcome
+from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, wait_for_outcome, write_outcome
 from tests.loader_workers import worker_sockets_fit
 
 VOCAB = 16
 DIM = 8
+DATA_PG_TIMEOUT_S = 30
+DATA_BUILD_DEADLINE_S = 15
+AGREEMENT_TIMEOUT_S = 5
 EVAL_SET = "no-such-org/no-such-eval-set"
 UNREACHABLE = f"ConnectionError: Couldn't reach '{EVAL_SET}' on the Hub (OfflineModeIsEnabled)"
 EVAL_SET_DEADLINE_S = 30
@@ -89,12 +92,19 @@ class FakeCheckpointManager:
         self.write_ended = False
         self.restored_extra: dict = {}
         self.restored_optimizer = False
+        self.agreements: list[tuple[str, BaseException | None]] = []
         self.has_pending_dataloader_state = False
         self.resumed_step: int | None = None
 
     @property
     def flushing(self) -> bool:
         return self.has_pending_save and not self.write_ended
+
+    def agree(self, error: BaseException | None, what: str = "Checkpoint save") -> None:
+        """Record what the ranks agree on; one rank, so its own error is the outcome."""
+        self.agreements.append((what, error))
+        if error is not None:
+            raise error
 
     def save(self, step, tokens_seen=0, scheduler=None, dataloader=None, extra=None) -> None:
         self.saves.append((step, tokens_seen, dict(extra or {})))
@@ -1624,17 +1634,58 @@ class TestRunTraining:
 
     @pytest.mark.parametrize("partition", [(1, 1), (0, 2)])
     def test_a_data_fn_with_another_partition_is_refused(self, monkeypatch, partition):
-        """A builder whose dp_rank/dp_size differ from the mesh's is refused before training."""
+        """A builder whose dp_rank/dp_size differ from the mesh's is refused before training,
+        through the ranks' agreement on the data build."""
         from kempnerforge.training.entry import run_training
 
-        _stub_entry(monkeypatch, nn.Linear(4, 4))
+        ckpt = _stub_entry(monkeypatch, nn.Linear(4, 4))
         rank, size = partition
 
         def data_fn(cfg, runtime, *, tokens_per_image=None):
             return DataPipeline(dp_rank=rank, dp_size=size)
 
-        with pytest.raises(ValueError, match=rf"dp_rank={rank}, dp_size={size}, but"):
+        with pytest.raises(ValueError, match=rf"dp_rank={rank}, dp_size={size}, but") as refused:
             run_training(_vlm_config(), data_fn=data_fn)
+        assert ckpt.agreements == [("Data pipeline build", refused.value)]
+
+    def test_the_ranks_agree_on_the_data_build_before_its_loader_state_is_applied(
+        self, monkeypatch
+    ):
+        """The saved loader position is applied only once every rank reported its build."""
+        import kempnerforge.training.entry as entry
+        from kempnerforge.training.entry import run_training
+
+        class Applied(Exception):
+            pass
+
+        applied: list[tuple[object, list]] = []
+
+        class Recording(FakeCheckpointManager):
+            def apply_dataloader_state(self, dataloader) -> None:
+                applied.append((dataloader, list(self.agreements)))
+                raise Applied
+
+        _stub_entry(monkeypatch, nn.Linear(4, 4))
+        monkeypatch.setattr(entry, "build_checkpoint_manager", lambda *_a, **_k: Recording())
+        loader = object()
+        with pytest.raises(Applied):
+            run_training(
+                make_config(), data_fn=lambda _c, _r, **_k: DataPipeline(dataloader=loader)
+            )
+        assert applied == [(loader, [("Data pipeline build", None)])]
+
+    def test_a_data_phase_the_built_sampler_refuses_fails_through_the_agreement(self, monkeypatch):
+        """The builder's sampler refuses a later phase's weights; that refusal is this rank's
+        outcome in the ranks' agreement on the data build."""
+        from kempnerforge.training.entry import run_training
+
+        ckpt = _stub_entry(monkeypatch, nn.Linear(4, 4))
+        config = make_config()
+        config.data = _tiny_phases()
+
+        with pytest.raises(ValueError, match=r"^Data phase at step 50: Sub-dataset 'tiny'") as no:
+            run_training(config, data_fn=lambda _c, _r, **_k: _web_and_tiny(0))
+        assert ckpt.agreements == [("Data pipeline build", no.value)]
 
     def test_defaults_to_the_registry_selected_step_body(self, monkeypatch):
         from kempnerforge.training.entry import run_training
@@ -1979,6 +2030,137 @@ class TestRunTraining:
         expected = config.vlm.module_patterns if config.vlm is not None else None
         assert seen["module_patterns"] == expected
         assert (expected is not None) is vlm
+
+
+def _tiny_phases() -> DataConfig:
+    """Data phases that turn source 'tiny' off from step 0 and weight it again from step 50."""
+    return DataConfig(
+        phases=[
+            TrainingPhase(start_step=0, dataset_weights={"tiny": 0.0}),
+            TrainingPhase(start_step=50, dataset_weights={"tiny": 0.5}),
+        ]
+    )
+
+
+def _web_and_tiny(tiny_samples: int) -> DataPipeline:
+    """A mixture a builder split for this rank itself: 'web' of 50 samples, 'tiny' of
+    ``tiny_samples``, sampled with the step-0 weight 0 of ``_tiny_phases`` on 'tiny'."""
+    from torch.utils.data import TensorDataset
+
+    from kempnerforge.data.dataset import MixtureDataset
+    from kempnerforge.data.sampler import MixtureSampler
+
+    names = ["web", "tiny"]
+    sources = [TensorDataset(torch.arange(50)), TensorDataset(torch.arange(tiny_samples))]
+    mixture = MixtureDataset(sources, names)
+    sampler = MixtureSampler(
+        mixture.cumulative_sizes, [1.0, 0.0], num_replicas=1, rank=0, names=names
+    )
+    return DataPipeline(
+        mixture_dataset=mixture, mixture_sampler=sampler, mixture_weights={"web": 1.0, "tiny": 1.0}
+    )
+
+
+def _fail_the_data_on_the_last_rank(
+    rank: int, world: int, port: int, case: str, ckpt_dir: str, out_dir: str
+) -> None:
+    """Run ``run_training`` on one gloo rank, with a ``data_fn`` that fails on the last rank.
+
+    ``"raises"``: the last rank's ``data_fn`` raises. ``"refuses_a_phase"``: each rank's
+    ``data_fn`` returns ``_web_and_tiny``, with 'tiny' empty on the last rank only, so only that
+    rank's sampler refuses the data phase at step 50. ``"agreement_times_out"``: the last rank's
+    ``data_fn`` raises at once, and every other rank's returns only once the last rank has
+    written its outcome, so the last rank's wait in the agreement runs past the manager group's
+    ``AGREEMENT_TIMEOUT_S`` before any other rank enters it. The checkpoint manager and the
+    restore are real, so the ranks share a real gloo group of the manager's. Writes how
+    ``run_training`` ended on this rank, a line for the error and one for each of its notes.
+    """
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=DATA_PG_TIMEOUT_S)):
+        try:
+            import kempnerforge.training.entry as entry
+
+            config = make_config()
+            config.checkpoint.dir = ckpt_dir
+            config.distributed.nccl_timeout_sec = (
+                AGREEMENT_TIMEOUT_S if case == "agreement_times_out" else DATA_PG_TIMEOUT_S
+            )
+            runtime = dataclasses.replace(_runtime(), rank=rank, local_rank=rank, world_size=world)
+            last = rank == world - 1
+            if case == "refuses_a_phase":
+                config.data = _tiny_phases()
+
+            def data_fn(cfg, runtime, *, tokens_per_image=None):
+                mark(out_dir, rank)
+                if case == "refuses_a_phase":
+                    return _web_and_tiny(0 if last else 4)
+                if last:
+                    raise RuntimeError(f"data_fn failed on rank {rank}")
+                if case == "agreement_times_out":
+                    wait_for_outcome(out_dir, world - 1)
+                return DataPipeline()
+
+            with pytest.MonkeyPatch.context() as patch:
+                _stub_entry(patch, TinyTextModel(), real_checkpoints=True)
+                patch.setattr(entry, "setup_distributed", lambda _config: runtime)
+                entry.run_training(config, data_fn=data_fn)
+            outcome = "returned"
+        except BaseException as e:
+            outcome = "\n".join([f"{type(e).__name__}: {e}", *getattr(e, "__notes__", ())])
+        write_outcome(out_dir, rank, outcome)
+
+
+@pytest.mark.timeout(360)
+class TestADataPipelineErrorFailsEveryRank:
+    """Two gloo ranks run ``run_training``, and only the last rank's data fails.
+
+    The ranks get 240 s to reach the data build, ``DATA_BUILD_DEADLINE_S`` in it, twice
+    ``AGREEMENT_TIMEOUT_S`` more when the agreement times out, and 60 s to exit; the 360 s
+    timeout covers all three and the 5 s grace period for stopping the ranks.
+    """
+
+    @pytest.mark.parametrize(
+        ("case", "own_error"),
+        [
+            ("raises", "RuntimeError: data_fn failed on rank 1"),
+            ("refuses_a_phase", "ValueError: Data phase at step 50: Sub-dataset 'tiny' has no"),
+        ],
+    )
+    def test_every_rank_raises_well_inside_the_process_group_timeout(
+        self, tmp_path, case, own_error
+    ):
+        """The rank whose data is fine raises an error naming the rank that failed, which
+        raises its own error, within half the process-group timeout."""
+        outcomes = run_to_outcomes(
+            _fail_the_data_on_the_last_rank,
+            2,
+            (case, str(tmp_path / "ckpt")),
+            tmp_path / "outcomes",
+            part="the data pipeline build",
+            part_s=DATA_BUILD_DEADLINE_S,
+        )
+        assert outcomes[0] == "RuntimeError: Data pipeline build failed on ranks [1]"
+        assert outcomes[1].startswith(own_error), outcomes[1]
+
+    def test_the_failed_rank_raises_its_own_error_when_the_agreement_times_out(self, tmp_path):
+        """The last rank's ``data_fn`` raises at once, and the other rank enters the agreement
+        only once the last rank's wait in it has timed out. The last rank still raises its own
+        error, with the agreement's failure in a note, and the other rank's error notes the
+        agreement that failed."""
+        outcomes = run_to_outcomes(
+            _fail_the_data_on_the_last_rank,
+            2,
+            ("agreement_times_out", str(tmp_path / "ckpt")),
+            tmp_path / "outcomes",
+            part="the data pipeline build",
+            part_s=DATA_BUILD_DEADLINE_S + 2 * AGREEMENT_TIMEOUT_S,
+        )
+        assert outcomes[1].startswith(
+            "RuntimeError: data_fn failed on rank 1\n"
+            "Data pipeline build could not be agreed across ranks: "
+        ), outcomes[1]
+        assert outcomes[0].endswith(
+            "\nData pipeline build succeeded on this rank but could not be agreed across ranks"
+        ), outcomes[0]
 
 
 def _run_through_nans(
@@ -2326,6 +2508,52 @@ class TestBuildDataPipeline:
             drawn = list(sampler)
             assert len(drawn) == len(sampler)
             assert not any(index < 2 for index in drawn)
+
+    @pytest.mark.parametrize(
+        ("weights", "refusal"),
+        [
+            ({"tiny": 0.5}, r"Sub-dataset 'tiny' has fewer samples \(2\) than data-parallel ranks"),
+            ({"web": 2.0}, r"Sub-dataset 'tiny' has fewer samples \(2\) than data-parallel ranks"),
+            (
+                {"tiny": 0.0, "web": 0.0},
+                r"MixtureSampler\(weights=\.\.\.\): weights must sum to > 0",
+            ),
+        ],
+        ids=["weights_the_small_source", "leaves_it_at_its_base_weight", "zeroes_every_source"],
+    )
+    def test_a_step_zero_phase_whose_weights_the_sampler_refuses_is_named(
+        self, monkeypatch, tmp_path, weights, refusal
+    ):
+        """The sampler, built with a step-0 phase's weights, refuses them on 3 data-parallel
+        ranks; the error names the phase, as a later phase's does."""
+        import kempnerforge.training.data_pipeline as dp
+
+        config = self._small_source_mixture(
+            tmp_path, phases=[TrainingPhase(start_step=0, dataset_weights=weights)]
+        )
+        monkeypatch.setattr(dp, "get_dp_info", lambda _mesh: (1, 3))
+
+        with pytest.raises(ValueError, match=rf"^Data phase at step 0: {refusal}"):
+            dp.build_data_pipeline(config, _runtime())
+
+    def test_check_phase_weights_checks_every_phase_against_the_built_mixture(self):
+        """Every configured phase, one at step 0 too, is checked against the sampler a builder
+        made, and a pipeline without a mixture is not checked."""
+        import kempnerforge.training.data_pipeline as dp
+
+        config = make_config()
+        config.data = _tiny_phases()
+        dp.check_phase_weights(config, _web_and_tiny(4))
+        dp.check_phase_weights(config, DataPipeline())
+
+        with pytest.raises(ValueError, match=r"^Data phase at step 50: Sub-dataset 'tiny' has no"):
+            dp.check_phase_weights(config, _web_and_tiny(0))
+
+        config.data = DataConfig(
+            phases=[TrainingPhase(start_step=0, dataset_weights={"tiny": 0.5})]
+        )
+        with pytest.raises(ValueError, match=r"^Data phase at step 0: Sub-dataset 'tiny' has no"):
+            dp.check_phase_weights(config, _web_and_tiny(0))
 
     @pytest.mark.parametrize(
         "later", [{"tiny": 0.5}, {"web": 2.0}], ids=["weights_it", "leaves_it_at_its_base_weight"]
@@ -6328,6 +6556,113 @@ class TestDrainAFinishedSave:
         run_training_loop(session)
         assert reductions == [[False, False]] * 4
         assert TestCheckpointTiming._times(logged, "checkpoint/wait_sec") == [(2, 2.0), (4, 2.0)]
+
+
+class TestShutdownVoteTime:
+    """Each logged step of a run with a control group logs ``distributed/shutdown_vote_ms``,
+    the mean time of the shutdown votes since the last logged step, for #564."""
+
+    KEY = "distributed/shutdown_vote_ms"
+
+    @staticmethod
+    def _session(monkeypatch, config, stop_after=None, **overrides):
+        """A session on a control group the loop keeps, whose ``k``-th vote takes ``k`` ms.
+
+        The handler's reinstall and check before each vote take 1 s each, which the vote's
+        time leaves out; with ``stop_after``, the handler asks to stop at that check.
+        Returns the session, what its backend got as ``(step, metrics)`` and the flags of
+        each vote.
+        """
+        import time
+
+        import kempnerforge.training.loop as loop
+
+        clock = [0.0]
+        monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+        votes: list[list[bool]] = []
+
+        def timed_vote(flags, group):
+            votes.append(list(flags))
+            clock[0] += len(votes) / 1000
+            return [bool(flag) for flag in flags]
+
+        class SlowHandler(FakeShutdownHandler):
+            def reinstall(self):
+                clock[0] += 1.0
+                super().reinstall()
+
+            def should_shutdown(self):
+                clock[0] += 1.0
+                return super().should_shutdown()
+
+        monkeypatch.setattr(loop, "any_rank_each", timed_vote)
+        session = make_session(
+            config, control_group=object(), shutdown_handler=SlowHandler(stop_after), **overrides
+        )
+        logged: list[tuple[int, dict]] = []
+
+        class Recorder:
+            def log(self, metrics, step):
+                logged.append((step, dict(metrics)))
+
+        session.tracker._backends.append(Recorder())
+        return session, logged, votes
+
+    @classmethod
+    def _vote_times(cls, logged: list[tuple[int, dict]]) -> list[tuple[int, float]]:
+        return [(step, metrics[cls.KEY]) for step, metrics in logged if cls.KEY in metrics]
+
+    def test_each_logged_step_logs_the_mean_of_its_votes(self, monkeypatch):
+        """Steps 1, 3 and 6 log 1, (2 + 3) / 2 and (4 + 5 + 6) / 3 ms; step 7's vote is
+        never logged, and no step that logs nothing logs the key."""
+        config = make_config(max_steps=7)
+        config.metrics.log_interval = 3
+        session, logged, votes = self._session(monkeypatch, config)
+        run_training_loop(session)
+        assert len(votes) == 7
+        assert [step for step, metrics in logged if "train/loss" in metrics] == [1, 3, 6]
+        times = self._vote_times(logged)
+        assert times == [(1, pytest.approx(1.0)), (3, pytest.approx(2.5)), (6, pytest.approx(5.0))]
+        assert all(isinstance(ms, float) and ms >= 0 for _, ms in times)
+
+    def test_a_skipped_steps_vote_counts_toward_the_next_logged_mean(self, monkeypatch):
+        """Step 2 is skipped for a NaN loss and logs nothing; step 3 logs (2 + 3) / 2 ms."""
+        config = make_config(max_steps=3)
+        config.metrics.log_interval = 1
+        session, logged, votes = self._session(monkeypatch, config, step_fn=_nan_on({1}))
+        run_training_loop(session)
+        assert len(votes) == 3
+        assert [step for step, metrics in logged if "train/loss" in metrics] == [1, 3]
+        assert self._vote_times(logged) == [(1, pytest.approx(1.0)), (3, pytest.approx(2.5))]
+
+    def test_a_new_loop_starts_its_own_interval(self, monkeypatch):
+        """The first loop's unlogged step-2 vote is not in the second loop's first mean."""
+        config = make_config(max_steps=2)
+        session, logged, votes = self._session(monkeypatch, config)
+        run_training_loop(session)
+        run_training_loop(session)
+        assert len(votes) == 4
+        assert self._vote_times(logged) == [(1, pytest.approx(1.0)), (1, pytest.approx(3.0))]
+
+    def test_a_stop_at_a_logged_step_logs_its_vote(self, monkeypatch):
+        """A shutdown asked at step 3, a logged step, logs (2 + 3) / 2 ms there."""
+        config = make_config(max_steps=7)
+        config.metrics.log_interval = 3
+        session, logged, votes = self._session(monkeypatch, config, stop_after=3)
+        run_training_loop(session)
+        assert len(votes) == 3
+        assert self._vote_times(logged) == [(1, pytest.approx(1.0)), (3, pytest.approx(2.5))]
+
+    def test_a_run_without_a_control_group_logs_no_vote_time(self, monkeypatch):
+        """One process has no process group, so its vote reduces nothing and is not logged."""
+        config = make_config(max_steps=3)
+        config.metrics.log_interval = 1
+        session = make_session(config)
+        logged: list[tuple[int, dict]] = []
+        monkeypatch.setattr(session.tracker, "log_eval", lambda m, s: logged.append((s, dict(m))))
+        run_training_loop(session)
+        assert session.control_group is None
+        assert self._vote_times(logged) == []
 
 
 class TestFreezeStageFence:

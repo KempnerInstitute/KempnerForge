@@ -146,6 +146,21 @@ in a different order on different ranks. On a gloo group of its own,
 the vote also completes when NCCL is wedged. The NCCL liveness check
 votes the same way (see [NCCL liveness](nccl-liveness.md)).
 
+The vote is a blocking all-reduce at every step, after
+`tracker.end_step`, so `step_time`, `tok/s` and MFU leave it out. A
+distributed run logs its cost instead on each logged step, as
+`distributed/shutdown_vote_ms`: the mean time rank 0 spent in the votes
+since the last logged step, including any wait for a rank that reached
+the vote later (see
+[Metrics tracker § Eval path](../metrics-and-profiling/metrics-tracker.md#eval-path)).
+Its value from a multi-node run decides whether the vote's two flags should
+ride on the all-reduce that `NaNDetector.check_loss` already makes at
+every step instead, which would drop one collective per step
+([#564](https://github.com/KempnerInstitute/KempnerForge/issues/564)).
+Folding would save only the all-reduce's own latency: time rank 0 spends
+waiting for a rank that reached the vote later would move to the next
+collective rather than go away.
+
 ### Forced-exit timer
 
 Cooperative shutdown assumes the loop reaches the polling point. If a
@@ -216,6 +231,16 @@ never starts and only the launcher's kill ends the rank. An emergency
 save that needs more than three quarters of the lead is cut short by the
 timer; give it more time by raising the script's `--signal` lead and its
 export together.
+
+The timer's `Graceful shutdown timed out` line does not say whether an
+async checkpoint write was slow or hung. With
+`checkpoint.wait_timeout_sec` set below the forced-exit timeout, a wait
+for a write still running when it runs out raises
+`CheckpointWriteTimeout` first, naming the checkpoint being written,
+and every rank fails together (see
+[DCP model § A bounded wait](../checkpointing/dcp-model.md#a-bounded-wait)).
+The write's thread keeps running, and Python waits for it when the
+process exits, so the timer still ends a rank whose write never does.
 
 ## SLURM side
 
