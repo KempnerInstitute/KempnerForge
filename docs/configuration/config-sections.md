@@ -207,7 +207,8 @@ Single dataset, HuggingFace source, or mixture; optional phase schedule.
 | `anneal_weights` | `dict[str, float]` | `{}` | per-dataset weights applied at `anneal_start_step`, keyed by source name; needs `anneal_start_step > 0` and no `phases` |
 
 For text training without a dataset mixture, set at most one of `data.dataset_path`
-and `data.hf_dataset_name`.
+and `data.hf_dataset_name`; see
+[Validation rules](validation-rules.md#data-source).
 
 A `[video]` run builds its dataset from `[video]`, so every `hf_*` field keeps
 its default there; see
@@ -273,7 +274,8 @@ In-loop evaluation. Disabled by default.
 | `hf_dataset_split` | `str` | `"validation"` | HF split |
 
 Choose at most one of `eval.dataset_path` and `eval.hf_dataset_name`.
-Enabling evaluation requires exactly one.
+Enabling evaluation requires exactly one. See
+[Validation rules](validation-rules.md#eval-data-source).
 
 ## `[distributed]`: `DistributedConfig`
 

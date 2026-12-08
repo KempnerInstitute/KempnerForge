@@ -411,11 +411,34 @@ model.tie_embeddings && distributed.pp > 1  →  ValueError
 The embedding and output-head weights must live on different pipeline
 stages, so they can't be tied.
 
+### Data source
+
+```
+vlm unset && data.datasets is empty && data.dataset_path && data.hf_dataset_name  →  ValueError
+```
+
+A text run without `[[data.datasets]]` reads `data.dataset_path` when it is
+set, so `data.hf_dataset_name` would be dropped silently. The error gives
+both values, says the run would train on `data.dataset_path`, and names the
+flags that clear either one: `--data.dataset_path=` to train on
+`data.hf_dataset_name`, or `--data.hf_dataset_name=` to train on
+`data.dataset_path`. A mixture takes the place of both fields. A VLM run
+never reads `data.dataset_path`, so it is refused for that field instead
+(see
+[`[data]` fields a VLM run never reads](#data-fields-a-vlm-run-never-reads)).
+
 ### Eval data source
 
 ```
+eval.dataset_path && eval.hf_dataset_name                    →  ValueError
 eval.enabled && !eval.dataset_path && !eval.hf_dataset_name  →  ValueError
 ```
+
+Evaluation reads `eval.dataset_path` when both are set, so
+`eval.hf_dataset_name` would be dropped silently. The first rule holds with
+evaluation disabled too, since `scripts/eval.py` turns evaluation on and
+reads the same `[eval]`. Its error gives both values and names the flags
+that clear either one, `--eval.dataset_path=` or `--eval.hf_dataset_name=`.
 
 ### Eval steps under pipeline parallelism
 
