@@ -90,26 +90,26 @@ right class gets built.
 ## Flip a model to MoE
 
 ```toml
-[model]
-num_experts   = 8     # >0 enables MoE layers
-moe_top_k     = 2
-moe_router    = "sigmoid_topk"   # or "softmax_topk"
-moe_frequency = 1                # every layer; 2 = alternating dense/MoE
+[model.moe]
+num_experts = 8     # >0 enables MoE layers
+top_k       = 2
+router      = "sigmoid_topk"   # or "softmax_topk"
+frequency   = 1                # every layer; 2 = alternating dense/MoE
 ```
 
 `TransformerBlock.__init__` picks MoE per-layer based on
-`config.is_moe` and `moe_frequency`:
+`config.is_moe` and `moe.frequency`:
 
 ```python
 # kempnerforge/model/transformer.py — TransformerBlock.__init__
-use_moe = config.is_moe and ((layer_idx + 1) % config.moe_frequency == 0)
+use_moe = config.is_moe and ((layer_idx + 1) % config.moe.frequency == 0)
 if use_moe:
     self.mlp = build_moe(...)
 else:
     self.mlp = build_mlp(...)
 ```
 
-With `moe_frequency = 2`, odd-indexed layers (1, 3, 5…) are MoE and
+With `moe.frequency = 2`, odd-indexed layers (1, 3, 5…) are MoE and
 the rest are dense. See [MoE § overview](../moe/index.md).
 
 ## Toggle QK-norm
@@ -187,7 +187,7 @@ The activation-name → MLP-key mapping covers `silu`/`gelu`/`relu`; any
 other string is looked up directly in the `"mlp"` category, so your
 key just works in dense layers. Two limits apply:
 
-- **Not inside MoE experts.** With `num_experts > 0` the config is
+- **Not inside MoE experts.** With `moe.num_experts > 0` the config is
   rejected: the MoE expert kernels (grouped GEMM, packed experts and
   expert parallelism; MoT's MoE layers included) compute core's SwiGLU
   or standard MLP from the expert weights instead of calling your
@@ -260,7 +260,7 @@ build_parallel_model(model_config, device, mesh, ...)
     │     └─ TransformerBlock(config, layer_idx)   × n_layers
     │           ├─ build_norm(norm_type, dim)      ← registry["norm"]
     │           ├─ Attention(..., qk_norm=...)     ← hardcoded class
-    │           └─ MLP per block (choice by config.is_moe and moe_frequency):
+    │           └─ MLP per block (choice by config.is_moe and moe.frequency):
     │                 build_mlp(activation, ...)   ← registry["mlp"]
     │              OR build_moe(router_type, ...)  ← registry["router"] for the
     │                                                router + registry["mlp"] for
@@ -288,4 +288,4 @@ splits the model into stages in `training/entry.py::build_model` *before*
 - [Parallelism order](../architecture/parallelism-order.md) — what
   `build_parallel_model` does after it constructs the `Transformer`.
 - [MoE § overview](../moe/index.md) — the full MoE wiring when
-  `num_experts > 0`.
+  `moe.num_experts > 0`.

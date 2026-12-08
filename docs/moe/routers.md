@@ -38,7 +38,7 @@ expert *i* (differentiable through the gate). Gradient flows through
 
 `self.aux_loss` is updated on every forward; the training loop picks
 it up via `Transformer.get_moe_aux_loss()` and adds
-`moe_aux_loss_weight · aux_loss` to the main loss (see
+`moe.aux_loss_weight · aux_loss` to the main loss (see
 [Aux loss and balancing](aux-loss-and-balancing.md)).
 
 **Use when**: default, Mixtral-style runs, or when you want the
@@ -124,10 +124,10 @@ registry.register("router", "sigmoid_topk", _build_sigmoid_topk)
 Selection is config-driven:
 
 ```toml
-[model]
+[model.moe]
 num_experts = 8
-moe_top_k   = 2
-moe_router  = "sigmoid_topk"   # or "softmax_topk" (default)
+top_k       = 2
+router      = "sigmoid_topk"   # or "softmax_topk" (default)
 ```
 
 [`build_moe()`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py)
@@ -137,7 +137,7 @@ forwards the right kwargs to whichever router is selected (only
 
 ## Shared experts
 
-Independent of the router. `moe_shared_experts = N` adds `N` shared
+Independent of the router. `moe.shared_experts = N` adds `N` shared
 experts that run on **every token**; their output is *added* to the
 routed experts' weighted sum:
 
@@ -157,7 +157,7 @@ SwiGLU, `up_proj` otherwise) and the columns of its `down_proj` are
 theirs, stacked. DeepSeek-V2/V3 build theirs the same way (in Hugging
 Face, `intermediate_size = moe_intermediate_size * n_shared_experts`).
 The state-dict keys stay `mlp.shared_expert.*` for every `N`, so
-checkpoints saved with `moe_shared_experts = 1` load unchanged; the
+checkpoints saved with `moe.shared_experts = 1` load unchanged; the
 shapes grow with `N`, so a checkpoint loads only into a model built
 with the same `N`. A negative `N` is rejected at config load and by
 `build_moe`.
@@ -178,7 +178,7 @@ are 21504 × 2048 and `down_proj` is 2048 × 21504.
 
 DeepSeek's original motivation: the shared expert absorbs the
 "universal" capacity so routed experts can specialize. In practice,
-`moe_shared_experts=1` with `sigmoid_topk` reproduces the DeepSeek-V3
+`moe.shared_experts=1` with `sigmoid_topk` reproduces the DeepSeek-V3
 pattern (DeepSeek-V2-Lite uses 2); `0` (the default) is Mixtral-style
 "all experts are routed."
 
@@ -187,10 +187,10 @@ pattern (DeepSeek-V2-Lite uses 2); `0` (the default) is Mixtral-style
 |  | `softmax_topk` | `sigmoid_topk` |
 |---|---|---|
 | Balance mechanism | Auxiliary loss adds a term to main loss | EMA-driven bias adjustment; no loss term (by default) |
-| Coefficient to tune | `moe_aux_loss_weight` (typical 0.01) | `bias_update_rate` (0.001 default) + optional `sequence_aux_loss_weight` |
+| Coefficient to tune | `moe.aux_loss_weight` (typical 0.01) | `bias_update_rate` (0.001 default) + optional `sequence_aux_loss_weight` |
 | Best for | Mixtral baseline, pre-tuned aux-loss recipes | DeepSeek-V3-style routing, minimal main-loss interference |
 | Aux-loss-free | No — aux loss always non-zero | Yes by default |
-| Shared experts | Works, but less common in published recipes | Standard DeepSeek pattern (`moe_shared_experts = 1`) |
+| Shared experts | Works, but less common in published recipes | Standard DeepSeek pattern (`moe.shared_experts = 1`) |
 
 ## See also
 

@@ -37,7 +37,7 @@ with it).
 | `scheduler` | `cosine`, `linear`, `wsd`, `constant`, `rex`, `none` | `scheduler.name` | `register_scheduler` |
 | `loss` | `cross_entropy`, `chunked_cross_entropy` | `train.loss_fn` | `register_loss` |
 | `norm` | `rmsnorm`, `layernorm` | `model.norm_type`, `adapter.pre_norm` | none |
-| `router` | `softmax_topk`, `sigmoid_topk` | `model.moe_router` | none |
+| `router` | `softmax_topk`, `sigmoid_topk` | `model.moe.router` | none |
 | `mlp` | `swiglu`, `standard_gelu`, `standard_relu` | `model.activation` (mapped) | none |
 | `adapter` | `mlp_2layer`, `linear`, `avgpool`, `attentional_pool` | `adapter.type` | `register_adapter` |
 | `vision_encoder` | `random`, `siglip2`, `clip` | `vision_encoder.type` | `register_vision_encoder` |
@@ -81,7 +81,7 @@ registration has to run before `load_config`, which is what the
 `model.activation` has two limits. Core's own `mlp` keys (`swiglu`,
 `standard_gelu`, `standard_relu`) are rejected, with a pointer to the
 activation that selects each (`silu`, `gelu`, `relu`), whatever was
-imported first. And a plugin's MLP is rejected when `num_experts > 0`:
+imported first. And a plugin's MLP is rejected when `moe.num_experts > 0`:
 the MoE expert kernels (grouped GEMM, packed experts, and expert
 parallelism, which uses both), MoT's included, compute core's SwiGLU or
 standard MLP from the expert weights rather than calling the expert

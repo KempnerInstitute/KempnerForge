@@ -24,30 +24,43 @@ the distributed mechanics (all-to-all, expert parallelism) live under
 
 ## Config at a glance
 
+The MoE fields form the `[model.moe]` table (`ModelConfig.moe`, a `MoEConfig`):
+
+```toml
+[model.moe]
+num_experts = 8
+top_k       = 2
+```
+
+On the command line they are `--model.moe.<field>=<value>`, such as
+`--model.moe.top_k=4`.
+
 | Field | Default | What it controls |
 |-------|---------|------------------|
 | `num_experts` | `0` | `>0` enables MoE layers |
-| `moe_top_k` | `2` | Number of experts each token routes to |
-| `moe_router` | `"softmax_topk"` | Router type (see [Routers](routers.md)) |
-| `moe_frequency` | `1` | Every Nth layer is MoE; others are dense |
-| `moe_shared_experts` | `0` | Number of experts applied to every token on top of routed, built as one MLP that many times the expert width (see [Routers § Shared experts](routers.md#shared-experts)) |
-| `moe_capacity_factor` | `0.0` | `>0` caps the routes each expert keeps across its top-`k` slots (see [Capacity and dispatch](capacity-and-dispatch.md)) |
-| `moe_aux_loss_weight` | `0.01` | Coefficient on `aux_loss` added to main loss |
-| `moe_packed_experts` | `false` | Packed weight tensors instead of `ModuleList` |
-| `moe_gradient_scale` | `false` | Per-expert output scaling by utilization |
-| `moe_sequence_aux_loss_weight` | `0.0` | Sigmoid-only: sequence-level balance penalty |
-| `moe_bias_schedule` | `"constant"` | Sigmoid-only: bias update rate schedule |
-| `moe_expert_ffn_multiplier` | `1.0` | Per-expert FFN hidden = `multiplier × dense FFN`; `0.5` = fine-grained, so top-2 matches the dense FFN's activated FLOPs |
-| `moe_router_z_loss_weight` | `0.0` | `>0` adds the ST-MoE router z-loss `(logsumexp logits)²` to stabilize router logits (see [Aux loss and balancing](aux-loss-and-balancing.md)) |
+| `top_k` | `2` | Number of experts each token routes to |
+| `router` | `"softmax_topk"` | Router type (see [Routers](routers.md)) |
+| `frequency` | `1` | Every Nth layer is MoE; others are dense |
+| `shared_experts` | `0` | Number of experts applied to every token on top of routed, built as one MLP that many times the expert width (see [Routers § Shared experts](routers.md#shared-experts)) |
+| `capacity_factor` | `0.0` | `>0` caps the routes each expert keeps across its top-`k` slots (see [Capacity and dispatch](capacity-and-dispatch.md)) |
+| `aux_loss_weight` | `0.01` | Coefficient on `aux_loss` added to main loss |
+| `packed_experts` | `false` | Packed weight tensors instead of `ModuleList` |
+| `gradient_scale` | `false` | Per-expert output scaling by utilization |
+| `sequence_aux_loss_weight` | `0.0` | Sigmoid-only: sequence-level balance penalty |
+| `bias_schedule` | `"constant"` | Sigmoid-only: bias update rate schedule |
+| `expert_ffn_multiplier` | `1.0` | Per-expert FFN hidden = `multiplier × dense FFN`; `0.5` = fine-grained, so top-2 matches the dense FFN's activated FLOPs |
+| `router_z_loss_weight` | `0.0` | `>0` adds the ST-MoE router z-loss `(logsumexp logits)²` to stabilize router logits (see [Aux loss and balancing](aux-loss-and-balancing.md)) |
 
 All fields live in
 [`kempnerforge/config/model.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/model.py)
-(`ModelConfig`).
+(`MoEConfig`). The flat names they had under `[model]` before, `num_experts` and
+`moe_<field>` such as `moe_top_k`, still load with a deprecation warning; see
+[Config sections § `[model.moe]`](../configuration/config-sections.md#modelmoe-moeconfig-all-defaults-produce-a-dense-model).
 
 ## MoE layer placement
 
-`moe_frequency = 1` makes every transformer block an MoE block.
-`moe_frequency = 2` alternates dense / MoE layers, matching the
+`moe.frequency = 1` makes every transformer block an MoE block.
+`moe.frequency = 2` alternates dense / MoE layers, matching the
 DeepSeek-V2/V3 recipe. The dense layers use a plain `SwiGLUMLP`; only
 the MoE blocks hit the routing, dispatch, and aux-loss machinery on
 this section.
@@ -58,7 +71,7 @@ this section.
   across the TP group.
 - **MoE + PP**: not supported — the config validator raises in
   `JobConfig.validate`.
-- **MoE + EP**: supported. `num_experts` must be divisible by
+- **MoE + EP**: supported. `moe.num_experts` must be divisible by
   `ep_world_size`, and VLMs whose config class keeps
   `supports_expert_parallel` off (`mot`, `moma`, and a plugin's arch until
   it turns it on) are rejected (see
@@ -85,6 +98,6 @@ moe-fp8
 - [MoE experiments](../how-to/moe-experiments.md) — end-to-end workflow
   and diagnosis recipes.
 - [Validation rules](../configuration/validation-rules.md) — cross-section
-  config checks (MoE + PP unsupported, `num_experts % ep == 0`).
+  config checks (MoE + PP unsupported, `moe.num_experts % ep == 0`).
 - [Benchmarks § MoE Expert Parallelism](../reference/benchmarks.md#moe-expert-parallelism)
   — measured throughput across EP sizes.

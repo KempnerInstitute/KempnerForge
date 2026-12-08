@@ -292,6 +292,23 @@ class TestShippedConfigs:
                 flat[str(path.relative_to(REPO_ROOT))] = keys
         assert flat == {}
 
+    def test_every_toml_block_in_the_docs_uses_the_nested_form(self):
+        pages = [REPO_ROOT / "README.md", *sorted((REPO_ROOT / "docs").rglob("*.md"))]
+        pages += sorted((REPO_ROOT / "examples").rglob("*.md"))
+        block = re.compile(r"^```toml\n(.*?)^```", re.S | re.M)
+        parsed, flat = 0, []
+        for page in pages:
+            for text in block.findall(page.read_text()):
+                try:
+                    model = tomllib.loads(text).get("model")
+                except tomllib.TOMLDecodeError:
+                    continue
+                parsed += 1
+                if keys := self._flat_in(model):
+                    flat.append(f"{page.relative_to(REPO_ROOT)}: {keys}")
+        assert parsed > 50
+        assert flat == []
+
     @pytest.mark.parametrize(
         "preset",
         [

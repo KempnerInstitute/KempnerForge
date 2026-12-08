@@ -234,9 +234,9 @@ in the `"mlp"` registry.
 ### MoE variant
 
 When `ModelConfig.is_moe` is True, layers where
-`(layer_idx + 1) % moe_frequency == 0` swap `SwiGLUMLP` for `MoEMLP` (see
+`(layer_idx + 1) % moe.frequency == 0` swap `SwiGLUMLP` for `MoEMLP` (see
 [`kempnerforge/model/moe.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py)).
-`moe_frequency=1` makes every layer MoE; `moe_frequency=2` interleaves
+`moe.frequency=1` makes every layer MoE; `moe.frequency=2` interleaves
 dense and MoE layers, with layer 0 staying dense. See
 [`docs/moe/`](../moe/index.md) for the full MoE stack.
 
@@ -340,7 +340,7 @@ applies the GPT-2 / Llama convention:
 - Parameters whose name ends in `o_proj.weight` or `down_proj.weight` get
   scaled by `1 / sqrt(2 * n_layers)`. Without this, the residual stream's
   variance grows linearly with depth.
-- Packed experts (`moe_packed_experts = true`) are drawn as the unpacked
+- Packed experts (`moe.packed_experts = true`) are drawn as the unpacked
   experts they stack: after the layer's router and shared expert, one
   expert at a time, each projection drawn in a linear layer's `(out, in)`
   layout and stored transposed, with `down_w` at the same
@@ -364,7 +364,7 @@ builder under the right category:
 | `"model"` | `"transformer"` | `model.model_type` | `@registry.register_model(...)` | `build_parallel_model` |
 | `"mlp"` | `"swiglu"`, `"standard_gelu"`, `"standard_relu"` | `model.activation` (mapped) | `registry.register("mlp", ...)` | `build_mlp` |
 | `"norm"` | `"rmsnorm"`, `"layernorm"` | `model.norm_type`, `adapter.pre_norm` | `registry.register("norm", ...)` | `build_norm` |
-| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `model.moe_router` | `registry.register("router", ...)` | `build_moe` |
+| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `model.moe.router` | `registry.register("router", ...)` | `build_moe` |
 | `"optimizer"` | `"adamw"`, `"lion"`, `"muon"`, `"schedule_free_adamw"` | `optimizer.name` | `@registry.register_optimizer(...)` | `build_optimizer` |
 | `"scheduler"` | `"cosine"`, `"linear"`, `"wsd"`, `"constant"`, `"rex"`, `"none"` | `scheduler.name` | `@registry.register_scheduler(...)` | `build_scheduler` |
 | `"loss"` | `"cross_entropy"`, `"chunked_cross_entropy"` | `train.loss_fn` | `@registry.register_loss(...)` | `build_loss_fn` |

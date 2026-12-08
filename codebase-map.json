@@ -63,8 +63,11 @@
         "Activation"
       ],
       "classes": {
+        "MoEConfig": {
+          "purpose": "MoE settings, ModelConfig.moe and the [model.moe] table: num_experts (0 = dense), top_k, frequency, router, shared_experts, aux_loss_weight, capacity_factor, sequence_aux_loss_weight, gradient_scale, bias_schedule, packed_experts, expert_ffn_multiplier, router_z_loss_weight; __post_init__ runs the MoE checks when num_experts > 0"
+        },
         "ModelConfig": {
-          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, MoE, QK-norm)",
+          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, QK-norm) and moe: MoEConfig (a dict given for it is built into one, so ModelConfig(**asdict(config)) rebuilds config); the deprecated flat MoE names (num_experts, moe_*) move into moe as keywords and read it as read-only properties, each with a DeprecationWarning",
           "properties": [
             "is_moe",
             "tp_sequence_parallel",
@@ -74,7 +77,16 @@
             "num_params_estimate"
           ]
         }
-      }
+      },
+      "functions": [
+        "nest_flat_moe_keys(table, prefix) -> (dict, list) (moves the deprecated flat MoE keys, FLAT_MOE_KEYS, into moe; refuses a flat key and moe that set one field to different values)",
+        "flat_moe_keys_renamed(keys, prefix) -> str (each flat key with its new name, for the deprecation warnings)"
+      ],
+      "tested_by": [
+        "tests/unit/test_moe_config.py::TestNestedMoEConfig",
+        "tests/unit/test_moe_config.py::TestFlatMoEKeys",
+        "tests/unit/test_moe_config.py::TestFlatAndNestedTrainAlike"
+      ]
     },
     "kempnerforge/config/training.py": {
       "enums": [
@@ -309,8 +321,10 @@
         "load_toml(path) -> dict",
         "load_config(config_path, cli_args) -> JobConfig",
         "_parse_cli_overrides(args) -> dict (dotted paths build _DottedKeys)",
-        "_instantiate_from_dict(dc_type, data) (the one build of the config from the field defaults and the merged table, so a default __post_init__ derives reads the configured fields)",
+        "_instantiate_from_dict(dc_type, data) (the one build of the config from the field defaults and the merged table, so a default __post_init__ derives reads the configured fields; a ModelConfig table's flat MoE keys, as a config saved before ModelConfig.moe holds them, move into moe with one FutureWarning)",
         "_overlay(dc_type, base, top) -> dict (the CLI overrides laid over the TOML table before the one build, so every check reads both layers)",
+        "_nest_model_moe_keys(layer) -> (dict, list) (the flat MoE keys of a TOML or command-line layer's [model] moved into [model.moe] before the overlay, so an override of either form replaces the TOML's value of either form)",
+        "_warn_flat_moe_keys(keys, stacklevel) (one FutureWarning per load naming each flat MoE key and its new name)",
         "_with_dotted_keys(table, keys) -> dict (a dotted override's keys set on a dict-valued field's table, the rest kept)",
         "_dict_field_value(raw, current) -> dict (a dotted override merges into current, a literal replaces it)",
         "_coerce_value(field_type, value) (refuses a value that cannot stand for the type; a dict's values take its value type)",
@@ -327,7 +341,8 @@
         "tests/unit/test_config.py::TestChecksReadTheMergedLayers",
         "tests/unit/test_config.py::TestScalarCoercion",
         "tests/unit/test_mixing.py::TestMixingTomlLoading",
-        "tests/unit/test_annealing.py::TestAnnealingTomlLoading"
+        "tests/unit/test_annealing.py::TestAnnealingTomlLoading",
+        "tests/unit/test_moe_config.py::TestFlatMoEKeys"
       ]
     },
     "kempnerforge/model/transformer.py": {
@@ -419,7 +434,7 @@
           ]
         },
         "MoTBlock": {
-          "purpose": "Pre-norm block: per-modality attn_norm + MoTAttention + per-modality mlp_norm + per-modality FFN. Dense FFN branches' down_proj zero-init for warm-start identity. MoE FFN branches (when (i+1) % moe_frequency == 0) skip zero-init",
+          "purpose": "Pre-norm block: per-modality attn_norm + MoTAttention + per-modality mlp_norm + per-modality FFN. Dense FFN branches' down_proj zero-init for warm-start identity. MoE FFN branches (when (i+1) % moe.frequency == 0) skip zero-init",
           "methods": [
             "forward(streams, rope)"
           ]
@@ -1766,7 +1781,7 @@
         "state_dict_name(name) -> str (a module name without the AC and torch.compile wrappers, as get_model_state_dict names entries)",
         "moe_layers(model) -> Iterator[(state-dict name, MoEMLP)]",
         "expert_layout(model) -> ExpertLayout | None (None without expert parallelism)",
-        "check_saved_experts(model, saved, where) (refuses a checkpoint holding fewer experts than the model, as one saved with ep > 1 before #202 does, or holding them in the other layout, packed or one tensor per expert, naming the moe_packed_experts it was saved with and the dcp-to-hf, hf-to-dcp route)"
+        "check_saved_experts(model, saved, where) (refuses a checkpoint holding fewer experts than the model, as one saved with ep > 1 before #202 does, or holding them in the other layout, packed or one tensor per expert, naming the moe.packed_experts it was saved with and the dcp-to-hf, hf-to-dcp route)"
       ],
       "tested_by": [
         "tests/unit/test_expert_layout.py",
@@ -2312,6 +2327,15 @@
         ],
         "count": 119
       },
+      "tests/unit/test_moe_config.py": {
+        "classes": [
+          "TestNestedMoEConfig(6)",
+          "TestFlatMoEKeys(12)",
+          "TestShippedConfigs(3)",
+          "TestFlatAndNestedTrainAlike(1)"
+        ],
+        "count": 22
+      },
       "tests/unit/test_router.py": {
         "classes": [
           "TestSoftmaxTopKRouter(8)",
@@ -2577,7 +2601,7 @@
           "TestTransformerWithMoMaConfig(8)",
           "TestMoMaTensorParallel(3)"
         ],
-        "note": "Also module-level functions: the experts honor moe_expert_ffn_multiplier, padded positions stay out of expert-choice routing, a fully masked modality's experts get zero rather than missing gradients, and k_e follows the paper's formula (4)",
+        "note": "Also module-level functions: the experts honor moe.expert_ffn_multiplier, padded positions stay out of expert-choice routing, a fully masked modality's experts get zero rather than missing gradients, and k_e follows the paper's formula (4)",
         "count": 67
       },
       "tests/unit/test_vlm.py": {

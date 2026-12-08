@@ -67,7 +67,7 @@ Two reasons:
 
 By convention, not because of the grouped GEMM. The shared expert is a
 `SwiGLUMLP` (or `StandardMLP`) whose hidden width is
-`moe_shared_experts` times a routed expert's, and it never takes the
+`moe.shared_experts` times a routed expert's, and it never takes the
 grouped-GEMM path: `MoEMLP.forward` calls it as a plain module, so its
 projections are ordinary `Linear` calls. The filter matches it by name
 and keeps it FP8-excluded for consistency with the routed experts.
@@ -93,12 +93,12 @@ Everything not caught by the four filter rules:
 | Embeddings | no | not `Linear` |
 | RMSNorm | no | not `Linear` |
 
-With `moe_frequency = 2` (alternating dense / MoE layers), the dense
+With `moe.frequency = 2` (alternating dense / MoE layers), the dense
 layers' MLPs get FP8 and the MoE layers' MLPs don't. That leaves both
 the routed experts' grouped GEMM and the shared expert in bf16: with
-`moe_shared_experts = N`, the shared expert does `N` expert-widths of
-work per token beside the `moe_top_k` routed ones, so at
-`N = moe_top_k` it is half of the MoE layers' MLP FLOPs.
+`moe.shared_experts = N`, the shared expert does `N` expert-widths of
+work per token beside the `moe.top_k` routed ones, so at
+`N = moe.top_k` it is half of the MoE layers' MLP FLOPs.
 
 ## Memory and throughput
 

@@ -16,8 +16,8 @@
 | kv_heads | 4 |
 | vocab | 128256 |
 | seq_len | 4096 |
-| moe_top_k | 2 |
-| moe_frequency | 1 (all layers MoE) |
+| moe.top_k | 2 |
+| moe.frequency | 1 (all layers MoE) |
 | router | softmax_topk |
 | ffn_hidden | auto (1.3x) |
 | activation_checkpointing | full |
@@ -27,13 +27,13 @@
 
 ## Matrix
 
-| E (num_experts) | Parallelism | Experts per GPU | Params (per-rank) |
+| E (moe.num_experts) | Parallelism | Experts per GPU | Params (per-rank) |
 |----------------:|-------------|---------------:|------------------:|
 | 8 | FSDP=8 | 8 (replicated) | 9.23B |
 | 16 | FSDP=8 | 16 (replicated) | 17.69B |
 | 64 | FSDP=2 x EP=4 | 16 (partitioned) | 17.69B |
 
-Each E runs twice: `moe_packed_experts=false` (ModuleList of E SwiGLU experts, torch.stack at forward) and `moe_packed_experts=true` (3 packed parameters: up_w, down_w, gate_w of shape `(E, dim, hidden)`).
+Each E runs twice: `moe.packed_experts=false` (ModuleList of E SwiGLU experts, torch.stack at forward) and `moe.packed_experts=true` (3 packed parameters: up_w, down_w, gate_w of shape `(E, dim, hidden)`).
 
 ## Results
 
@@ -88,7 +88,7 @@ uv run python benchmarks/moe_packed/parse_results.py moe_packed_results/
 
 ## Notes
 
-- `moe_packed_experts=true` replaces `nn.ModuleList([SwiGLUMLP, ...])` with three packed tensors; `torch.stack` is eliminated from the forward path in packed mode.
+- `moe.packed_experts=true` replaces `nn.ModuleList([SwiGLUMLP, ...])` with three packed tensors; `torch.stack` is eliminated from the forward path in packed mode.
 - FSDP2 wrap unit is `layer.mlp` in both cases. What changes is the number of Parameters inside the wrap: 3 packed tensors vs 3 x E unpacked weights.
 - E=64 requires EP=4 (16 experts per GPU) because 64 replicated experts per GPU is prohibitively expensive in memory.
 - E=64 at batch=4 also exceeds 140 GB/GPU during backward for this 17.7B model. The retry uses batch=1; tok/s is comparable because seq_len is held at 4096 and the training is activation-checkpointed.

@@ -20,7 +20,7 @@ for micro_step in range(grad_accum_steps):       ── maybe_no_sync sets
     ├─ model.set_moe_step(step, max_steps)          DDP/FSDP grad-sync off
     ├─ logits = model(input_ids, doc_ids=doc_ids)   on all but last micro
     ├─ loss   = loss_fn(logits, labels)
-    ├─ [+ moe_aux_loss_weight * model.get_moe_aux_loss()]
+    ├─ [+ moe.aux_loss_weight * model.get_moe_aux_loss()]
     └─ (loss / grad_accum_steps).backward()       ── gradient accumulation
 
 [EP] average_non_expert_grads_(model)
@@ -177,7 +177,7 @@ before backward so the logits are still alive.
 ```python
 if mc.is_moe:
     aux_loss = model.get_moe_aux_loss()
-    loss = loss + mc.moe_aux_loss_weight * aux_loss
+    loss = loss + mc.moe.aux_loss_weight * aux_loss
 ```
 
 `get_moe_aux_loss()` sums the `MoEMLP.aux_loss` attributes of every

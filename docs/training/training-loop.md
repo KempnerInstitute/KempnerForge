@@ -27,7 +27,7 @@ for micro_step in range(tc.grad_accum_steps):
         logits = model(input_ids, doc_ids=doc_ids)
         loss   = loss_fn(logits, labels)
         if mc.is_moe:
-            loss = loss + mc.moe_aux_loss_weight * model.get_moe_aux_loss()
+            loss = loss + mc.moe.aux_loss_weight * model.get_moe_aux_loss()
         (loss / tc.grad_accum_steps).backward()
 ```
 

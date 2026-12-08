@@ -16,8 +16,8 @@ Capacity and dispatch both live in
 ## Capacity factor
 
 ```toml
-[model]
-moe_capacity_factor = 0.0   # 0 = no cap, >0 = cap per expert
+[model.moe]
+capacity_factor = 0.0   # 0 = no cap, >0 = cap per expert
 ```
 
 With `capacity_factor > 0`, each expert keeps a bounded number of
@@ -164,7 +164,7 @@ grouped path without a CUDA device. Production runs use bf16
 
 ## Packed experts
 
-Opt-in via `moe_packed_experts = true`. Replaces the `nn.ModuleList`
+Opt-in via `moe.packed_experts = true`. Replaces the `nn.ModuleList`
 of experts with three packed `nn.Parameter` tensors of shape
 `(num_experts, dim, hidden)`:
 
@@ -212,7 +212,7 @@ fallback instead.
 A checkpoint keeps the layout it was saved with: packed experts are
 saved as `up_w` and `down_w`, with `gate_w` for SwiGLU experts, and
 unpacked ones as `experts.{i}.*`, so a checkpoint loads only with the
-`moe_packed_experts` that saved it. A load of the other layout is
+`moe.packed_experts` that saved it. A load of the other layout is
 refused before any tensor is read, naming the setting the checkpoint
 was saved with. To switch a run's layout, carry the weights over with
 `dcp-to-hf` and `hf-to-dcp` (see
@@ -272,11 +272,11 @@ for the all-to-all mechanics.
 ## See also
 
 - [Routers](routers.md) — where `(weights, indices)` come from.
-- [Aux loss and balancing](aux-loss-and-balancing.md) — `moe_gradient_scale`
+- [Aux loss and balancing](aux-loss-and-balancing.md) — `moe.gradient_scale`
   lives on the dispatch path.
 - [Expert parallelism](../distributed/expert-parallelism.md) — the EP
   branch of `MoEMLP.forward`.
 - [Benchmarks § MoE Expert Parallelism](../reference/benchmarks.md#moe-expert-parallelism)
   — measured EP throughput with these dispatch paths.
 - [MoE experiments § Capacity factor](../how-to/moe-experiments.md)
-  — when to set `moe_capacity_factor > 0`.
+  — when to set `moe.capacity_factor > 0`.
