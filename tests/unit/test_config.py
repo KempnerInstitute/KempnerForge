@@ -898,6 +898,16 @@ class TestJobConfig:
         job(1, 3).validate(world_size=1)
         job(2, 3, enabled=False).validate(world_size=2)
 
+    def test_validation_for_evaluation_takes_eval_steps_the_schedule_could_not_split(self):
+        config = JobConfig(
+            distributed=DistributedConfig(pp=2, dp_shard=1),
+            train=TrainConfig(grad_accum_steps=4),
+            eval=EvalConfig(enabled=True, steps=50, dataset_path="/data"),
+        )
+        config.validate(world_size=2, training=False)
+        with pytest.raises(ValueError, match=r"eval.steps \(50\) must be a multiple"):
+            config.validate(world_size=2)
+
     def test_flex_rejects_seq_len_below_block_size_at_construction(self):
         """Decidable from the config alone, so it fires in __post_init__."""
         with pytest.raises(ValueError, match="requires train.seq_len >= 128"):

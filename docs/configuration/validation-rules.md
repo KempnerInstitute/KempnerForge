@@ -425,6 +425,9 @@ eval.enabled && distributed.pp > 1 && eval.steps % train.grad_accum_steps != 0  
 
 Eval runs its batches through the training schedule, `grad_accum_steps` at a
 time, so each eval microbatch has the shape the stages were built for.
+`validate(world_size, training=False)`, which `scripts/eval.py` calls,
+skips the check: `scripts/eval.py` builds the whole model and runs no
+pipeline schedule.
 
 ### A mixture on a VLM run
 

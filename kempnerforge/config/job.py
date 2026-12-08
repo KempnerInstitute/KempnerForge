@@ -370,7 +370,8 @@ class JobConfig:
             )
 
         if (
-            self.eval.enabled
+            training
+            and self.eval.enabled
             and self.distributed.pp > 1
             and self.eval.steps % self.train.grad_accum_steps
         ):
