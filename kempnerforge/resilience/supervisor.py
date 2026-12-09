@@ -224,20 +224,15 @@ class Slurm:
 def fixed_size_reason(config: JobConfig) -> str | None:
     """Why the run's data position resumes only on the data-parallel size that saved it.
 
-    Follows ``build_data_pipeline``. A weighted ``[[data.datasets]]`` mixture saves each rank's
-    own count, and a ``data.hf_streaming`` stream saves a count of batches in a split that
-    depends on the data-parallel size, so the loader refuses either on another size. A single
-    dataset, the dataset of a VLM run and a run without data save a position in the epoch's
-    global sample order, which resumes on any size, and give None.
+    Follows ``build_data_pipeline``. A ``data.hf_streaming`` stream saves a count of batches in a
+    split that depends on the data-parallel size, so the loader refuses it on another size. A
+    single dataset, a weighted ``[[data.datasets]]`` mixture, the dataset of a VLM run and a run
+    without data save a position in the epoch's global sample order, which resumes on any size,
+    and give None.
     """
-    if config.is_vlm:
+    if config.is_vlm or config.data.datasets or config.data.dataset_path:
         return None
-    if config.data.datasets:
-        return (
-            "it reads a [[data.datasets]] mixture, whose saved data position counts each "
-            "data-parallel rank's own samples"
-        )
-    if not config.data.dataset_path and config.data.hf_dataset_name and config.data.hf_streaming:
+    if config.data.hf_dataset_name and config.data.hf_streaming:
         return (
             "it streams data.hf_dataset_name (data.hf_streaming), whose saved position counts "
             "batches of a split that depends on the data-parallel size"

@@ -135,24 +135,24 @@ global batch size.
 
 ### Runs that keep their size
 
-Some data positions resume only on the data-parallel size that saved them,
-and with `checkpoint.ignore_rank_state_mismatch` the data would start over
-from its first sample on another size. The supervisor refuses several node
-counts for such a run before it submits anything; give it one. It loads the
-config and the overrides as the worker does and follows the data
-pipeline's choice of loader:
+A stream's data position resumes only on the data-parallel size that saved
+it: `data.hf_streaming = true` saves a count of batches of a split that
+depends on the data-parallel size, and with
+`checkpoint.ignore_rank_state_mismatch` the data would start over from its
+first sample on another size. The supervisor refuses several node counts
+for such a run before it submits anything; give it one. It loads the config
+and the overrides as the worker does and follows the data pipeline's choice
+of loader.
 
-- a weighted `[[data.datasets]]` mixture saves each rank's own count of
-  samples, which has no counterpart on another data-parallel size
-  ([#576](https://github.com/KempnerInstitute/KempnerForge/issues/576));
-- `data.hf_streaming = true` saves a count of batches of a split that
-  depends on the data-parallel size.
-
-A single dataset, `data.dataset_path` or `data.hf_dataset_name` without
-streaming, and the dataset of a VLM run save a position in the epoch's
-global sample order, which resumes on any size (see
+A single dataset (`data.dataset_path`, or `data.hf_dataset_name` without
+streaming), a weighted `[[data.datasets]]` mixture and the dataset of a VLM
+run save a position in the epoch's global sample order, which resumes on
+any size (see
 [Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)),
-and a run on random tokens has no data position to keep.
+and a run on random tokens has no data position to keep. A mixture
+checkpoint saved before mixtures used one global order resumes its data
+position on no size (see
+[Mixing and annealing § Limitations](../data/mixing-and-annealing.md#limitations)).
 
 ## Cluster policy
 

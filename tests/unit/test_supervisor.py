@@ -610,10 +610,19 @@ class TestFixedSize:
         supervisor, _, _ = _supervise(tmp_path, [], nodes=(8,), resizable=False)
         assert supervisor.nodes == [8]
 
-    def test_a_mixture_cannot_step_down(self, tmp_path):
-        """The flag would restart a mixture's data on another size, so it does not help."""
-        with pytest.raises(ValueError, match=r"cannot change size: it reads a \[\[data.datasets"):
-            _supervise(tmp_path, [], config=_mixture_config(tmp_path), nodes=(8, 4))
+    def test_a_mixture_can_step_down(self, tmp_path):
+        """A weighted mixture saves a position in one global sample order, which resumes on
+        any data-parallel size, so it takes several node counts with the flag."""
+        supervisor, _, _ = _supervise(tmp_path, [], config=_mixture_config(tmp_path), nodes=(8, 4))
+        assert supervisor._config.data.datasets
+        assert fixed_size_reason(supervisor._config) is None
+        assert supervisor.nodes == [8, 4]
+
+    def test_a_mixture_still_needs_the_rank_state_flag(self, tmp_path):
+        with pytest.raises(ValueError, match="need checkpoint.ignore_rank_state_mismatch = true"):
+            _supervise(
+                tmp_path, [], config=_mixture_config(tmp_path), nodes=(8, 4), resizable=False
+            )
 
     def test_a_stream_cannot_step_down(self, tmp_path):
         with pytest.raises(ValueError, match="streams data.hf_dataset_name"):
@@ -624,11 +633,11 @@ class TestFixedSize:
                 overrides=["--data.hf_dataset_name=org/corpus", "--data.hf_streaming=true"],
             )
 
-    def test_a_mixture_keeps_its_one_size(self, tmp_path):
+    def test_a_stream_keeps_its_one_size(self, tmp_path):
         supervisor, scheduler, _ = _supervise(
             tmp_path,
             [["PENDING"] * 4 + ["PREEMPTED"], [("COMPLETED", 100)]],
-            config=_mixture_config(tmp_path),
+            overrides=["--data.hf_dataset_name=org/corpus", "--data.hf_streaming=true"],
             nodes=(8,),
             pending_limit_sec=POLL,
         )

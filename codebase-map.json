@@ -2035,7 +2035,7 @@
       },
       "functions": [
         "run_slurm(argv) -> str (runs the command without this process's SLURM_* variables except SLURM_CONF, so the supervisor job's request does not reach the worker's srun; SlurmError on a start failure, a 300 s timeout or a nonzero exit)",
-        "fixed_size_reason(config) -> str | None (why the data position resumes only on the data-parallel size that saved it, following build_data_pipeline: a [[data.datasets]] mixture or a data.hf_streaming stream; None for a single dataset, a VLM run or no data)",
+        "fixed_size_reason(config) -> str | None (why the data position resumes only on the data-parallel size that saved it, following build_data_pipeline: a data.hf_streaming stream; None for a single dataset, a [[data.datasets]] mixture (one global order since #802), a VLM run or no data)",
         "newest_checkpoint_step(config) -> int | None (the step_N that resolve_resume_path picks in checkpoint.dir)"
       ],
       "tested_by": [
@@ -2307,13 +2307,13 @@
           "TestStops(20)",
           "TestTimeLimit(9)",
           "TestPollingPolicy(8)",
-          "TestFixedSize(11)",
+          "TestFixedSize(12)",
           "TestSettings(7)",
           "TestAdoptedJob(4)",
           "TestSlurmCommands(11)",
           "TestSuperviseScript(6)"
         ],
-        "count": 92
+        "count": 93
       },
       "tests/unit/test_slurm_scripts.py": {
         "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, an srun script unless it is already set, so a lead set at submit time reaches the srun ranks but not singlenode.sh's, which keep torchrun's 30, and under each the default forced-exit timer fires before the launcher can kill the ranks",
