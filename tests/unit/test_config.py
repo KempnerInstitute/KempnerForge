@@ -1266,17 +1266,25 @@ class TestJobConfig:
         )
         assert config.views_per_sample == 1
 
-    def test_validate_vlm_pp_rejected(self):
+    @pytest.mark.parametrize("arch", ["joint_decoder", "moma", "mot", "cross_attention"])
+    def test_validate_vlm_pp_rejected(self, arch):
+        """Every arch is refused, since no pipeline stage holds the vision encoder or the
+        adapter, and the error names the setting to change."""
         config = JobConfig(
             model=ModelConfig(max_seq_len=1024),
             vision_encoder=VisionEncoderConfig(type="random", num_tokens=64),
             adapter=AdapterConfig(),
-            vlm=VLMConfig(max_text_len=512),
+            vlm=VLMConfig.for_arch(arch, max_text_len=512),
             train=TrainConfig(seq_len=600),
             distributed=DistributedConfig(pp=2, dp_shard=1),
         )
-        with pytest.raises(ValueError, match="VLM.*Pipeline Parallelism"):
+        with pytest.raises(ValueError) as excinfo:
             config.validate(world_size=2)
+        assert str(excinfo.value) == (
+            "A VLM run does not support pipeline parallelism (distributed.pp=2): each pipeline "
+            "stage is built from [model] alone, so no stage holds the vision encoder or the "
+            "adapter. Set distributed.pp = 1."
+        )
 
     def test_validate_vlm_num_tokens_zero_defers(self):
         config = JobConfig(
@@ -1428,7 +1436,7 @@ class TestVLMParallelismSupport:
     def test_a_pipeline_parallel_vlm_gets_the_pipeline_error_under_tensor_parallelism(self):
         """Pipeline stages run tensor parallelism without sequence parallelism, so a dense VLM
         with pp > 1 reaches the VLM + pipeline-parallel error, not the sequence-parallel one."""
-        with pytest.raises(ValueError, match=r"VLM \+ Pipeline Parallelism is not supported"):
+        with pytest.raises(ValueError, match=r"A VLM run does not support pipeline parallelism"):
             _vlm_job("joint_decoder", tp=2, pp=2).validate(world_size=4)
 
     def test_errors_name_the_arch_of_the_config_class(self):

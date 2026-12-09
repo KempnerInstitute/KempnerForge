@@ -811,8 +811,10 @@ class JobConfig:
                     )
             if self.distributed.pp > 1:
                 raise ValueError(
-                    "VLM + Pipeline Parallelism is not supported on this branch. "
-                    "The vlm-cross-attention branch will address PP integration."
+                    "A VLM run does not support pipeline parallelism "
+                    f"(distributed.pp={self.distributed.pp}): each pipeline stage is built from "
+                    "[model] alone, so no stage holds the vision encoder or the adapter. Set "
+                    "distributed.pp = 1."
                 )
 
             if isinstance(self.vlm, MoMaConfig):
