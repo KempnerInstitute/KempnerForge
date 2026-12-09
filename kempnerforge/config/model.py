@@ -125,7 +125,7 @@ def nest_flat_moe_keys(table: dict[str, Any], prefix: str = "") -> tuple[dict[st
         return table, []
     moe = table.get("moe")
     if moe is not None and not isinstance(moe, (dict, MoEConfig)):
-        raise ValueError(f"{prefix}moe must be a table of MoEConfig settings, got {moe!r}")
+        raise ValueError(f"{prefix}moe must be a MoEConfig or a table of its settings, got {moe!r}")
     merged = copy.copy(moe) if isinstance(moe, dict) else {}
     for key in flat:
         name, value = FLAT_MOE_KEYS[key], table[key]
@@ -185,7 +185,8 @@ class ModelConfig:
     ``CORE_MODEL_TYPE`` on those two runs.
 
     ``moe`` holds the Mixture-of-Experts settings (``MoEConfig``); a dict given for it is
-    built into one, so ``ModelConfig(**dataclasses.asdict(config))`` rebuilds ``config``.
+    built into one, so ``ModelConfig(**dataclasses.asdict(config))`` rebuilds ``config``,
+    and any other value is refused.
     The flat names these settings had before, ``num_experts`` and ``moe_*``
     (``FLAT_MOE_KEYS``), are deprecated: as keywords they move into ``moe`` with a
     ``DeprecationWarning`` (see ``nest_flat_moe_keys``), and as attributes they are
@@ -231,6 +232,10 @@ class ModelConfig:
     def __post_init__(self) -> None:
         if isinstance(self.moe, dict):
             self.moe = MoEConfig(**self.moe)
+        if not isinstance(self.moe, MoEConfig):
+            raise ValueError(
+                f"moe must be a MoEConfig or a table of its settings, got {self.moe!r}"
+            )
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
 

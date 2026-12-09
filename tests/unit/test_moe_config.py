@@ -155,6 +155,11 @@ class TestNestedMoEConfig:
         with pytest.raises(ValueError, match=r"Unknown config keys in MoEConfig: \['topk'\]"):
             load_config(cli_args=["--model.moe.topk=2"])
 
+    def test_a_moe_that_is_neither_a_moe_config_nor_a_table_is_refused(self):
+        refusal = r"^moe must be a MoEConfig or a table of its settings, got 8$"
+        with pytest.raises(ValueError, match=refusal):
+            load_config(cli_args=["--model.moe=8"])
+
     @pytest.mark.parametrize(("experts", "is_moe"), [(0, False), (2, True)])
     def test_is_moe_reads_moe_num_experts(self, experts, is_moe):
         config = ModelConfig(**SMALL, moe={"num_experts": experts, "top_k": 1})
@@ -252,6 +257,11 @@ class TestFlatMoEKeys:
             ModelConfig(moe=MoEConfig(top_k=2), moe_top_k=4)
         with pytest.raises(ValueError, match=r"^num_experts = 8 and moe\.num_experts = 0 set"):
             dataclasses.replace(ModelConfig(), num_experts=8)
+
+    def test_a_moe_that_is_not_a_table_beside_a_flat_key_is_refused(self):
+        refusal = r"^model\.moe must be a MoEConfig or a table of its settings, got 4$"
+        with pytest.raises(ValueError, match=refusal):
+            load_config(cli_args=["--model.moe=4", "--model.num_experts=8"])
 
     def test_flat_keywords_build_the_nested_config_with_a_warning(self):
         with pytest.warns(DeprecationWarning, match="Pass moe=MoEConfig") as caught:

@@ -67,7 +67,7 @@
           "purpose": "MoE settings, ModelConfig.moe and the [model.moe] table: num_experts (0 = dense), top_k, frequency, router, shared_experts, aux_loss_weight, capacity_factor, sequence_aux_loss_weight, gradient_scale, bias_schedule, packed_experts, expert_ffn_multiplier, router_z_loss_weight; __post_init__ runs the MoE checks when num_experts > 0"
         },
         "ModelConfig": {
-          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, QK-norm) and moe: MoEConfig (a dict given for it is built into one, so ModelConfig(**asdict(config)) rebuilds config); the deprecated flat MoE names (num_experts, moe_*) move into moe as keywords and read it as read-only properties, each with a DeprecationWarning",
+          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, QK-norm) and moe: MoEConfig (a dict given for it is built into one, so ModelConfig(**asdict(config)) rebuilds config, and any other value is refused); the deprecated flat MoE names (num_experts, moe_*) move into moe as keywords and read it as read-only properties, each with a DeprecationWarning",
           "properties": [
             "is_moe",
             "tp_sequence_parallel",
@@ -2341,12 +2341,12 @@
       },
       "tests/unit/test_moe_config.py": {
         "classes": [
-          "TestNestedMoEConfig(6)",
-          "TestFlatMoEKeys(12)",
+          "TestNestedMoEConfig(7)",
+          "TestFlatMoEKeys(13)",
           "TestShippedConfigs(3)",
           "TestFlatAndNestedTrainAlike(1)"
         ],
-        "count": 22
+        "count": 24
       },
       "tests/unit/test_router.py": {
         "classes": [
