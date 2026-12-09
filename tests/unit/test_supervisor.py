@@ -23,7 +23,6 @@ from kempnerforge.resilience.supervisor import (
     DEFAULT_POLL_INTERVAL_SEC,
     MIN_POLL_INTERVAL_SEC,
     MIN_SUBMIT_GAP_SEC,
-    RESUBMIT_STATES,
     JobState,
     Slurm,
     SlurmError,
@@ -41,6 +40,16 @@ POLL = DEFAULT_POLL_INTERVAL_SEC
 RESIZE = "--checkpoint.ignore_rank_state_mismatch=true"
 LIMIT_MIN = "2880"
 LIMIT_SEC = 172800
+
+
+@pytest.fixture(autouse=True)
+def _no_slurm_command(monkeypatch):
+    """Fail a test that would start a real SLURM command instead of the fake one."""
+
+    def refuse(argv, **kwargs):
+        raise AssertionError(f"a test started {argv}")
+
+    monkeypatch.setattr(supervisor_module.subprocess, "run", refuse)
 
 
 class FakeClock:
@@ -213,7 +222,7 @@ class TestResubmit:
         assert "--no-requeue" in first
         assert newest_checkpoint_step(supervisor._config) == 100
 
-    @pytest.mark.parametrize("state", sorted(RESUBMIT_STATES))
+    @pytest.mark.parametrize("state", ["BOOT_FAIL", "NODE_FAIL", "PREEMPTED"])
     def test_a_preemption_or_node_failure_is_submitted_again(self, tmp_path, state):
         supervisor, scheduler, _ = _supervise(tmp_path, [["RUNNING", state], [("COMPLETED", 100)]])
         assert supervisor.run().finished
@@ -427,6 +436,11 @@ class TestStops:
         assert clock.now == 3600
         assert len(scheduler.commands("sacct")) == 3600 / POLL
         assert scheduler.commands("scancel") == []
+
+    def test_the_hour_without_a_state_counts_from_the_last_state(self, tmp_path):
+        """A job seen running for hours is not dropped at its first missing state."""
+        supervisor, _, _ = _supervise(tmp_path, [["RUNNING"] * 12 + ["", ("COMPLETED", 100)]])
+        assert supervisor.run().finished
 
     def test_a_long_poll_interval_reads_a_missing_state_again(self, tmp_path):
         """At an hour between checks, one missing state is not yet the hour without one."""
