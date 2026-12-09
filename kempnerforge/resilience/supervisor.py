@@ -419,6 +419,7 @@ class Supervisor:
         self._sleep = sleep
         self._job = _Job(job_id, None) if job_id is not None else None
         self._waiting_since: float | None = None
+        self._cancel_tried: str | None = None
         self._last_state_at = clock()
 
     @property
@@ -430,7 +431,11 @@ class Supervisor:
         """Watch the worker until the run finishes, fails, or uses up its restarts.
 
         A run whose newest checkpoint already reached ``train.max_steps`` submits nothing.
-        A failed ``sbatch`` stops the supervisor, since it may have queued the job anyway.
+        A failed ``sbatch`` stops the supervisor, since it may have queued the job anyway. A
+        failed ``sacct`` is read again at the next check, and SLURM giving no state for the
+        job for an hour, and for three checks in a row, stops the supervisor. A job whose
+        ``scancel`` for a step-down reported an error, and that then reads ``CANCELLED``, counts
+        as cancelled by the step-down: the reply was lost, not the cancel.
         """
         max_steps = self._config.train.max_steps
         try:
@@ -450,7 +455,7 @@ class Supervisor:
                 status = self._read_state(job)
                 if status is None:
                     silent = self._clock() - self._last_state_at
-                    if silent >= _NO_STATE_LIMIT_SEC:
+                    if silent >= max(_NO_STATE_LIMIT_SEC, 3 * self.poll_interval_sec):
                         return self._result(
                             False,
                             f"SLURM gave no state for job {job.job_id} for {silent:.0f} s; "
@@ -462,6 +467,7 @@ class Supervisor:
                     continue
                 if status.state in _RUNNING:
                     self._waiting_since = None
+                    self._cancel_tried = None
                     continue
                 step = newest_checkpoint_step(self._config)
                 if step is not None and step >= max_steps:
@@ -475,6 +481,8 @@ class Supervisor:
                         f"Job {job.job_id} {ended} and the newest checkpoint is at step {step} "
                         f"of {max_steps}: finished",
                     )
+                if self._cancelled_by_step_down(job, status):
+                    continue
                 why = _resubmit_reason(status, step, max_steps)
                 if why is None:
                     return self._result(False, self._ended(job, status, step, max_steps))
@@ -504,6 +512,7 @@ class Supervisor:
         job_id = self._slurm.submit(self.script, self._script_args, nodes, self.sbatch_args)
         self._job = _Job(job_id, index)
         self._waiting_since = self._last_state_at = self._clock()
+        self._cancel_tried = None
         logger.info(f"Submitted job {job_id} on {nodes} node{'s' if nodes > 1 else ''}")
 
     def _read_state(self, job: _Job) -> JobState | None:
@@ -528,6 +537,7 @@ class Supervisor:
         waited = now - self._waiting_since
         if job.index is None or job.index + 1 >= len(self.nodes) or waited < self.pending_limit_sec:
             return
+        self._cancel_tried = job.job_id
         try:
             self._slurm.cancel(job.job_id)
         except SlurmError as error:
@@ -542,6 +552,23 @@ class Supervisor:
             f"{self.nodes[job.index + 1]} instead"
         )
         self._submit(job.index + 1)
+
+    def _cancelled_by_step_down(self, job: _Job, status: JobState) -> bool:
+        """Submit on fewer nodes a job that reads ``CANCELLED`` after its step-down's cancel.
+
+        The ``scancel`` reported an error, but SLURM cancelled the job: only the reply was lost.
+        A job seen running since then was not cancelled by it, and does not count.
+        """
+        if status.state != "CANCELLED" or job.job_id != self._cancel_tried:
+            return False
+        if job.index is None or job.index + 1 >= len(self.nodes):
+            return False
+        logger.warning(
+            f"Job {job.job_id} is cancelled, by the step-down whose scancel reported an error: "
+            f"asking for {self.nodes[job.index + 1]} nodes instead"
+        )
+        self._submit(job.index + 1)
+        return True
 
     def _ended(self, job: _Job, status: JobState, step: int | None, max_steps: int) -> str:
         """Why a job that ended in ``status`` short of ``max_steps`` is not submitted again."""

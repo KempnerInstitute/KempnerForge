@@ -102,8 +102,11 @@ A few details:
   pending limit again.
 - A failed `sbatch` stops the supervisor, since it may have queued the job
   anyway: check `squeue` before you start it again. A failed `sacct` or
-  `scancel` is tried again at the next check, and the supervisor stops
-  when SLURM gives no state for the worker for an hour.
+  `scancel` is tried again at the next check. A job that reads `CANCELLED`
+  after its step-down's `scancel` reported an error counts as cancelled by
+  the step-down, since only the reply was lost, and the step-down goes on.
+  The supervisor stops when SLURM gives no state for the worker for an
+  hour, and for three checks in a row.
 - A run whose newest checkpoint already reached `train.max_steps` submits
   nothing.
 

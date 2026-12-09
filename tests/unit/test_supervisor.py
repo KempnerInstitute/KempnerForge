@@ -79,16 +79,26 @@ class FakeScheduler:
     with the run time in seconds and the time limit as ``sacct`` prints it, in minutes; it is
     otherwise 600 s into a 2880-minute limit. ``existing`` holds jobs that are in the queue
     before any submission. ``scancel`` turns a job ``CANCELLED``, unless
-    ``refuse_cancel`` says how many cancels to refuse first. A state of ``""`` prints nothing,
+    ``refuse_cancel`` says how many cancels to refuse first; ``lose_cancel_reply`` says how
+    many cancels take effect but report an error, as when the reply is lost. A state of ``""``
+    prints nothing,
     as ``sacct`` does for a job its accounting has no record of.
     """
 
-    def __init__(self, jobs, checkpoint_dir: Path, existing=None, refuse_cancel: int = 0):
+    def __init__(
+        self,
+        jobs,
+        checkpoint_dir: Path,
+        existing=None,
+        refuse_cancel: int = 0,
+        lose_cancel_reply: int = 0,
+    ):
         self._scripts = [list(job) for job in jobs]
         self._checkpoint_dir = checkpoint_dir
         self._jobs: dict[str, list] = {k: list(v) for k, v in (existing or {}).items()}
         self._submitted = 0
         self._refuse_cancel = refuse_cancel
+        self._lose_cancel_reply = lose_cancel_reply
         self.calls: list[list[str]] = []
 
     def __call__(self, argv) -> str:
@@ -116,6 +126,9 @@ class FakeScheduler:
                 self._refuse_cancel -= 1
                 raise SlurmError("scancel exited with status 1: Socket timed out")
             self._jobs[argv[1]] = ["CANCELLED"]
+            if self._lose_cancel_reply:
+                self._lose_cancel_reply -= 1
+                raise SlurmError("scancel exited with status 1: Socket timed out")
             return ""
         raise AssertionError(f"unexpected command {argv}")
 
@@ -139,6 +152,7 @@ def _supervise(
     overrides=(),
     existing=None,
     refuse_cancel: int = 0,
+    lose_cancel_reply: int = 0,
     resizable: bool | None = None,
     **kwargs,
 ) -> tuple[Supervisor, FakeScheduler, FakeClock]:
@@ -148,7 +162,7 @@ def _supervise(
     ``resizable`` is False.
     """
     clock = FakeClock()
-    scheduler = FakeScheduler(jobs, tmp_path / "ckpt", existing, refuse_cancel)
+    scheduler = FakeScheduler(jobs, tmp_path / "ckpt", existing, refuse_cancel, lose_cancel_reply)
     resize = [RESIZE] if (len(nodes) > 1 if resizable is None else resizable) else []
     supervisor = Supervisor(
         SCRIPT,
@@ -273,6 +287,37 @@ class TestStepDown:
         assert names == ["sbatch", "sacct", "scancel", "sacct", "scancel", "sbatch", "sacct"]
         assert scheduler.nodes() == [8, 4]
 
+    def test_a_cancel_whose_reply_was_lost_still_steps_down(self, tmp_path):
+        """SLURM cancelled the job though scancel reported an error, so the next check finds
+        it cancelled, by the step-down, which goes on."""
+        supervisor, scheduler, _ = _supervise(
+            tmp_path,
+            [["PENDING"], [("COMPLETED", 100)]],
+            nodes=(8, 4),
+            pending_limit_sec=POLL,
+            lose_cancel_reply=1,
+        )
+        result = supervisor.run()
+        assert result == SupervisorResult(True, result.reason, 0)
+        names = [call[0] for call in scheduler.calls]
+        assert names == ["sbatch", "sacct", "scancel", "sacct", "sbatch", "sacct"]
+        assert scheduler.nodes() == [8, 4]
+
+    def test_a_job_that_runs_after_a_failed_cancel_is_watched_as_usual(self, tmp_path):
+        """Once the job runs, the failed cancel is over: a later cancel, by someone else,
+        stops the supervisor."""
+        supervisor, scheduler, _ = _supervise(
+            tmp_path,
+            [["PENDING", "RUNNING", "CANCELLED"]],
+            nodes=(8, 4),
+            pending_limit_sec=POLL,
+            refuse_cancel=1,
+        )
+        result = supervisor.run()
+        assert not result.finished
+        assert "Job 100 ended CANCELLED" in result.reason
+        assert scheduler.nodes() == [8]
+
 
 class TestMaxRestarts:
     def test_the_supervisor_stops_after_max_restarts(self, tmp_path):
@@ -381,6 +426,22 @@ class TestStops:
         assert clock.now == 3600
         assert len(scheduler.commands("sacct")) == 3600 / POLL
         assert scheduler.commands("scancel") == []
+
+    def test_a_long_poll_interval_reads_a_missing_state_again(self, tmp_path):
+        """At an hour between checks, one missing state is not yet the hour without one."""
+        supervisor, _, clock = _supervise(
+            tmp_path, [["", ("COMPLETED", 100)]], poll_interval_sec=3600
+        )
+        assert supervisor.run().finished
+        assert clock.now == 7200
+
+    def test_a_long_poll_interval_waits_three_checks_without_a_state(self, tmp_path):
+        supervisor, scheduler, clock = _supervise(tmp_path, [[""]], poll_interval_sec=3600)
+        result = supervisor.run()
+        assert not result.finished
+        assert "no state for job 100 for 10800 s" in result.reason
+        assert clock.now == 10800
+        assert len(scheduler.commands("sacct")) == 3
 
     def test_a_sacct_error_is_read_again_at_the_next_poll(self, tmp_path):
         failures = iter([SlurmError("sacct exited with status 1: slurmdbd down")])
