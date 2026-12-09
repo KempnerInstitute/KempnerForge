@@ -1649,9 +1649,8 @@ class TestPackedExpertInit:
         spawn(_check_sharded_meta_build, 2)
 
 
-_EP_INIT = dict(
-    dim=64, n_layers=4, n_heads=4, vocab_size=128, max_seq_len=32, num_experts=4, moe_top_k=2
-)
+_EP_INIT = dict(dim=64, n_layers=4, n_heads=4, vocab_size=128, max_seq_len=32)
+_EP_EXPERTS = dict(num_experts=4, top_k=2)
 _UNPACKED_EXPERT = re.compile(r"(.*)\.experts\.(\d+)\.(.*)")
 _VLM_BUILD = dict(
     vision_config=VisionEncoderConfig(type="random", feature_dim=96, num_tokens=8),
@@ -1708,12 +1707,15 @@ def _check_ep_init(rank, world, port, names, sizes, overrides, vlm) -> None:
 
     The build without EP runs on the same mesh with ``ep`` renamed, which
     ``build_parallel_model`` ignores, so every rank holds all experts and keeps the
-    placements its parameters have in the EP build.
+    placements its parameters have in the EP build. ``overrides`` set ``ModelConfig``
+    fields, and its ``moe`` table ``MoEConfig`` fields.
     """
     without_ep = tuple("replica" if name == "ep" else name for name in names)
     with gloo_group(rank, world, port):
         for packed in (False, True):
-            config = ModelConfig(**{**_EP_INIT, **overrides}, moe_packed_experts=packed)
+            moe = {**_EP_EXPERTS, **overrides.get("moe", {}), "packed_experts": packed}
+            rest = {key: value for key, value in overrides.items() if key != "moe"}
+            config = ModelConfig(**{**_EP_INIT, **rest}, moe=MoEConfig(**moe))
             model, mesh = _seeded_build(config, names, sizes, vlm)
             reference, _ = _seeded_build(config, without_ep, sizes, vlm)
             expected = {name: _full(param) for name, param in reference.named_parameters()}
@@ -1750,9 +1752,7 @@ class TestExpertParallelInit:
                 (1, 2, 2),
                 {
                     "activation": "gelu",
-                    "moe_shared_experts": 1,
-                    "moe_router": "sigmoid_topk",
-                    "moe_frequency": 2,
+                    "moe": {"shared_experts": 1, "router": "sigmoid_topk", "frequency": 2},
                 },
                 id="ep2_tp2_gelu_shared_sigmoid_every_other_layer",
             ),

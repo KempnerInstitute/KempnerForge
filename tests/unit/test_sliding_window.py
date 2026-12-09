@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from torch.nn.attention.flex_attention import BlockMask, create_mask
 
 from kempnerforge.config import JobConfig, ModelConfig, load_config
-from kempnerforge.config.model import FLEX_BLOCK_SIZE
+from kempnerforge.config.model import FLEX_BLOCK_SIZE, MoEConfig
 from kempnerforge.config.schema import AdapterConfig, TrainConfig, VisionEncoderConfig, VLMConfig
 from kempnerforge.config.vlm import MoMaConfig, MoTConfig
 from kempnerforge.distributed import pipeline_parallel
@@ -908,7 +908,7 @@ class TestMFU:
     """The attention term counts ``min(S, W)`` positions, dense and MoE alike."""
 
     BASE = {"dim": 256, "n_layers": 4, "n_heads": 8, "vocab_size": 1000, "max_seq_len": 4096}
-    MOE = {"num_experts": 4, "moe_top_k": 2, "moe_shared_experts": 1}
+    MOE = {"moe": MoEConfig(num_experts=4, top_k=2, shared_experts=1)}
 
     @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
     def test_the_attention_term_uses_min_of_seq_len_and_window(self, moe):
