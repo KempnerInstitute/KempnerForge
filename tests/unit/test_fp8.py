@@ -766,7 +766,12 @@ def _check_tp_matches_unsharded(rank: int, world: int, port: int, layout: str, n
         for param in model.parameters():
             local = param.to_local() if isinstance(param, DTensor) else param
             assert not isinstance(local, WeightWithDynamicFloat8CastTensor), type(local).__name__
-        torch.testing.assert_close(_train(model), _train(reference), rtol=0, atol=1e-4)
+        onednn = torch.backends.mkldnn.enabled
+        torch.backends.mkldnn.enabled = False
+        try:
+            torch.testing.assert_close(_train(model), _train(reference), rtol=0, atol=1e-4)
+        finally:
+            torch.backends.mkldnn.enabled = onednn
 
         from kempnerforge.distributed.tensor_parallel import tp_shard_dims
 
@@ -782,9 +787,11 @@ class TestFloat8TensorParallelTraining:
     """On gloo CPU ranks, a float8 model built with tensor parallelism, alone or under FSDP2,
     converts the Linears an unsharded float8 copy converts, splits each as the TP plan says,
     keeps the float8 all-gather off, and trains as that copy does: the same loss at each of
-    three AdamW steps from the same weights and batches. The dense model runs SequenceParallel,
-    whose float8 all-gathers move their bytes as uint8 on gloo (``_gloo_float8_all_gather``);
-    the tied and MoE models run without it."""
+    three AdamW steps from the same weights and batches. Both train with oneDNN off, so the
+    check compares the tensor parallel math with the unsharded math, independent of the CPU's
+    float8 kernels. The dense model runs SequenceParallel, whose float8 all-gathers move their
+    bytes as uint8 on gloo (``_gloo_float8_all_gather``); the tied and MoE models run without
+    it."""
 
     @pytest.mark.parametrize(
         ("layout", "name"),
