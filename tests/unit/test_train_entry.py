@@ -56,6 +56,10 @@ DIM = 8
 DATA_PG_TIMEOUT_S = 30
 DATA_BUILD_DEADLINE_S = 15
 AGREEMENT_TIMEOUT_S = 5
+EVAL_SET = "no-such-org/no-such-eval-set"
+UNREACHABLE = f"ConnectionError: Couldn't reach '{EVAL_SET}' on the Hub (OfflineModeIsEnabled)"
+EVAL_SET_DEADLINE_S = 30
+EVAL_SET_PG_TIMEOUT_S = 60
 
 
 def _fake_batches(n: int) -> list[dict[str, torch.Tensor]]:
@@ -4785,6 +4789,47 @@ class TestVlmSourceBuilders:
             dp.build_data_pipeline(config, _runtime())
 
 
+def _unreachable_eval_set(self, *, dataset_name: str, **kwargs: Any) -> None:
+    """``HuggingFaceDataset.__init__`` for an eval set the Hub cannot serve offline."""
+    raise ConnectionError(f"Couldn't reach '{dataset_name}' on the Hub (OfflineModeIsEnabled)")
+
+
+def _three_eval_rows(self, *, seq_len: int, **kwargs: Any) -> None:
+    """``HuggingFaceDataset.__init__`` packing three rows of ``seq_len + 1`` tokens, counting up."""
+    import numpy as np
+
+    self._packed_sequences = list(np.arange(3 * (seq_len + 1)).reshape(3, seq_len + 1))
+
+
+def _build_hf_eval_set(rank: int, world: int, port: int, builds: bool, out_dir: str) -> None:
+    """Build the loader of a Hugging Face eval set on each gloo rank; record its rows or the error.
+
+    The set packs three rows when ``builds`` and cannot be reached otherwise. A rank that raises
+    stays in the group: a rank's exit ends a gloo collective its peers wait in at once, while NCCL
+    leaves them waiting, so a rank left waiting here fails the test's deadline as under NCCL.
+    """
+    from kempnerforge.config.eval import EvalConfig
+    from kempnerforge.data.dataset import HuggingFaceDataset
+    from kempnerforge.training.data_pipeline import build_eval_dataloader
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=EVAL_SET_PG_TIMEOUT_S)):
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                init = _three_eval_rows if builds else _unreachable_eval_set
+                patch.setattr(HuggingFaceDataset, "__init__", init)
+                config = make_config()
+                config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+                runtime = dataclasses.replace(
+                    _runtime(), rank=rank, local_rank=rank, world_size=world
+                )
+                mark(out_dir, rank)
+                dataset = build_eval_dataloader(config, runtime).dataset
+            outcome = str([dataset[i]["input_ids"].tolist() for i in range(len(dataset))])
+        except Exception as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
 class TestEvalDataloaderBuilder:
     def test_mmap_eval_source(self, monkeypatch, mmap_data_dir):
         import kempnerforge.training.data_pipeline as dp
@@ -4823,6 +4868,96 @@ class TestEvalDataloaderBuilder:
         config.eval = EvalConfig(enabled=True, hf_dataset_name="wikitext")
         assert dp.build_eval_dataloader(config, _runtime()) == "torch_loader_OBJ"
 
+    def test_hf_eval_raises_its_build_error_when_not_distributed(self, monkeypatch):
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.config.eval import EvalConfig
+
+        monkeypatch.setattr(dp.HuggingFaceDataset, "__init__", _unreachable_eval_set)
+        monkeypatch.setattr(dp.dist, "is_initialized", lambda: False)
+        config = make_config()
+        config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+        with pytest.raises(ConnectionError, match="Couldn't reach") as raised:
+            dp.build_eval_dataloader(config, _runtime())
+        assert not hasattr(raised.value, "__notes__")
+
+    def test_rank_zero_raises_its_own_build_error_when_it_cannot_send_it(self, monkeypatch):
+        """A failed send of rank 0's outcome leaves rank 0 raising its build error, noting the
+        failure, so the cause of the run's end stays on rank 0."""
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.config.eval import EvalConfig
+
+        def lost_peer(objects, src):
+            raise RuntimeError("Connection closed by peer")
+
+        monkeypatch.setattr(dp.HuggingFaceDataset, "__init__", _unreachable_eval_set)
+        monkeypatch.setattr(dp.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dp.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(dp.dist, "broadcast_object_list", lost_peer)
+        config = make_config()
+        config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+        with pytest.raises(ConnectionError, match="Couldn't reach") as raised:
+            dp.build_eval_dataloader(config, _runtime())
+        assert raised.value.__notes__ == [
+            "Rank 0 could not send this error to the other ranks: "
+            "RuntimeError: Connection closed by peer"
+        ]
+
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_a_rank_without_a_build_error_raises_a_failed_send_naming_the_eval_set(
+        self, monkeypatch, rank
+    ):
+        """A failed broadcast of rank 0's outcome raises on a rank without a build error, rank 0
+        after it built the set included, with a note naming the eval set, so a bare collective
+        error still says which step of the run it ended."""
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.config.eval import EvalConfig
+
+        def lost_peer(objects, src):
+            raise RuntimeError("Connection closed by peer")
+
+        monkeypatch.setattr(dp.HuggingFaceDataset, "__init__", _three_eval_rows)
+        monkeypatch.setattr(dp.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dp.dist, "get_rank", lambda: rank)
+        monkeypatch.setattr(dp.dist, "broadcast_object_list", lost_peer)
+        config = make_config()
+        config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+        with pytest.raises(RuntimeError, match="Connection closed by peer") as raised:
+            dp.build_eval_dataloader(config, _runtime())
+        assert raised.value.__notes__ == [
+            f"Rank 0's outcome for the eval set from {EVAL_SET} (validation) could not be broadcast"
+        ]
+
+    def test_rank_zero_sends_a_build_error_it_cannot_format(self, monkeypatch):
+        """Rank 0 sends a build error whose summary cannot be formatted, a malformed
+        ``SyntaxError`` here, by its type's name and then raises it, so no other rank is left
+        waiting for an outcome that rank 0 never sends."""
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.config.eval import EvalConfig
+
+        class Unprintable:
+            def __str__(self) -> str:
+                raise RuntimeError("no message")
+
+        malformed = SyntaxError(Unprintable(), ("eval.py", 1, 1, "eval set\n"))
+        sent: list = []
+
+        def raise_malformed(self, **kwargs: Any) -> None:
+            raise malformed
+
+        def record(objects, src):
+            sent.extend(objects)
+
+        monkeypatch.setattr(dp.HuggingFaceDataset, "__init__", raise_malformed)
+        monkeypatch.setattr(dp.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dp.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(dp.dist, "broadcast_object_list", record)
+        config = make_config()
+        config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+        with pytest.raises(SyntaxError) as raised:
+            dp.build_eval_dataloader(config, _runtime())
+        assert raised.value is malformed
+        assert sent == [(0, "<unprintable SyntaxError>")]
+
     def test_no_source_configured_returns_none(self):
         import kempnerforge.training.data_pipeline as dp
         from kempnerforge.config.eval import EvalConfig
@@ -4839,6 +4974,39 @@ class TestEvalDataloaderBuilder:
         item = ds[0]
         assert item["input_ids"].tolist() == [0, 1, 2, 3]
         assert item["labels"].tolist() == [1, 2, 3, 4]
+
+
+def _eval_set_outcomes(tmp_path: Path, builds: bool) -> dict[int, str]:
+    """How building the Hugging Face eval set's loader ended on each of two gloo ranks.
+
+    The ranks get 240 s to start, ``EVAL_SET_DEADLINE_S`` to build and 60 s to exit, so a rank
+    left waiting fails the test within the deadline; each test's 360 s timeout covers all three.
+    """
+    return run_to_outcomes(
+        _build_hf_eval_set,
+        2,
+        (builds,),
+        tmp_path / "outcomes",
+        part="build_eval_dataloader()",
+        part_s=EVAL_SET_DEADLINE_S,
+    )
+
+
+class TestHuggingFaceEvalSetAcrossRanks:
+    @pytest.mark.timeout(360)
+    def test_every_rank_gets_the_rows_rank_zero_built(self, tmp_path):
+        rows = "[[0, 1, 2, 3], [5, 6, 7, 8], [10, 11, 12, 13]]"
+        assert _eval_set_outcomes(tmp_path, builds=True) == {0: rows, 1: rows}
+
+    @pytest.mark.timeout(360)
+    def test_an_error_building_it_on_rank_zero_raises_on_every_rank(self, tmp_path):
+        """Rank 0 raises its own error, and the other rank one naming it, at once, instead of
+        waiting for rows that rank 0 never sends."""
+        assert _eval_set_outcomes(tmp_path, builds=False) == {
+            0: UNREACHABLE,
+            1: f"RuntimeError: Rank 0 could not build the eval set from {EVAL_SET} "
+            f"(validation): {UNREACHABLE}",
+        }
 
 
 class FakeSchedule:

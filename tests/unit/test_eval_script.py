@@ -1,16 +1,23 @@
-"""Unit tests for the checkpoint that ``scripts/eval.py`` loads."""
+"""Unit tests for the checkpoint that ``scripts/eval.py`` loads and the eval set it builds."""
 
 from __future__ import annotations
 
 import importlib.util
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
 
+from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, write_outcome
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "eval.py"
+EVAL_SET = "no-such-org/no-such-eval-set"
+UNREACHABLE = f"ConnectionError: Couldn't reach '{EVAL_SET}' on the Hub (OfflineModeIsEnabled)"
+DEADLINE_S = 30
+PG_TIMEOUT_S = 60
 
 
 def _eval_script():
@@ -32,6 +39,55 @@ def _saved(step_dir: Path, *, train_state: bool) -> None:
 
 class _Picked(Exception):
     """Stops ``main`` once it has chosen the checkpoint to load."""
+
+
+class _LoadedManager:
+    """A ``CheckpointManager`` whose load returns step 10 and reads nothing."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def load(self, **kwargs):
+        return 10, 0, {}
+
+
+def _unreachable_eval_set(self, *, dataset_name: str, **kwargs) -> None:
+    """``HuggingFaceDataset.__init__`` for an eval set the Hub cannot serve offline."""
+    raise ConnectionError(f"Couldn't reach '{dataset_name}' on the Hub (OfflineModeIsEnabled)")
+
+
+def _evaluate_on_gloo_ranks(rank: int, world: int, port: int, run_dir: str, out_dir: str) -> None:
+    """Run ``main`` on each gloo rank on an eval set rank 0 cannot build; record what it raised.
+
+    A rank that raises stays in the group: a rank's exit ends a gloo collective its peers wait in
+    at once, while NCCL leaves them waiting, so a rank left waiting here fails the test's deadline
+    as under NCCL.
+    """
+    from kempnerforge.data.dataset import HuggingFaceDataset
+
+    script = _eval_script()
+    argv = [
+        str(Path(run_dir) / "eval.toml"),
+        f"--checkpoint.load_path={run_dir}/step_10",
+        f"--eval.hf_dataset_name={EVAL_SET}",
+    ]
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=PG_TIMEOUT_S)):
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(HuggingFaceDataset, "__init__", _unreachable_eval_set)
+                patch.setattr(script, "get_world_info", lambda: (rank, rank, world))
+                patch.setattr(script, "init_distributed", lambda *args, **kwargs: None)
+                patch.setattr(
+                    script, "build_parallel_model", lambda *args, **kwargs: torch.nn.Linear(2, 2)
+                )
+                patch.setattr(script, "CheckpointManager", _LoadedManager)
+                patch.setattr(sys, "argv", ["eval.py", *argv])
+                mark(out_dir, rank)
+                script.main()
+            outcome = "evaluated"
+        except Exception as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
 
 
 class TestEvalScriptCheckpoint:
@@ -205,3 +261,29 @@ class TestEvalScriptCheckpoint:
         script.main()
 
         assert [call.get("dp_groups") for call in calls] == [groups]
+
+
+class TestEvalScriptHuggingFaceEvalSet:
+    @pytest.mark.timeout(360)
+    def test_an_error_building_it_on_rank_zero_raises_on_every_rank(self, tmp_path, monkeypatch):
+        """Rank 0 raises its own error, and the other rank one naming it, at once, instead of
+        waiting for an eval set that rank 0 never sends.
+
+        The ranks get 240 s to start, ``DEADLINE_S`` in ``main`` and 60 s to exit, so a rank left
+        waiting fails the test within the deadline; the 360 s timeout covers all three.
+        """
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+        (tmp_path / "eval.toml").write_text("")
+        outcomes = run_to_outcomes(
+            _evaluate_on_gloo_ranks,
+            2,
+            (str(tmp_path),),
+            tmp_path / "outcomes",
+            part="main()",
+            part_s=DEADLINE_S,
+        )
+        assert outcomes == {
+            0: UNREACHABLE,
+            1: f"RuntimeError: Rank 0 could not build the eval set from {EVAL_SET} "
+            f"(validation): {UNREACHABLE}",
+        }
