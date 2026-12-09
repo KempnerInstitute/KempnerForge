@@ -1302,6 +1302,15 @@ class TestJobConfig:
         )
         config.validate(world_size=1)
 
+    @pytest.mark.parametrize("experts", [1, 4])
+    def test_validate_moma_refuses_moe_experts(self, experts):
+        """MoMa sets its expert counts in ``vlm.moma_experts_per_modality``, so validate
+        refuses ``moe.num_experts`` above 0 and takes the default 0."""
+        _vlm_job("moma").validate(world_size=1)
+        refusal = r"^MoMa \+ model\.moe\.num_experts > 0 is rejected\. MoMa derives expert"
+        with pytest.raises(ValueError, match=refusal):
+            _vlm_job("moma", num_experts=experts).validate(world_size=1)
+
 
 def _vlm_job(
     arch: str | None,
