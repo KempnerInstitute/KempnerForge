@@ -11,7 +11,7 @@ training loop body.
 ```
    ┌─ MemoryMappedDataset or MixtureDataset
    │
-   ├─ DistributedSampler / MixtureSampler (rank-partitioned indices)
+   ├─ DistributedSampler / MixtureSampler (one global order, dealt to ranks)
    │
    ├─ StatefulDataLoader ──► batch = {input_ids, labels, doc_ids?}
    │

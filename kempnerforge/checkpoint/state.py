@@ -328,10 +328,9 @@ def saved_data_position(
 ) -> dict[str, Any] | None:
     """The saved ``"dataloader"`` state a rank resumes from on another topology.
 
-    The position a ``StatefulDataLoader`` saves with a ``DistributedSampler``
-    counts the samples all data-parallel ranks consumed, the same on every
-    rank, and a mixture's counts one rank's samples, which every rank has
-    taken as many of, so rank 0's copy serves every rank of the new layout.
+    The position a ``StatefulDataLoader`` saves counts the samples all
+    data-parallel ranks consumed, the same on every rank, so rank 0's copy
+    serves every rank of the new layout.
     A stream's position counts one data-parallel rank's part of the stream,
     and the parts differ in length, so a rank whose ``data_parallel``
     coordinates, ``(dp_rank, dp_size)``, have the saved data-parallel size
@@ -339,7 +338,8 @@ def saved_data_position(
     ``data_parallel_rank`` the stream state records. Any other rank gets rank
     0's, which the loader refuses on another data-parallel size. The loader's
     ``load_state_dict`` raises ``DataPositionError`` for a position that does
-    not fit it, such as a mixture's on another data-parallel size. Returns
+    not fit it, such as a mixture's saved in the per-rank order of an earlier
+    version. Returns
     None when the saved loaders kept no state.
 
     The envelope is checked against the world size and layout that saved it,

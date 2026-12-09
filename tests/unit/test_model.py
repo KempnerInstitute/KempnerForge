@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
-from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 
+from kempnerforge.config.adapter import AdapterConfig
 from kempnerforge.config.schema import ModelConfig
-from kempnerforge.config.vlm import MoTConfig
-from kempnerforge.distributed.parallel import apply_fsdp2
+from kempnerforge.config.vision import VisionEncoderConfig
+from kempnerforge.config.vlm import JointDecoderConfig, MoTConfig
+from kempnerforge.distributed.parallel import apply_fsdp2, build_parallel_model
 from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
 from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
 from kempnerforge.model.attention import Attention, KVCache
@@ -1530,6 +1534,25 @@ def _assert_same_weights(unpacked: Transformer, packed: Transformer) -> None:
             assert torch.equal(param[expert], weight.t()), f"{name}[{expert}]"
 
 
+def _drawn_in_module_order(model: Transformer, seed: int) -> dict[str, torch.Tensor]:
+    """Each weight of the unpacked ``model`` drawn from ``seed`` without ``init_weights``.
+
+    One parameter at a time in ``named_parameters`` order, by the documented rules:
+    ``normal(0, init_std)``, and ``init_std / sqrt(2 * n_layers)`` for a name ending in
+    ``o_proj.weight`` or ``down_proj.weight``. A parameter below 2 dims is not drawn.
+    """
+    config = model.config
+    residual = config.init_std / math.sqrt(2.0 * config.n_layers)
+    generator = torch.Generator().manual_seed(seed)
+    drawn = {}
+    for name, param in model.named_parameters():
+        if param.dim() < 2:
+            continue
+        std = residual if name.endswith(("o_proj.weight", "down_proj.weight")) else config.init_std
+        drawn[name] = torch.empty_like(param).normal_(0.0, std, generator=generator)
+    return drawn
+
+
 def _check_sharded_meta_build(rank: int, world: int, port: int) -> None:
     with gloo_group(rank, world, port):
         torch.manual_seed(0)
@@ -1574,6 +1597,33 @@ class TestPackedExpertInit:
     def test_one_seed_gives_both_layouts_the_same_weights(self, overrides):
         _assert_same_weights(*_both_layouts(**overrides))
 
+    @_LAYOUT_CASES
+    def test_both_layouts_draw_in_module_order(self, overrides):
+        """Pins the draw order of a build without EP against weights drawn outside
+        ``init_weights``: from one seed, the unpacked layout gets them parameter by parameter
+        in ``named_parameters`` order, which puts each layer's experts after its router and
+        shared expert, expert by expert, and each packed weight holds those experts' weights,
+        transposed and stacked."""
+        unpacked, packed = _both_layouts(**overrides)
+        drawn = _drawn_in_module_order(unpacked, seed=1)
+        for model in (unpacked, packed):
+            torch.manual_seed(1)
+            init_weights(model, model.config)
+        for name, param in unpacked.named_parameters():
+            if param.dim() >= 2:
+                assert torch.equal(param, drawn[name]), name
+        for name, param in packed.named_parameters():
+            layer, _, attr = name.rpartition(".")
+            if attr in _PACKED_PROJECTIONS:
+                projection = _PACKED_PROJECTIONS[attr]
+                stacked = [
+                    drawn[f"{layer}.experts.{expert}.{projection}.weight"].t()
+                    for expert in range(param.shape[0])
+                ]
+                assert torch.equal(param, torch.stack(stacked)), name
+            elif param.dim() >= 2:
+                assert torch.equal(param, drawn[name]), name
+
     def test_a_meta_build_gets_the_same_weights(self):
         """An unsharded meta-device build: ``to_empty``, then ``init_weights_and_freqs``."""
         unpacked, packed = _both_layouts(meta=True, moe_router="sigmoid_topk", moe_shared_experts=1)
@@ -1597,6 +1647,124 @@ class TestPackedExpertInit:
         so each packed weight is a DTensor that init draws whole: ``down_w`` at the residual
         std, ``gate_w`` and ``up_w`` at ``init_std``."""
         spawn(_check_sharded_meta_build, 2)
+
+
+_EP_INIT = dict(
+    dim=64, n_layers=4, n_heads=4, vocab_size=128, max_seq_len=32, num_experts=4, moe_top_k=2
+)
+_UNPACKED_EXPERT = re.compile(r"(.*)\.experts\.(\d+)\.(.*)")
+_VLM_BUILD = dict(
+    vision_config=VisionEncoderConfig(type="random", feature_dim=96, num_tokens=8),
+    adapter_config=AdapterConfig(),
+    vlm_config=JointDecoderConfig(max_text_len=16),
+)
+
+
+def _seeded_build(
+    config: ModelConfig, names: tuple[str, ...], sizes: tuple[int, ...], vlm: bool
+) -> tuple[torch.nn.Module, DeviceMesh]:
+    """``build_parallel_model`` in fp32 from seed 0 on a gloo CPU mesh, and the mesh."""
+    mesh = init_device_mesh("cpu", sizes, mesh_dim_names=names)
+    torch.manual_seed(0)
+    model = build_parallel_model(
+        config, torch.device("cpu"), mesh, param_dtype=torch.float32, **(_VLM_BUILD if vlm else {})
+    )
+    return model, mesh
+
+
+def _full(tensor: torch.Tensor) -> torch.Tensor:
+    return (tensor.full_tensor() if isinstance(tensor, DTensor) else tensor).detach().contiguous()
+
+
+def _experts_without_ep(
+    model: torch.nn.Module, name: str, expected: dict[str, torch.Tensor]
+) -> torch.Tensor | None:
+    """What the build without EP holds where ``name`` holds this rank's routed experts:
+    the unpacked expert at its global index, or the packed weight's rows of this rank's
+    experts. None for a parameter outside the routed experts."""
+    unpacked = _UNPACKED_EXPERT.fullmatch(name)
+    layer, _, attr = name.rpartition(".")
+    if unpacked is None and attr not in _PACKED_PROJECTIONS:
+        return None
+    moe = model.get_submodule(unpacked.group(1) if unpacked else layer)
+    assert isinstance(moe, MoEMLP), name
+    start = moe.local_expert_start
+    if unpacked is None:
+        return expected[name][start : start + moe.num_local_experts]
+    prefix, local, rest = unpacked.groups()
+    return expected[f"{prefix}.experts.{start + int(local)}.{rest}"]
+
+
+def _copies(local: torch.Tensor, group: dist.ProcessGroup) -> list[torch.Tensor]:
+    """Every rank's ``local`` in ``group``, this rank's included."""
+    copies = [torch.empty_like(local) for _ in range(dist.get_world_size(group))]
+    dist.all_gather(copies, local, group=group)
+    return copies
+
+
+def _check_ep_init(rank, world, port, names, sizes, overrides, vlm) -> None:
+    """For both layouts, the EP ranks' experts differ and are those of the same build
+    without EP, and every other parameter is that build's on every rank.
+
+    The build without EP runs on the same mesh with ``ep`` renamed, which
+    ``build_parallel_model`` ignores, so every rank holds all experts and keeps the
+    placements its parameters have in the EP build.
+    """
+    without_ep = tuple("replica" if name == "ep" else name for name in names)
+    with gloo_group(rank, world, port):
+        for packed in (False, True):
+            config = ModelConfig(**{**_EP_INIT, **overrides}, moe_packed_experts=packed)
+            model, mesh = _seeded_build(config, names, sizes, vlm)
+            reference, _ = _seeded_build(config, without_ep, sizes, vlm)
+            expected = {name: _full(param) for name, param in reference.named_parameters()}
+            got = {name: _full(param) for name, param in model.named_parameters()}
+            experts = {name: _experts_without_ep(model, name, expected) for name in got}
+            for name, local in got.items():
+                if experts[name] is not None:
+                    copies = _copies(local, mesh["ep"].get_group())
+                    equal = sum(torch.equal(copy, local) for copy in copies)
+                    assert equal == 1, f"{name}: EP ranks start with the same experts"
+            for name, local in got.items():
+                if experts[name] is None:
+                    copies = _copies(local, dist.group.WORLD)
+                    assert all(torch.equal(c, local) for c in copies), f"{name} differs by rank"
+                want = expected[name] if experts[name] is None else experts[name]
+                assert torch.equal(local, want), f"{name} differs from the build without EP"
+
+
+class TestExpertParallelInit:
+    """Under expert parallelism each rank draws every expert of a layer and keeps its own
+    (#786). A build under tensor parallelism initializes after ``apply_expert_parallel``
+    slices the experts, which gave every EP rank the same ones; now, in both layouts, each
+    rank's experts are those of the same build without EP at their global index, and every
+    other parameter, the routers and shared experts included, is that build's on every
+    rank. A build without tensor parallelism initializes the whole model before the
+    slicing, which gives the same result."""
+
+    @pytest.mark.parametrize(
+        ("names", "sizes", "overrides"),
+        [
+            pytest.param(("dp_shard", "ep", "tp"), (1, 2, 2), {}, id="ep2_tp2"),
+            pytest.param(
+                ("dp_shard", "ep", "tp"),
+                (1, 2, 2),
+                {
+                    "activation": "gelu",
+                    "moe_shared_experts": 1,
+                    "moe_router": "sigmoid_topk",
+                    "moe_frequency": 2,
+                },
+                id="ep2_tp2_gelu_shared_sigmoid_every_other_layer",
+            ),
+            pytest.param(("ep", "tp"), (2, 2), {}, id="ep2_tp2_without_fsdp"),
+            pytest.param(("dp_shard", "ep"), (1, 2), {}, id="ep2_without_tp"),
+        ],
+    )
+    def test_ep_ranks_start_with_the_experts_of_the_build_without_ep(self, names, sizes, overrides):
+        spawn(_check_ep_init, math.prod(sizes), names, sizes, overrides, False)
+
+    def test_the_vlm_build_under_tp_gives_each_ep_rank_its_own_experts(self):
+        spawn(_check_ep_init, 4, ("dp_shard", "ep", "tp"), (1, 2, 2), {}, True)
 
 
 def _decoupled_config(**kw) -> ModelConfig:

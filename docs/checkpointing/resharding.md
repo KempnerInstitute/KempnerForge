@@ -273,20 +273,22 @@ own rule
 Every rank checks the position before any rank applies it, and the
 ranks agree: they all keep it, or all restart the data, also where one
 rank's view of the data, such as a data file's size, differs.
-A single map-style dataset's position (`data.dataset_path`, an
-in-memory Hugging Face dataset or a VLM dataset) counts the samples of
-the epoch's order that all data-parallel ranks consumed, so it carries
+A map-style dataset's position (`data.dataset_path`, an in-memory
+Hugging Face dataset, a VLM dataset or a weighted mixture,
+`data.datasets`) counts the samples of the epoch's order that all
+data-parallel ranks consumed, so it carries
 over to any data-parallel size and batch size: each rank resumes at
 its first sample past that count, and no sample is read twice. To keep
 the ranks in step, up to one sample per rank at the end of that epoch
 goes unread, beside the partial batch `drop_last` drops (see
 [Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
-Three positions carry over only on the saved data-parallel
-size: a weighted mixture (`data.datasets`), a streamed dataset
-(`data.hf_streaming`), and a checkpoint saved before the loader
-recorded its batch size. On another data-parallel size their data
+Two positions carry over only on the saved data-parallel size: a
+streamed dataset (`data.hf_streaming`), and a checkpoint saved before
+the loader recorded its batch size. On another data-parallel size their data
 restarts from the first sample, with a warning that names the reason,
-and the resume goes on, since the flag opted in. A stream resumed this
+and the resume goes on, since the flag opted in. A mixture checkpoint
+saved before mixtures used one global order restarts its data the same
+way on any data-parallel size. A stream resumed this
 way on the saved data-parallel size continues each data-parallel rank
 from the count that rank saved, so it resumes exactly in every pass
 ([Stateful dataloader § Several ranks](../data/stateful-dataloader.md#several-ranks)).
@@ -336,11 +338,13 @@ and scheduler intact, and the data continues from the same sample:
 the saved position counts the samples of the epoch's order that the
 16 ranks consumed, and each of the 64 ranks resumes at its first
 sample past that count. The RNG streams restart from the run's seeds,
-since each of the 16 ranks saved streams of its own. With a weighted
-mixture, a streamed dataset or a checkpoint saved before the loader
-recorded its batch size, the data restarts from its first sample, with
-a warning. Without that last flag the resume stops instead, naming the
-saved and current world sizes.
+since each of the 16 ranks saved streams of its own. A weighted
+mixture continues the same way, in its epoch's global order. With a
+streamed dataset, a checkpoint saved before the loader recorded its
+batch size, or a mixture checkpoint saved before mixtures used one
+global order, the data restarts from its first sample, with a warning.
+Without that last flag the resume stops instead, naming the saved and
+current world sizes.
 
 The other thing that changes is the effective batch size: 4× the DP
 ranks means 4× the batch per step. Adjust `grad_accum_steps` downward

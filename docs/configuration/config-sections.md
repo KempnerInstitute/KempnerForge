@@ -79,7 +79,8 @@ Architecture hyperparameters and MoE knobs.
 | `model_type` | `str` | `"transformer"` | `model` registry key: core's `Transformer` or a model a plugin registered; a name nothing registers fails to load. Only a text run without pipeline parallelism builds the model it names, so a VLM or pipeline-parallel run refuses any other name (see [Validation rules](validation-rules.md#model-type)) |
 | `sdpa_backend` | `str` | `"auto"` | one of `"auto"`, `"flash"`, `"efficient"`, `"cudnn"`, `"math"`; `"flash"` takes no attention mask on CUDA, so training runs that build one are refused (see [Validation rules](validation-rules.md#flash-attention-and-masked-runs)) |
 | `flash_attention_impl` | `str \| None` | `None` | `"FA3"`: PyTorch's prototype FlashAttention-3, run behind SDPA's flash backend in place of FlashAttention-2. Needs `attention_backend = "sdpa"`, `sdpa_backend = "flash"`, a GPU it supports and a module PyTorch does not ship; the setup refuses a process that cannot run it (see [Model § Flash-attention implementations](../architecture/model.md#flash-attention-implementations)) |
-| `attention_backend` | `str` | `"sdpa"` | `"sdpa"` or `"flex"`; `"flex"` routes packed batches (`data.pack_sequences`) through FlexAttention's block-sparse mask. Requires `train.seq_len ≥ 128` and `head_dim ≥ 16` |
+| `attention_backend` | `str` | `"sdpa"` | `"sdpa"` or `"flex"`; `"flex"` routes packed batches (`data.pack_sequences`) and a sliding window over at least 128 tokens through FlexAttention's block-sparse mask. Requires `train.seq_len ≥ 128` and `head_dim ≥ 16` |
+| `sliding_window` | `int \| None` | `None` | every layer attends to the last `sliding_window` positions, the query's own included; `None` attends to every earlier position. A window that covers every key builds no mask, so one of at least `max_seq_len` never binds. Under `attention_backend = "sdpa"` a shorter window is a dense `seq_len x seq_len` mask and the config logs a warning; `"flex"` skips the blocks outside it, though a forward of fewer than 128 tokens takes the dense mask there too. Refused with `[vlm]` and by the MoT model (see [Model § Sliding window](../architecture/model.md#sliding-window)) |
 
 ### MoE (all defaults produce a dense model)
 
@@ -207,6 +208,10 @@ Single dataset, HuggingFace source, or mixture; optional phase schedule.
 | `anneal_start_step` | `int` | `0` | syntactic sugar for a common 2-phase annealing pattern of a `datasets` mixture (`0` = disabled); needs `anneal_weights` |
 | `anneal_weights` | `dict[str, float]` | `{}` | per-dataset weights applied at `anneal_start_step`, keyed by source name; needs `anneal_start_step > 0` and no `phases` |
 
+For text training without a dataset mixture, set at most one of `data.dataset_path`
+and `data.hf_dataset_name`; see
+[Validation rules](validation-rules.md#data-source).
+
 A `[video]` run builds its dataset from `[video]`, so every `hf_*` field keeps
 its default there; see
 [Validation rules](validation-rules.md#video-and-the-data-hugging-face-fields).
@@ -270,8 +275,9 @@ In-loop evaluation. Disabled by default.
 | `hf_dataset_config` | `str \| None` | `None` | HF dataset config |
 | `hf_dataset_split` | `str` | `"validation"` | HF split |
 
-If `enabled=True`, at least one of `dataset_path` / `hf_dataset_name`
-must be set; `validate()` rejects the combination otherwise.
+Choose at most one of `eval.dataset_path` and `eval.hf_dataset_name`.
+Enabling evaluation requires exactly one. See
+[Validation rules](validation-rules.md#eval-data-source).
 
 ## `[distributed]`: `DistributedConfig`
 

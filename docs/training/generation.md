@@ -79,6 +79,27 @@ per layer, times `n_layers`. For a 7B Llama-3 at `batch=1, total_len=8192,
 bf16` that's ~2 GB of KV cache — easily fits on a single H200 but
 watch the budget for larger batches or longer contexts.
 
+Under `model.sliding_window`, each new token attends to the last
+`sliding_window` keys only, its own included, so decoding matches the full
+forward, but the cache still holds all `total_len` positions: a cache of
+`sliding_window` slots is not implemented. A decode loop of your own that
+passes `valid_keys` to `Transformer.forward`, to skip the padding of prompts
+of different lengths, gets a window that counts the keys `valid_keys` keeps
+rather than positions or cache slots, from the prefill on. So a row padded on
+the right decodes as it would alone, and a prompt whose `valid_keys` skip keys
+inside it gives the same logits prefilled in one forward or in chunks.
+
+Each decoding step whose keys, the cached ones and its own, outnumber
+`sliding_window` passes the window to SDPA as a dense mask, under either
+attention backend, so on CUDA, decoding past the first `sliding_window`
+positions needs an `sdpa_backend` other than `"flash"`. Under
+`attention_backend = "sdpa"` a prompt longer than the window needs it from
+the prefill on. Under `"flex"` a prefill of at least 128 tokens takes a block
+mask instead, while a shorter prompt longer than the window takes the dense
+mask too, as one prefilled with `valid_keys` does. A window of at least
+`model.max_seq_len`, which `total_len` never exceeds, builds no mask at any
+step.
+
 ## Stop criteria
 
 Two:
