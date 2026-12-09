@@ -30,7 +30,7 @@ nodes when 8 are not free within an hour. Save this as
 #SBATCH --account=<account-name>
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=1
-#SBATCH --mem=4G
+#SBATCH --mem=2G
 #SBATCH --time=3-00:00:00
 #SBATCH --output=logs/%j_%x.out
 
@@ -42,11 +42,12 @@ uv run python scripts/supervise.py --nodes=8,4,2 \
     --checkpoint.ignore_rank_state_mismatch=true
 ```
 
-The supervisor job needs one CPU and little memory; it sleeps between
-checks. Run it as a batch job like this one, not on a login node, since it
-runs for days. The worker script must take the config and its overrides as
-its arguments, as `scripts/slurm/multinode.sh` does, and every argument
-after the config is a config override passed to every worker job.
+The supervisor job needs one CPU and under 1 GB of memory, most of it for
+importing torch to read the config; it sleeps between checks. Run it as a
+batch job like this one, not on a login node, since it runs for days. The
+worker script must take the config and its overrides as its arguments, as
+`scripts/slurm/multinode.sh` does, and every argument after the config is a
+config override passed to every worker job.
 
 Its log tells the story of the run:
 
