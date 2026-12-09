@@ -1534,6 +1534,25 @@ def _assert_same_weights(unpacked: Transformer, packed: Transformer) -> None:
             assert torch.equal(param[expert], weight.t()), f"{name}[{expert}]"
 
 
+def _drawn_in_module_order(model: Transformer, seed: int) -> dict[str, torch.Tensor]:
+    """Each weight of the unpacked ``model`` drawn from ``seed`` without ``init_weights``.
+
+    One parameter at a time in ``named_parameters`` order, by the documented rules:
+    ``normal(0, init_std)``, and ``init_std / sqrt(2 * n_layers)`` for a name ending in
+    ``o_proj.weight`` or ``down_proj.weight``. A parameter below 2 dims is not drawn.
+    """
+    config = model.config
+    residual = config.init_std / math.sqrt(2.0 * config.n_layers)
+    generator = torch.Generator().manual_seed(seed)
+    drawn = {}
+    for name, param in model.named_parameters():
+        if param.dim() < 2:
+            continue
+        std = residual if name.endswith(("o_proj.weight", "down_proj.weight")) else config.init_std
+        drawn[name] = torch.empty_like(param).normal_(0.0, std, generator=generator)
+    return drawn
+
+
 def _check_sharded_meta_build(rank: int, world: int, port: int) -> None:
     with gloo_group(rank, world, port):
         torch.manual_seed(0)
@@ -1577,6 +1596,33 @@ class TestPackedExpertInit:
     @_LAYOUT_CASES
     def test_one_seed_gives_both_layouts_the_same_weights(self, overrides):
         _assert_same_weights(*_both_layouts(**overrides))
+
+    @_LAYOUT_CASES
+    def test_both_layouts_draw_in_module_order(self, overrides):
+        """Pins the draw order of a build without EP against weights drawn outside
+        ``init_weights``: from one seed, the unpacked layout gets them parameter by parameter
+        in ``named_parameters`` order, which puts each layer's experts after its router and
+        shared expert, expert by expert, and each packed weight holds those experts' weights,
+        transposed and stacked."""
+        unpacked, packed = _both_layouts(**overrides)
+        drawn = _drawn_in_module_order(unpacked, seed=1)
+        for model in (unpacked, packed):
+            torch.manual_seed(1)
+            init_weights(model, model.config)
+        for name, param in unpacked.named_parameters():
+            if param.dim() >= 2:
+                assert torch.equal(param, drawn[name]), name
+        for name, param in packed.named_parameters():
+            layer, _, attr = name.rpartition(".")
+            if attr in _PACKED_PROJECTIONS:
+                projection = _PACKED_PROJECTIONS[attr]
+                stacked = [
+                    drawn[f"{layer}.experts.{expert}.{projection}.weight"].t()
+                    for expert in range(param.shape[0])
+                ]
+                assert torch.equal(param, torch.stack(stacked)), name
+            elif param.dim() >= 2:
+                assert torch.equal(param, drawn[name]), name
 
     def test_a_meta_build_gets_the_same_weights(self):
         """An unsharded meta-device build: ``to_empty``, then ``init_weights_and_freqs``."""

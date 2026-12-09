@@ -1982,10 +1982,10 @@
           "TestCrossAttentionInterleaving(10)",
           "TestMoT(10)",
           "TestInitWeights(5)",
-          "TestPackedExpertInit(6)",
+          "TestPackedExpertInit(7)",
           "TestExpertParallelInit(2)"
         ],
-        "count": 88
+        "count": 89
       },
       "tests/unit/test_config.py": {
         "classes": [
