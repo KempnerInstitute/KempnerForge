@@ -1972,7 +1972,7 @@
       ]
     },
     "kempnerforge/resilience/supervisor.py": {
-      "purpose": "Supervisor for a preemptible partition: submits the training job, reads its state with sacct once per poll interval (600 s default, refuses under 60 s, FASRC's limit for a program that watches jobs), and resubmits it after PREEMPTED, NODE_FAIL or BOOT_FAIL at the first node count, stepping down through the node counts while a job stays pending past the limit; stops on completion (finished when the newest checkpoint reached train.max_steps), on any other end state, or after max_restarts; every SLURM command goes through one runner",
+      "purpose": "Supervisor for a preemptible partition: submits the training job, reads its state with sacct once per poll interval (600 s default, refuses under 60 s, FASRC's limit for a program that watches jobs), and resubmits it after PREEMPTED, NODE_FAIL or BOOT_FAIL at the first node count, stepping down through the node counts while a job stays pending past the limit; reports the run finished when a job ends in any state with the newest checkpoint at train.max_steps; short of that it stops on COMPLETED (a time-limit, SIGUSR1 or NaN stop), on any other end state, or after max_restarts; every SLURM command goes through one runner",
       "classes": {
         "Supervisor": {
           "purpose": "Supervisor(script, config_path, overrides, nodes, max_restarts=10, pending_limit_sec=3600, poll_interval_sec=600, sbatch_args=(), job_id=None, slurm=None, clock, sleep); loads the config as the worker does; refuses nodes empty or not decreasing, a poll interval under 60 s, and several node counts for a run that cannot change size (data that resumes only on the saved data-parallel size, or checkpoint.ignore_rank_state_mismatch unset); a job given as job_id is watched first and never stepped down",
@@ -2271,14 +2271,14 @@
           "TestResubmit(5)",
           "TestStepDown(4)",
           "TestMaxRestarts(3)",
-          "TestStops(11)",
+          "TestStops(17)",
           "TestPollingPolicy(8)",
           "TestFixedSize(10)",
           "TestAdoptedJob(2)",
           "TestSlurmCommands(7)",
           "TestSuperviseScript(4)"
         ],
-        "count": 54
+        "count": 60
       },
       "tests/unit/test_slurm_scripts.py": {
         "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, an srun script unless it is already set, so a lead set at submit time reaches the srun ranks but not singlenode.sh's, which keep torchrun's 30, and under each the default forced-exit timer fires before the launcher can kill the ranks",

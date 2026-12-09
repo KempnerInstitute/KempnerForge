@@ -71,13 +71,17 @@ interval and acts on it:
 | The worker | The supervisor |
 |------------|----------------|
 | waits in the queue `--pending-limit-sec` after its submission | cancels it and submits it on the next node count; the last one waits as long as it takes |
-| ends `PREEMPTED`, `NODE_FAIL` or `BOOT_FAIL` | submits it again on the first node count, up to `--max-restarts` times |
-| ends `COMPLETED` with the newest checkpoint at `train.max_steps` | stops: finished |
-| ends `COMPLETED` before `train.max_steps` | stops: the worker stopped at its time limit, on a `SIGUSR1` or on the NaN check |
+| ends in any state with the newest checkpoint at `train.max_steps` | stops: finished |
+| ends `PREEMPTED`, `NODE_FAIL` or `BOOT_FAIL` short of `train.max_steps` | submits it again on the first node count, up to `--max-restarts` times |
+| ends `COMPLETED` short of `train.max_steps` | stops: the worker stopped at its time limit, on a `SIGUSR1` or on the NaN check |
 | ends in any other state, such as `FAILED`, `OUT_OF_MEMORY`, `TIMEOUT` or `CANCELLED` | stops, naming the state and the exit code |
 
 A few details:
 
+- When the worker ends, the supervisor looks at the newest checkpoint
+  first, so a worker that saved `train.max_steps` and then failed in its
+  teardown, or was preempted, finishes the run instead of being submitted
+  again.
 - Each submission after a preemption or a node failure asks for the first
   node count again, so a run that stepped down returns to its full size
   when the queue allows. `--max-restarts` counts these resubmissions; a

@@ -319,6 +319,19 @@ class TestStops:
         assert f"ended {state}" in result.reason
         assert len(scheduler.commands("sbatch")) == 1
 
+    @pytest.mark.parametrize(
+        "state", ["FAILED", "TIMEOUT", "OUT_OF_MEMORY", "CANCELLED", "PREEMPTED", "NODE_FAIL"]
+    )
+    def test_a_run_at_max_steps_is_finished_whatever_the_end_state(self, tmp_path, state):
+        """A job that saved train.max_steps and then ended badly, as in its teardown, leaves
+        nothing to train, so it is not submitted again."""
+        supervisor, scheduler, _ = _supervise(tmp_path, [[("RUNNING", 100), state]])
+        result = supervisor.run()
+        assert result == SupervisorResult(True, result.reason, 0)
+        assert f"ended {state}" in result.reason
+        assert result.reason.endswith("is at step 100 of 100: finished")
+        assert len(scheduler.commands("sbatch")) == 1
+
     def test_a_failure_names_its_exit_code(self, tmp_path):
         supervisor, _, _ = _supervise(tmp_path, [["FAILED"]])
         assert "ended FAILED (exit code 1:0)" in supervisor.run().reason

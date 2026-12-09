@@ -7,8 +7,9 @@ checkpoint in ``checkpoint.dir`` through auto-resume (``resolve_resume_path``), 
 that checkpoint on another number of GPUs, which ``checkpoint.ignore_rank_state_mismatch``
 allows. Each submission asks for the first node count in the list; a job still pending
 ``pending_limit_sec`` after its submission is cancelled and submitted again with the next
-smaller count. The supervisor stops when the newest checkpoint reaches ``train.max_steps``,
-when the worker ends any other way, or after ``max_restarts`` resubmissions.
+smaller count. The supervisor stops when a worker ends with the newest checkpoint at
+``train.max_steps``, whatever its end state, when the worker ends any other way, or after
+``max_restarts`` resubmissions.
 
 Every SLURM command goes through one runner, ``run_slurm`` unless a test passes a fake
 scheduler. As FASRC asks of a program that submits and watches jobs, the supervisor reads job
@@ -216,6 +217,11 @@ def newest_checkpoint_step(config: JobConfig) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _exit_code(status: JobState) -> str:
+    """`` (exit code 1:0)`` for a state that has one, else nothing."""
+    return f" (exit code {status.exit_code})" if status.exit_code else ""
+
+
 @dataclass(frozen=True)
 class SupervisorResult:
     """How a supervised run ended.
@@ -247,10 +253,11 @@ class Supervisor:
     nodes. A job still waiting in the queue ``pending_limit_sec`` after its submission is
     cancelled and submitted with the next count in ``nodes``, down to the last. A job that ends
     ``PREEMPTED``, ``NODE_FAIL`` or ``BOOT_FAIL`` is submitted again at ``nodes[0]``, up to
-    ``max_restarts`` times; the step-down does not count. ``run`` stops when the job completes,
-    and reports the run finished if the newest checkpoint reached ``train.max_steps``; it also
-    stops when the job ends in any other state, failed, timed out or cancelled, and leaves the
-    run as it is.
+    ``max_restarts`` times; the step-down does not count. ``run`` reports the run finished
+    when a job ends, in any state, with the newest checkpoint at ``train.max_steps``. Short of
+    that it stops when the job completes, since a stop at the time limit, on ``SIGUSR1`` or on
+    the NaN check also ends ``COMPLETED``, and when it ends in any other state, failed, timed
+    out or cancelled, and leaves the run as it is.
 
     The config is loaded here, as the worker loads it, to read ``checkpoint.dir``,
     ``train.max_steps`` and whether the run can change size. Several node counts need
@@ -381,19 +388,31 @@ class Supervisor:
                     continue
                 if status.state in _WAITING:
                     self._step_down_if_waited(job)
-                elif status.state in _RUNNING:
+                    continue
+                if status.state in _RUNNING:
                     self._waiting_since = None
-                elif status.state == "COMPLETED":
-                    return self._completed(job, max_steps)
-                elif status.state in RESUBMIT_STATES and self.restarts < self.max_restarts:
+                    continue
+                step = newest_checkpoint_step(self._config)
+                if step is not None and step >= max_steps:
+                    ended = (
+                        "completed"
+                        if status.state == "COMPLETED"
+                        else f"ended {status.state}{_exit_code(status)}"
+                    )
+                    return self._result(
+                        True,
+                        f"Job {job.job_id} {ended} and the newest checkpoint is at step {step} "
+                        f"of {max_steps}: finished",
+                    )
+                if status.state in RESUBMIT_STATES and self.restarts < self.max_restarts:
                     self.restarts += 1
                     logger.warning(
                         f"Job {job.job_id} ended {status.state}; submitting it again "
                         f"(restart {self.restarts} of {self.max_restarts})"
                     )
                     self._submit(0)
-                else:
-                    return self._result(False, self._ended(job, status))
+                    continue
+                return self._result(False, self._ended(job, status, step, max_steps))
         except SlurmError as error:
             return self._result(
                 False,
@@ -446,38 +465,27 @@ class Supervisor:
         )
         self._submit(job.index + 1)
 
-    def _completed(self, job: _Job, max_steps: int) -> SupervisorResult:
-        """Finished when the newest checkpoint reached ``max_steps``; stopped early otherwise."""
-        step = newest_checkpoint_step(self._config)
-        if step is not None and step >= max_steps:
-            return self._result(
-                True,
-                f"Job {job.job_id} completed and the newest checkpoint is at step {step} of "
-                f"{max_steps}: finished",
+    def _ended(self, job: _Job, status: JobState, step: int | None, max_steps: int) -> str:
+        """Why a job that ended in ``status`` short of ``max_steps`` is not submitted again."""
+        if status.state == "COMPLETED":
+            at = (
+                f"with the newest checkpoint at step {step} of {max_steps}"
+                if step is not None
+                else "without a checkpoint"
             )
-        at = (
-            f"with the newest checkpoint at step {step} of {max_steps}"
-            if step is not None
-            else "without a checkpoint"
-        )
-        return self._result(
-            False,
-            f"Job {job.job_id} completed {at}: training stopped before train.max_steps (at its "
-            f"time limit, on a SIGUSR1 or on the NaN check), so the supervisor does not submit "
-            f"it again",
-        )
-
-    def _ended(self, job: _Job, status: JobState) -> str:
-        """Why a job that ended in ``status`` is not submitted again."""
-        exit_code = f" (exit code {status.exit_code})" if status.exit_code else ""
+            return (
+                f"Job {job.job_id} completed {at}: training stopped before train.max_steps (at "
+                f"its time limit, on a SIGUSR1 or on the NaN check), so the supervisor does not "
+                f"submit it again"
+            )
         if status.state in RESUBMIT_STATES:
             return (
-                f"Job {job.job_id} ended {status.state}{exit_code} after {self.restarts} "
-                f"restarts, the most max_restarts allows"
+                f"Job {job.job_id} ended {status.state}{_exit_code(status)} after "
+                f"{self.restarts} restarts, the most max_restarts allows"
             )
         return (
-            f"Job {job.job_id} ended {status.state}{exit_code}, which the supervisor does not "
-            f"submit again"
+            f"Job {job.job_id} ended {status.state}{_exit_code(status)}, which the supervisor "
+            f"does not submit again"
         )
 
     def _result(self, finished: bool, reason: str) -> SupervisorResult:
