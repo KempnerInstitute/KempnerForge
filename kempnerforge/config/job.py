@@ -360,6 +360,30 @@ class JobConfig:
                 "(embedding and output head must be on different stages)"
             )
 
+        if (
+            not self.is_vlm
+            and not self.data.datasets
+            and self.data.dataset_path
+            and self.data.hf_dataset_name
+        ):
+            raise ValueError(
+                f"Set only one of data.dataset_path = {self.data.dataset_path!r} and "
+                f"data.hf_dataset_name = {self.data.hf_dataset_name!r}: this run would train on "
+                "data.dataset_path and ignore data.hf_dataset_name. Clear one on the command "
+                "line: --data.dataset_path= to train on data.hf_dataset_name, or "
+                "--data.hf_dataset_name= to train on data.dataset_path."
+            )
+
+        if self.eval.dataset_path and self.eval.hf_dataset_name:
+            raise ValueError(
+                f"Set only one of eval.dataset_path = {self.eval.dataset_path!r} and "
+                f"eval.hf_dataset_name = {self.eval.hf_dataset_name!r}: evaluation, in the "
+                "training loop or in scripts/eval.py, would read eval.dataset_path and ignore "
+                "eval.hf_dataset_name. Clear one on the command line: --eval.dataset_path= to "
+                "evaluate on eval.hf_dataset_name, or --eval.hf_dataset_name= to evaluate on "
+                "eval.dataset_path."
+            )
+
         if self.eval.enabled and not self.eval.dataset_path and not self.eval.hf_dataset_name:
             raise ValueError(
                 "eval.enabled is True but no eval data source is configured. "
