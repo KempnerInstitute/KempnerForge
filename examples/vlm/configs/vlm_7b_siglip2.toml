@@ -16,7 +16,7 @@
 # minimum is 2244 and 2304 leaves a small headroom margin.
 #
 # Target: 4-8 GPU single node via FSDP2. Pipeline parallelism with VLM is
-# not supported on this branch (JobConfig.validate raises).
+# not supported for any arch (JobConfig.validate raises).
 #
 # Memory per GPU, measured on 4x H200 over 10 optimizer steps (full AC,
 # grad_accum_steps = 4):
