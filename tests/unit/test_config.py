@@ -794,6 +794,25 @@ class TestJobConfig:
         with pytest.raises(ValueError, match="n_heads.*divisible by.*tp"):
             config.validate(world_size=3)
 
+    def test_validate_seq_len_not_divisible_by_tp_under_sequence_parallel(self):
+        config = JobConfig(
+            train=TrainConfig(seq_len=1022),
+            distributed=DistributedConfig(tp=4, dp_shard=1),
+        )
+        assert config.model.tp_sequence_parallel
+        message = r"train.seq_len \(1022\) must be divisible by tp \(4\)"
+        with pytest.raises(ValueError, match=message):
+            config.validate(world_size=4)
+
+    def test_seq_len_need_not_split_over_tp_without_sequence_parallel(self):
+        config = JobConfig(
+            model=ModelConfig(tie_embeddings=True),
+            train=TrainConfig(seq_len=1022),
+            distributed=DistributedConfig(tp=4, dp_shard=1),
+        )
+        assert not config.model.tp_sequence_parallel
+        config.validate(world_size=4)
+
     def test_validate_passes_for_valid_config(self):
         config = JobConfig()
         config.validate(world_size=1)

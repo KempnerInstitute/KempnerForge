@@ -433,7 +433,7 @@ pattern for registering new components.
 
 ## Where to read next
 
-- [Parallelism order](parallelism-order.md) — how TP, EP, FP8, AC, and
+- [Parallelism order](parallelism-order.md): how FP8, TP, EP, AC, and
   FSDP2 are layered on top of this module tree.
 - [Data flow](data-flow.md) — the training-loop path that feeds this
   forward pass.

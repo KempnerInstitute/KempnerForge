@@ -16,7 +16,7 @@ Before any scaling decision, keep the
 exact sequence:
 
 ```
-TP → EP → [FP8] → AC → FSDP (dp_shard)
+[FP8] → TP → EP → AC → FSDP (dp_shard)
 ```
 
 Pipeline parallelism is applied separately in `training/entry.py::build_model`
@@ -236,12 +236,16 @@ doesn't compose with static pipeline stages. No workaround in
 KempnerForge today. See
 [MoE experiments § Composition caveats](moe-experiments.md#composition-caveats).
 
-### FP8 + TP
+### FP8 + TP + PP
 
-Also rejected in validation —
-[`Float8Linear`'s DTensor path is incomplete](../distributed/fp8.md#tp-incompatibility).
-You can compose FP8 with FSDP (that's the point) and FP8 with EP
-(they're orthogonal), but FP8 + TP will raise at startup.
+FP8 composes with FSDP (that's the point), with EP (they're
+orthogonal), and with TP, where the build converts to float8 before the
+TP plan and keeps the FSDP2 float8 all-gather off (see
+[FP8 § Under tensor parallelism](../distributed/fp8.md#under-tensor-parallelism)).
+FP8 with TP on pipeline stages has not been tested, so validation
+rejects it at startup, and the presets with `tp = 4` and `pp > 1`
+(`13b_32gpu_tp4_pp2`, `29b_32gpu_tp4_pp2`, `70b_32gpu_tp4_pp4`) cannot
+switch to FP8 yet.
 
 ### Chasing MFU instead of tok/s
 
