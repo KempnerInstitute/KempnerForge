@@ -1079,12 +1079,15 @@
       "functions": [
         "build_data_pipeline(config, runtime, *, tokens_per_image=None) -> DataPipeline",
         "build_eval_dataloader(config, runtime) -> DataLoader | None",
+        "broadcast_hf_eval_set(config, dataset_name, device) -> Tensor (the Hugging Face eval set rank 0 packs, on every rank, on CPU; rank 0 broadcasts its build error in place of the rows, so every rank raises at once, naming it; build_eval_dataloader and scripts/eval.py call it)",
         "build_phase_state(config, data, step) -> PhaseState",
         "check_phase_weights(config, data) (every data phase's weights against the pipeline's mixture sampler; the refusal names the phase)",
         "advance_phases(state, data, step) -> bool"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py::TestBuildDataPipeline",
+        "tests/unit/test_train_entry.py::TestEvalDataloaderBuilder",
+        "tests/unit/test_train_entry.py::TestHuggingFaceEvalSetAcrossRanks",
         "tests/unit/test_train_entry.py::TestPhaseState",
         "tests/unit/test_train_entry.py::TestAdvancePhases",
         "tests/unit/test_schedule_state.py"

@@ -41,6 +41,7 @@ from kempnerforge.distributed.utils import data_parallel_groups, get_dp_info
 from kempnerforge.metrics.logger import get_logger
 from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.training import build_loss_fn, run_eval
+from kempnerforge.training.data_pipeline import broadcast_hf_eval_set
 from kempnerforge.training.runtime import apply_flash_attention_impl, apply_matmul_precision
 
 logger = get_logger(__name__)
@@ -137,32 +138,7 @@ def main() -> None:
             token_dtype=eval_config.token_dtype,
         )
     elif eval_config.hf_dataset_name:
-        import numpy as np
-
-        from kempnerforge.data.dataset import HuggingFaceDataset
-
-        if rank == 0:
-            eval_ds = HuggingFaceDataset(
-                dataset_name=eval_config.hf_dataset_name,
-                split=eval_config.hf_dataset_split,
-                text_field=config.data.hf_dataset_text_field,
-                seq_len=tc.seq_len,
-                tokenizer_path=config.data.tokenizer_path,
-                dataset_config=eval_config.hf_dataset_config,
-            )
-            packed = torch.from_numpy(np.stack(eval_ds._packed_sequences))
-            n_seqs = torch.tensor([packed.shape[0]], device=device)
-        else:
-            n_seqs = torch.tensor([0], device=device)
-
-        if dist.is_initialized():
-            dist.broadcast(n_seqs, src=0)
-            if rank != 0:
-                packed = torch.empty(n_seqs.item(), tc.seq_len + 1, dtype=torch.long)
-            packed_gpu = packed.to(device)
-            dist.broadcast(packed_gpu, src=0)
-            packed = packed_gpu.cpu()
-            del packed_gpu
+        packed = broadcast_hf_eval_set(config, eval_config.hf_dataset_name, device)
 
         class _EvalTensorDataset(torch.utils.data.Dataset):
             def __init__(self, data: torch.Tensor) -> None:
