@@ -23,6 +23,7 @@ from kempnerforge.resilience.supervisor import (
     MIN_POLL_INTERVAL_SEC,
     MIN_SUBMIT_GAP_SEC,
     RESUBMIT_STATES,
+    JobState,
     Slurm,
     SlurmError,
     Supervisor,
@@ -37,6 +38,8 @@ CONFIG = str(ROOT / "configs" / "train" / "debug.toml")
 SCRIPT = "scripts/slurm/multinode.sh"
 POLL = DEFAULT_POLL_INTERVAL_SEC
 RESIZE = "--checkpoint.ignore_rank_state_mismatch=true"
+LIMIT_MIN = "2880"
+LIMIT_SEC = 172800
 
 
 class FakeClock:
@@ -72,8 +75,10 @@ class FakeScheduler:
 
     The n-th job ``sbatch`` submits reports the entries of ``jobs[n]``, one per ``sacct``, and
     then its last entry again. An entry is a state, or a ``(state, step)`` pair that first saves
-    a checkpoint at ``step``, as the job's training would. ``existing`` holds jobs that are in
-    the queue before any submission. ``scancel`` turns a job ``CANCELLED``, unless
+    a checkpoint at ``step``, as the job's training would, or ``(state, step, elapsed, limit)``
+    with the run time in seconds and the time limit as ``sacct`` prints it, in minutes; it is
+    otherwise 600 s into a 2880-minute limit. ``existing`` holds jobs that are in the queue
+    before any submission. ``scancel`` turns a job ``CANCELLED``, unless
     ``refuse_cancel`` says how many cancels to refuse first. A state of ``""`` prints nothing,
     as ``sacct`` does for a job its accounting has no record of.
     """
@@ -98,10 +103,14 @@ class FakeScheduler:
             job_id = argv[argv.index("--jobs") + 1]
             entries = self._jobs[job_id]
             entry = entries.pop(0) if len(entries) > 1 else entries[0]
-            state, step = entry if isinstance(entry, tuple) else (entry, None)
+            fields = entry if isinstance(entry, tuple) else (entry,)
+            state, step, elapsed, limit = (*fields, None, None, None)[:4]
             if step is not None:
                 _save(self._checkpoint_dir, step)
-            return f"{job_id}|{state}|{'1:0' if state == 'FAILED' else '0:0'}\n" if state else ""
+            exit_code = "1:0" if state == "FAILED" else "0:0"
+            elapsed = 600 if elapsed is None else elapsed
+            limit = LIMIT_MIN if limit is None else limit
+            return f"{job_id}|{state}|{exit_code}|{elapsed}|{limit}\n" if state else ""
         if argv[0] == "scancel":
             if self._refuse_cancel:
                 self._refuse_cancel -= 1
@@ -388,6 +397,61 @@ class TestStops:
         assert supervisor.run().finished
 
 
+class TestTimeLimit:
+    def test_a_job_that_completed_at_its_time_limit_is_submitted_again(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The worker saves and exits before SLURM ends it, so it completes short of
+        train.max_steps; the next job resumes and finishes the run."""
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        at_limit = ("COMPLETED", 50, LIMIT_SEC - 900, LIMIT_MIN)
+        supervisor, scheduler, _ = _supervise(
+            tmp_path, [[("RUNNING", 40), at_limit], [("COMPLETED", 100)]]
+        )
+        with caplog.at_level(logging.WARNING):
+            result = supervisor.run()
+        assert result == SupervisorResult(True, result.reason, 1)
+        assert scheduler.nodes() == [8, 8]
+        assert (
+            f"Job 100 completed at its time limit ({LIMIT_SEC - 900} s of {LIMIT_SEC} s) with the "
+            f"newest checkpoint at step 50 of 100; submitting it again (restart 1 of 10)"
+        ) in caplog.text
+
+    def test_a_job_that_completed_well_before_its_limit_stops(self, tmp_path):
+        """A stop on SIGUSR1 or on the NaN check is not submitted again."""
+        early = ("COMPLETED", 50, LIMIT_SEC - 901, LIMIT_MIN)
+        supervisor, scheduler, _ = _supervise(tmp_path, [[early]])
+        result = supervisor.run()
+        assert not result.finished
+        assert f"well before its {LIMIT_SEC} s time limit" in result.reason
+        assert len(scheduler.commands("sbatch")) == 1
+
+    @pytest.mark.parametrize("limit", ["UNLIMITED", "Partition_Limit", ""])
+    def test_a_job_whose_limit_is_unknown_stops(self, tmp_path, limit):
+        supervisor, scheduler, _ = _supervise(tmp_path, [[("COMPLETED", 50, LIMIT_SEC, limit)]])
+        result = supervisor.run()
+        assert not result.finished
+        assert "SLURM gives no time limit for it" in result.reason
+        assert len(scheduler.commands("sbatch")) == 1
+
+    def test_a_stop_at_the_time_limit_counts_against_max_restarts(self, tmp_path):
+        at_limit = ("COMPLETED", 50, LIMIT_SEC, LIMIT_MIN)
+        supervisor, scheduler, _ = _supervise(tmp_path, [[at_limit], [at_limit]], max_restarts=1)
+        result = supervisor.run()
+        assert not result.finished
+        assert result.restarts == 1
+        assert result.reason.startswith("Job 101 completed at its time limit")
+        assert result.reason.endswith("after 1 restarts, the most max_restarts allows")
+        assert len(scheduler.commands("sbatch")) == 2
+
+    def test_max_steps_wins_over_the_time_limit(self, tmp_path):
+        at_limit = ("COMPLETED", 100, LIMIT_SEC, LIMIT_MIN)
+        supervisor, scheduler, _ = _supervise(tmp_path, [[at_limit]])
+        result = supervisor.run()
+        assert result == SupervisorResult(True, result.reason, 0)
+        assert len(scheduler.commands("sbatch")) == 1
+
+
 class TestPollingPolicy:
     @pytest.mark.parametrize("seconds", [0.0, 30.0, 59.9, math.nan])
     def test_polling_more_than_once_a_minute_is_refused(self, tmp_path, seconds):
@@ -497,6 +561,18 @@ class TestAdoptedJob:
         assert [call[0] for call in scheduler.calls[:3]] == ["sacct", "sacct", "sbatch"]
         assert scheduler.nodes() == [8]
 
+    def test_a_given_job_that_completed_at_its_time_limit_is_submitted_again(self, tmp_path):
+        supervisor, scheduler, _ = _supervise(
+            tmp_path,
+            [[("COMPLETED", 100)]],
+            existing={"555": [("COMPLETED", 50, LIMIT_SEC, LIMIT_MIN)]},
+            job_id="555",
+            nodes=(8, 4),
+        )
+        result = supervisor.run()
+        assert result == SupervisorResult(True, result.reason, 1)
+        assert scheduler.nodes() == [8]
+
     def test_a_given_job_is_not_stepped_down(self, tmp_path):
         """The supervisor did not choose its size, so it waits for it."""
         supervisor, scheduler, _ = _supervise(
@@ -542,6 +618,15 @@ class TestSlurmCommands:
         assert (state.state, state.exit_code) == ("CANCELLED", "0:15")
         assert calls[0][:3] == ["sacct", "--jobs", "42"]
         assert "--allocations" in calls[0]
+
+    def test_sacct_reads_the_run_time_and_the_time_limit(self):
+        calls = []
+        printed = "42|COMPLETED|0:0|172740|2880\n"
+        state = Slurm(lambda argv: calls.append(list(argv)) or printed).state("42")
+        assert state == JobState("COMPLETED", "0:0", 172740, 172800)
+        assert "--format=JobID,State,ExitCode,ElapsedRaw,TimelimitRaw" in calls[0]
+        unlimited = Slurm(lambda argv: "42|COMPLETED|0:0|172740|UNLIMITED\n").state("42")
+        assert unlimited == JobState("COMPLETED", "0:0", 172740, None)
 
     def test_sacct_without_a_record_gives_none(self):
         assert Slurm(lambda argv: "").state("42") is None

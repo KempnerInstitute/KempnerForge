@@ -2,14 +2,14 @@
 
 A ``Supervisor`` runs on a long-lived CPU allocation. It submits the training job (the
 worker), reads the worker's state from ``sacct`` once per poll interval, and when the worker
-ends preempted or on a node failure, submits it again. The new job resumes from the newest
-checkpoint in ``checkpoint.dir`` through auto-resume (``resolve_resume_path``), and DCP loads
-that checkpoint on another number of GPUs, which ``checkpoint.ignore_rank_state_mismatch``
-allows. Each submission asks for the first node count in the list; a job still pending
-``pending_limit_sec`` after its submission is cancelled and submitted again with the next
-smaller count. The supervisor stops when a worker ends with the newest checkpoint at
-``train.max_steps``, whatever its end state, when the worker ends any other way, or after
-``max_restarts`` resubmissions.
+ends preempted, on a node failure or at its own time limit, submits it again. The new job
+resumes from the newest checkpoint in ``checkpoint.dir`` through auto-resume
+(``resolve_resume_path``), and DCP loads that checkpoint on another number of GPUs, which
+``checkpoint.ignore_rank_state_mismatch`` allows. Each submission asks for the first node count
+in the list; a job still pending ``pending_limit_sec`` after its submission is cancelled and
+submitted again with the next smaller count. The supervisor stops when a worker ends with the
+newest checkpoint at ``train.max_steps``, whatever its end state, when the worker ends any
+other way, or after ``max_restarts`` resubmissions.
 
 Every SLURM command goes through one runner, ``run_slurm`` unless a test passes a fake
 scheduler. As FASRC asks of a program that submits and watches jobs, the supervisor reads job
@@ -35,9 +35,26 @@ from kempnerforge.resilience.elastic import resolve_resume_path
 logger = logging.getLogger(__name__)
 
 MIN_POLL_INTERVAL_SEC = 60.0
+"""The shortest poll interval, FASRC's limit for ``sacct`` in a program that watches jobs."""
+
 DEFAULT_POLL_INTERVAL_SEC = 600.0
+"""The poll interval unless one is given: FASRC's every 10 minutes or so."""
+
 MIN_SUBMIT_GAP_SEC = 1.0
+"""The least time from one ``sbatch`` returning to the next starting; FASRC asks for 0.5 to 1 s."""
+
 RESUBMIT_STATES = frozenset({"PREEMPTED", "NODE_FAIL", "BOOT_FAIL"})
+"""End states after which the job is submitted again: a preemption or a failed node."""
+
+TIME_LIMIT_MARGIN_SEC = 900.0
+"""How close to its time limit a job must end to count as stopped by that limit.
+
+A job that completes short of ``train.max_steps`` within this margin of its limit is submitted
+again, like a preempted one. ``scripts/slurm/multinode.sh`` asks for its ``SIGTERM`` 120 s before
+the limit, which SLURM may send up to 60 s early, and the worker then finishes its step and
+writes its emergency checkpoint, so 15 minutes leaves room for a slow save. A ``SIGUSR1`` or NaN
+stop that falls inside the margin is submitted again too, within ``max_restarts``.
+"""
 
 _WAITING = frozenset({"PENDING", "REQUEUED", "REQUEUE_FED", "REQUEUE_HOLD"})
 _RUNNING = frozenset(
@@ -96,10 +113,25 @@ def run_slurm(argv: Sequence[str]) -> str:
 
 @dataclass(frozen=True)
 class JobState:
-    """A job's state as ``sacct`` reports it, such as ``PENDING``, and its exit code, ``1:0``."""
+    """A job's state as ``sacct`` reports it, such as ``PENDING``, and its exit code, ``1:0``.
+
+    ``elapsed_sec`` and ``limit_sec`` are the job's run time and time limit in seconds, None
+    when ``sacct`` gives no number, as for an ``UNLIMITED`` or ``Partition_Limit`` limit.
+    """
 
     state: str
     exit_code: str = ""
+    elapsed_sec: int | None = None
+    limit_sec: int | None = None
+
+    def at_time_limit(self) -> bool:
+        """Whether the job ended within ``TIME_LIMIT_MARGIN_SEC`` of its time limit.
+
+        False when the run time or the limit is unknown.
+        """
+        if self.elapsed_sec is None or self.limit_sec is None:
+            return False
+        return self.elapsed_sec >= self.limit_sec - TIME_LIMIT_MARGIN_SEC
 
 
 class Slurm:
@@ -168,13 +200,19 @@ class Slurm:
                 "--allocations",
                 "--noheader",
                 "--parsable2",
-                "--format=JobID,State,ExitCode",
+                "--format=JobID,State,ExitCode,ElapsedRaw,TimelimitRaw",
             ]
         )
         for line in printed.splitlines():
-            fields = line.strip().split("|")
-            if len(fields) >= 2 and fields[0] == job_id and fields[1].strip():
-                return JobState(fields[1].split()[0], fields[2] if len(fields) > 2 else "")
+            fields = [*line.strip().split("|"), "", "", ""]
+            if fields[0] == job_id and fields[1].strip():
+                limit = _number(fields[4])
+                return JobState(
+                    fields[1].split()[0],
+                    fields[2],
+                    _number(fields[3]),
+                    limit * 60 if limit is not None else None,
+                )
         return None
 
     def cancel(self, job_id: str) -> None:
@@ -222,6 +260,37 @@ def _exit_code(status: JobState) -> str:
     return f" (exit code {status.exit_code})" if status.exit_code else ""
 
 
+def _number(text: str) -> int | None:
+    """``text`` as a whole number, None when it is not one, such as ``UNLIMITED``."""
+    text = text.strip()
+    return int(text) if text.isdigit() else None
+
+
+def _newest(step: int | None, max_steps: int) -> str:
+    """The newest checkpoint against ``max_steps``, for a message."""
+    return (
+        f"the newest checkpoint at step {step} of {max_steps}"
+        if step is not None
+        else "no checkpoint"
+    )
+
+
+def _resubmit_reason(status: JobState, step: int | None, max_steps: int) -> str | None:
+    """Why a job that ended short of ``max_steps`` is submitted again, None when it is not.
+
+    A preemption or a failed node, or a completion within ``TIME_LIMIT_MARGIN_SEC`` of the job's
+    time limit, which the worker reaches by saving and exiting before SLURM ends it.
+    """
+    if status.state in RESUBMIT_STATES:
+        return f"ended {status.state}"
+    if status.state == "COMPLETED" and status.at_time_limit():
+        return (
+            f"completed at its time limit ({status.elapsed_sec} s of {status.limit_sec} s) with "
+            f"{_newest(step, max_steps)}"
+        )
+    return None
+
+
 @dataclass(frozen=True)
 class SupervisorResult:
     """How a supervised run ended.
@@ -252,12 +321,13 @@ class Supervisor:
     from the newest checkpoint in its ``checkpoint.dir``. A submission asks for ``nodes[0]``
     nodes. A job still waiting in the queue ``pending_limit_sec`` after its submission is
     cancelled and submitted with the next count in ``nodes``, down to the last. A job that ends
-    ``PREEMPTED``, ``NODE_FAIL`` or ``BOOT_FAIL`` is submitted again at ``nodes[0]``, up to
-    ``max_restarts`` times; the step-down does not count. ``run`` reports the run finished
-    when a job ends, in any state, with the newest checkpoint at ``train.max_steps``. Short of
-    that it stops when the job completes, since a stop at the time limit, on ``SIGUSR1`` or on
-    the NaN check also ends ``COMPLETED``, and when it ends in any other state, failed, timed
-    out or cancelled, and leaves the run as it is.
+    ``PREEMPTED``, ``NODE_FAIL`` or ``BOOT_FAIL`` is submitted again at ``nodes[0]``, and so is
+    one that completes within ``TIME_LIMIT_MARGIN_SEC`` of its time limit, up to
+    ``max_restarts`` times in all; the step-down does not count. ``run`` reports the run
+    finished when a job ends, in any state, with the newest checkpoint at ``train.max_steps``.
+    Short of that it stops when the job completes well before its time limit, on ``SIGUSR1`` or
+    on the NaN check, or with a limit ``sacct`` gives no number for, and when it ends in any
+    other state, failed, timed out or cancelled, and leaves the run as it is.
 
     The config is loaded here, as the worker loads it, to read ``checkpoint.dir``,
     ``train.max_steps`` and whether the run can change size. Several node counts need
@@ -269,7 +339,8 @@ class Supervisor:
         config_path: The training config, the script's first argument.
         overrides: Config overrides (``--section.key=value``), the script's other arguments.
         nodes: The node counts to ask for, largest first, each once.
-        max_restarts: How many times to resubmit after a preemption or a node failure.
+        max_restarts: How many times to resubmit after a preemption, a node failure or a stop
+            at the time limit.
         pending_limit_sec: How long a job may wait in the queue before the step-down.
         poll_interval_sec: Seconds between two reads of the job's state, at least
             ``MIN_POLL_INTERVAL_SEC``.
@@ -404,15 +475,22 @@ class Supervisor:
                         f"Job {job.job_id} {ended} and the newest checkpoint is at step {step} "
                         f"of {max_steps}: finished",
                     )
-                if status.state in RESUBMIT_STATES and self.restarts < self.max_restarts:
-                    self.restarts += 1
-                    logger.warning(
-                        f"Job {job.job_id} ended {status.state}; submitting it again "
-                        f"(restart {self.restarts} of {self.max_restarts})"
+                why = _resubmit_reason(status, step, max_steps)
+                if why is None:
+                    return self._result(False, self._ended(job, status, step, max_steps))
+                if self.restarts >= self.max_restarts:
+                    code = _exit_code(status) if status.state != "COMPLETED" else ""
+                    return self._result(
+                        False,
+                        f"Job {job.job_id} {why}{code} after {self.restarts} restarts, the most "
+                        f"max_restarts allows",
                     )
-                    self._submit(0)
-                    continue
-                return self._result(False, self._ended(job, status, step, max_steps))
+                self.restarts += 1
+                logger.warning(
+                    f"Job {job.job_id} {why}; submitting it again (restart {self.restarts} of "
+                    f"{self.max_restarts})"
+                )
+                self._submit(0)
         except SlurmError as error:
             return self._result(
                 False,
@@ -467,25 +545,22 @@ class Supervisor:
 
     def _ended(self, job: _Job, status: JobState, step: int | None, max_steps: int) -> str:
         """Why a job that ended in ``status`` short of ``max_steps`` is not submitted again."""
-        if status.state == "COMPLETED":
-            at = (
-                f"with the newest checkpoint at step {step} of {max_steps}"
-                if step is not None
-                else "without a checkpoint"
-            )
+        if status.state != "COMPLETED":
             return (
-                f"Job {job.job_id} completed {at}: training stopped before train.max_steps (at "
-                f"its time limit, on a SIGUSR1 or on the NaN check), so the supervisor does not "
-                f"submit it again"
+                f"Job {job.job_id} ended {status.state}{_exit_code(status)}, which the "
+                f"supervisor does not submit again"
             )
-        if status.state in RESUBMIT_STATES:
+        at = _newest(step, max_steps)
+        if status.elapsed_sec is None or status.limit_sec is None:
             return (
-                f"Job {job.job_id} ended {status.state}{_exit_code(status)} after "
-                f"{self.restarts} restarts, the most max_restarts allows"
+                f"Job {job.job_id} completed with {at}, and SLURM gives no time limit for it, "
+                f"so the supervisor cannot tell a stop at that limit from one on a SIGUSR1 or "
+                f"on the NaN check and does not submit it again"
             )
         return (
-            f"Job {job.job_id} ended {status.state}{_exit_code(status)}, which the supervisor "
-            f"does not submit again"
+            f"Job {job.job_id} completed with {at} after {status.elapsed_sec} s, well before "
+            f"its {status.limit_sec} s time limit: it stopped on a SIGUSR1 or on the NaN "
+            f"check, so the supervisor does not submit it again"
         )
 
     def _result(self, finished: bool, reason: str) -> SupervisorResult:

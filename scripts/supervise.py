@@ -68,7 +68,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-restarts",
         type=int,
         default=10,
-        help="resubmissions after a preemption or a node failure (default 10)",
+        help="resubmissions after a preemption, a node failure or a stop at the time limit "
+        "(default 10)",
     )
     parser.add_argument(
         "--pending-limit-sec",

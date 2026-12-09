@@ -55,9 +55,14 @@ Its log tells the story of the run:
 INFO Submitted job 4100 on 8 nodes
 WARNING Job 4100 waited 3600 s for 8 nodes, past the 3600 s limit: cancelled it, asking for 4 instead
 INFO Submitted job 4101 on 4 nodes
+INFO Auto-resume: found latest checkpoint at /path/to/KempnerForge/checkpoints/7b/step_21000
 WARNING Job 4101 ended PREEMPTED; submitting it again (restart 1 of 20)
 INFO Submitted job 4102 on 8 nodes
-INFO Job 4102 completed and the newest checkpoint is at step 50000 of 50000: finished
+INFO Auto-resume: found latest checkpoint at /path/to/KempnerForge/checkpoints/7b/step_38000
+WARNING Job 4102 completed at its time limit (172740 s of 172800 s) with the newest checkpoint at step 38000 of 50000; submitting it again (restart 2 of 20)
+INFO Submitted job 4103 on 8 nodes
+INFO Auto-resume: found latest checkpoint at /path/to/KempnerForge/checkpoints/7b/step_50000
+INFO Job 4103 completed and the newest checkpoint is at step 50000 of 50000: finished
 ```
 
 The supervisor exits with status 0 when the newest checkpoint reaches
@@ -73,7 +78,8 @@ interval and acts on it:
 | waits in the queue `--pending-limit-sec` after its submission | cancels it and submits it on the next node count; the last one waits as long as it takes |
 | ends in any state with the newest checkpoint at `train.max_steps` | stops: finished |
 | ends `PREEMPTED`, `NODE_FAIL` or `BOOT_FAIL` short of `train.max_steps` | submits it again on the first node count, up to `--max-restarts` times |
-| ends `COMPLETED` short of `train.max_steps` | stops: the worker stopped at its time limit, on a `SIGUSR1` or on the NaN check |
+| ends `COMPLETED` short of `train.max_steps` within 15 minutes of its time limit | submits it again on the first node count, as a restart (see [Time limits](#time-limits)) |
+| ends `COMPLETED` short of `train.max_steps` earlier, or with no time limit `sacct` gives a number for | stops: the worker stopped on a `SIGUSR1` or on the NaN check |
 | ends in any other state, such as `FAILED`, `OUT_OF_MEMORY`, `TIMEOUT` or `CANCELLED` | stops, naming the state and the exit code |
 
 A few details:
@@ -82,10 +88,10 @@ A few details:
   first, so a worker that saved `train.max_steps` and then failed in its
   teardown, or was preempted, finishes the run instead of being submitted
   again.
-- Each submission after a preemption or a node failure asks for the first
-  node count again, so a run that stepped down returns to its full size
-  when the queue allows. `--max-restarts` counts these resubmissions; a
-  step-down does not count.
+- Each submission after a preemption, a node failure or a stop at the time
+  limit asks for the first node count again, so a run that stepped down
+  returns to its full size when the queue allows. `--max-restarts` counts
+  these resubmissions; a step-down does not count.
 - The step-down happens at the first check after the limit, so with the
   default poll interval up to 10 minutes after it.
 - The supervisor passes `--nodes` and `--no-requeue` to `sbatch` after your
@@ -164,6 +170,27 @@ and the supervisor does:
   purges old files there, and changing their times to keep them from the
   purge is not allowed. Copy a checkpoint you want to keep to lab storage.
 
+## Time limits
+
+A worker that reaches its time limit saves its emergency checkpoint and
+exits before SLURM ends it (see [SLURM preemption](slurm-preemption.md)),
+so its job ends `COMPLETED` short of `train.max_steps`. The supervisor reads
+the job's run time and time limit (`ElapsedRaw` and `TimelimitRaw`) in the
+same `sacct` call as its state. A job that completed within 15 minutes of
+its limit (`TIME_LIMIT_MARGIN_SEC`) is submitted again on the first node
+count, as a restart, so a run longer than the worker's time limit goes on
+job after job; `scripts/slurm/multinode.sh` asks for 48 hours.
+
+A job that completed earlier stopped on a `SIGUSR1` or on the NaN check, and
+the supervisor stops, as it does when `sacct` gives the limit as no number,
+such as `UNLIMITED`. The rule cannot tell those stops from a stop at the
+limit when they fall in its last 15 minutes: such a job is submitted again
+too, within `--max-restarts`. A worker whose emergency save does not finish
+before the limit ends `FAILED` or `TIMEOUT`, and the supervisor stops. A
+launch script that asks for its shutdown signal more than 15 minutes before
+the limit, rather than the 120 seconds the shipped scripts ask for, ends
+outside the margin and stops the supervisor.
+
 ## Restarting the supervisor
 
 The supervisor keeps its state in memory. When its own job ends, at its
@@ -180,22 +207,15 @@ submit a second worker on the same checkpoint directory while the first
 one runs. It does not step down a job given with `--job-id`, since it did
 not choose that job's size, and its count of restarts starts at 0.
 
-A worker that reaches its time limit ends `COMPLETED` before
-`train.max_steps` once its emergency checkpoint is saved (see
-[SLURM preemption](slurm-preemption.md)), and in another state, such as
-`FAILED` or `TIMEOUT`, when the save does not finish in time. The
-supervisor stops either way, since SLURM's record does not tell a stop at
-the time limit from one on `SIGUSR1` or on the NaN check. Give the worker the
-partition's longest time limit, for example with
-`--sbatch-arg=--time=3-00:00:00`, and start the supervisor again to go on
-from the checkpoint.
-
 ## Stopping a supervised run
 
 Stop the worker as usual, `scancel --signal=USR1 <job>` for a checkpoint
 first (see [SLURM preemption § SIGUSR1](slurm-preemption.md#sigusr1)). It
 ends `COMPLETED` before `train.max_steps`, or `CANCELLED` after a plain
-`scancel`, and the supervisor stops without submitting it again.
+`scancel`, and the supervisor stops without submitting it again. A
+`SIGUSR1` stop in the last 15 minutes of the job's time limit looks like a
+stop at the limit and is submitted again (see [Time limits](#time-limits)),
+so in that window cancel the supervisor's own job first.
 
 ## Options
 
@@ -205,7 +225,7 @@ ends `COMPLETED` before `train.max_steps`, or `CANCELLED` after a plain
 | `CONFIG` | | training config; the arguments after it are config overrides for every job |
 | `--nodes` | required | node counts to ask for, largest first, such as `8,4,2` |
 | `--pending-limit-sec` | 3600 | how long a job may wait in the queue before the next smaller size |
-| `--max-restarts` | 10 | resubmissions after a preemption or a node failure |
+| `--max-restarts` | 10 | resubmissions after a preemption, a node failure or a stop at the time limit |
 | `--poll-interval-sec` | 600 | seconds between checks of the worker's state, at least 60 |
 | `--sbatch-arg` | none | an `sbatch` option for every worker job, such as `--sbatch-arg=--partition=<name>`; repeat it for more |
 | `--job-id` | none | a worker job to watch first instead of submitting one |
