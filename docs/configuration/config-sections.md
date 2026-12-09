@@ -108,11 +108,15 @@ The MoE fields are a table of their own, `ModelConfig.moe`: `[model.moe]` in TOM
 
 The flat keys these fields had under `[model]` before, `num_experts` and
 `moe_<field>` such as `moe_top_k`, still load from a TOML, the command line or a
-saved config, with one `FutureWarning` that names each key's new name. A TOML or a
-command line that sets a field both ways, to different values, is refused. In Python,
+saved config, with one `FutureWarning` that names each key's new name. In Python,
 `ModelConfig(num_experts=8, moe_top_k=2)` and reads such as `config.moe_top_k` keep
 working with a `DeprecationWarning`; assigning to an old name raises
-`AttributeError`. These names will be removed in a later release.
+`AttributeError`. A TOML, a command line or a keyword call that sets a field both
+ways, to different values, is refused. That includes
+`dataclasses.replace(config, num_experts=8)` whenever `config.moe.num_experts`
+differs, since `replace` passes the current `moe` along with the old keyword; write
+`dataclasses.replace(config, moe=dataclasses.replace(config.moe, num_experts=8))`
+instead. These names will be removed in a later release.
 
 ## `[train]`: `TrainConfig`
 
