@@ -6,9 +6,11 @@ tensorwise scaling. FP8 is a compute mode, not a storage dtype: master
 weights stay in bf16, or fp32 with `train.fp32_master_weights = true`.
 
 Entry point:
-[`apply_float8(model, enable_fsdp_float8_all_gather=True)`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/parallel.py)
+[`apply_float8(model, enable_fsdp_float8_all_gather=None, *, tp=1)`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/parallel.py)
 from `kempnerforge/distributed/parallel.py`. Gated by
-`TrainConfig.mixed_precision = "fp8"`.
+`TrainConfig.mixed_precision = "fp8"`. FP8 trains with FSDP2, with
+tensor parallelism, or with both; see
+[Under tensor parallelism](#under-tensor-parallelism).
 
 ## What gets converted
 
@@ -19,10 +21,16 @@ which modules to convert (simplified here; the real one also counts the
 startup warning):
 
 ```python
+split = tp_shard_dims(model) if tp > 1 else {}   # weight dim TP splits, by Linear name
+
 def _filter_fn(module, fqn):
     if "experts" in fqn or "shared_expert" in fqn or "router" in fqn:
         return False
-    return module.in_features % 16 == 0 and module.out_features % 16 == 0
+    parts = [1, 1]                                 # (out_features, in_features)
+    if fqn in split:
+        parts[split[fqn]] = tp
+    shape = (module.out_features, module.in_features)
+    return all(size % (16 * n) == 0 for size, n in zip(shape, parts))
 ```
 
 `apply_float8` hands this filter to torchao through `_keep_tied_head`,
@@ -36,7 +44,7 @@ So the converted set is:
 | Attention `q_proj`, `k_proj`, `v_proj`, `o_proj` | yes | Standard `Linear` call path |
 | Dense MLP `gate_proj`, `up_proj`, `down_proj` | yes | Standard `Linear` call path |
 | Final `output_head.proj` | yes | Standard `Linear` call path |
-| A `Linear` from the three rows above with `in_features` or `out_features` not a multiple of 16 | **no** | `torch._scaled_mm` rejects it; kept in bf16 and named in a startup warning |
+| A `Linear` from the three rows above with `in_features` or `out_features` not a multiple of 16, or, under tensor parallelism, a shard on each rank that is not | **no** | `torch._scaled_mm` rejects it; kept in bf16 and named in a startup warning |
 | MoE `experts.*.{gate,up,down}_proj` | **no** | Bypass — uses `torch._grouped_mm` |
 | `shared_expert.*` | **no** | By convention, to match the routed experts (a plain `Linear` call path) |
 | `router.gate` | **no** | Small output dim, not compute-bound |
@@ -75,6 +83,19 @@ keeps such a `Linear` in bf16, and `apply_float8` logs one warning that
 names each kept layer with its shape and count, for example
 `layers.*.attention.k_proj (8x64) x32`.
 
+Under tensor parallelism the rule applies to each rank's shard of the
+weight. `apply_float8(model, tp=...)` reads which `Linear`s the TP plan
+splits from `tp_shard_dims`: a column-parallel one (`q_proj`, `k_proj`,
+`v_proj`, `gate_proj`, `up_proj`, and the output head under
+SequenceParallel) holds `out_features / tp` rows on each rank, and a
+row-parallel one (`o_proj`, `down_proj`) `in_features / tp` columns. So
+that dimension must be a multiple of `16 * tp`. A `Linear` that is not
+stays in bf16, and the warning shows its shard too, for example
+`layers.*.attention.k_proj (16x64, 8x64 per TP rank) x32`, or `split
+unevenly over 3 TP ranks` for a dimension `tp` does not divide. A
+`Linear` the plan leaves whole, such as the output head without
+SequenceParallel, is checked whole.
+
 Config validation rejects the two cases the filter cannot fix (see
 [Validation rules § FP8 geometry](../configuration/validation-rules.md#fp8-geometry)):
 `model.dim` not a multiple of 16, where no layer could convert, and, in
@@ -101,54 +122,73 @@ of conversion instead and logs an info line that says so.
 ## `enable_fsdp_float8_all_gather`
 
 ```python
-apply_float8(model, enable_fsdp_float8_all_gather=True)  # default
+apply_float8(model)          # default None: on without TP, off with tp > 1
 ```
 
 With this flag, FSDP2's all-gather communicates **FP8** weights
 instead of bf16 — halves the all-gather bandwidth per layer. The
 scale factors travel separately in a second tensor.
 
-Default is `True` when FP8 is enabled. `build_parallel_model`
-currently hard-codes the default (see
+The default, `None`, turns it on when FP8 is enabled without tensor
+parallelism and off with it. `build_parallel_model` passes only the
+TP degree, so it gets that default (see
 [`parallel.py` § apply_float8](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/parallel.py)).
 
-### TP incompatibility
+### Under tensor parallelism
 
-```python
-# Must be False when TP is active — the float8 weight wrapper calls
-# aten.is_pinned on DTensors, which has no sharding strategy yet.
-```
+`build_parallel_model` converts the model to float8 on the meta device,
+**before** `apply_tensor_parallel`, so the TP plan finds each
+`Float8Linear`, and passes `tp` so the shape check reads each rank's
+shard (see
+[Exclusion rules](#exclusion-rules)). The TP plan then gives each
+converted projection torchao's `Float8ColwiseParallel` or
+`Float8RowwiseParallel`, with the layouts of the plain style it
+replaces, and keeps the plain style for a projection left in bf16.
+These styles cast a projection's input to float8 before it is
+redistributed, so under SequenceParallel the all-gather of the
+sequence-sharded input moves float8 values, and they cast the gradient
+of the projection's output in the backward. See
+[Tensor parallelism § FP8](tensor-parallelism.md#fp8).
 
-Config validation rejects `train.mixed_precision = "fp8"` with
-`distributed.tp > 1` (`JobConfig.validate`), so a TP + FP8 run stops at
-startup. The reason in the error is that torchao's `Float8Linear` does
-not compose with the DTensor sharding the TP plan applies. The comment
-above, from the `apply_float8` docstring, records a second problem, in
-the float8 all-gather. Turning off `enable_fsdp_float8_all_gather` is
-not a workaround: the config check rejects the combination either way.
+The FSDP2 float8 all-gather stays off under tensor parallelism, and
+`apply_float8(model, enable_fsdp_float8_all_gather=True, tp=2)` raises a
+`ValueError`. Unless torchao's `precompute_float8_dynamic_scale_for_fsdp`
+runs after each optimizer step, which the training loop does not do,
+the float8 all-gather reduces a weight's amax over the FSDP mesh only,
+so under tensor parallelism each TP rank casts its shard with a scale
+of its own instead of the weight's tensorwise scale. In a gloo CPU
+check with torch 2.14 and torchao 0.18 (`dp_shard = 2, tp = 2`), that
+put the losses about 0.01 apart from the unsharded float8 model's by
+the second step; with the all-gather off, or on with that function
+called before each step, the two matched to within 1e-6, and without
+TP the float8 all-gather matched exactly. Calling it in the training
+loop would let the all-gather run under TP.
 
-See [Validation rules](../configuration/validation-rules.md) (the
-**FP8 + TP** section) for the config-level check.
+Config validation refuses FP8 with tensor parallelism on pipeline
+stages, which has not been tested; FP8 with either alone passes (see
+[Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp)).
 
 ## Application order
 
-FP8 conversion runs **after** TP / EP and **before** AC / FSDP2. In
-practice TP is off whenever FP8 is on (see
-[TP incompatibility](#tp-incompatibility)):
+FP8 conversion runs **first**, before TP / EP and AC / FSDP2:
 
 ```
+apply_float8(model, tp=tp)          # ← here
 apply_tensor_parallel(model, mesh)
 apply_expert_parallel(model, mesh)
-apply_float8(model)                 # ← here
 apply_ac(model, ac_mode)
 apply_fsdp2(model, mesh, ...)
 ```
 
-Rationale: AC needs to recompute through `Float8Linear.forward` (not
-the plain `Linear` it replaced), and FSDP2 needs to know each
-parameter's true dtype (FP8 for converted Linears, bf16 for the
-rest). See [Parallelism order](../architecture/parallelism-order.md)
-(the **Float8 before AC and FSDP** section).
+Rationale: the TP plan picks torchao's float8 styles for the
+`Float8Linear`s it finds, and converting after TP would replace the
+modules `parallelize_module` had already given their input and output
+hooks. Expert parallelism never touches a `Linear` that FP8 converts.
+AC needs to recompute through `Float8Linear.forward` (not the plain
+`Linear` it replaced), and FSDP2 needs to know each parameter's true
+dtype (FP8 for converted Linears, bf16 for the rest). See
+[Parallelism order](../architecture/parallelism-order.md) (the
+**Float8 first** section).
 
 ## Master weights vs compute dtype
 
@@ -239,9 +279,9 @@ different `mixed_precision` to transition phases.
 - [FSDP2 § Mixed precision policy](fsdp2.md#mixed-precision-policy) —
   how `MixedPrecisionPolicy` interacts with FP8 (it doesn't — FSDP2
   sees FP8 as bf16 with an attached scale).
-- [Tensor parallelism](tensor-parallelism.md): the TP plan, which FP8
-  does not run with yet.
+- [Tensor parallelism § FP8](tensor-parallelism.md#fp8): the float8
+  styles the TP plan gives converted projections.
 - [Parallelism order](../architecture/parallelism-order.md) (see
-  **Float8 before AC and FSDP**) — why FP8 runs between EP and AC.
-- [Validation rules](../configuration/validation-rules.md) (see
-  **FP8 + TP**) — the config-level `tp > 1 + fp8` check.
+  **Float8 first**): why FP8 runs before TP.
+- [Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp):
+  the config-level check that refuses FP8 with TP on pipeline stages.

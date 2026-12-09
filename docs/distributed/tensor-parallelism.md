@@ -148,6 +148,37 @@ storage afterward.
 
 The sequence is in [FSDP2 § Application order](fsdp2.md#application-order-inside-build_parallel_model).
 
+## FP8
+
+With `train.mixed_precision = "fp8"`, `apply_float8(model, tp=tp)`
+converts the meta-device model's `Linear` layers to torchao's
+`Float8Linear` **before** `apply_tensor_parallel` runs. The plan builders
+then give each converted projection `Float8ColwiseParallel` in place of
+`ColwiseParallel`, or `Float8RowwiseParallel` in place of
+`RowwiseParallel`, with the same input and output layouts
+(`_with_float8_styles`), and keep the plain style for a projection left in
+bf16. That covers the block, cross-attention and output-head plans.
+
+The float8 styles cast a projection's input to float8 before it is
+redistributed, so under SequenceParallel each projection's all-gather of
+its sequence-sharded input moves float8 values, half the bytes of bf16,
+and they cast the gradient of the projection's output in the backward.
+Each tensor is cast with one scale computed over the whole tensor, not
+per shard, so the sharded model trains as the unsharded float8 model
+does; the CPU tests compare their losses over three steps to within
+1e-4.
+
+`torch._scaled_mm` needs both dimensions of each rank's shard to be
+multiples of 16. `apply_float8` reads which `Linear`s the plan splits, and
+along which dimension, from `tp_shard_dims`, and keeps a `Linear` whose
+shard is not aligned in bf16, with a startup warning that shows the
+shard, such as
+`layers.*.attention.k_proj (16x64, 8x64 per TP rank) x32` (see
+[FP8 § Exclusion rules](fp8.md#exclusion-rules)). The FSDP2 float8
+all-gather stays off under TP, and `JobConfig.validate` refuses FP8 with
+TP on pipeline stages, which has not been tested (see
+[FP8 § Under tensor parallelism](fp8.md#under-tensor-parallelism)).
+
 ## Head divisibility
 
 `n_heads % tp == 0` and `n_kv_heads % tp == 0` are required —
@@ -225,6 +256,7 @@ The rule of thumb and supporting benchmarks are in
 - [FSDP2](fsdp2.md) — runs after TP and shards the remaining params.
 - [Expert parallelism](expert-parallelism.md) — what happens to MoE
   experts (TP replicates, EP shards).
+- [FP8](fp8.md#under-tensor-parallelism): FP8 training under TP.
 - [Parallelism order](../architecture/parallelism-order.md) — the
   full sequence with reasoning.
 - [Configuration § Validation rules](../configuration/validation-rules.md#tensor-parallel-head-divisibility) —
