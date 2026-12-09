@@ -420,7 +420,7 @@ class Supervisor:
         self._sleep = sleep
         self._job = _Job(job_id, None) if job_id is not None else None
         self._waiting_since: float | None = None
-        self._cancel_tried: str | None = None
+        self._stepping_down_to: int | None = None
         self._last_state_at = clock()
 
     @property
@@ -468,7 +468,7 @@ class Supervisor:
                     continue
                 if status.state in _RUNNING:
                     self._waiting_since = None
-                    self._cancel_tried = None
+                    self._stepping_down_to = None
                     continue
                 step = newest_checkpoint_step(self._config)
                 if step is not None and step >= max_steps:
@@ -513,7 +513,7 @@ class Supervisor:
         job_id = self._slurm.submit(self.script, self._script_args, nodes, self.sbatch_args)
         self._job = _Job(job_id, index)
         self._waiting_since = self._last_state_at = self._clock()
-        self._cancel_tried = None
+        self._stepping_down_to = None
         logger.info(f"Submitted job {job_id} on {nodes} node{'s' if nodes > 1 else ''}")
 
     def _read_state(self, job: _Job) -> JobState | None:
@@ -538,7 +538,7 @@ class Supervisor:
         waited = now - self._waiting_since
         if job.index is None or job.index + 1 >= len(self.nodes) or waited < self.pending_limit_sec:
             return
-        self._cancel_tried = job.job_id
+        self._stepping_down_to = job.index + 1
         try:
             self._slurm.cancel(job.job_id)
         except SlurmError as error:
@@ -558,17 +558,19 @@ class Supervisor:
         """Submit on fewer nodes a job that reads ``CANCELLED`` after its step-down's cancel.
 
         The ``scancel`` reported an error, but SLURM cancelled the job: only the reply was lost.
-        A job seen running since then was not cancelled by it, and does not count.
+        The step-down records the node count it asks for when it tries the cancel, which it does
+        only for a job it submitted that has a smaller count to go to, and forgets it when it
+        submits a job or sees this one running: a job seen running since then was not cancelled
+        by it.
         """
-        if status.state != "CANCELLED" or job.job_id != self._cancel_tried:
-            return False
-        if job.index is None or job.index + 1 >= len(self.nodes):
+        following = self._stepping_down_to
+        if status.state != "CANCELLED" or following is None:
             return False
         logger.warning(
             f"Job {job.job_id} is cancelled, by the step-down whose scancel reported an error: "
-            f"asking for {self.nodes[job.index + 1]} nodes instead"
+            f"asking for {self.nodes[following]} nodes instead"
         )
-        self._submit(job.index + 1)
+        self._submit(following)
         return True
 
     def _ended(self, job: _Job, status: JobState, step: int | None, max_steps: int) -> str:

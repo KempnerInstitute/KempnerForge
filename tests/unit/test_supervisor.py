@@ -329,6 +329,21 @@ class TestStepDown:
         assert "Job 100 ended CANCELLED" in result.reason
         assert scheduler.nodes() == [8]
 
+    def test_a_job_cancelled_at_the_smallest_size_stops(self, tmp_path):
+        """With no smaller size to go to, the step-down tries no cancel, so a cancel by
+        someone else stops the supervisor instead of asking for fewer nodes."""
+        supervisor, scheduler, _ = _supervise(
+            tmp_path,
+            [["PENDING"], ["PENDING", "PENDING", "CANCELLED"]],
+            nodes=(8, 4),
+            pending_limit_sec=POLL,
+        )
+        result = supervisor.run()
+        assert not result.finished
+        assert "Job 101 ended CANCELLED" in result.reason
+        assert scheduler.nodes() == [8, 4]
+        assert [call[1] for call in scheduler.commands("scancel")] == ["100"]
+
 
 class TestMaxRestarts:
     def test_the_supervisor_stops_after_max_restarts(self, tmp_path):
@@ -636,6 +651,39 @@ class TestFixedSize:
         with pytest.raises(ValueError, match="largest first"):
             _supervise(tmp_path, [], nodes=nodes)
 
+    def test_a_vlm_run_can_change_size(self, tmp_path):
+        """A VLM run reads its data in a global sample order, so it takes several node
+        counts."""
+        path = tmp_path / "vlm.toml"
+        path.write_text(
+            "[model]\ndim = 64\nn_layers = 2\nn_heads = 4\nn_kv_heads = 4\nvocab_size = 256\n"
+            'max_seq_len = 128\n\n[vision_encoder]\ntype = "random"\nnum_tokens = 16\n\n'
+            '[vlm]\narch = "joint_decoder"\nmax_text_len = 32\n\n'
+            '[data]\nhf_dataset_name = "org/captions"\n'
+        )
+        supervisor, _, _ = _supervise(tmp_path, [], config=str(path), nodes=(8, 4))
+        assert supervisor._config.is_vlm
+        assert fixed_size_reason(supervisor._config) is None
+        assert supervisor.nodes == [8, 4]
+
+
+class TestSettings:
+    def test_a_negative_max_restarts_is_refused(self, tmp_path):
+        with pytest.raises(ValueError, match="max_restarts must be 0 or more, got -1"):
+            _supervise(tmp_path, [], max_restarts=-1)
+
+    @pytest.mark.parametrize("seconds", [-1.0, math.nan])
+    def test_a_negative_or_unknown_pending_limit_is_refused(self, tmp_path, seconds):
+        with pytest.raises(ValueError, match="pending_limit_sec must be 0 or more"):
+            _supervise(tmp_path, [], pending_limit_sec=seconds)
+
+    @pytest.mark.parametrize("job_id", ["", "abc", "4242;cluster", "4242_1"])
+    def test_a_job_id_that_is_not_a_number_is_refused(self, tmp_path, job_id):
+        """An ID with a cluster suffix, as sbatch prints it, or an array task's, is not a job
+        the supervisor can watch with sacct."""
+        with pytest.raises(ValueError, match="job_id must be a SLURM job ID"):
+            _supervise(tmp_path, [], job_id=job_id)
+
 
 class TestAdoptedJob:
     def test_a_given_job_is_watched_instead_of_submitting_one(self, tmp_path):
@@ -661,6 +709,22 @@ class TestAdoptedJob:
         result = supervisor.run()
         assert result == SupervisorResult(True, result.reason, 1)
         assert scheduler.nodes() == [8]
+
+    def test_a_given_job_that_is_cancelled_stops(self, tmp_path):
+        """The supervisor tried no cancel for a job it did not submit, so it does not take a
+        cancel by someone else for a step-down."""
+        supervisor, scheduler, _ = _supervise(
+            tmp_path,
+            [],
+            existing={"555": ["PENDING", "PENDING", "CANCELLED"]},
+            job_id="555",
+            nodes=(8, 4),
+            pending_limit_sec=POLL,
+        )
+        result = supervisor.run()
+        assert not result.finished
+        assert "Job 555 ended CANCELLED" in result.reason
+        assert scheduler.commands("sbatch") == scheduler.commands("scancel") == []
 
     def test_a_given_job_is_not_stepped_down(self, tmp_path):
         """The supervisor did not choose its size, so it waits for it."""
@@ -744,6 +808,61 @@ class TestSlurmCommands:
         assert "SLURM_MEM_PER_CPU" not in seen
         assert seen["SLURM_CONF"] == "/etc/slurm/slurm.conf"
         assert seen["KEMPNERFORGE_SHUTDOWN_LEAD_SEC"] == "300"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            FileNotFoundError(2, "No such file or directory", "sbatch"),
+            subprocess.TimeoutExpired(["sacct"], 300),
+        ],
+        ids=["not-installed", "timed-out"],
+    )
+    def test_a_command_that_cannot_start_or_finish_raises(self, monkeypatch, error):
+        """A missing SLURM command, or one that runs past five minutes, raises SlurmError, the
+        error the supervisor handles."""
+
+        def fail(argv, **kwargs):
+            raise error
+
+        monkeypatch.setattr(supervisor_module.subprocess, "run", fail)
+        with pytest.raises(SlurmError, match="failed: ") as raised:
+            run_slurm(["sacct", "--jobs", "1"])
+        assert raised.value.__cause__ is error
+
+    def test_a_sacct_that_times_out_is_read_again_at_the_next_check(self, tmp_path, monkeypatch):
+        """Through run_slurm, a sacct past its timeout does not stop the supervisor, which
+        reads the state again at its next check."""
+        checkpoint_dir = tmp_path / "ckpt"
+        answers = iter(
+            [
+                subprocess.CompletedProcess(["sbatch"], 0, "100\n", ""),
+                subprocess.TimeoutExpired(["sacct"], 300),
+                subprocess.CompletedProcess(["sacct"], 0, "100|COMPLETED|0:0|600|2880\n", ""),
+            ]
+        )
+
+        def run(argv, **kwargs):
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            if argv[0] == "sacct":
+                _save(checkpoint_dir, 100)
+            return answer
+
+        monkeypatch.setattr(supervisor_module.subprocess, "run", run)
+        clock = FakeClock()
+        supervisor = Supervisor(
+            SCRIPT,
+            CONFIG,
+            [f"--checkpoint.dir={checkpoint_dir}", "--train.max_steps=100"],
+            [8],
+            slurm=Slurm(run_slurm, clock=clock, sleep=clock.sleep),
+            clock=clock,
+            sleep=clock.sleep,
+        )
+        result = supervisor.run()
+        assert result == SupervisorResult(True, result.reason, 0)
+        assert clock.now == 2 * POLL
 
     def test_a_failing_command_raises(self, monkeypatch):
         monkeypatch.setattr(
