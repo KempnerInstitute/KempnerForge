@@ -702,15 +702,17 @@
       ]
     },
     "kempnerforge/model/init.py": {
-      "purpose": "Standard initialization: Linear+Embedding ~ N(0, init_std); residual o_proj/down_proj scaled by 1/sqrt(2*n_layers); packed MoE experts drawn as the unpacked experts they stack (after the layer's router and shared expert, one expert at a time in the (out, in) layout, down_w at the residual scale), so one seed gives both layouts the same weights; cross-attention block o_proj/down_proj zero-init; MoT per-modality o_proj.{m}.weight + mlp.{m}.down_proj.weight zero-init via a second isinstance pass (MoTAttention / MoTBlock)",
+      "purpose": "Standard initialization: Linear+Embedding ~ N(0, init_std); residual o_proj/down_proj scaled by 1/sqrt(2*n_layers); packed MoE experts drawn as the unpacked experts they stack (after the layer's router and shared expert, one expert at a time in the (out, in) layout, down_w at the residual scale), so one seed gives both layouts the same weights; under expert parallelism each rank draws all num_experts experts of a layer in order and keeps its own (the rest into spare tensors like its own), so a build initialized after apply_expert_parallel (under TP) starts the EP ranks with different experts and every later weight as without EP (after packed DTensor experts on a CPU mesh, only when ceil(num_experts / dp_shard) = ep * ceil(num_experts / (ep * dp_shard))); cross-attention block o_proj/down_proj zero-init; MoT per-modality o_proj.{m}.weight + mlp.{m}.down_proj.weight zero-init via a second isinstance pass (MoTAttention / MoTBlock)",
       "functions": [
         "init_weights(model, config)",
         "_init_parameter(name, param, std, residual_std) (one parameter by its name; skips meta and below-2-D parameters)",
-        "_init_packed_experts(moe, std, residual_std) (a packed MoEMLP's experts as the unpacked layout draws them; a DTensor weight, as FSDP2 leaves a meta build under tensor parallelism, is drawn whole at the same std)"
+        "_init_packed_experts(moe, std, residual_std) (a packed MoEMLP's experts as the unpacked layout draws them, keeping this rank's own under EP; a DTensor weight, as FSDP2 leaves a meta build under tensor parallelism, is drawn whole at the same std, once per EP rank in rank order under EP)",
+        "_init_experts(moe, names, std, residual_std) (a layer's routed experts after its last parameter: all num_experts in order, keeping this rank's own and drawing the rest into spare tensors; unpacked by name, packed via _init_packed_experts)"
       ],
       "tested_by": [
         "tests/unit/test_model.py::TestInitWeights",
-        "tests/unit/test_model.py::TestPackedExpertInit"
+        "tests/unit/test_model.py::TestPackedExpertInit",
+        "tests/unit/test_model.py::TestExpertParallelInit"
       ]
     },
     "kempnerforge/model/moe.py": {
@@ -2086,9 +2088,10 @@
           "TestCrossAttentionInterleaving(10)",
           "TestMoT(10)",
           "TestInitWeights(5)",
-          "TestPackedExpertInit(6)"
+          "TestPackedExpertInit(7)",
+          "TestExpertParallelInit(2)"
         ],
-        "count": 86
+        "count": 89
       },
       "tests/unit/test_config.py": {
         "classes": [

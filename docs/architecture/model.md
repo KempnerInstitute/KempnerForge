@@ -423,6 +423,42 @@ applies the GPT-2 / Llama convention:
   (of size 1 without data parallelism), so FSDP2 shards the meta-device
   model before init, and each packed weight is drawn whole, at the same
   scales but with other values.
+- Under expert parallelism, each rank draws every routed expert of a
+  layer, in order, and keeps its own; the others go to a spare tensor
+  shaped like the rank's own. Without tensor parallelism the whole model
+  is initialized before `apply_expert_parallel` slices the experts, so
+  the ranks hold slices of one draw. Under tensor parallelism it is
+  initialized after the slicing: the EP ranks start with different
+  experts, and the routers, shared experts and every other weight start
+  equal on every EP rank. Unpacked experts, and the weights drawn after
+  them, get the values of the same build without EP. Packed weights
+  there are DTensors, drawn whole once per EP rank, in rank order, each
+  rank keeping the draw in its own place, and what they and the weights
+  drawn after them get depends on the device:
+  - On a GPU, each shard of a DTensor draw starts at its own place in
+    the generator's stream, and the stream then moves on by the whole
+    tensor, so the weights drawn after the packed experts get the values
+    of the build without EP. The packed experts are that build's too
+    only at a `dp_shard` of at least `num_experts`, where each rank
+    draws at most one expert of a weight, at the same place in the
+    stream and in the same size as without EP.
+  - On a CPU mesh, a DTensor draw fills only the rank's own shard.
+    FSDP2 gives each `dp_shard` rank `ceil(n / dp_shard)` of a packed
+    weight's `n` experts (fewer, or none, on the last ranks), so under
+    EP a rank draws its share of the `num_experts / ep` experts its
+    weight holds `ep` times, and without EP its share of all
+    `num_experts` once. At a `dp_shard` of 1 both come to
+    `num_experts`, and the packed experts are the matching slice of the
+    build without EP. At a larger `dp_shard` they hold other values, and
+    the weights drawn after them get the values of the build without EP
+    only when `ceil(num_experts / dp_shard)` equals
+    `ep * ceil(num_experts / (ep * dp_shard))`, as when `dp_shard`
+    divides `num_experts / ep`. They do not with 2 experts at
+    `dp_shard` 2 x `ep` 2 x `tp` 1, where `dp_shard` rank 0 draws two
+    experts and rank 1 none, against one each without EP, or with 4
+    experts at `dp_shard` 4 x `ep` 2 x `tp` 2: there every weight drawn
+    after the first MoE layer differs from the build without EP, though
+    it is still equal on every EP rank.
 - Biases and norm weights are left at their defaults (zeros and ones).
 - Meta-device parameters are skipped — `init_weights_and_freqs()` runs
   after materialization.
