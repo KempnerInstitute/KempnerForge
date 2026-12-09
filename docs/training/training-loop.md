@@ -174,13 +174,24 @@ schedule stays on the step counter. It runs after the transitions of
 the new step, so the step that starts at a phase's `start_step` runs at
 that phase's `lr_scale` as well as on its weights.
 
-Before the first step, an optimizer whose state no checkpoint restored
-(`CheckpointManager.restored_optimizer` is False), as in a fresh run,
-after a checkpoint saved before the first update, or after a
-`load_path` warm start that leaves the optimizer out, gets the LR its
-scheduler last set, restored with the checkpoint's schedule, times the
-active phase's `lr_scale`. An optimizer restored with its state keeps
-the LR it was saved at.
+Before the first step, every param group gets the LR the run's own
+schedule sets for the step it starts at, times the active phase's
+`lr_scale`: its base LR times the schedule's factor at the scheduler's
+step, the LR `scheduler.step()` sets. That holds in a fresh run and
+after every load, with the optimizer restored
+(`CheckpointManager.restored_optimizer`) or left out, as after a
+checkpoint saved before the first update or a `load_path` warm start
+without the optimizer. A load restores the base LR and the step, and the
+factor comes from this run's config, so a resume that changes the
+schedule, such as `train.max_steps` or `scheduler.warmup_steps`, or a
+phase's `lr_scale`, runs its first step at the new LR. With nothing
+changed, that is the LR the checkpoint holds, bit for bit. When the two
+differ, rank 0 logs a warning with the step and both LRs; that includes
+an LR written to `param_groups[i]["lr"]` outside the schedule before the
+save, which a resume does not keep. A scheduler that is not a
+`LambdaLR`, unlike every registered one, keeps the earlier rule: an
+optimizer restored with its state keeps the LR it was saved at, and any
+other gets the scheduler's last LR times the `lr_scale`.
 
 ## Phase transitions
 

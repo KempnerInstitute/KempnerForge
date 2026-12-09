@@ -346,6 +346,13 @@ global order, the data restarts from its first sample, with a warning.
 Without that last flag the resume stops instead, naming the saved and
 current world sizes.
 
+The larger `train.max_steps` takes effect from step 5001, the first
+resumed step: the scheduler continues from step 5000 with the saved base
+LR, and the schedule's shape comes from the resumed config, so the cosine
+decay of `7b.toml` now runs to step 20000. Step 5001 trains at about
+2.82e-4, where the 5000-step schedule had decayed to its floor of 3.0e-5,
+and rank 0 warns with both LRs.
+
 The other thing that changes is the effective batch size: 4× the DP
 ranks means 4× the batch per step. Adjust `grad_accum_steps` downward
 if you need to keep the global batch size constant.
