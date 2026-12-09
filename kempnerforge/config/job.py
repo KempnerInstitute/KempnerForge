@@ -388,9 +388,12 @@ class JobConfig:
     def validate(self, world_size: int = 1, *, training: bool = True) -> None:
         """Run cross-config validations that depend on the world size.
 
-        ``training=False`` skips the checks that concern only a training run, such as a bf16
-        gradient reduce without a data-parallel mesh, for a job that computes no gradient
-        (``scripts/eval.py``).
+        ``training=False`` is for a job that computes no gradient and builds the whole model
+        on every rank, with no pipeline stages (``scripts/eval.py``). It skips the checks that
+        concern only a training run, such as a bf16 gradient reduce without a data-parallel
+        mesh, and checks that tp divides ``train.seq_len`` under sequence parallelism whatever
+        ``distributed.pp`` is; a training run checks that only at ``distributed.pp = 1``,
+        since its pipeline stages run without sequence parallelism.
         """
         self.distributed.validate_world_size(world_size)
         self._check_model_type()
@@ -439,7 +442,8 @@ class JobConfig:
             )
 
         if (
-            self.eval.enabled
+            training
+            and self.eval.enabled
             and self.distributed.pp > 1
             and self.eval.steps % self.train.grad_accum_steps
         ):
@@ -671,7 +675,7 @@ class JobConfig:
                     f"tp ({self.distributed.tp})"
                 )
             if (
-                self.distributed.pp == 1
+                (self.distributed.pp == 1 or not training)
                 and self.model.tp_sequence_parallel
                 and self.train.seq_len % self.distributed.tp != 0
             ):

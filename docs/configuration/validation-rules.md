@@ -477,6 +477,9 @@ eval.enabled && distributed.pp > 1 && eval.steps % train.grad_accum_steps != 0  
 
 Eval runs its batches through the training schedule, `grad_accum_steps` at a
 time, so each eval microbatch has the shape the stages were built for.
+`validate(world_size, training=False)`, which `scripts/eval.py` calls,
+skips the check: `scripts/eval.py` builds the whole model and runs no
+pipeline schedule.
 
 ### A mixture on a VLM run
 
@@ -729,12 +732,16 @@ When `distributed.tp > 1`:
   counts too (see
   [VLM architectures under tensor parallelism](#vlm-architectures-under-tensor-parallelism))
 
-With sequence parallelism on (`distributed.pp = 1`, a dense model with
-untied embeddings), `train.seq_len % distributed.tp == 0` too: sequence
-parallelism gives every tp rank an equal slice of each sequence between
-blocks. Without the check, a bf16 run fails on every rank in its first
-forward, and an FP8 run fails only on the ranks whose slice is short while
-the others wait in a collective.
+With sequence parallelism on (a dense model with untied embeddings, built
+whole rather than as pipeline stages), `train.seq_len % distributed.tp == 0`
+too: sequence parallelism gives every tp rank an equal slice of each
+sequence between blocks. A training run builds the model whole only at
+`distributed.pp = 1`. `scripts/eval.py` builds it whole at any
+`distributed.pp` and validates with `validate(world_size, training=False)`,
+which runs the check whatever `distributed.pp` is. Without the check, a
+bf16 run fails on every rank in its first forward, and an FP8 run fails
+only on the ranks whose slice is short while the others wait in a
+collective.
 
 ### FP8 + TP + PP
 
