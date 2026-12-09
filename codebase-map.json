@@ -1118,7 +1118,8 @@
         "pipeline_step(session, step) -> StepResult",
         "checkpoint_extra(config, step, phases, documents_seen, consecutive_nans) -> dict",
         "_apply_stage_specs(model, specs, pattern_map) -> dict (one FreezeStage: refreshes the FSDP2 dtypes of what it unfreezes and resets a compiled model when it unfreezes parameters)",
-        "_start_lr_schedule(session) (an optimizer the checkpointer did not restore starts at the scheduler's last rate times the active lr_scale)",
+        "_schedule_rates(scheduler) -> list[float | Tensor] | None (a LambdaLR's rate for each param group at its step, base rate times lambda at last_epoch; None for another scheduler)",
+        "_start_lr_schedule(session, step) (every param group starts at the rate this run's schedule gives the scheduler's step times the active lr_scale, restored optimizer or not, so a resume that changes train.max_steps, a scheduler setting or a phase lr_scale runs its first step on it; warns with the step and both rates when that differs from the checkpoint's; with a scheduler other than a LambdaLR a restored optimizer keeps its rate and any other starts at the scheduler's last rate times lr_scale)",
         "_batch_counts(batch, image_positions) -> (documents, image_tokens, text_tokens, encoder_images)",
         "_step_counts(session, result) -> (tokens, documents, encoder_images) over the DP ranks",
         "_shutdown_if_requested(session, step, tokens_seen, saved_this_step, nan_skipped, log_vote) -> bool (the per-step vote, one all-reduce of the shutdown flag and CheckpointManager.flushing: a shutdown on any rank writes or drains the emergency checkpoint; otherwise a pending async save that no rank is still writing is drained, which moves latest; the all-reduce is timed, and with log_vote, set on a logged step, the mean since the last logged vote is logged as distributed/shutdown_vote_ms)",
@@ -1638,7 +1639,7 @@
             "_position_refusals(dataloader, state, *, refusal_raises) -> (refusals, world) (each rank's check_state verdict, gathered on every rank on the gloo group; a check that fails another way raises on every rank; if the gather itself fails, a rank whose check failed, or refused where refusal_raises (a resume, not a warm start or a carried position), still raises that error, with that failure in a note; after a warm start or on a carried position, a rank whose check refused logs why as a warning in its own log (every_rank), then raises that failure)",
             "claim_dir() (rank 0 claims <dir>/.owner through claim_checkpoint_dir, then removes the temp files of saves killed mid-write (_remove_stale_temp_files); every rank agrees on the outcome)",
             "release_dir() (marks the <dir>/.owner record this rank's claim_dir wrote released, at a clean exit)",
-            "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts any other optimizer on its schedule)",
+            "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts every param group on its schedule and warns when a restored rate differs, and with a scheduler other than a LambdaLR keeps a restored optimizer's rate)",
             "restored_extra (property: the extra keys the last load restored)",
             "resumed_step (property: the step of the train state the last load restored on an exact resume, None before a load and after any other; every load first drops it; run_training_loop does not save step 0 again when it is 0)",
             "has_pending_dataloader_state (property: whether the last load kept a data position that apply_dataloader_state has not taken, since each load first drops one an earlier load kept; run_training_loop raises while it is and the session has a loader)",
@@ -2187,11 +2188,12 @@
         "classes": [
           "TestPhaseTiming(1)",
           "TestFreezeStageAtStepZero(1)",
-          "TestRestoreWithoutOptimizerState(7)",
+          "TestRestoreWithoutOptimizerState(9)",
           "TestResumeParity(9)",
-          "TestPhaseWithoutAMixture(8)"
+          "TestPhaseWithoutAMixture(8)",
+          "TestResumeWithAChangedSchedule(31)"
         ],
-        "count": 26
+        "count": 59
       },
       "tests/unit/test_checkpoint.py": {
         "classes": [
