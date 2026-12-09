@@ -45,8 +45,8 @@ File:
   from the expert weights.
 - `sdpa_backend ∈ {"auto", "flash", "efficient", "cudnn", "math"}`.
 - `attention_backend ∈ {"sdpa", "flex"}`.
-- `flash_attention_impl ∈ {None, "FA3", "FA4"}`. A set value requires
-  `attention_backend = "sdpa"` and `sdpa_backend = "flash"`: the
+- `flash_attention_impl ∈ {None, "FA3"}`; PyTorch's `"FA4"` is refused. A set
+  value requires `attention_backend = "sdpa"` and `sdpa_backend = "flash"`: the
   implementation runs behind SDPA's flash backend, which only `"flash"` pins.
   Under `"auto"` PyTorch picks the kernel, and on Hopper and Blackwell GPUs
   with cuDNN newer than 9.15.0 it tries cuDNN attention first. Whether the
@@ -887,10 +887,8 @@ names the setting instead of PyTorch's `No available kernel`.
 model.flash_attention_impl is not None && (
     the process runs without a CUDA device
     || torch.nn.attention.list_flash_attention_impls() does not list it
-    || the GPU's compute capability major is not one its kernels accept
-       (FA3: 9; FA4: 9 or 10)
-    || the module PyTorch imports for it is not installed
-       (FA3: flash_attn_interface; FA4: flash_attn.cute.interface)
+    || the GPU's compute capability major is not 9, the one FA3's kernels accept
+    || flash_attn_interface, the module PyTorch imports for FA3, is not installed
     || torch.nn.attention.activate_flash_attention_impl raises
 )  →  RuntimeError
 ```

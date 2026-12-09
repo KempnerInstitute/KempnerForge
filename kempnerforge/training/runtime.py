@@ -82,12 +82,6 @@ FLASH_ATTENTION_IMPL_NEEDS: dict[str, FlashAttentionImplNeeds] = {
             "(cd hopper && python setup.py install)"
         ),
     ),
-    "FA4": FlashAttentionImplNeeds(
-        module="flash_attn.cute.interface",
-        majors=(9, 10),
-        gpus="a Hopper or Blackwell GPU (compute capability 9.x or 10.x)",
-        install="pip install flash-attn-4",
-    ),
 }
 
 

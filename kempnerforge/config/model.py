@@ -30,7 +30,7 @@ FLEX_BLOCK_SIZE = 128
 
 FLEX_MIN_HEAD_DIM = 16
 
-FLASH_ATTENTION_IMPLS = ("FA3", "FA4")
+FLASH_ATTENTION_IMPLS = ("FA3",)
 
 
 @dataclass
@@ -42,10 +42,10 @@ class ModelConfig:
     favor of the activation that selects each, and a plugin's MLP is rejected with
     ``num_experts > 0``: the MoE expert kernels compute core's SwiGLU or standard MLP.
 
-    ``flash_attention_impl`` names one of PyTorch's prototype flash-attention
-    implementations (``FLASH_ATTENTION_IMPLS``) to run behind SDPA's flash backend in
-    place of its default FlashAttention-2, so it needs ``attention_backend="sdpa"`` and
-    ``sdpa_backend="flash"``. ``None`` leaves PyTorch's default. The setup of a run
+    ``flash_attention_impl`` names a PyTorch prototype flash-attention implementation
+    (``FLASH_ATTENTION_IMPLS``: ``"FA3"``, FlashAttention-3) to run behind SDPA's flash
+    backend in place of its default FlashAttention-2, so it needs ``attention_backend="sdpa"``
+    and ``sdpa_backend="flash"``. ``None`` leaves PyTorch's default. The setup of a run
     activates it once per process (``kempnerforge.training.runtime.apply_flash_attention_impl``).
 
     ``model_type`` names a builder registered under ``model``: core's ``Transformer``
@@ -153,9 +153,10 @@ class ModelConfig:
         impl = self.flash_attention_impl
         if impl is not None:
             if impl not in FLASH_ATTENTION_IMPLS:
+                options = ", ".join(repr(name) for name in FLASH_ATTENTION_IMPLS)
                 raise ValueError(
-                    f"Unknown flash_attention_impl: {impl!r}. Options: 'FA3', 'FA4', or None "
-                    "for PyTorch's default FlashAttention-2"
+                    f"Unknown flash_attention_impl: {impl!r}. Options: {options}, or None for "
+                    "PyTorch's default FlashAttention-2"
                 )
             if self.attention_backend != "sdpa":
                 raise ValueError(

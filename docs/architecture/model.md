@@ -162,19 +162,23 @@ exactly as under `"sdpa"`, and `sdpa_backend` applies to it as it does there.
 
 ### Flash-attention implementations
 
-`flash_attention_impl` (default `None`) runs one of PyTorch's prototype
-flash-attention implementations behind SDPA's flash backend in place of its
-default FlashAttention-2: `"FA3"` (FlashAttention-3) or `"FA4"`
-(FlashAttention-4), the names `torch.nn.attention.list_flash_attention_impls()`
-returns. PyTorch marks both as prototypes and uses neither unless asked. It
-does not ship their kernels either: activating one imports a module built from
+`flash_attention_impl` (default `None`) runs a PyTorch prototype flash-attention
+implementation behind SDPA's flash backend in place of its default
+FlashAttention-2. Its one value is `"FA3"` (FlashAttention-3), a name
+`torch.nn.attention.list_flash_attention_impls()` returns. PyTorch marks it a
+prototype and does not use it unless asked. It does not ship its kernels either:
+activating it imports a module built from
 [flash-attention](https://github.com/Dao-AILab/flash-attention), which
 KempnerForge does not depend on, so you install it yourself.
 
 | Value | Module PyTorch imports | GPU | Install |
 |-------|------------------------|-----|---------|
 | `"FA3"` | `flash_attn_interface` | Hopper (compute capability 9.0, such as H100 and H200) | build the `hopper/` directory of flash-attention: `cd hopper && python setup.py install` |
-| `"FA4"` | `flash_attn.cute.interface` | Hopper or Blackwell (compute capability 9.x or 10.x) | `pip install flash-attn-4` |
+
+PyTorch also lists `"FA4"`, which the field refuses. flash-attn-4 has only beta
+releases (`pip install --pre flash-attn-4`), and PyTorch before 2.14 unpacks two
+values from its forward, which returns five, so under KempnerForge's
+`torch>=2.12` floor it would pass setup and fail at the first forward.
 
 A set value needs `attention_backend = "sdpa"` and `sdpa_backend = "flash"`,
 checked when the config is built. Only `"flash"` pins the backend the

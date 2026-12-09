@@ -104,21 +104,10 @@ class TestApplyFlashAttentionImpl:
         for device in (CPU, CUDA):
             rt.apply_flash_attention_impl(_model(None), device)
 
-    @pytest.mark.parametrize(
-        ("impl", "capability", "module"),
-        [
-            ("FA3", (9, 0), "flash_attn_interface"),
-            ("FA4", (9, 0), "flash_attn.cute.interface"),
-            ("FA4", (10, 0), "flash_attn.cute.interface"),
-        ],
-    )
-    def test_a_set_value_is_activated_once_by_its_name(
-        self, fake: FakeTorch, impl: str, capability: tuple[int, int], module: str
-    ) -> None:
-        fake.capability = capability
-        rt.apply_flash_attention_impl(_model(impl), CUDA)
-        rt.apply_flash_attention_impl(_model(impl), CUDA)
-        assert fake.events == [f"find {module}", f"activate {impl}"]
+    def test_a_set_value_is_activated_once_by_its_name(self, fake: FakeTorch) -> None:
+        rt.apply_flash_attention_impl(_model("FA3"), CUDA)
+        rt.apply_flash_attention_impl(_model("FA3"), CUDA)
+        assert fake.events == ["find flash_attn_interface", "activate FA3"]
 
     def test_refuses_a_process_without_cuda(self, fake: FakeTorch) -> None:
         with pytest.raises(RuntimeError, match="needs a CUDA GPU, and this process runs on cpu"):
@@ -132,40 +121,23 @@ class TestApplyFlashAttentionImpl:
             rt.apply_flash_attention_impl(_model("FA3"), CUDA)
         assert fake.events == []
 
-    @pytest.mark.parametrize(
-        ("impl", "capability", "needs"),
-        [
-            ("FA3", (8, 0), "a Hopper GPU"),
-            ("FA3", (10, 0), "a Hopper GPU"),
-            ("FA4", (8, 9), "a Hopper or Blackwell GPU"),
-            ("FA4", (12, 0), "a Hopper or Blackwell GPU"),
-        ],
-    )
+    @pytest.mark.parametrize("capability", [(8, 0), (8, 9), (10, 0), (12, 0)])
     def test_refuses_a_gpu_its_kernels_do_not_support(
-        self, fake: FakeTorch, impl: str, capability: tuple[int, int], needs: str
+        self, fake: FakeTorch, capability: tuple[int, int]
     ) -> None:
         fake.capability = capability
         major, minor = capability
-        match = rf"needs {needs} .*, and Fake GPU has compute capability {major}\.{minor}"
+        match = rf"needs a Hopper GPU .*, and Fake GPU has compute capability {major}\.{minor}"
         with pytest.raises(RuntimeError, match=match):
-            rt.apply_flash_attention_impl(_model(impl), CUDA)
+            rt.apply_flash_attention_impl(_model("FA3"), CUDA)
         assert fake.events == []
 
-    @pytest.mark.parametrize(
-        ("impl", "module", "install"),
-        [
-            ("FA3", "flash_attn_interface", "(cd hopper && python setup.py install)"),
-            ("FA4", "flash_attn.cute.interface", "pip install flash-attn-4"),
-        ],
-    )
-    def test_refuses_a_missing_module_and_says_how_to_install_it(
-        self, fake: FakeTorch, impl: str, module: str, install: str
-    ) -> None:
+    def test_refuses_a_missing_module_and_says_how_to_install_it(self, fake: FakeTorch) -> None:
         fake.installed = False
-        match = re.escape(f"needs the '{module}' module")
+        match = re.escape("needs the 'flash_attn_interface' module")
         with pytest.raises(RuntimeError, match=match) as refused:
-            rt.apply_flash_attention_impl(_model(impl), CUDA)
-        assert str(refused.value).endswith(install)
+            rt.apply_flash_attention_impl(_model("FA3"), CUDA)
+        assert str(refused.value).endswith("(cd hopper && python setup.py install)")
         assert fake.activated == []
 
     @pytest.mark.parametrize(
@@ -185,20 +157,15 @@ class TestApplyFlashAttentionImpl:
         assert refused.value.__cause__ is error
 
     def test_each_name_needs_the_module_torch_imports_for_it(self) -> None:
-        from torch.nn.attention import _fa3, _fa4
+        from torch.nn.attention import _fa3
 
         from kempnerforge.config.model import FLASH_ATTENTION_IMPLS
 
         assert set(FLASH_ATTENTION_IMPLS) <= set(torch.nn.attention.list_flash_attention_impls())
-        imported = {
-            "FA3": inspect.signature(_fa3.register_flash_attention_fa3).parameters["module_path"],
-            "FA4": inspect.signature(_fa4.register_flash_attention_fa4).parameters["module_path"],
-        }
         needs = rt.FLASH_ATTENTION_IMPL_NEEDS
-        assert set(needs) == set(FLASH_ATTENTION_IMPLS)
-        assert {name: needs[name].module for name in needs} == {
-            name: parameter.default for name, parameter in imported.items()
-        }
+        assert set(needs) == set(FLASH_ATTENTION_IMPLS) == {"FA3"}
+        module_path = inspect.signature(_fa3.register_flash_attention_fa3).parameters["module_path"]
+        assert needs["FA3"].module == module_path.default
 
     def test_the_module_lookup_imports_nothing_and_raises_nothing(self) -> None:
         assert rt._module_installed("importlib")

@@ -220,15 +220,18 @@ class TestModelConfig:
     def test_flash_attention_impl_defaults_to_none(self):
         assert ModelConfig().flash_attention_impl is None
 
-    @pytest.mark.parametrize("impl", ["FA3", "FA4"])
-    def test_flash_attention_impl_accepts_what_torch_lists(self, impl):
-        assert impl in torch.nn.attention.list_flash_attention_impls()
-        model = ModelConfig(sdpa_backend="flash", flash_attention_impl=impl)
-        assert model.flash_attention_impl == impl
+    def test_flash_attention_impl_accepts_fa3_which_torch_lists(self):
+        assert "FA3" in torch.nn.attention.list_flash_attention_impls()
+        model = ModelConfig(sdpa_backend="flash", flash_attention_impl="FA3")
+        assert model.flash_attention_impl == "FA3"
 
-    @pytest.mark.parametrize("impl", ["fa3", "FA2", "flash", 3])
-    def test_flash_attention_impl_rejects_unknown(self, impl):
-        with pytest.raises(ValueError, match="Unknown flash_attention_impl"):
+    @pytest.mark.parametrize("impl", ["FA4", "fa3", "FA2", "flash", 3])
+    def test_flash_attention_impl_rejects_anything_else(self, impl):
+        match = re.escape(
+            f"Unknown flash_attention_impl: {impl!r}. Options: 'FA3', or None for PyTorch's "
+            "default FlashAttention-2"
+        )
+        with pytest.raises(ValueError, match=match):
             ModelConfig(sdpa_backend="flash", flash_attention_impl=impl)
 
     @pytest.mark.parametrize("backend", ["auto", "efficient", "cudnn", "math"])

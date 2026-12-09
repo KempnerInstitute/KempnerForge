@@ -1054,7 +1054,7 @@
           "purpose": "PP rank/size/schedule (pp > 1 only); the process group is derived on demand"
         },
         "FlashAttentionImplNeeds": {
-          "purpose": "What one of PyTorch's flash-attention implementations needs: the module PyTorch imports to activate it, the compute capability majors its kernels accept, the GPUs and how to install the module (FLASH_ATTENTION_IMPL_NEEDS holds FA3's and FA4's)"
+          "purpose": "What one of PyTorch's flash-attention implementations needs: the module PyTorch imports to activate it, the compute capability majors its kernels accept, the GPUs and how to install the module (FLASH_ATTENTION_IMPL_NEEDS holds FA3's)"
         }
       },
       "functions": [
