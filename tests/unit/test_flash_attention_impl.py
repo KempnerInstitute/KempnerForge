@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -167,8 +168,13 @@ class TestApplyFlashAttentionImpl:
         module_path = inspect.signature(_fa3.register_flash_attention_fa3).parameters["module_path"]
         assert needs["FA3"].module == module_path.default
 
-    def test_the_module_lookup_imports_nothing_and_raises_nothing(self) -> None:
-        assert rt._module_installed("importlib")
+    def test_the_module_lookup_imports_nothing_and_raises_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "kf_flash_probe.py").write_text('raise ImportError("imported")\n')
+        monkeypatch.syspath_prepend(str(tmp_path))
+        assert rt._module_installed("kf_flash_probe")
+        assert "kf_flash_probe" not in sys.modules
         assert not rt._module_installed("kempnerforge_no_such_module")
         assert not rt._module_installed("kempnerforge_no_such_package.interface")
 
@@ -251,3 +257,17 @@ class TestTheSetupsActivateIt:
         with pytest.raises(Stop):
             generate_script.main()
         assert fake.events == ["find flash_attn_interface", "activate FA3", "load on cuda:0"]
+
+    def test_generate_on_cpu_is_refused_before_building_the_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+        import generate as generate_script
+
+        loads: list[str] = []
+        monkeypatch.setattr(generate_script, "_load_model", lambda *args: loads.append("load"))
+        argv = ["generate.py", DEBUG_TOML, *FA3_OVERRIDES, "--device", "cpu", "--prompt", "Hi"]
+        monkeypatch.setattr("sys.argv", argv)
+        with pytest.raises(RuntimeError, match="needs a CUDA GPU, and this process runs on cpu"):
+            generate_script.main()
+        assert loads == []

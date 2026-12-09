@@ -2092,9 +2092,9 @@
       "tests/unit/test_flash_attention_impl.py": {
         "classes": [
           "TestApplyFlashAttentionImpl(9)",
-          "TestTheSetupsActivateIt(5)"
+          "TestTheSetupsActivateIt(6)"
         ],
-        "count": 14
+        "count": 15
       },
       "tests/unit/test_config.py": {
         "classes": [

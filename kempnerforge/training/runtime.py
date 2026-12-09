@@ -86,7 +86,10 @@ FLASH_ATTENTION_IMPL_NEEDS: dict[str, FlashAttentionImplNeeds] = {
 
 
 def _module_installed(name: str) -> bool:
-    """Whether the module ``name`` can be found, without importing it."""
+    """Whether the module ``name`` can be found without running it.
+
+    A dotted name imports its parent packages, as ``importlib.util.find_spec`` does.
+    """
     try:
         return importlib.util.find_spec(name) is not None
     except ModuleNotFoundError:
