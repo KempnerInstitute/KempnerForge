@@ -48,9 +48,10 @@ File:
 - `flash_attention_impl ∈ {None, "FA3"}`; PyTorch's `"FA4"` is refused. A set
   value requires `attention_backend = "sdpa"` and `sdpa_backend = "flash"`: the
   implementation runs behind SDPA's flash backend, which only `"flash"` pins.
-  Under `"auto"` PyTorch picks the kernel, and on Hopper and Blackwell GPUs
-  with cuDNN newer than 9.15.0 it tries cuDNN attention first. Whether the
-  process can run it is checked at setup (see
+  Under `"auto"` PyTorch picks the kernel, and on GPUs of compute capability
+  9.x or 10.x (Hopper, data-center Blackwell) with cuDNN newer than 9.15.0 it
+  tries cuDNN attention first. Whether the process can run it is checked at
+  setup (see
   [Flash-attention implementations at setup](#flash-attention-implementations-at-setup)).
 - `attention_backend = "flex"` requires `dim // n_heads ≥ 16` (below that the
   Triton template fails to lower). There is no upper bound: head_dim

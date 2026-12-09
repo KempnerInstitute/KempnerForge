@@ -168,8 +168,9 @@ class ModelConfig:
                 raise ValueError(
                     f"flash_attention_impl={impl!r} needs sdpa_backend='flash', got "
                     f"{self.sdpa_backend!r}: it runs behind SDPA's flash backend, which only "
-                    "'flash' pins. Under 'auto' PyTorch picks the kernel, and on Hopper and "
-                    "Blackwell GPUs with cuDNN newer than 9.15.0 it tries cuDNN attention first"
+                    "'flash' pins. Under 'auto' PyTorch picks the kernel, and on GPUs of "
+                    "compute capability 9.x or 10.x (Hopper, data-center Blackwell) with cuDNN "
+                    "newer than 9.15.0 it tries cuDNN attention first"
                 )
         if self.attention_backend == "flex":
             if self.head_dim < FLEX_MIN_HEAD_DIM:

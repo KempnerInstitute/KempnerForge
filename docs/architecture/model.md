@@ -182,9 +182,10 @@ values from its forward, which returns five, so under KempnerForge's
 
 A set value needs `attention_backend = "sdpa"` and `sdpa_backend = "flash"`,
 checked when the config is built. Only `"flash"` pins the backend the
-implementation replaces: under `"auto"` PyTorch picks the kernel, and on
-Hopper and Blackwell GPUs with cuDNN newer than 9.15.0 it tries cuDNN attention
-first. `"flash"` takes no attention mask, so the runs that build one are
+implementation replaces: under `"auto"` PyTorch picks the kernel, and on GPUs
+of compute capability 9.x or 10.x (Hopper, data-center Blackwell) with cuDNN
+newer than 9.15.0 it tries cuDNN attention first. `"flash"` takes no attention
+mask, so the runs that build one are
 refused as before (see
 [Validation rules](../configuration/validation-rules.md#flash-attention-and-masked-runs)).
 
@@ -193,17 +194,21 @@ once per process, before the first forward
 (`kempnerforge.training.runtime.apply_flash_attention_impl`), and refuse a
 process that cannot run it (see
 [Validation rules](../configuration/validation-rules.md#flash-attention-implementations-at-setup)).
-The kernels are registered process-wide, for every SDPA call that runs the flash
-backend on CUDA. Attention that does not run under `sdpa_backend`, such as
-MoT's, the cross-attention layers' or a vision encoder's, runs them only where
-PyTorch picks the flash backend for it.
+Code that builds the model from the config without these setups, such as
+`examples/vlm/lmms_adapter.py` or a direct `build_parallel_model` call, does not
+activate it and runs FlashAttention-2 under `"flash"`; the image-understanding
+evaluation's decode drops the field. The kernels are registered process-wide,
+for every SDPA call that runs the flash backend on CUDA. Attention that does not
+run under `sdpa_backend`, such as MoT's, the cross-attention layers' or a vision
+encoder's, runs them only where PyTorch picks the flash backend for it, which is
+rare on the GPUs where `"auto"` tries cuDNN attention first.
 
 - FP8: `train.mixed_precision = "fp8"` converts linear layers only, so
   attention inputs stay bf16 and run the bf16 kernels. FlashAttention-3's FP8
   attention, forward-only in PyTorch's prototype, is not used.
 - `torch.compile`: the kernels are registered with PyTorch's dispatcher, so a
   compiled model calls them too, and PyTorch's own tests cover compiled
-  FlashAttention-3 forward and backward. KempnerForge has not measured it yet.
+  FlashAttention-3 forward and backward.
 - Inputs: the kernels take bf16 or fp16 and no dropout; `Attention` passes no
   dropout.
 
