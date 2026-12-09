@@ -101,8 +101,9 @@ The MoE fields are a table of their own, `ModelConfig.moe`: `[model.moe]` in TOM
 | `expert_ffn_multiplier` | `float` | `1.0` | expert FFN hidden width relative to dense (`0.5` → fine-grained) |
 | `router_z_loss_weight` | `float` | `0.0` | router-logit z-loss coefficient (`0` = off) |
 
-Computed properties: `is_moe`, `head_dim`, `computed_ffn_hidden_dim`,
-`computed_expert_ffn_hidden_dim`, `mlp_matrices`, `num_params_estimate`.
+`ModelConfig`'s computed properties: `is_moe` (`moe.num_experts > 0`),
+`head_dim`, `computed_ffn_hidden_dim`, `computed_expert_ffn_hidden_dim`,
+`mlp_matrices`, `num_params_estimate`.
 
 The flat keys these fields had under `[model]` before, `num_experts` and
 `moe_<field>` such as `moe_top_k`, still load from a TOML, the command line or a
