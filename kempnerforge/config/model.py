@@ -124,7 +124,7 @@ def nest_flat_moe_keys(table: dict[str, Any], prefix: str = "") -> tuple[dict[st
     if not flat:
         return table, []
     moe = table.get("moe")
-    if moe is not None and not isinstance(moe, (dict, MoEConfig)):
+    if "moe" in table and not isinstance(moe, (dict, MoEConfig)):
         raise ValueError(f"{prefix}moe must be a MoEConfig or a table of its settings, got {moe!r}")
     merged = copy.copy(moe) if isinstance(moe, dict) else {}
     for key in flat:

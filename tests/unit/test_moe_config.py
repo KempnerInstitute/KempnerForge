@@ -270,6 +270,15 @@ class TestFlatMoEKeys:
         with pytest.raises(ValueError, match=refusal):
             load_config(cli_args=["--model.moe=4", "--model.num_experts=8"])
 
+    def test_a_moe_of_none_is_refused_with_or_without_a_flat_key(self):
+        refusal = r"moe must be a MoEConfig or a table of its settings, got None$"
+        with pytest.raises(ValueError, match="^" + refusal):
+            ModelConfig(moe=None)
+        with pytest.raises(ValueError, match="^" + refusal):
+            ModelConfig(moe=None, num_experts=8)
+        with pytest.raises(ValueError, match=r"^model\." + refusal):
+            load_config(cli_args=["--model.moe=None", "--model.num_experts=8"])
+
     def test_flat_keywords_that_repeat_moe_keep_its_other_fields(self):
         config = ModelConfig(**SMALL, moe=dict(EVERY_FIELD))
         with pytest.warns(DeprecationWarning, match="Pass moe=MoEConfig"):

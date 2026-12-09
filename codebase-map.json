@@ -2372,11 +2372,11 @@
       "tests/unit/test_moe_config.py": {
         "classes": [
           "TestNestedMoEConfig(7)",
-          "TestFlatMoEKeys(16)",
+          "TestFlatMoEKeys(17)",
           "TestShippedConfigs(3)",
           "TestFlatAndNestedTrainAlike(1)"
         ],
-        "count": 27
+        "count": 28
       },
       "tests/unit/test_router.py": {
         "classes": [
