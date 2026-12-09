@@ -49,7 +49,7 @@ worker script must take the config and its overrides as its arguments, as
 `scripts/slurm/multinode.sh` does, and every argument after the config is a
 config override passed to every worker job.
 
-Its log tells the story of the run:
+Its log, with the timestamps left out, tells the story of the run:
 
 ```text
 INFO Submitted job 4100 on 8 nodes
@@ -164,8 +164,9 @@ and the supervisor does:
 - It reads job states with `sacct`, as FASRC asks of such a program, one
   `sacct` per check. It checks every `--poll-interval-sec`, 600 seconds by
   default, and refuses an interval under 60 seconds: FASRC allows `sacct`
-  once a minute at most, and the `squeue` and `scontrol` commands only about
-  once every 10 minutes.
+  once a minute at most, and asks that `squeue` and `scontrol`, which block
+  the scheduler, run about once every 10 minutes and never more than once
+  a minute.
 - It starts an `sbatch` at least one second after the previous one
   returned; FASRC asks for 0.5 to 1 second between submissions.
 - It never changes a file's times. If `checkpoint.dir` is on scratch, the
@@ -208,7 +209,9 @@ Start the next supervisor with the same arguments and `--job-id=4102`: it
 watches that job instead of submitting one. Without `--job-id` it would
 submit a second worker on the same checkpoint directory while the first
 one runs. It does not step down a job given with `--job-id`, since it did
-not choose that job's size, and its count of restarts starts at 0.
+not choose that job's size, and its count of restarts starts at 0. To let a
+pending job given with `--job-id` step down, cancel it with `scancel` and
+start the supervisor without `--job-id`.
 
 ## Stopping a supervised run
 
