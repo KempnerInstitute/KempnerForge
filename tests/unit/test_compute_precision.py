@@ -66,7 +66,7 @@ def _documentation() -> list[Path]:
     ``CHANGELOG.md`` records history, and tests are fixtures, so neither is read.
     """
     pages = [page for page in ROOT.glob("*.md") if page.name != "CHANGELOG.md"]
-    for directory in ("docs", "kempnerforge", "scripts", "configs", "examples"):
+    for directory in ("docs", "kempnerforge", "scripts", "configs", "examples", "plugins"):
         pages += [
             path
             for path in (ROOT / directory).rglob("*")
