@@ -203,8 +203,9 @@ periodic checkpoints are what it resumes from.
 `--requeue` brings a preempted job back at the size it asked for. To
 accept fewer nodes when that size waits too long in the queue, run
 `scripts/supervise.py` on a CPU allocation instead: it submits the job,
-submits it again after a preemption or a node failure, and asks for the
-next of the node counts you give it whenever a size waits too long (see
+submits it again after a preemption, a node failure or a stop at its time
+limit, and asks for the next of the node counts you give it whenever a size
+waits too long (see
 [Resubmitting a preempted run](../resilience/supervisor.md)).
 
 ## Checking the launch worked

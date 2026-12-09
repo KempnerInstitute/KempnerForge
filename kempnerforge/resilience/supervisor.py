@@ -50,10 +50,11 @@ TIME_LIMIT_MARGIN_SEC = 900.0
 """How close to its time limit a job must end to count as stopped by that limit.
 
 A job that completes short of ``train.max_steps`` within this margin of its limit is submitted
-again, like a preempted one. ``scripts/slurm/multinode.sh`` asks for its ``SIGTERM`` 120 s before
-the limit, which SLURM may send up to 60 s early, and the worker then finishes its step and
-writes its emergency checkpoint, so 15 minutes leaves room for a slow save. A ``SIGUSR1`` or NaN
-stop that falls inside the margin is submitted again too, within ``max_restarts``.
+again, like a preempted one. Such a job ends after its ``SIGTERM``, which
+``scripts/slurm/multinode.sh`` asks for 120 s before the limit and SLURM may send up to 60 s
+early, so it ends at most 180 s before the limit; a slow save only brings the end closer to it.
+15 minutes leaves room for a lead raised up to 14 minutes. A ``SIGUSR1`` or NaN stop that falls
+inside the margin is submitted again too, within ``max_restarts``.
 """
 
 _WAITING = frozenset({"PENDING", "REQUEUED", "REQUEUE_FED", "REQUEUE_HOLD"})
@@ -297,7 +298,7 @@ class SupervisorResult:
 
     ``finished`` is True when the newest checkpoint reached ``train.max_steps``. ``reason``
     says why the supervisor stopped, and ``restarts`` counts its resubmissions after a
-    preemption or a node failure.
+    preemption, a node failure or a stop at the time limit.
     """
 
     finished: bool
@@ -314,7 +315,7 @@ class _Job:
 
 
 class Supervisor:
-    """Submit a training job and submit it again after a preemption or a node failure.
+    """Submit a training job and resubmit it after a preemption, a node failure or its time limit.
 
     Every job runs ``script`` with ``config_path`` and ``overrides`` as its arguments, as
     ``scripts/slurm/multinode.sh`` takes them, so each one trains the same config and resumes

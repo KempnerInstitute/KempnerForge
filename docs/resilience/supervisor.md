@@ -189,11 +189,15 @@ A job that completed earlier stopped on a `SIGUSR1` or on the NaN check, and
 the supervisor stops, as it does when `sacct` gives the limit as no number,
 such as `UNLIMITED`. The rule cannot tell those stops from a stop at the
 limit when they fall in its last 15 minutes: such a job is submitted again
-too, within `--max-restarts`. A worker whose emergency save does not finish
-before the limit ends `FAILED` or `TIMEOUT`, and the supervisor stops. A
-launch script that asks for its shutdown signal more than 15 minutes before
-the limit, rather than the 120 seconds the shipped scripts ask for, ends
-outside the margin and stops the supervisor.
+too, within `--max-restarts`, and under a time limit of 15 minutes or less
+every stop counts as one at the limit. A worker whose emergency save does
+not finish before the limit ends `FAILED` or `TIMEOUT`, and the supervisor
+stops. So does one under `scripts/slurm/singlenode.sh` even when the save
+finished, since its `torchrun` exits with status 1 (see
+[SLURM preemption](slurm-preemption.md)). A launch script that asks for its
+shutdown signal more than 14 minutes before the limit, rather than the 120
+seconds the shipped scripts ask for, can end outside the margin, since SLURM
+may send the signal a minute early, and then stops the supervisor.
 
 ## Restarting the supervisor
 

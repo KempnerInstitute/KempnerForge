@@ -4,8 +4,9 @@
 A thin CLI over ``kempnerforge.resilience.supervisor.Supervisor``. Run it on a long-lived CPU
 allocation, not a login node. It submits the training job, reads its state with ``sacct``
 every ``--poll-interval-sec`` (600 by default, at least 60), and submits it again after a
-preemption or a node failure, on fewer nodes while a size waits in the queue past
-``--pending-limit-sec``. Each job resumes from the newest checkpoint through auto-resume.
+preemption, a node failure or a stop at its time limit, on fewer nodes while a size waits in
+the queue past ``--pending-limit-sec``. Each job resumes from the newest checkpoint through
+auto-resume.
 
 Usage:
     uv run python scripts/supervise.py --nodes=8,4,2 \
@@ -54,8 +55,8 @@ def _exit_on_signal(signum: int, frame: FrameType | None) -> None:
 def build_parser() -> argparse.ArgumentParser:
     """The command line of the supervisor."""
     parser = argparse.ArgumentParser(
-        description="Submit a training job and submit it again after a preemption or a node "
-        "failure, on fewer nodes while the queue is full.",
+        description="Submit a training job and submit it again after a preemption, a node "
+        "failure or a stop at its time limit, on fewer nodes while the queue is full.",
         epilog="Arguments after CONFIG that the supervisor does not take are config overrides, "
         "passed to every job.",
         allow_abbrev=False,
