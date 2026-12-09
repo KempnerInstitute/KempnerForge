@@ -1330,10 +1330,11 @@
           ]
         },
         "MixtureSampler": {
-          "purpose": "Weighted sampler over MixtureDataset with temperature scaling and oversampling",
+          "purpose": "Weighted sampler over MixtureDataset with temperature scaling and oversampling; one global order per epoch dealt to the ranks, so a position resumes on any data-parallel size",
           "methods": [
             "set_epoch(epoch)",
-            "set_skip(skip)",
+            "set_position(position)",
+            "samples_after(position)",
             "update_weights(weights, temperature)",
             "check_weights(weights)",
             "__iter__()",
@@ -1350,7 +1351,8 @@
         "tests/unit/test_mixing.py::TestTemperatureScaling",
         "tests/unit/test_mixing.py::TestMixtureSamplerWithDataset",
         "tests/unit/test_annealing.py::TestUpdateWeights",
-        "tests/unit/test_mixture_phase_change.py"
+        "tests/unit/test_mixture_phase_change.py",
+        "tests/unit/test_mixture_global_order.py"
       ]
     },
     "kempnerforge/data/vlm_dataset.py": {
@@ -2501,12 +2503,12 @@
           "TestDataConfigMixing(4)",
           "TestMixingTomlLoading(3)",
           "TestMixtureDataset(10)",
-          "TestMixtureSampler(22)",
+          "TestMixtureSampler(20)",
           "TestTemperatureScaling(3)",
           "TestMixtureSamplerWithDataset(2)",
           "TestMixtureSamplerZeroWeights(8)"
         ],
-        "count": 59
+        "count": 57
       },
       "tests/unit/test_annealing.py": {
         "classes": [
@@ -2762,8 +2764,12 @@
         "count": 7
       },
       "tests/unit/test_data_position.py": {
-        "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; a load that restores no position (weights only, a step without train_state.pt, a train state without one) after one that kept a position leaves none pending, and a loader applied after it starts at its first sample; a resume through run_training_loop and a real CheckpointManager: without apply_dataloader_state it raises before its hooks and its first step, with it the data continues, and a run without a loader starts with the position pending; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture restarting with a warning, and the saved layout restoring each rank's own state; check_state's verdicts; a gather of the checks that fails: on 2 gloo ranks with rank 0 late past the group timeout, rank 1's failed or refused check raised as its own error with the gather's failure in a note, and in one process after a resume, a warm start and a carried position (ignore_rank_state_mismatch on a changed world size): a failed check kept after each, a refusal kept on the resume, and after the other two a refusal logged as a warning that the rank-0 log filter passes on rank 1, then the gather's failure raised",
+        "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; a load that restores no position (weights only, a step without train_state.pt, a train state without one) after one that kept a position leaves none pending, and a loader applied after it starts at its first sample; a resume through run_training_loop and a real CheckpointManager: without apply_dataloader_state it raises before its hooks and its first step, with it the data continues, and a run without a loader starts with the position pending; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture continuing its global order at the exact position, and the saved layout restoring each rank's own state; check_state's verdicts; a gather of the checks that fails: on 2 gloo ranks with rank 0 late past the group timeout, rank 1's failed or refused check raised as its own error with the gather's failure in a note, and in one process after a resume, a warm start and a carried position (ignore_rank_state_mismatch on a changed world size): a failed check kept after each, a refusal kept on the resume, and after the other two a refusal logged as a warning that the rank-0 log filter passes on rank 1, then the gather's failure raised",
         "count": 30
+      },
+      "tests/unit/test_mixture_global_order.py": {
+        "note": "Module-level pytest functions (no Test* classes): a mixture's global order is the same at any number of ranks, also through a weight change; a resume saved on 4 ranks continues the uninterrupted run on 2 and 8, also after a weight change and in a later epoch, and on 3 and 7 from a position they do not divide, also after a weight change; a position with no full batch left starts the next epoch; a mixture position in the per-rank order of an earlier version (a per-rank count, a weight record without the order marker) is refused on any size with the ways out; the named weights-only warm start is a valid config; a single dataset's state is unchanged, and it takes an older per-rank count on the saving size; the sampler defaults to one rank without a process group",
+        "count": 14
       },
       "tests/unit/test_mixture_phase_change.py": {
         "note": "Module-level pytest functions (no Test* classes): a data phase that changes the mixture weights inside an epoch draws the rest of the epoch from the undrawn samples, with no repeat for a dataset no weighting oversamples (pipeline, loop-style reset); resumes before, at and after two changes in one epoch and in the next epoch match the uninterrupted run; resume at another batch size; weights that differ at a resume (an added anneal or phase, an edited base weight or temperature) apply from the saved position; a run without a change records only the epoch's starting weights; fixed-weight lists against a reference of the sampler's draw; undrawn-first order, caps and overflow, several changes, a dataset entering mid-epoch split the same way on every rank, also beside a one-sample dataset padded across three ranks; the epoch_weights record (pending, applied, restarted in the next epoch), its replay with and without a temperature, a state without it, and one for another dataset count; the change and a resume with dataloader workers; a change at the largest seed",

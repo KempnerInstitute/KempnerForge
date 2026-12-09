@@ -226,7 +226,7 @@ class TestMixtureDataset:
 
 class TestMixtureSampler:
     def test_total_samples_matches_datasets(self):
-        """Total samples = sum of per-rank available across datasets."""
+        """An epoch holds as many draws as the mixture holds samples."""
         cumulative = [0, 100, 300]
         sampler = MixtureSampler(
             cumulative, weights=[1.0, 1.0], num_replicas=1, rank=0, shuffle=False
@@ -287,7 +287,7 @@ class TestMixtureSampler:
         cumulative = [0, 100]
         sampler = MixtureSampler(cumulative, weights=[1.0], num_replicas=1, rank=0, shuffle=False)
         full = list(sampler)
-        sampler.set_skip(10)
+        sampler.set_position(10)
         skipped = list(sampler)
         assert skipped == full[10:]
 
@@ -314,62 +314,50 @@ class TestMixtureSampler:
         ds0_indices = [i for i in indices if i < 10]
         assert len(ds0_indices) > 100
 
-    def test_a_dataset_smaller_than_half_the_ranks_is_drawn_on_every_rank(self):
-        """1 and 60 samples with equal weights on 3 ranks without drop_last."""
+    def test_a_one_sample_dataset_is_drawn_on_every_rank(self):
+        """1 and 60 samples with equal weights on 3 ranks without drop_last.
+
+        The one sample takes half of the 61 draws of the global order, and the
+        ranks deal it round-robin.
+        """
+        drawn = []
         for rank in range(3):
             sampler = MixtureSampler(
                 [0, 1, 61], [1.0, 1.0], num_replicas=3, rank=rank, seed=5, drop_last=False
             )
-            drawn = list(sampler)
-            assert len(drawn) == len(sampler) == 21
-            assert drawn.count(0) == 11
+            drawn.append(list(sampler))
+            assert len(drawn[-1]) == len(sampler) == 21
+        assert all(share.count(0) >= 9 for share in drawn)
+        assert sum(share.count(0) for share in drawn) >= 30
 
+    @pytest.mark.parametrize("drop_last", [True, False])
     @pytest.mark.parametrize("shuffle", [True, False])
     @pytest.mark.parametrize("num_replicas", [2, 3, 4, 5, 8, 16])
-    def test_every_rank_yields_len_samples_from_small_datasets(self, num_replicas, shuffle):
-        """Datasets of 1, 2, 3 and 7 samples beside one of 50, without drop_last.
+    def test_the_ranks_deal_the_one_rank_order(self, num_replicas, shuffle, drop_last):
+        """Datasets of 1, 2, 3 and 7 samples beside one of 50.
 
-        Every rank yields ``len()`` samples and draws as many from each dataset
-        as every other rank.
+        Every rank yields ``len()`` samples, and reading the ranks round-robin
+        gives the order one rank draws, cut to whole rounds with drop_last and
+        repeated from its start to fill the last round without it.
         """
         cumulative = [0, 1, 3, 6, 13, 63]
         for weights in ([1.0] * 5, [5.0, 1.0, 0.5, 2.0, 1.0]):
-            counts = []
+            options = {"shuffle": shuffle, "seed": 1, "drop_last": drop_last}
+            alone = list(MixtureSampler(cumulative, weights, 1, 0, **options))
+            shares = []
             for rank in range(num_replicas):
-                sampler = MixtureSampler(
-                    cumulative,
-                    weights,
-                    num_replicas,
-                    rank,
-                    shuffle=shuffle,
-                    seed=1,
-                    drop_last=False,
-                )
-                drawn = list(sampler)
-                assert len(drawn) == len(sampler)
-                counts.append(Counter(bisect_right(cumulative, i) - 1 for i in drawn))
-            assert all(count == counts[0] for count in counts)
-
-    def test_datasets_that_cover_their_padding_are_split_as_before(self):
-        """Without drop_last, a dataset at least as long as its padding repeats its own start once.
-
-        Weights in proportion to each rank's share make every target the share,
-        so an unshuffled rank yields its share of each dataset in order.
-        """
-        sizes, cumulative, num_replicas = [2, 5, 6, 12], [0, 2, 7, 13, 25], 4
-        weights = [float(-(-size // num_replicas)) for size in sizes]
-        for rank in range(num_replicas):
-            sampler = MixtureSampler(
-                cumulative, weights, num_replicas, rank, shuffle=False, drop_last=False
+                sampler = MixtureSampler(cumulative, weights, num_replicas, rank, **options)
+                shares.append(list(sampler))
+                assert len(shares[-1]) == len(sampler)
+            dealt = [share[i] for i in range(len(shares[0])) for share in shares]
+            assert dealt == (alone * 2)[: len(dealt)]
+            assert (
+                len(dealt)
+                == (63 // num_replicas if drop_last else -(-63 // num_replicas)) * num_replicas
             )
-            expected: list[int] = []
-            for size, offset in zip(sizes, cumulative, strict=False):
-                padded = list(range(size)) + list(range(size))[: -size % num_replicas]
-                expected += [offset + i for i in padded[rank::num_replicas]]
-            assert list(sampler) == expected
 
     def test_a_small_dataset_keeps_the_ranks_in_step_through_a_mid_epoch_change(self):
-        """1, 60 and 60 samples on 3 ranks without drop_last; the third joins at 5.
+        """1, 60 and 60 samples on 3 ranks without drop_last; the third joins at 15.
 
         Every rank yields ``len()`` samples across the change, and a resume from
         the saved state draws what the uninterrupted epoch draws.
@@ -379,31 +367,26 @@ class TestMixtureSampler:
             sampler = MixtureSampler(cumulative, [1.0, 1.0, 0.0], 3, rank, seed=5, drop_last=False)
             epoch = list(sampler)[:5]
             sampler.update_weights([1.0, 1.0, 1.0])
-            sampler.set_skip(5)
+            sampler.set_position(15)
             epoch += list(sampler)
             resumed = MixtureSampler(cumulative, [1.0, 1.0, 0.0], 3, rank, seed=5, drop_last=False)
             resumed.load_state_dict(sampler.state_dict())
             resumed.update_weights([1.0, 1.0, 1.0])
-            resumed.set_skip(20)
+            resumed.set_position(60)
 
             assert len(epoch) == len(sampler) == 41
             assert list(resumed) == epoch[20:]
 
-    def test_a_weighted_dataset_smaller_than_the_ranks_is_refused_with_drop_last(self):
+    def test_a_weighted_dataset_smaller_than_the_ranks_is_drawn_with_drop_last(self):
         """2 and 60 samples with equal weights on 3 ranks, drop_last left at its default."""
-        for rank in range(3):
-            with pytest.raises(ValueError) as refused:
-                MixtureSampler([0, 2, 62], [1.0, 1.0], num_replicas=3, rank=rank, seed=5)
-
-            assert str(refused.value) == (
-                "Sub-dataset 0 has fewer samples (2) than data-parallel ranks (3), so with "
-                "drop_last=True no rank would draw from it and its weight 1 would be ignored. "
-                "Give it as many samples as there are ranks, use no more ranks than it has "
-                "samples, leave it out of the mixture, or give it weight 0 (in a training run, "
-                "through a data phase). A caller building the sampler directly can also pass "
-                "drop_last=False, which repeats a short sub-dataset so that every rank draws "
-                "from it."
-            )
+        drawn = [
+            i
+            for rank in range(3)
+            for i in MixtureSampler([0, 2, 62], [1.0, 1.0], num_replicas=3, rank=rank, seed=5)
+        ]
+        assert len(drawn) == 60
+        assert {0, 1} <= set(drawn)
+        assert sum(i < 2 for i in drawn) >= 29
 
     def test_an_empty_weighted_dataset_is_refused_by_name_with_drop_last(self):
         with pytest.raises(ValueError) as refused:
@@ -439,15 +422,12 @@ class TestMixtureSampler:
         with pytest.raises(ValueError, match="Expected 2 names, got 1"):
             MixtureSampler([0, 10, 20], [1.0, 1.0], 1, 0, names=["web"])
 
-    def test_update_weights_refuses_a_weight_on_a_dataset_smaller_than_the_ranks(self):
-        """A zero-weight 2-sample dataset on 3 ranks builds; weighting it later is refused.
-
-        The refused update leaves the sampler drawing what it drew before.
-        """
-        sampler = MixtureSampler([0, 2, 62], [0.0, 1.0], 3, 0, seed=5, names=["tiny", "web"])
+    def test_update_weights_refuses_a_weight_on_an_empty_dataset_and_changes_nothing(self):
+        """An empty zero-weight dataset beside 60 samples on 3 ranks; weighting it is refused."""
+        sampler = MixtureSampler([0, 0, 60], [0.0, 1.0], 3, 0, seed=5, names=["empty", "web"])
         before = list(sampler)
 
-        with pytest.raises(ValueError, match=r"^Sub-dataset 'tiny' has fewer samples \(2\)"):
+        with pytest.raises(ValueError, match=r"^Sub-dataset 'empty' has no samples"):
             sampler.update_weights([1.0, 1.0])
         assert len(sampler) == len(before) == 20
         assert list(sampler) == before
@@ -459,39 +439,35 @@ class TestMixtureSampler:
     ):
         """Datasets of 0, 1, 2, 3 and 7 samples beside one of 50, with drop_last.
 
-        A positive weight on a dataset with fewer samples than ranks is refused.
-        Under any other weighting every rank yields ``len()`` samples, as many
-        from each dataset as every other rank, and none from a zero-weight one.
+        A positive weight on the empty dataset is refused. Under any other
+        weighting every rank yields ``len()`` samples and none from a
+        zero-weight dataset.
         """
-        sizes, cumulative = [0, 1, 2, 3, 7, 50], [0, 0, 1, 3, 6, 13, 63]
+        cumulative = [0, 0, 1, 3, 6, 13, 63]
         for weights in (
             [1.0] * 6,
-            [0.0, 0.0, 3.0, 0.5, 2.0, 1.0],
+            [0.0, 1.0, 3.0, 0.5, 2.0, 1.0],
             [0.0, 0.0, 0.0, 1.0, 2.0, 1.0],
             [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
         ):
-            short = any(w > 0 and n < num_replicas for w, n in zip(weights, sizes, strict=True))
-            counts = []
             for rank in range(num_replicas):
-                if short:
+                if weights[0] > 0:
                     with pytest.raises(ValueError, match="would be ignored"):
                         MixtureSampler(cumulative, weights, num_replicas, rank, shuffle=shuffle)
                     continue
                 sampler = MixtureSampler(cumulative, weights, num_replicas, rank, shuffle=shuffle)
                 drawn = list(sampler)
                 count = Counter(bisect_right(cumulative, i) - 1 for i in drawn)
-                assert len(drawn) == len(sampler)
+                assert len(drawn) == len(sampler) == 63 // num_replicas
                 assert not any(count[d] for d, w in enumerate(weights) if w == 0)
-                counts.append(count)
-            assert all(count == counts[0] for count in counts)
 
     def test_check_weights_refuses_what_update_weights_refuses_and_changes_nothing(self):
-        """A 2-sample and a 60-sample dataset on 3 ranks, built with weights 0 and 1."""
-        sampler = MixtureSampler([0, 2, 62], [0.0, 1.0], 3, 0, seed=5, names=["tiny", "web"])
+        """An empty and a 60-sample dataset on 3 ranks, built with weights 0 and 1."""
+        sampler = MixtureSampler([0, 0, 60], [0.0, 1.0], 3, 0, seed=5, names=["empty", "web"])
         before = list(sampler)
 
         sampler.check_weights([0.0, 2.0])
-        with pytest.raises(ValueError, match=r"^Sub-dataset 'tiny' has fewer samples \(2\)"):
+        with pytest.raises(ValueError, match=r"^Sub-dataset 'empty' has no samples"):
             sampler.check_weights([1.0, 1.0])
         with pytest.raises(ValueError, match="Expected 2 weights, got 1"):
             sampler.check_weights([1.0])
@@ -500,32 +476,24 @@ class TestMixtureSampler:
         assert len(sampler) == 20
         assert list(sampler) == before
 
+    @pytest.mark.parametrize("drop_last", [True, False])
     @pytest.mark.parametrize("temperature", [0.5, 2.0, 10.0])
-    def test_a_zero_weight_dataset_smaller_than_the_ranks_takes_no_draws(self, temperature):
-        """A 2-sample dataset with weight 0 beside a 60-sample one on 3 ranks, with drop_last.
+    def test_a_zero_weight_empty_dataset_takes_no_draws(self, temperature, drop_last):
+        """An empty dataset with weight 0 beside a 60-sample one on 3 ranks.
 
-        A temperature gives the zero weight a positive probability, but no rank
-        has a sample of that dataset, so its share goes to the other one and
-        every rank still yields ``len()`` samples.
-        """
-        for rank in range(3):
-            sampler = MixtureSampler(
-                [0, 2, 62], [0.0, 1.0], 3, rank, seed=5, temperature=temperature
-            )
-            drawn = list(sampler)
-            assert len(drawn) == len(sampler) == 20
-            assert not any(index < 2 for index in drawn)
-
-    def test_a_zero_weight_empty_dataset_without_drop_last_takes_no_draws(self):
-        """An empty dataset with weight 0 beside a 60-sample one on 3 ranks, without drop_last.
-
-        Temperature 10 gives the zero weight a positive probability, but the
+        A temperature gives the zero weight a positive probability, but the
         empty dataset has nothing to draw, so its share goes to the other one
         and every rank yields ``len()`` samples.
         """
         for rank in range(3):
             sampler = MixtureSampler(
-                [0, 0, 60], [0.0, 1.0], 3, rank, seed=5, drop_last=False, temperature=10.0
+                [0, 0, 60],
+                [0.0, 1.0],
+                3,
+                rank,
+                seed=5,
+                drop_last=drop_last,
+                temperature=temperature,
             )
             drawn = list(sampler)
             assert len(drawn) == len(sampler) == 20
