@@ -101,11 +101,11 @@ the layout gather.
 
 Dataloader cursors and RNG streams are rank-local: pipeline stages
 seed `seed + pp_rank`, CUDA streams diverge during training, and a
-stateful loader's state can be its own rank's, such as a mixture's
-position in this rank's list of samples. The gather spans every
-rank of every pipeline stage, so each stage resumes its own streams
-rather than stage 0's. The `per_rank` envelope records each rank's
-payload:
+stateful loader's state can be its own rank's, such as the pass and
+the batch count this rank reached in its part of a streamed dataset.
+The gather spans every rank of every pipeline stage, so each stage
+resumes its own streams rather than stage 0's. The `per_rank`
+envelope records each rank's payload:
 
 - `version`: schema version, currently `1`. A newer version than
   the running code understands refuses to load.
@@ -299,8 +299,10 @@ A checkpoint taken mid-epoch on 64 data-parallel ranks carries e.g.
 `global_position` counts the samples of the epoch's order that all ranks
 consumed, so on resume `StatefulDataLoader.__iter__` continues at the same
 sample rather than restarting the epoch, on this or another data-parallel
-size and batch size. A mixture saves this rank's `samples_consumed` instead
-and resumes on the saved data-parallel size only (see
+size and batch size. A mixture saves its position the same way, in the
+epoch's global order; a mixture checkpoint saved before mixtures used one
+global order holds a per-rank `samples_consumed` instead, which a mixture
+run refuses (see
 [Stateful dataloader](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
 The streaming loader saves how many batches training took and replays its
 stream to that point. Both save `base_seed_rng_state`, the CPU generator

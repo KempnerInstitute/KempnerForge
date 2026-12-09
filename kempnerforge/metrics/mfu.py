@@ -8,6 +8,8 @@ MFU = achieved_tflops / peak_tflops
 Where:
   model_flops_per_token = 6*P + 12*L*D*S  (forward + backward)
   achieved_tflops = model_flops_per_token * tokens_per_sec / 1e12
+
+Under ``model.sliding_window = W`` the attention term uses ``min(S, W)`` for ``S``.
 """
 
 from __future__ import annotations
@@ -88,7 +90,9 @@ def estimate_model_flops_per_token(config: ModelConfig, seq_len: int | None = No
     ``computed_expert_ffn_hidden_dim``; dense layers keep the dense FFN width.
     Excludes embedding (table lookup, not matmul). Includes output projection.
     The 12*L*D*S attention term does not discount GQA — FlashAttention expands
-    GQA internally, so the hardware performs full attention compute.
+    GQA internally, so the hardware performs full attention compute. Under
+    ``config.sliding_window`` it counts ``min(S, sliding_window)`` positions for
+    ``S``, the most keys a query attends to.
     Router FLOPS (dim × num_experts) are intentionally omitted — negligible.
     Each MLP, dense or expert, counts ``config.mlp_matrices`` weight matrices.
 
@@ -106,6 +110,12 @@ def estimate_model_flops_per_token(config: ModelConfig, seq_len: int | None = No
     return _dense_flops_per_token(config, s)
 
 
+def _attended_positions(config: ModelConfig, seq_len: int) -> int:
+    """Positions the attention term counts: ``seq_len``, capped at ``config.sliding_window``."""
+    window = config.sliding_window
+    return seq_len if window is None else min(seq_len, window)
+
+
 def _dense_flops_per_token(config: ModelConfig, seq_len: int) -> int:
     head_dim = config.head_dim
     attn_dim = config.n_heads * head_dim
@@ -118,7 +128,8 @@ def _dense_flops_per_token(config: ModelConfig, seq_len: int) -> int:
     per_layer = attn_params + mlp_params
     output_params = config.vocab_size * config.dim
     active_params = config.n_layers * per_layer + output_params
-    return 6 * active_params + 12 * config.n_layers * attn_dim * seq_len
+    attended = _attended_positions(config, seq_len)
+    return 6 * active_params + 12 * config.n_layers * attn_dim * attended
 
 
 def _moe_flops_per_token(config: ModelConfig, seq_len: int) -> int:
@@ -142,7 +153,8 @@ def _moe_flops_per_token(config: ModelConfig, seq_len: int) -> int:
 
     output_params = config.vocab_size * config.dim
     active_params = dense_active + moe_active + output_params
-    return 6 * active_params + 12 * config.n_layers * attn_dim * seq_len
+    attended = _attended_positions(config, seq_len)
+    return 6 * active_params + 12 * config.n_layers * attn_dim * attended
 
 
 def vision_flops_per_image(model: torch.nn.Module) -> float:

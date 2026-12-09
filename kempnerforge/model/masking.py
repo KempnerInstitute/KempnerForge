@@ -3,7 +3,16 @@
 One predicate covers every visibility rule self-attention implements:
 
 ``visible(q, k) = same_document(q, k)
-AND (k <= q OR same_nonnegative_group(q, k)) AND valid_key(k)``
+AND (causal(q, k) OR same_nonnegative_group(q, k)) AND valid_key(k)``
+
+where ``causal(q, k)`` is ``k <= q``, narrowed to ``q - k < W`` by a sliding
+window of ``W`` positions. The window narrows only the causal term, so tokens
+that share a group still see each other at any distance. Tokens appended to a
+filled KV cache, and a prefill into empty caches given per-row valid keys,
+count their window in valid keys instead, so the keys a row skips use none of
+it and a prompt sees the same keys in one forward or in chunks
+(``build_cached_attention_mask``). A window at least as long as the keys
+narrows nothing, so both builders drop it.
 
 ``build_attention_mask`` materializes it once per forward, in whichever form
 the configured backend consumes: a FlexAttention ``BlockMask`` under
@@ -17,10 +26,14 @@ every attention signature.
 FlexAttention replaces the dense mask rather than computing it: the predicate
 is compiled into the attention kernel and fully-masked blocks are skipped
 rather than computed. For document packing the mask is block-diagonal and
-mostly zeros, so that is the difference between paying for the full S x S
-attention and paying only for the blocks inside a document. Key validity is
+mostly zeros, and a sliding window keeps only a band of blocks along the
+diagonal, so that is the difference between paying for the full S x S
+attention and paying only for the blocks a token can see. Key validity is
 deliberately not folded into the ``BlockMask``; those batches take the dense
-form instead.
+form instead. So does a sliding window alone over fewer than
+``FLEX_BLOCK_SIZE`` tokens: one block leaves nothing to skip, and Inductor
+compiles FlexAttention below one block into its decode kernel, which fails for
+such a window (see ``build_attention_mask``).
 """
 
 from __future__ import annotations
@@ -30,6 +43,8 @@ from typing import Any
 
 import torch
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
+
+from kempnerforge.config.model import FLEX_BLOCK_SIZE
 
 _FLEX_STATIC = torch.compile(flex_attention, dynamic=False)
 _CREATE_BLOCK_MASK_STATIC = torch.compile(create_block_mask, dynamic=False)
@@ -99,6 +114,25 @@ def _validate_mask_inputs(
             )
 
 
+def _binding_window(sliding_window: int | None, keys: int) -> int | None:
+    """``sliding_window`` if it narrows attention over ``keys`` keys, else ``None``.
+
+    No query sees more than ``keys`` keys, so a window of at least that many narrows
+    nothing: dropping it is exact and keeps plain causal attention on its fast path.
+
+    Raises:
+        ValueError: If ``sliding_window`` is given and below 1, which would hide a
+            query's own key.
+    """
+    if sliding_window is None:
+        return None
+    if sliding_window < 1:
+        raise ValueError(
+            f"sliding_window must be a positive number of positions, got {sliding_window}"
+        )
+    return sliding_window if sliding_window < keys else None
+
+
 def build_attention_mask(
     *,
     backend: str,
@@ -108,6 +142,7 @@ def build_attention_mask(
     doc_ids: torch.Tensor | None = None,
     group_ids: torch.Tensor | None = None,
     key_padding_mask: torch.Tensor | None = None,
+    sliding_window: int | None = None,
 ) -> torch.Tensor | BlockMask | None:
     """Build the one attention mask for a forward pass.
 
@@ -115,12 +150,24 @@ def build_attention_mask(
     validated: it owns which backend form the semantics are expressed in, so
     callers pass ids and attention consumes one mask. ``backend="flex"`` returns
     a ``BlockMask`` whenever the predicate is expressible in it, which is every
-    case except key validity; everything else returns the dense form.
+    case except key validity and a sliding window alone over fewer than
+    ``FLEX_BLOCK_SIZE`` tokens; everything else returns the dense form.
+
+    A window alone below one block takes the dense form for two reasons. One
+    block leaves flex nothing to skip, so the dense mask costs at most
+    ``FLEX_BLOCK_SIZE**2`` bools and SDPA computes the same attention. And
+    Inductor compiles FlexAttention with fewer than 128 queries into its decode
+    kernel, which on CUDA fails to compile such a window over 48 to 127 tokens
+    ("Invalid FlexAttention decode kernel options", torch 2.14.1); training
+    never runs flex that short, but evaluation and generation can. Document and
+    group ids keep the ``BlockMask`` at those lengths, as before the window.
 
     The returned mask is square over the residual stream, so it is valid only
     for a forward whose keys are exactly its queries, such as the first forward
     into an empty ``KVCache``. Appending to a filled cache takes
-    ``build_cached_attention_mask`` instead.
+    ``build_cached_attention_mask`` instead, and so does a prefill into empty
+    caches given per-row valid keys and a sliding window, which counts those
+    keys.
 
     Args:
         backend: ``ModelConfig.attention_backend``, ``"sdpa"`` or ``"flex"``.
@@ -138,13 +185,23 @@ def build_attention_mask(
         key_padding_mask: Optional per-key validity mask, shape
             ``(batch, seq_len)``; ``True`` = attend, ``False`` = drop (e.g. the
             visual tokens of padded video frames).
+        sliding_window: Optional number of positions each query sees: its own
+            and the ``sliding_window - 1`` before it (``q - k < W``). Narrows
+            the causal term only, so a group still reaches all of itself.
+            ``None``, or a window of at least ``seq_len``, which narrows
+            nothing, keeps every earlier position visible.
 
     Returns:
         A ``BlockMask``, a dense ``(batch, 1, seq_len, seq_len)`` bool tensor,
-        or ``None`` when no term applies and attention is plain causal.
+        or ``None`` when no term applies and attention is plain causal. A
+        window shorter than ``seq_len`` always builds a mask; alone, it builds
+        a ``BlockMask`` under flex over at least ``FLEX_BLOCK_SIZE`` tokens and
+        a ``(1, 1, seq_len, seq_len)`` tensor otherwise, either broadcast over
+        the batch.
 
     Raises:
-        ValueError: If any input's shape is not exactly ``(batch, seq_len)``.
+        ValueError: If any input's shape is not exactly ``(batch, seq_len)``, or
+            ``sliding_window`` is below 1.
     """
     _validate_mask_inputs(
         batch=batch,
@@ -153,9 +210,13 @@ def build_attention_mask(
         group_ids=group_ids,
         key_padding_mask=key_padding_mask,
     )
+    window = _binding_window(sliding_window, seq_len)
     has_ids = doc_ids is not None or group_ids is not None
-    if backend == "flex" and key_padding_mask is None and has_ids:
-        return build_doc_causal_block_mask(doc_ids, device, group_ids)
+    blockwise = has_ids or (window is not None and seq_len >= FLEX_BLOCK_SIZE)
+    if backend == "flex" and key_padding_mask is None and blockwise:
+        return build_doc_causal_block_mask(
+            doc_ids, device, group_ids, sliding_window=window, seq_len=seq_len
+        )
     return build_dense_attention_mask(
         batch=batch,
         seq_len=seq_len,
@@ -163,28 +224,48 @@ def build_attention_mask(
         doc_ids=doc_ids,
         group_ids=group_ids,
         key_padding_mask=key_padding_mask,
+        sliding_window=window,
     )
 
 
-def build_cached_attention_mask(*, seq_len: int, valid_keys: torch.Tensor) -> torch.Tensor:
-    """Dense mask for ``seq_len`` tokens appended to a filled ``KVCache``.
+def build_cached_attention_mask(
+    *,
+    seq_len: int,
+    valid_keys: torch.Tensor,
+    sliding_window: int | None = None,
+    group_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dense mask for ``seq_len`` tokens appended to a ``KVCache``, filled or empty.
 
     Each appended token sees every cached key and the appended keys up to its
     own position, narrowed to the keys ``valid_keys`` marks, so a row of a
-    batch can skip cached padding. A query left with no key is unmasked, as in
-    ``build_dense_attention_mask``.
+    batch can skip keys of its own, such as cached padding. ``sliding_window``
+    then keeps only the last ``sliding_window`` of the keys left, the token's
+    own included. The window counts valid keys, not positions, so the keys a
+    row skips use none of it: a right-padded row decodes as it would alone, and
+    a prompt appended in one forward or in several gets the same rows. A window
+    of at least ``cached + seq_len`` narrows nothing and is dropped. A query
+    left with no key is unmasked, as in ``build_dense_attention_mask``.
 
     Args:
         seq_len: Number of tokens appended by this forward.
         valid_keys: Bool ``(batch, cached + seq_len)`` over the keys after the
             append; ``True`` = attend.
+        sliding_window: Optional number of valid keys each appended token sees,
+            its own included.
+        group_ids: Optional per-token bidirectional-visibility group ids of the
+            appended tokens, shape ``(batch, seq_len)``; negative means no
+            group. Tokens sharing a nonnegative id see each other regardless of
+            order and of the window, as in ``build_attention_mask``. Only for an
+            empty cache, where the appended tokens are all the keys.
 
     Returns:
         Bool tensor of shape ``(batch, 1, seq_len, cached + seq_len)``.
 
     Raises:
         ValueError: If ``valid_keys`` is not a 2-D bool tensor covering at least
-            ``seq_len`` keys.
+            ``seq_len`` keys, ``sliding_window`` is below 1, or ``group_ids`` is
+            not ``(batch, seq_len)`` over an empty cache.
     """
     if valid_keys.dtype != torch.bool or valid_keys.dim() != 2:
         raise ValueError(
@@ -194,11 +275,37 @@ def build_cached_attention_mask(*, seq_len: int, valid_keys: torch.Tensor) -> to
     keys = valid_keys.shape[1]
     if keys < seq_len:
         raise ValueError(f"valid_keys covers {keys} keys, fewer than the {seq_len} appended")
-    causal = torch.ones(seq_len, keys, dtype=torch.bool, device=valid_keys.device).tril(
-        diagonal=keys - seq_len
-    )
-    mask = causal.unsqueeze(0).unsqueeze(0) & valid_keys.unsqueeze(1).unsqueeze(1)
+    if group_ids is not None and (keys != seq_len or group_ids.shape != valid_keys.shape):
+        raise ValueError(
+            f"group_ids must be shaped (batch, seq_len) = {(valid_keys.shape[0], seq_len)} over "
+            f"an empty cache; got {tuple(group_ids.shape)} with {keys - seq_len} cached keys"
+        )
+    window = _binding_window(sliding_window, keys)
+    seen = _causal_term(seq_len, keys, valid_keys.device, None).unsqueeze(0).unsqueeze(0)
+    if window is not None:
+        ordinal = valid_keys.cumsum(dim=-1)
+        cutoff = ordinal[:, keys - seq_len :] - window
+        seen = seen & (ordinal.unsqueeze(1) > cutoff.unsqueeze(-1)).unsqueeze(1)
+    if group_ids is not None:
+        seen = seen | same_group_mask(group_ids)
+    mask = seen & valid_keys.unsqueeze(1).unsqueeze(1)
     return mask | ~mask.any(dim=-1, keepdim=True)
+
+
+def _causal_term(
+    seq_len: int, keys: int, device: torch.device, sliding_window: int | None
+) -> torch.Tensor:
+    """Bool ``(seq_len, keys)``: the keys each of the last ``seq_len`` positions sees causally.
+
+    Row ``i`` is the query at position ``keys - seq_len + i``. It sees every key
+    at or before that position, or with ``sliding_window`` only the last
+    ``sliding_window`` of them, its own included.
+    """
+    offset = keys - seq_len
+    causal = torch.ones(seq_len, keys, dtype=torch.bool, device=device).tril(diagonal=offset)
+    if sliding_window is not None:
+        causal = causal.triu(diagonal=offset + 1 - sliding_window)
+    return causal
 
 
 def same_group_mask(group_ids: torch.Tensor) -> torch.Tensor:
@@ -226,12 +333,14 @@ def build_dense_attention_mask(
     doc_ids: torch.Tensor | None = None,
     group_ids: torch.Tensor | None = None,
     key_padding_mask: torch.Tensor | None = None,
+    sliding_window: int | None = None,
 ) -> torch.Tensor | None:
     """Dense boolean mask for ``F.scaled_dot_product_attention``.
 
-    ``True`` means the query may attend to the key. Starts causal, widens by
-    the group term, then narrows by document isolation and key validity, so a
-    group never reaches across a document and never revives an invalid key.
+    ``True`` means the query may attend to the key. Starts causal, within the
+    sliding window when one is given, widens by the group term, then narrows by
+    document isolation and key validity, so a group never reaches across a
+    document and never revives an invalid key.
 
     A query row left with no reachable key -- the leading positions of an
     all-padded clip, say -- would softmax over all ``-inf`` and yield NaN, so
@@ -256,14 +365,22 @@ def build_dense_attention_mask(
             negative means no group.
         key_padding_mask: Optional per-key validity mask, shape
             ``(batch, seq_len)``; ``True`` = attend.
+        sliding_window: Optional number of positions each query sees causally,
+            its own included.
 
     Returns:
-        Bool tensor of shape ``(batch, 1, seq_len, seq_len)``, or ``None`` when
-        every optional term is ``None`` and the mask would be plain causal.
+        Bool tensor of shape ``(batch, 1, seq_len, seq_len)``, or
+        ``(1, 1, seq_len, seq_len)`` when only the window applies, or ``None``
+        when every optional term is ``None`` and the mask would be plain causal.
     """
-    if doc_ids is None and group_ids is None and key_padding_mask is None:
+    if (
+        doc_ids is None
+        and group_ids is None
+        and key_padding_mask is None
+        and sliding_window is None
+    ):
         return None
-    causal = torch.ones(seq_len, seq_len, dtype=torch.bool, device=device).tril()
+    causal = _causal_term(seq_len, seq_len, device, sliding_window)
     mask = causal.unsqueeze(0).unsqueeze(0)
     if group_ids is not None:
         mask = mask | same_group_mask(group_ids)
@@ -278,6 +395,9 @@ def build_doc_causal_block_mask(
     doc_ids: torch.Tensor | None,
     device: torch.device,
     group_ids: torch.Tensor | None = None,
+    *,
+    sliding_window: int | None = None,
+    seq_len: int | None = None,
 ) -> BlockMask:
     """Block-diagonal causal mask: q attends to k iff same document and k <= q.
 
@@ -286,7 +406,9 @@ def build_doc_causal_block_mask(
     Tokens with a negative group id stay purely causal, and document isolation
     always dominates, so a group id reused across documents never joins them.
     Without ``doc_ids`` the document term is dropped and each row is one
-    document.
+    document. ``sliding_window`` narrows ``k <= q`` to ``0 <= q - k < W``, and
+    the blocks outside that band are skipped; without any ids the mask is the
+    band alone, the same for every row, and broadcasts over the batch.
 
     Built once per forward and shared by every layer. ``H=None`` broadcasts the
     mask over heads, which is what lets grouped-query attention pass
@@ -309,14 +431,20 @@ def build_doc_causal_block_mask(
             keeps the mask exactly causal-within-document. Ids are compared
             at full int64 width, unlike ``doc_ids``, so any caller-defined id
             is usable.
+        sliding_window: Optional number of positions each query sees causally,
+            its own included.
+        seq_len: Query and key length of a mask built from ``sliding_window``
+            alone; with ids it is read from them.
 
     Returns:
-        A ``BlockMask`` over ``(batch, seq_len, seq_len)``, head-broadcast.
+        A ``BlockMask`` over ``(batch, seq_len, seq_len)``, head-broadcast, or
+        over ``(1, seq_len, seq_len)`` for a window alone.
 
     Raises:
-        ValueError: If neither ``doc_ids`` nor ``group_ids`` is given.
+        ValueError: If neither ``doc_ids`` nor ``group_ids`` is given, unless
+            ``sliding_window`` and ``seq_len`` both are.
     """
-    return _build_doc_causal_block_mask(doc_ids, device, group_ids)  # type: ignore[reportCallIssue]
+    return _build_doc_causal_block_mask(doc_ids, device, group_ids, sliding_window, seq_len)  # type: ignore[reportCallIssue]
 
 
 @torch._dynamo.disable
@@ -324,6 +452,8 @@ def _build_doc_causal_block_mask(
     doc_ids: torch.Tensor | None,
     device: torch.device,
     group_ids: torch.Tensor | None = None,
+    sliding_window: int | None = None,
+    seq_len: int | None = None,
 ) -> BlockMask:
     """``build_doc_causal_block_mask`` body, hidden from Dynamo.
 
@@ -334,19 +464,26 @@ def _build_doc_causal_block_mask(
     ``torch._dynamo.disable`` erases the one it wraps.
     """
     ids = doc_ids if doc_ids is not None else group_ids
-    if ids is None:
-        raise ValueError("build_doc_causal_block_mask needs doc_ids or group_ids")
-    batch, seq_len = ids.shape
+    if ids is not None:
+        batch, seq_len = ids.shape
+    elif sliding_window is not None and seq_len is not None:
+        batch = None
+    else:
+        raise ValueError(
+            "build_doc_causal_block_mask needs doc_ids or group_ids, or a sliding_window "
+            "with its seq_len"
+        )
     mask_mod = _visibility_mask_mod(
         None if doc_ids is None else doc_ids.to(device=device, dtype=torch.int32),
         None if group_ids is None else group_ids.to(device=device),
+        sliding_window,
     )
     builder = _CREATE_BLOCK_MASK_COMPILED if device.type == "cuda" else create_block_mask
     return builder(mask_mod, B=batch, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=device)
 
 
 def _visibility_mask_mod(
-    docs: torch.Tensor | None, groups: torch.Tensor | None
+    docs: torch.Tensor | None, groups: torch.Tensor | None, window: int | None = None
 ) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
     """The visibility predicate as a FlexAttention ``mask_mod``, with only the terms given.
 
@@ -354,34 +491,26 @@ def _visibility_mask_mod(
         docs: Per-token document ids on the mask's device, or ``None`` for one
             document per row.
         groups: Per-token group ids on the mask's device, or ``None`` for no
-            groups. At least one of the two is given.
+            groups.
+        window: Sliding window that narrows the causal term to ``q - k <
+            window``, or ``None`` for none. At least one of the three is given.
 
     Returns:
         ``mask_mod(b, h, q_idx, kv_idx)``, ``True`` where the query may attend
         to the key.
     """
-    if groups is None:
-        assert docs is not None
 
-        def doc_causal(
-            b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
-        ) -> torch.Tensor:
-            return (kv_idx <= q_idx) & (docs[b, q_idx] == docs[b, kv_idx])
-
-        return doc_causal
-
-    def grouped_causal(
+    def visible(
         b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
     ) -> torch.Tensor:
-        g_q = groups[b, q_idx]
-        return (kv_idx <= q_idx) | ((g_q >= 0) & (g_q == groups[b, kv_idx]))
+        seen = kv_idx <= q_idx
+        if window is not None:
+            seen = seen & (q_idx - kv_idx < window)
+        if groups is not None:
+            g_q = groups[b, q_idx]
+            seen = seen | ((g_q >= 0) & (g_q == groups[b, kv_idx]))
+        if docs is not None:
+            seen = seen & (docs[b, q_idx] == docs[b, kv_idx])
+        return seen
 
-    if docs is None:
-        return grouped_causal
-
-    def doc_grouped_causal(
-        b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
-    ) -> torch.Tensor:
-        return grouped_causal(b, h, q_idx, kv_idx) & (docs[b, q_idx] == docs[b, kv_idx])
-
-    return doc_grouped_causal
+    return visible

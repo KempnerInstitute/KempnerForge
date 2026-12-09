@@ -350,9 +350,9 @@ class TestBuildAttentionMask:
         seen: list[object] = []
         real = masking.build_doc_causal_block_mask
 
-        def spy(doc_ids, device, group_ids=None):
+        def spy(doc_ids, device, group_ids=None, **window):
             seen.append(doc_ids)
-            return real(doc_ids, device, group_ids)
+            return real(doc_ids, device, group_ids, **window)
 
         monkeypatch.setattr(masking, "build_doc_causal_block_mask", spy)
         self._build("flex", group_ids=self.GROUPS)

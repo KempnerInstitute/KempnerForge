@@ -7,6 +7,7 @@ streaming), multi-dataset mixtures, and the VLM image/video paths.
 
 from __future__ import annotations
 
+import traceback
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -437,7 +438,7 @@ class DataFn(Protocol):
         phases need ``mixture_dataset``, ``mixture_sampler`` and
         ``mixture_weights``. Build the sampler with the weights a data phase at
         step 0 sets, if one does: ``MixtureSampler`` refuses a positive weight on
-        a sub-dataset that gives no rank a sample, and ``check_phase_weights``
+        an empty sub-dataset, and ``check_phase_weights``
         checks every phase's weights against it before training. An error the
         builder raises, or either refusal, on any rank fails ``run_training``
         on every rank before training, unless the builder runs a collective of
@@ -473,6 +474,92 @@ def build_data_pipeline(
     return DataPipeline(dp_rank=dp_rank, dp_size=dp_size)
 
 
+def _error_summary(error: BaseException) -> str:
+    """``error``'s type and message as a traceback ends with them, or its type's name when
+    they cannot be formatted; never raises."""
+    try:
+        return "".join(traceback.format_exception_only(error)).strip()
+    except Exception:
+        return f"<unprintable {type(error).__name__}>"
+
+
+def broadcast_hf_eval_set(
+    config: JobConfig, dataset_name: str, device: torch.device
+) -> torch.Tensor:
+    """Return the Hugging Face eval set ``dataset_name`` as rank 0 packs it, on every rank.
+
+    Rank 0 alone builds the rows and broadcasts them over the default process group, or in
+    their place why it could not, so every rank evaluates the same rows or every rank raises at
+    once, instead of the others waiting in the broadcast for a rank that has raised. Every rank
+    calls this or none does. Rank 0's outcome goes first, over torch's object-collective
+    device: the CPU under the default ``cpu:gloo,cuda:nccl`` backend and under ``gloo``, the
+    current GPU under ``nccl`` alone. The rows then go over ``device``.
+
+    Args:
+        config: The job config. ``eval.hf_dataset_split``, ``eval.hf_dataset_config``,
+            ``data.hf_dataset_text_field`` and ``data.tokenizer_path`` say what to build, and
+            ``train.seq_len`` sets the width of the rows.
+        dataset_name: The Hugging Face dataset the set is built from.
+        device: A device the default group's backend broadcasts on, such as this rank's GPU
+            under NCCL.
+
+    Returns:
+        The packed rows, ``train.seq_len + 1`` tokens each, on the CPU.
+
+    Raises:
+        Exception: On rank 0, or without a process group, what building the set raised. When
+            rank 0 could not send it to the other ranks, a note on it says why.
+        RuntimeError: On every other rank, naming rank 0's error.
+        BaseException: On a rank without a build error, what the broadcast of rank 0's
+            outcome raised when it failed, as on a rank that waited in it past the group's
+            timeout, with a note naming the eval set.
+    """
+    eval_config = config.eval
+    eval_set = f"the eval set from {dataset_name} ({eval_config.hf_dataset_split})"
+    width = config.train.seq_len + 1
+    rows = torch.empty(0, width, dtype=torch.long)
+    error: Exception | None = None
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        try:
+            eval_ds = HuggingFaceDataset(
+                dataset_name=dataset_name,
+                split=eval_config.hf_dataset_split,
+                text_field=config.data.hf_dataset_text_field,
+                seq_len=config.train.seq_len,
+                tokenizer_path=config.data.tokenizer_path,
+                dataset_config=eval_config.hf_dataset_config,
+            )
+            rows = torch.from_numpy(np.stack(eval_ds._packed_sequences))
+        except Exception as e:
+            error = e
+    if not dist.is_initialized():
+        if error is not None:
+            raise error
+        return rows
+    outcome: list[tuple[int, str | None]] = [
+        (rows.shape[0], None if error is None else _error_summary(error))
+    ]
+    try:
+        dist.broadcast_object_list(outcome, src=0)
+    except BaseException as send_error:
+        if error is None:
+            send_error.add_note(f"Rank 0's outcome for {eval_set} could not be broadcast")
+            raise
+        error.add_note(
+            f"Rank 0 could not send this error to the other ranks: {_error_summary(send_error)}"
+        )
+    if error is not None:
+        raise error
+    n_rows, reason = outcome[0]
+    if reason is not None:
+        raise RuntimeError(f"Rank 0 could not build {eval_set}: {reason}")
+    if dist.get_rank() != 0:
+        rows = torch.empty(n_rows, width, dtype=torch.long)
+    on_device = rows.to(device)
+    dist.broadcast(on_device, src=0)
+    return on_device.cpu()
+
+
 def build_eval_dataloader(config: JobConfig, runtime: RuntimeContext) -> Any | None:
     """Build the eval dataloader, or None when eval is off or unsupported.
 
@@ -482,6 +569,9 @@ def build_eval_dataloader(config: JobConfig, runtime: RuntimeContext) -> Any | N
     Raises:
         ValueError: Under pipeline parallelism, the eval set gives a data-parallel
             rank less than one full batch.
+        Exception: On rank 0, what building a Hugging Face eval set raised; every
+            other rank then raises a ``RuntimeError`` naming it (see
+            ``broadcast_hf_eval_set``).
     """
     tc = config.train
     eval_config = config.eval
@@ -507,30 +597,7 @@ def build_eval_dataloader(config: JobConfig, runtime: RuntimeContext) -> Any | N
         )
         logger.info(f"Eval dataset: {len(eval_dataset):,} samples from {eval_config.dataset_path}")
     elif eval_config.hf_dataset_name:
-        if runtime.rank == 0:
-            eval_ds = HuggingFaceDataset(
-                dataset_name=eval_config.hf_dataset_name,
-                split=eval_config.hf_dataset_split,
-                text_field=config.data.hf_dataset_text_field,
-                seq_len=tc.seq_len,
-                tokenizer_path=config.data.tokenizer_path,
-                dataset_config=eval_config.hf_dataset_config,
-            )
-            packed = torch.from_numpy(np.stack(eval_ds._packed_sequences))
-            n_seqs = torch.tensor([packed.shape[0]], device=device)
-        else:
-            packed = torch.empty(0, dtype=torch.long)
-            n_seqs = torch.tensor([0], device=device)
-
-        if dist.is_initialized():
-            dist.broadcast(n_seqs, src=0)
-            if runtime.rank != 0:
-                packed = torch.empty(int(n_seqs.item()), tc.seq_len + 1, dtype=torch.long)
-            packed_gpu = packed.to(device)
-            dist.broadcast(packed_gpu, src=0)
-            packed = packed_gpu.cpu()
-            del packed_gpu
-
+        packed = broadcast_hf_eval_set(config, eval_config.hf_dataset_name, device)
         eval_dataset = _EvalTensorDataset(packed)
         logger.info(
             f"Eval dataset: {len(eval_dataset):,} packed sequences from "

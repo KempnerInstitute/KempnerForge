@@ -59,10 +59,8 @@ Two choices worth calling out:
 def __iter__(self):
     self.sampler.set_epoch(self._epoch)
     consumed = self._consumed()
-    if consumed > 0 and isinstance(self.sampler, DistributedSampler):
+    if consumed > 0:
         self.sampler.set_position(consumed)
-    elif consumed > 0:
-        self.sampler.set_skip(consumed)
     self._iterator = iter(self._dataloader)
     return _SizedLoaderIterator(self)
 
@@ -72,8 +70,8 @@ def __next__(self):
     return batch
 ```
 
-`_consumed()` is how far into the epoch training has read: all ranks'
-samples with a `DistributedSampler`, this rank's samples otherwise. On
+`_consumed()` is how far into the epoch training has read: the samples of
+the epoch's global order all ranks read together, with either sampler. On
 `StopIteration`, `_epoch` increments, the position resets, and the next
 `__iter__` call rebuilds the underlying iterator (and reseeds the
 sampler via `set_epoch`).
@@ -93,12 +91,10 @@ loader's iterator works the same way, without a `len()`.
 `state_dict()` returns the epoch, the batch size, the sampler state,
 and the position:
 
-- With a `DistributedSampler`, `global_position`: the samples of the
-  epoch's global order that all data-parallel ranks have consumed
-  together, `batches × batch_size × num_replicas` in a run that never
-  changed size.
-- With any other sampler (a `MixtureSampler`), `samples_consumed`: this
-  rank's samples.
+- `global_position`: the samples of the epoch's global order that all
+  data-parallel ranks have consumed together, `batches × batch_size ×
+  num_replicas` in a run that never changed size, with a
+  `DistributedSampler` and a `MixtureSampler` alike.
 
 It also keeps the dataset length and `batches_yielded`, the position in
 whole batches of this loader's size, for versions that predate the
@@ -124,7 +120,8 @@ the assumption.
 
 `DistributedSampler` shuffles the whole dataset with `seed + epoch` and
 gives rank `r` the positions `r`, `r + num_replicas`, ... of that order.
-The order does not depend on `num_replicas`, so `global_position` means
+`MixtureSampler` deals its epoch's weighted global order the same way.
+Neither order depends on `num_replicas`, so `global_position` means
 the same thing on any number of ranks. `set_position(G)` starts rank `r`
 at its first position at or after `G`, and every rank yields the same
 number of samples, `samples_after(G)`, so the ranks stay in step to the
@@ -136,16 +133,24 @@ sample per rank at the end of that epoch, beside the partial batch
 size starts the next epoch, and a resume onto another data-parallel size
 or batch size logs both.
 
-Two positions cannot carry over to another data-parallel size, and
-`load_state_dict` raises `DataPositionError`, naming both sizes:
+A checkpoint written before the batch size was recorded cannot say how
+many samples of the global order were consumed, so it cannot carry over to
+another data-parallel size, and `load_state_dict` raises
+`DataPositionError`, naming both sizes. Resume it once on its saved
+data-parallel size and batch size; the checkpoints saved after that carry
+over to any size.
 
-- A `MixtureSampler` draws and shuffles each rank's samples separately,
-  so a position on one data-parallel size has no counterpart on another.
-  It still resumes exactly on the saved size, at any batch size.
-- A checkpoint written before the batch size was recorded cannot say how
-  many samples of the global order were consumed. Resume it once on its
-  saved data-parallel size and batch size; the checkpoints saved after
-  that carry over to any size.
+A mixture checkpoint saved before mixtures used one global order holds a
+position in a per-rank order this version no longer builds: its sampler
+state has no `"order": "global"`, and it has no `global_position`. A
+`MixtureSampler` loader refuses it with `DataPositionError` on any
+data-parallel size, the saving one included, rather than read other
+samples than the saving run would have. The error names the two ways out:
+finish the run on the KempnerForge commit that saved the checkpoint, or
+start a new run from its weights with an empty `checkpoint.dir`,
+`checkpoint.load_path` set to the checkpoint and
+`checkpoint.exclude_from_loading = ["optimizer", "train_state"]`, which
+starts the data, the optimizer and the schedule fresh.
 
 A resume loads the checkpoint before it builds the loader, so
 `CheckpointManager.load()` keeps the position, and

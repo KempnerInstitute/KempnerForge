@@ -20,18 +20,19 @@ file_pattern = "*.npy"
 token_dtype = ""                        # .bin shards: "uint16" or "uint32"; "" reads metadata.yaml
 
 # Or HuggingFace streaming:
-hf_dataset_name = "wikitext"
-hf_dataset_config = "wikitext-103-raw-v1"
-hf_dataset_split = "validation"
+# hf_dataset_name = "wikitext"
+# hf_dataset_config = "wikitext-103-raw-v1"
+# hf_dataset_split = "validation"
 ```
 
 Validation runs in `__post_init__`: `interval` and `steps` must be
 positive, and `token_dtype` must be empty, `"uint16"` or `"uint32"`.
 `token_dtype` does not fall back to `data.token_dtype`, so `.bin` eval
 shards without a `metadata.yaml` need it set here; otherwise they are
-undeclared (see [Memory-mapped dataset](../data/memory-mapped.md)). The
-`dataset_path` / `hf_dataset_name` choice is made by the
-loader — if both are set, pre-tokenized takes precedence.
+undeclared (see [Memory-mapped dataset](../data/memory-mapped.md)).
+Set `dataset_path` or `hf_dataset_name`, not both: `JobConfig.validate`
+refuses an `[eval]` that sets both, even with evaluation disabled, and an
+enabled one that sets neither.
 
 ## `run_eval`
 

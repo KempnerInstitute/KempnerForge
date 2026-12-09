@@ -64,7 +64,7 @@
       ],
       "classes": {
         "ModelConfig": {
-          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, MoE, QK-norm)",
+          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, MoE, QK-norm, sliding_window: one causal window for every layer, None for full causal attention)",
           "properties": [
             "is_moe",
             "tp_sequence_parallel",
@@ -186,8 +186,9 @@
           "methods": [
             "validate(world_size)",
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
+            "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
-            "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask; the training setup calls it on CUDA)"
+            "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window shorter than model.max_seq_len under attention_backend='sdpa' included; the training setup calls it on CUDA)"
           ]
         }
       },
@@ -206,6 +207,7 @@
         "tests/unit/test_model_type.py::TestUnregisteredModelType",
         "tests/unit/test_model_type.py::TestBuiltInModelType",
         "tests/unit/test_model_type.py::TestPluginModelType",
+        "tests/unit/test_sliding_window.py::TestConfig",
         "tests/unit/test_config.py::TestEvalConfig",
         "tests/unit/test_mixing.py::TestDatasetSource",
         "tests/unit/test_mixing.py::TestDataConfigMixing",
@@ -339,9 +341,9 @@
           ]
         },
         "Transformer": {
-          "purpose": "Full decoder-only transformer (embed -> blocks -> norm -> head). Branches on isinstance(config.vlm, MoTConfig) to build MoTBlocks + per-modality mot_norms + per-modality forward path; on isinstance(config.vlm, CrossAttentionConfig) to interleave CrossAttentionBlocks at cadence; otherwise the JD / text-only path. Forward accepts a `modality: ModalityContext` kwarg with cross-arg invariants vs kv_caches",
+          "purpose": "Full decoder-only transformer (embed -> blocks -> norm -> head). Branches on isinstance(config.vlm, MoTConfig) to build MoTBlocks + per-modality mot_norms + per-modality forward path; on isinstance(config.vlm, CrossAttentionConfig) to interleave CrossAttentionBlocks at cadence; otherwise the JD / text-only path. Forward accepts a `modality: ModalityContext` kwarg with cross-arg invariants vs kv_caches. Refuses model.sliding_window with a MoT config",
           "methods": [
-            "forward(tokens, *, modality, kv_caches, doc_ids, position_ids, attention_group_ids)",
+            "forward(tokens, *, modality, kv_caches, doc_ids, position_ids, attention_group_ids) (builds one attention mask per forward, model.sliding_window included; decoding against kv_caches keeps to the window)",
             "init_weights_and_freqs() (ties a tied output head to the embedding again after to_empty, then initializes)",
             "get_moe_aux_loss()",
             "get_moe_router_z_loss()",
@@ -370,7 +372,9 @@
         "tests/unit/test_model.py::TestModalityIdsCrossArgs",
         "tests/unit/test_model.py::TestCrossAttentionInterleaving",
         "tests/unit/test_model.py::TestMoT",
-        "tests/unit/test_mot.py::TestMoTMoEAccessors"
+        "tests/unit/test_mot.py::TestMoTMoEAccessors",
+        "tests/unit/test_sliding_window.py::TestWindowedAttention",
+        "tests/unit/test_sliding_window.py::TestKVCacheDecode"
       ]
     },
     "kempnerforge/model/modality.py": {
@@ -606,14 +610,18 @@
     "kempnerforge/model/masking.py": {
       "functions": [
         "flex_attention_fn(compiled) -> Callable  # torch.compile'd on CUDA, eager on CPU",
-        "build_doc_causal_block_mask(doc_ids, device) -> BlockMask  # block-diagonal causal",
+        "build_attention_mask(*, backend, batch, seq_len, device, doc_ids, group_ids, key_padding_mask, sliding_window) -> Tensor | BlockMask | None  # the one mask per forward; a sliding_window of at least seq_len narrows nothing and is dropped, so a window alone builds a mask only when shorter",
+        "build_cached_attention_mask(*, seq_len, valid_keys, sliding_window) -> Tensor  # tokens appended to a filled KVCache, each within the last sliding_window valid keys (counted in valid keys, not cache slots); a window of at least the keys is dropped",
+        "build_dense_attention_mask(*, batch, seq_len, device, doc_ids, group_ids, key_padding_mask, sliding_window) -> Tensor | None  # the SDPA form",
+        "build_doc_causal_block_mask(doc_ids, device, group_ids=None, *, sliding_window=None, seq_len=None) -> BlockMask  # block-diagonal causal, narrowed to the window, skipping the blocks outside it",
         "use_dynamic_flex_shapes(enabled) -> None  # select the flex pair compiled for a varying batch size (packed VLM runs) or the pinned-shape pair"
       ],
-      "purpose": "FlexAttention BlockMask builders for packed sequences (model.attention_backend='flex'); replaces the dense (B, 1, S, S) SDPA mask",
+      "purpose": "Attention mask builders: document, group, key-validity and sliding-window terms in one mask per forward, a FlexAttention BlockMask under model.attention_backend='flex' that skips fully masked blocks, or the dense (B, 1, S, S) SDPA mask",
       "tested_by": [
         "tests/unit/test_masking.py",
         "tests/unit/test_packing.py::TestPackedModelFlexBackend",
-        "tests/integration/test_compile.py::TestFlexCompile"
+        "tests/integration/test_compile.py::TestFlexCompile",
+        "tests/unit/test_sliding_window.py::TestWindowMask"
       ]
     },
     "kempnerforge/model/mlp.py": {
@@ -694,15 +702,17 @@
       ]
     },
     "kempnerforge/model/init.py": {
-      "purpose": "Standard initialization: Linear+Embedding ~ N(0, init_std); residual o_proj/down_proj scaled by 1/sqrt(2*n_layers); packed MoE experts drawn as the unpacked experts they stack (after the layer's router and shared expert, one expert at a time in the (out, in) layout, down_w at the residual scale), so one seed gives both layouts the same weights; cross-attention block o_proj/down_proj zero-init; MoT per-modality o_proj.{m}.weight + mlp.{m}.down_proj.weight zero-init via a second isinstance pass (MoTAttention / MoTBlock)",
+      "purpose": "Standard initialization: Linear+Embedding ~ N(0, init_std); residual o_proj/down_proj scaled by 1/sqrt(2*n_layers); packed MoE experts drawn as the unpacked experts they stack (after the layer's router and shared expert, one expert at a time in the (out, in) layout, down_w at the residual scale), so one seed gives both layouts the same weights; under expert parallelism each rank draws all num_experts experts of a layer in order and keeps its own (the rest into spare tensors like its own), so a build initialized after apply_expert_parallel (under TP) starts the EP ranks with different experts and every later weight as without EP (after packed DTensor experts on a CPU mesh, only when ceil(num_experts / dp_shard) = ep * ceil(num_experts / (ep * dp_shard))); cross-attention block o_proj/down_proj zero-init; MoT per-modality o_proj.{m}.weight + mlp.{m}.down_proj.weight zero-init via a second isinstance pass (MoTAttention / MoTBlock)",
       "functions": [
         "init_weights(model, config)",
         "_init_parameter(name, param, std, residual_std) (one parameter by its name; skips meta and below-2-D parameters)",
-        "_init_packed_experts(moe, std, residual_std) (a packed MoEMLP's experts as the unpacked layout draws them; a DTensor weight, as FSDP2 leaves a meta build under tensor parallelism, is drawn whole at the same std)"
+        "_init_packed_experts(moe, std, residual_std) (a packed MoEMLP's experts as the unpacked layout draws them, keeping this rank's own under EP; a DTensor weight, as FSDP2 leaves a meta build under tensor parallelism, is drawn whole at the same std, once per EP rank in rank order under EP)",
+        "_init_experts(moe, names, std, residual_std) (a layer's routed experts after its last parameter: all num_experts in order, keeping this rank's own and drawing the rest into spare tensors; unpacked by name, packed via _init_packed_experts)"
       ],
       "tested_by": [
         "tests/unit/test_model.py::TestInitWeights",
-        "tests/unit/test_model.py::TestPackedExpertInit"
+        "tests/unit/test_model.py::TestPackedExpertInit",
+        "tests/unit/test_model.py::TestExpertParallelInit"
       ]
     },
     "kempnerforge/model/moe.py": {
@@ -1074,12 +1084,15 @@
       "functions": [
         "build_data_pipeline(config, runtime, *, tokens_per_image=None) -> DataPipeline",
         "build_eval_dataloader(config, runtime) -> DataLoader | None",
+        "broadcast_hf_eval_set(config, dataset_name, device) -> Tensor (the Hugging Face eval set rank 0 packs, on every rank, on CPU; rank 0 broadcasts its build error in place of the rows, so every rank raises at once, naming it; build_eval_dataloader and scripts/eval.py call it)",
         "build_phase_state(config, data, step) -> PhaseState",
         "check_phase_weights(config, data) (every data phase's weights against the pipeline's mixture sampler; the refusal names the phase)",
         "advance_phases(state, data, step) -> bool"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py::TestBuildDataPipeline",
+        "tests/unit/test_train_entry.py::TestEvalDataloaderBuilder",
+        "tests/unit/test_train_entry.py::TestHuggingFaceEvalSetAcrossRanks",
         "tests/unit/test_train_entry.py::TestPhaseState",
         "tests/unit/test_train_entry.py::TestAdvancePhases",
         "tests/unit/test_schedule_state.py"
@@ -1327,10 +1340,11 @@
           ]
         },
         "MixtureSampler": {
-          "purpose": "Weighted sampler over MixtureDataset with temperature scaling and oversampling",
+          "purpose": "Weighted sampler over MixtureDataset with temperature scaling and oversampling; one global order per epoch dealt to the ranks, so a position resumes on any data-parallel size",
           "methods": [
             "set_epoch(epoch)",
-            "set_skip(skip)",
+            "set_position(position)",
+            "samples_after(position)",
             "update_weights(weights, temperature)",
             "check_weights(weights)",
             "__iter__()",
@@ -1347,7 +1361,8 @@
         "tests/unit/test_mixing.py::TestTemperatureScaling",
         "tests/unit/test_mixing.py::TestMixtureSamplerWithDataset",
         "tests/unit/test_annealing.py::TestUpdateWeights",
-        "tests/unit/test_mixture_phase_change.py"
+        "tests/unit/test_mixture_phase_change.py",
+        "tests/unit/test_mixture_global_order.py"
       ]
     },
     "kempnerforge/data/vlm_dataset.py": {
@@ -1414,12 +1429,13 @@
         "_is_checkpointed(module) -> bool",
         "_routing_contexts() -> (forward, recompute) contexts (the recompute takes the forward's aten.topk outputs and runs as a Recomputing)",
         "_RoutingCheckpointWrapper (CheckpointWrapper of a block holding an MoEMLP under full AC; runs eagerly under torch.compile)",
-        "apply_float8(model, enable_fsdp_float8_all_gather)",
+        "apply_float8(model, enable_fsdp_float8_all_gather=None, *, tp=1) (runs before TP; keeps a Linear in high precision unless both dims of its shard on each rank divide by 16; the FSDP2 float8 all-gather is on by default without TP and off with it)",
         "_keep_tied_head(model, filter_fn) -> filter (keeps an output head tied to the token embedding out of Float8 conversion)",
         "apply_fsdp2(model, device_mesh, mp_policy, reshard_after_forward) (text-only path; shares _fsdp_wrap_transformer_blocks with VLM)",
         "_apply_fsdp_vlm(wrapper, device_mesh, mp_policy, reshard_after_forward) (VLM-aware FSDP: inner Transformer per-block + adapter + encoder wrap unless no step of the run trains it)",
         "_fsdp_wrap_transformer_blocks(transformer, dp_mesh, policy, reshard_after_forward) (EP-MoE-aware per-block FSDP wrap; iterates transformer.layers and transformer.cross_attention_layers)",
         "_has_ep_moe(module) -> bool",
+        "_tp_size(device_mesh) -> int",
         "has_dp_mesh(device_mesh) -> bool",
         "get_dp_mesh(device_mesh) -> DeviceMesh",
         "default_mp_policy(param_dtype) -> MixedPrecisionPolicy",
@@ -1431,6 +1447,10 @@
         "tests/distributed/test_fsdp.py::TestGetDpMesh",
         "tests/unit/test_fp8.py::TestApplyFloat8",
         "tests/unit/test_fp8.py::TestFloat8Alignment",
+        "tests/unit/test_fp8.py::TestFloat8LocalShapes",
+        "tests/unit/test_fp8.py::TestFloat8AllGatherUnderTensorParallelism",
+        "tests/unit/test_fp8.py::TestFloat8TensorParallelTraining",
+        "tests/unit/test_fp8.py::TestFloat8TensorParallelVLM",
         "tests/unit/test_distributed.py::TestDefaultMpPolicy",
         "tests/unit/test_distributed.py::TestApplyFsdpVLMGuards",
         "tests/unit/test_distributed.py::TestBuildParallelModelVLM",
@@ -1453,7 +1473,11 @@
         "get_tp_mesh(device_mesh) -> DeviceMesh | None",
         "_build_block_tp_plan(block, *, sequence_parallel) -> dict",
         "_build_mlp_tp_plan(mlp, *, sequence_parallel, prefix='mlp') -> dict (no entries for an MoEMLP; every expert's projections, with replicated layouts, for a MoMaFFN)",
-        "_build_cross_attention_tp_plan(block) -> dict"
+        "_build_cross_attention_tp_plan(block) -> dict",
+        "tp_shard_dims(model) -> dict[str, int] (the weight dim the TP plan splits, by the name of each Linear it shards; apply_float8 reads it)",
+        "_with_float8_styles(module, plan) -> dict (Float8ColwiseParallel / Float8RowwiseParallel, same layouts, for each converted Float8Linear)",
+        "_sequence_parallel(model) -> bool",
+        "_splits_output_head(model, sequence_parallel) -> bool"
       ],
       "tested_by": [
         "tests/unit/test_distributed.py::TestBuildBlockTPPlan",
@@ -1461,7 +1485,10 @@
         "tests/unit/test_distributed.py::TestBuildCrossAttentionTPPlan",
         "tests/unit/test_cross_attention.py::TestCrossAttentionTensorParallel",
         "tests/unit/test_moma.py::TestMoMaTensorParallel",
-        "tests/distributed/test_tp.py"
+        "tests/distributed/test_tp.py",
+        "tests/unit/test_fp8.py::TestFloat8TensorParallelPlan",
+        "tests/unit/test_fp8.py::TestTPShardDims",
+        "tests/unit/test_fp8.py::TestFloat8TensorParallelTraining"
       ]
     },
     "kempnerforge/distributed/expert_parallel.py": {
@@ -1497,7 +1524,7 @@
         "PipelineStageModule": {
           "purpose": "Model chunk for a single pipeline stage",
           "methods": [
-            "forward(x, doc_ids=None, attention_group_ids=None)",
+            "forward(x, doc_ids=None, attention_group_ids=None) (builds its attention mask from the ids and model.sliding_window, as Transformer.forward does)",
             "init_weights_and_freqs()"
           ]
         }
@@ -1522,7 +1549,8 @@
         "tests/unit/test_pipeline_parallel.py::TestStageModuleGroupIds",
         "tests/unit/test_pipeline_parallel.py::TestPipelineStepRefusesMalformedIds",
         "tests/unit/test_pipeline_parallel.py::TestBuildStageGroup",
-        "tests/unit/test_pipeline_grad_clip.py::TestClipAcrossPipelineStages"
+        "tests/unit/test_pipeline_grad_clip.py::TestClipAcrossPipelineStages",
+        "tests/unit/test_sliding_window.py::TestPipelineStage"
       ]
     },
     "kempnerforge/distributed/utils.py": {
@@ -1849,14 +1877,15 @@
     "kempnerforge/metrics/mfu.py": {
       "functions": [
         "get_gpu_peak_tflops(device) -> float",
-        "estimate_model_flops_per_token(config, seq_len) -> int",
+        "estimate_model_flops_per_token(config, seq_len) -> int (the attention term counts min(seq_len, model.sliding_window) positions)",
         "compute_mfu(tokens_per_sec, config, seq_len, gpu_peak_tflops) -> float",
         "vision_flops_per_image(model) -> float (vision encoder and adapter, for train/mfu_vlm)"
       ],
       "tested_by": [
         "tests/unit/test_performance.py::TestMFU",
         "tests/unit/test_performance.py::TestEstimatesCountTheBuiltMLP",
-        "tests/unit/test_performance.py::TestVisionFlops"
+        "tests/unit/test_performance.py::TestVisionFlops",
+        "tests/unit/test_sliding_window.py::TestMFU"
       ]
     },
     "kempnerforge/profiling/profiler.py": {
@@ -2040,8 +2069,8 @@
       "functions": [
         "_kf_to_hf_key()",
         "_hf_to_kf_key()",
-        "_build_hf_config()",
-        "_architecture_problems() (each setting the exported Llama or Mixtral cannot hold, a model_type other than the built-in Transformer's included; refused unless --no-architecture-check)",
+        "_build_hf_config() (a Mixtral export carries model.sliding_window)",
+        "_architecture_problems() (each setting the exported Llama or Mixtral cannot hold, a model_type other than the built-in Transformer's and a dense model's sliding window included; refused unless --no-architecture-check)",
         "_load_stages() (a pipeline-parallel checkpoint, each stage from its own DCP index, the indexes checked together; refuses a tied config)",
         "_stage_model_keys() (each stage's model entries; refuses a stage without an index or a tensor two stages hold)"
       ],
@@ -2108,9 +2137,10 @@
           "TestCrossAttentionInterleaving(10)",
           "TestMoT(10)",
           "TestInitWeights(5)",
-          "TestPackedExpertInit(6)"
+          "TestPackedExpertInit(7)",
+          "TestExpertParallelInit(2)"
         ],
-        "count": 86
+        "count": 89
       },
       "tests/unit/test_config.py": {
         "classes": [
@@ -2123,7 +2153,7 @@
           "TestDataConfig(2)",
           "TestMetricsConfig(2)",
           "TestProfilingConfig(1)",
-          "TestJobConfig(16)",
+          "TestJobConfig(18)",
           "TestCrossAttentionUnderTensorParallelism(4)",
           "TestMoMaUnderTensorParallelism(2)",
           "TestTomlLoading(12)",
@@ -2136,7 +2166,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 214
+        "count": 216
       },
       "tests/unit/test_training.py": {
         "classes": [
@@ -2346,6 +2376,18 @@
         ],
         "count": 13
       },
+      "tests/unit/test_sliding_window.py": {
+        "classes": [
+          "TestConfig(10)",
+          "TestSdpaWarning(2)",
+          "TestWindowMask(13)",
+          "TestWindowedAttention(8)",
+          "TestKVCacheDecode(5)",
+          "TestPipelineStage(2)",
+          "TestMFU(2)"
+        ],
+        "count": 42
+      },
       "tests/unit/test_loss.py": {
         "classes": [
           "TestCrossEntropy(2)",
@@ -2521,11 +2563,17 @@
       },
       "tests/unit/test_fp8.py": {
         "classes": [
-          "TestFP8Config(10)",
+          "TestFP8Config(12)",
           "TestApplyFloat8(5)",
-          "TestFloat8Alignment(4)"
+          "TestFloat8Alignment(4)",
+          "TestFloat8TensorParallelPlan(4)",
+          "TestTPShardDims(5)",
+          "TestFloat8LocalShapes(4)",
+          "TestFloat8AllGatherUnderTensorParallelism(2)",
+          "TestFloat8TensorParallelTraining(1)",
+          "TestFloat8TensorParallelVLM(1)"
         ],
-        "count": 19
+        "count": 38
       },
       "tests/unit/test_packing.py": {
         "classes": [
@@ -2545,12 +2593,12 @@
           "TestDataConfigMixing(4)",
           "TestMixingTomlLoading(3)",
           "TestMixtureDataset(10)",
-          "TestMixtureSampler(22)",
+          "TestMixtureSampler(20)",
           "TestTemperatureScaling(3)",
           "TestMixtureSamplerWithDataset(2)",
           "TestMixtureSamplerZeroWeights(8)"
         ],
-        "count": 59
+        "count": 57
       },
       "tests/unit/test_annealing.py": {
         "classes": [
@@ -2806,8 +2854,12 @@
         "count": 7
       },
       "tests/unit/test_data_position.py": {
-        "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; a load that restores no position (weights only, a step without train_state.pt, a train state without one) after one that kept a position leaves none pending, and a loader applied after it starts at its first sample; a resume through run_training_loop and a real CheckpointManager: without apply_dataloader_state it raises before its hooks and its first step, with it the data continues, and a run without a loader starts with the position pending; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture restarting with a warning, and the saved layout restoring each rank's own state; check_state's verdicts; a gather of the checks that fails: on 2 gloo ranks with rank 0 late past the group timeout, rank 1's failed or refused check raised as its own error with the gather's failure in a note, and in one process after a resume, a warm start and a carried position (ignore_rank_state_mismatch on a changed world size): a failed check kept after each, a refusal kept on the resume, and after the other two a refusal logged as a warning that the rank-0 log filter passes on rank 1, then the gather's failure raised",
+        "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; a load that restores no position (weights only, a step without train_state.pt, a train state without one) after one that kept a position leaves none pending, and a loader applied after it starts at its first sample; a resume through run_training_loop and a real CheckpointManager: without apply_dataloader_state it raises before its hooks and its first step, with it the data continues, and a run without a loader starts with the position pending; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture continuing its global order at the exact position, and the saved layout restoring each rank's own state; check_state's verdicts; a gather of the checks that fails: on 2 gloo ranks with rank 0 late past the group timeout, rank 1's failed or refused check raised as its own error with the gather's failure in a note, and in one process after a resume, a warm start and a carried position (ignore_rank_state_mismatch on a changed world size): a failed check kept after each, a refusal kept on the resume, and after the other two a refusal logged as a warning that the rank-0 log filter passes on rank 1, then the gather's failure raised",
         "count": 30
+      },
+      "tests/unit/test_mixture_global_order.py": {
+        "note": "Module-level pytest functions (no Test* classes): a mixture's global order is the same at any number of ranks, also through a weight change; a resume saved on 4 ranks continues the uninterrupted run on 2 and 8, also after a weight change and in a later epoch, and on 3 and 7 from a position they do not divide, also after a weight change; a position with no full batch left starts the next epoch; a mixture position in the per-rank order of an earlier version (a per-rank count, a weight record without the order marker) is refused on any size with the ways out; the named weights-only warm start is a valid config; a single dataset's state is unchanged, and it takes an older per-rank count on the saving size; the sampler defaults to one rank without a process group",
+        "count": 14
       },
       "tests/unit/test_mixture_phase_change.py": {
         "note": "Module-level pytest functions (no Test* classes): a data phase that changes the mixture weights inside an epoch draws the rest of the epoch from the undrawn samples, with no repeat for a dataset no weighting oversamples (pipeline, loop-style reset); resumes before, at and after two changes in one epoch and in the next epoch match the uninterrupted run; resume at another batch size; weights that differ at a resume (an added anneal or phase, an edited base weight or temperature) apply from the saved position; a run without a change records only the epoch's starting weights; fixed-weight lists against a reference of the sampler's draw; undrawn-first order, caps and overflow, several changes, a dataset entering mid-epoch split the same way on every rank, also beside a one-sample dataset padded across three ranks; the epoch_weights record (pending, applied, restarted in the next epoch), its replay with and without a temperature, a state without it, and one for another dataset count; the change and a resume with dataloader workers; a change at the largest seed",

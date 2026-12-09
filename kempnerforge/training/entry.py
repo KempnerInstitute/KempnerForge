@@ -138,9 +138,9 @@ def build_model(
     if tp_enabled_pp:
         with torch.device("meta"):
             stage_mod = cast("Transformer", build_stage_module(config.model, pp_rank, pp_size))
-        apply_tensor_parallel(stage_mod, device_mesh)
         if tc.is_fp8:
-            apply_float8(stage_mod)
+            apply_float8(stage_mod, tp=device_mesh["tp"].size())
+        apply_tensor_parallel(stage_mod, device_mesh)
         apply_ac(stage_mod, tc.activation_checkpointing)
         apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
         stage_mod.to_empty(device=device)

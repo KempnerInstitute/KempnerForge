@@ -139,7 +139,7 @@ class Attention(nn.Module):
 
         Attention consumes the visibility mask; it never derives one. Every
         visibility rule (document isolation, bidirectional groups, key
-        validity, and their combination) is expressed by
+        validity, a sliding window, and their combination) is expressed by
         ``kempnerforge.model.masking``, which builds this one object once per
         forward and shares it across layers. Without a mask, attention is
         causal, aligned to the end of the key axis when tokens are appended to
@@ -192,9 +192,9 @@ class Attention(nn.Module):
         ):
             raise ValueError(
                 "model.sdpa_backend='flash' cannot run a forward with an attention mask, "
-                "as packed documents, padded frames or attention groups need: PyTorch's "
-                "FlashAttention kernel takes no mask on CUDA. Use another sdpa_backend, "
-                "such as 'auto'."
+                "as packed documents, padded frames, attention groups or a sliding window "
+                "need: PyTorch's FlashAttention kernel takes no mask on CUDA. Use another "
+                "sdpa_backend, such as 'auto'."
             )
         if isinstance(attn_mask, BlockMask) and self.capture_attention_weights:
             raise NotImplementedError(

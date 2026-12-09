@@ -26,7 +26,7 @@ PyTorch-native framework for fault-tolerant distributed training of foundation m
 ## Features
 
 **Architecture**
-- Decoder-only Transformer: RoPE, GQA, SwiGLU, RMSNorm, `torch.compile`
+- Decoder-only Transformer: RoPE, GQA, SwiGLU, RMSNorm, optional sliding-window attention, `torch.compile`
 - Mixture-of-Experts: softmax top-k and DeepSeek-V3 sigmoid routers, shared experts, fine-grained experts, router z-loss, configurable frequency
 
 **Parallelism**
@@ -76,7 +76,7 @@ flowchart TB
 
     subgraph Parallelism ["Parallelism (strict order)"]
         direction TB
-        P1[1 · TP] --> P2[2 · EP] --> P3[3 · FP8] --> P4[4 · AC] --> P5[5 · FSDP2]
+        P1[1 · FP8] --> P2[2 · TP] --> P3[3 · EP] --> P4[4 · AC] --> P5[5 · FSDP2]
     end
 
     subgraph Data ["Data"]
@@ -216,12 +216,12 @@ The [documentation site](docs/index.md) is the canonical reference. Key entry po
 
 ## MoE engineering roadmap
 
-Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, and FSDP2 compatibility are complete and validated at multi-node scale. FP8 training is complete for FSDP runs and tested on one node; it does not run with tensor parallelism. Remaining work toward DeepSeek-V3 production quality:
+Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, and FSDP2 compatibility are complete and validated at multi-node scale. FP8 training is complete for FSDP runs and tested on one node; it also runs with tensor parallelism, though not with tensor and pipeline parallelism together. Remaining work toward DeepSeek-V3 production quality:
 
 | Feature | Status | Impact |
 |---------|:------:|--------|
 | Router improvements (sequence aux loss, gradient scaling, adaptive bias, z-loss) | **Done** | Training quality |
-| FP8 mixed precision (FSDP, no TP) | **Done** | FP8 GEMM peak is 2x bf16 on H100/H200; end-to-end speedup not yet measured |
+| FP8 mixed precision (FSDP and TP, not TP with PP) | **Done** | FP8 GEMM peak is 2x bf16 on H100/H200; end-to-end speedup not yet measured |
 | Pipeline parallelism for MoE (PP+EP+TP composition) | Blocked | Required for 100B+ |
 | Communication-computation overlap (async EP dispatch) | Planned | 15-30% throughput |
 | Node-limited expert routing (bounded cross-node traffic) | Planned | Scale to 64+ GPUs |

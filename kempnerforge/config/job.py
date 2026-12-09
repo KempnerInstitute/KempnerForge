@@ -218,6 +218,40 @@ class JobConfig:
             )
 
         self._check_model_type()
+        self._check_sliding_window()
+
+    def _check_sliding_window(self) -> None:
+        """Refuse ``model.sliding_window`` on a VLM run.
+
+        The window is built and tested for text runs only. Under Joint-Decoder, MoT and
+        MoMa the image tokens sit in the residual stream before the text, so text more
+        than ``sliding_window`` positions past them would no longer see the image.
+        Cross-Attention keeps the image tokens out of the residual stream, so the window
+        would narrow only its text self-attention, which is untested. ``__post_init__``
+        runs this, and ``validate`` again for a config changed after it was built.
+
+        Raises:
+            ValueError: ``model.sliding_window`` is set and ``[vlm]`` is present.
+        """
+        window = self.model.sliding_window
+        if window is None or self.vlm is None:
+            return
+        if self.vlm.arch == "cross_attention":
+            reason = (
+                "Cross-Attention keeps the image tokens out of the residual stream, so the "
+                "window would narrow only its text self-attention, which is untested."
+            )
+        else:
+            reason = (
+                "Under Joint-Decoder, MoT and MoMa the image tokens sit in the residual stream "
+                f"before the text, so text more than {window} positions past them would no "
+                "longer see the image."
+            )
+        raise ValueError(
+            f"model.sliding_window = {window} is not supported with [vlm] "
+            f"(vlm.arch={self.vlm.arch!r}): the window is built and tested for text runs "
+            f"only. {reason} Remove model.sliding_window or train without [vlm]."
+        )
 
     def _check_model_type(self) -> None:
         """Refuse a ``model.model_type`` the run could not build.
@@ -304,15 +338,19 @@ class JobConfig:
     def check_flash_attention_masks(self) -> None:
         """Refuse ``sdpa_backend="flash"`` for a training run whose batches carry a mask.
 
-        PyTorch's CUDA FlashAttention kernel takes no attention mask. Packed rows mask
-        their documents from each other under ``attention_backend="sdpa"``, where a run
-        reads them from a dataset (flex turns them into a block mask), and the padded
-        frames of a video run are masked under either backend where
-        ``masks_frames_in_backend_attention`` says so: Joint-Decoder and MoMa. The training
+        PyTorch's CUDA FlashAttention kernel takes no attention mask. Under
+        ``attention_backend="sdpa"``, packed rows mask their documents from each other
+        where a run reads them from a dataset, and ``model.sliding_window`` masks the keys
+        outside the window, unless it is at least ``model.max_seq_len`` and so never binds;
+        flex turns both into a block mask, since it trains on at least ``FLEX_BLOCK_SIZE``
+        tokens. The padded frames of a video run are masked
+        under either backend where ``masks_frames_in_backend_attention`` says so:
+        Joint-Decoder and MoMa. The training
         setup calls this on CUDA, after the CLI overrides and before the process group
         starts. Evaluation and generation are not checked at setup: on CUDA, a forward
         there that passes a dense mask to ``Attention``, such as video evaluation's frame
-        mask under Joint-Decoder or MoMa, raises the ``ValueError`` from
+        mask under Joint-Decoder or MoMa, or a sliding window over fewer than
+        ``FLEX_BLOCK_SIZE`` tokens under flex, raises the ``ValueError`` from
         ``Attention.forward``.
 
         Raises:
@@ -331,6 +369,15 @@ class JobConfig:
         elif self.video is not None and self.masks_frames_in_backend_attention():
             assert self.vlm is not None
             masked = f"[video] on vlm.arch={self.vlm.arch!r}, which masks padded frames"
+        elif (
+            self.model.sliding_window is not None
+            and self.model.sliding_window < self.model.max_seq_len
+            and self.model.attention_backend == "sdpa"
+        ):
+            masked = (
+                f"model.sliding_window = {self.model.sliding_window} under "
+                "attention_backend='sdpa', which masks the keys outside the window"
+            )
         if masked is not None:
             raise ValueError(
                 f"model.sdpa_backend='flash' is not supported with {masked}: PyTorch's "
@@ -347,6 +394,7 @@ class JobConfig:
         """
         self.distributed.validate_world_size(world_size)
         self._check_model_type()
+        self._check_sliding_window()
 
         if self.train.seq_len > self.model.max_seq_len:
             raise ValueError(
@@ -358,6 +406,30 @@ class JobConfig:
             raise ValueError(
                 "Tied embeddings are not supported with pipeline parallelism "
                 "(embedding and output head must be on different stages)"
+            )
+
+        if (
+            not self.is_vlm
+            and not self.data.datasets
+            and self.data.dataset_path
+            and self.data.hf_dataset_name
+        ):
+            raise ValueError(
+                f"Set only one of data.dataset_path = {self.data.dataset_path!r} and "
+                f"data.hf_dataset_name = {self.data.hf_dataset_name!r}: this run would train on "
+                "data.dataset_path and ignore data.hf_dataset_name. Clear one on the command "
+                "line: --data.dataset_path= to train on data.hf_dataset_name, or "
+                "--data.hf_dataset_name= to train on data.dataset_path."
+            )
+
+        if self.eval.dataset_path and self.eval.hf_dataset_name:
+            raise ValueError(
+                f"Set only one of eval.dataset_path = {self.eval.dataset_path!r} and "
+                f"eval.hf_dataset_name = {self.eval.hf_dataset_name!r}: evaluation, in the "
+                "training loop or in scripts/eval.py, would read eval.dataset_path and ignore "
+                "eval.hf_dataset_name. Clear one on the command line: --eval.dataset_path= to "
+                "evaluate on eval.hf_dataset_name, or --eval.hf_dataset_name= to evaluate on "
+                "eval.dataset_path."
             )
 
         if self.eval.enabled and not self.eval.dataset_path and not self.eval.hf_dataset_name:
@@ -598,6 +670,17 @@ class JobConfig:
                     f"n_kv_heads ({self.model.n_kv_heads}) must be divisible by "
                     f"tp ({self.distributed.tp})"
                 )
+            if (
+                self.distributed.pp == 1
+                and self.model.tp_sequence_parallel
+                and self.train.seq_len % self.distributed.tp != 0
+            ):
+                raise ValueError(
+                    f"train.seq_len ({self.train.seq_len}) must be divisible by "
+                    f"tp ({self.distributed.tp}): tensor parallelism runs this model with "
+                    "sequence parallelism, which gives every tp rank an equal slice of each "
+                    "sequence between blocks. Change train.seq_len or distributed.tp."
+                )
             if isinstance(self.vlm, CrossAttentionConfig):
                 ca_heads = self.vlm.resolved_heads(self.model.n_heads)
                 for name, heads in zip(("n_heads", "n_kv_heads"), ca_heads, strict=True):
@@ -627,11 +710,13 @@ class JobConfig:
                         "model.moe_expert_ffn_multiplier, rounded to a multiple of 16."
                     )
 
-        if self.train.is_fp8 and self.distributed.tp > 1:
+        if self.train.is_fp8 and self.distributed.tp > 1 and self.distributed.pp > 1:
             raise ValueError(
-                "FP8 + Tensor Parallelism is not yet supported (torchao Float8Linear "
-                "does not compose with DTensor sharding). Use FP8 with FSDP only, "
-                "or TP without FP8."
+                "train.mixed_precision='fp8' with tensor parallelism is not supported with "
+                f"pipeline parallelism yet (distributed.tp={self.distributed.tp}, "
+                f"distributed.pp={self.distributed.pp}): torchao's float8 tensor-parallel "
+                "styles have not been tested on pipeline stages. Set distributed.pp = 1 or "
+                "distributed.tp = 1, or train in bf16."
             )
         if self.train.is_fp8 and self.model.dim % FP8_DIM_MULTIPLE:
             raise ValueError(

@@ -97,28 +97,37 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
 ### Attention paths
 
 1. **Masked** (packed `doc_ids`, visibility groups or a key padding mask passed
-   to the model): `kempnerforge.model.masking.build_attention_mask` combines
-   document isolation, bidirectional visibility groups and key validity into one
-   mask, built once per forward at the Transformer or pipeline-stage boundary in
-   the form the configured backend consumes (a dense boolean mask for SDPA; for
-   flex a `BlockMask`, or the dense mask when a key padding mask applies). Every
-   block receives it as `attn_mask`.
+   to the model, or a `model.sliding_window` shorter than the sequence):
+   `kempnerforge.model.masking.build_attention_mask` combines document
+   isolation, bidirectional visibility groups, the sliding window and key
+   validity into one mask, built once per forward at the Transformer or
+   pipeline-stage boundary in the form the configured backend consumes (a
+   dense boolean mask for SDPA; for flex a `BlockMask`, or the dense mask when
+   a key padding mask applies or a sliding window alone narrows a forward of
+   fewer than 128 tokens). Every block receives it as `attn_mask`.
 2. **Standard causal** (training and prefill into an empty cache, no mask
-   inputs): SDPA with `is_causal=True`.
-3. **Single-token decode** (`seq_len == 1` with a KV cache): no mask, so the
-   query attends to all cached positions. `is_causal=True` here would
-   incorrectly restrict attention to only the first key. A prefill into an
+   inputs and no sliding window shorter than the sequence): SDPA with
+   `is_causal=True`.
+3. **Single-token decode** (`seq_len == 1` with a KV cache, no sliding
+   window shorter than the keys): no mask, so the query attends to all
+   cached positions.
+   `is_causal=True` here would incorrectly restrict attention to only the
+   first key. A prefill into an
    empty cache accepts attention groups (as an argument or on the
-   `ModalityContext`) and `valid_keys`, and builds its mask as path 1 does.
+   `ModalityContext`) and `valid_keys`, and builds its mask as path 1 does,
+   except that a prefill given both `valid_keys` and a sliding window builds
+   it as path 4 does, groups included, so its window counts valid keys too.
    `doc_ids` and a key padding mask are still refused with a KV cache.
 4. **Several tokens appended to a filled cache** (`seq_len > 1` with cached
    keys): SDPA with `torch.nn.attention.bias.causal_lower_right`, so each new
    token attends to every cached key and to the new keys up to its own
    position. `is_causal=True` would align the triangle to the first key
-   instead. With `valid_keys`, a forward on a filled cache, of one token or
-   several, uses the dense mask from
+   instead. With `valid_keys` or a sliding window shorter than the keys after
+   the append, a forward on a filled cache, of one token or several, uses the
+   dense mask from
    `kempnerforge.model.masking.build_cached_attention_mask` instead: the same
-   end-aligned causal triangle, narrowed to each row's valid keys.
+   end-aligned causal triangle, narrowed to each row's valid keys and then to
+   the last `W` of those.
 
 A further, slower path fires only when `capture_attention_weights=True`:
 `_attention_with_weights` computes `softmax(Q·Kᵀ / √d)` manually so
@@ -126,6 +135,66 @@ attention weights can be extracted for interpretability. Don't enable it
 for training runs. It needs the dense mask: a forward given a `BlockMask`
 raises, since the flex kernel fuses the mask and never forms an
 attention-weight matrix.
+
+### Sliding window
+
+`model.sliding_window = W` limits every layer to the last `W` positions, the
+query's own included (`0 <= q - k < W`); the default `None` attends to every
+earlier position. One window applies to every layer: alternating windowed
+and full layers, as some architectures do, is not supported.
+
+The window is one more term of the mask `build_attention_mask` builds, so it
+reaches every path above, and each pipeline stage builds it as the full
+model does:
+
+- With packed `doc_ids`, each token sees the last `W` tokens of its own
+  document.
+- It narrows the causal term only: tokens that share an attention group
+  still see each other at any distance.
+- GQA works as before: the mask broadcasts over heads, and flex still passes
+  `enable_gqa`.
+- Under `attention_backend = "sdpa"` the window is a dense
+  `seq_len x seq_len` mask, which costs O(seq_len²) memory and keeps SDPA off
+  the FlashAttention kernel; `ModelConfig` logs a warning that says so,
+  unless the window is at least `max_seq_len`. Under `"flex"` it is a
+  `BlockMask`, unless a key padding mask applies, and
+  the blocks outside the band are skipped: at `seq_len = 1024` and `W = 128`,
+  each 128-query block reads at most 2 key blocks, where causal attention
+  reads up to 8.
+- Under `"flex"`, a window alone on a forward of fewer than 128 tokens, one
+  flex block, takes the dense mask and SDPA instead. One block leaves nothing
+  to skip, and Inductor compiles FlexAttention with fewer than 128 queries
+  into its decode kernel, which fails on CUDA for such a window of 48 to 127
+  tokens (torch 2.14.1). Training never takes this path, since flex needs
+  `train.seq_len ≥ 128`; a short evaluation, scoring or generation forward
+  does, so on CUDA it needs an `sdpa_backend` other than `"flash"`. Documents
+  and attention groups keep the `BlockMask` at those lengths.
+- Decoding against a KV cache attends to the last `W` keys through
+  `build_cached_attention_mask`, so it matches the full forward. With
+  `valid_keys` the window counts the keys `valid_keys` keeps, not positions
+  or cache slots, from the prefill into empty caches on. So a row of a batch
+  padded on the right decodes as it would alone, as one padded on the left
+  does, and a prompt whose `valid_keys` skip keys inside it gives the same
+  logits prefilled in one forward or in chunks. The cache still holds every
+  position up to its `max_seq_len`; a cache of `W` slots is not implemented.
+- A window that covers every key, at least `seq_len` in a forward or at
+  least the cached and appended keys in a decoding step, narrows nothing and
+  builds no mask, so attention takes path 2, 3 or 4 as it does without a
+  window, FlashAttention kernel included. A window of at least `max_seq_len`
+  never binds.
+- MFU counts `min(seq_len, W)` positions in the attention term (see
+  [MFU](../metrics-and-profiling/mfu.md)).
+- `dcp-to-hf` writes the window into a Mixtral export and refuses a dense
+  export, since Llama has no window (see
+  [HF conversion](../checkpointing/hf-conversion.md#what-transformers-can-load)).
+
+A VLM run (`[vlm]`) refuses the window, and so does a MoT model when it is
+built, since MoT attends over its modality streams with RoPE positions that
+restart at 0 in each. MoMa runs the shared `Attention` over one residual
+stream, so a MoMa model built in code takes the window. Under
+`model.sdpa_backend = "flash"` the training setup refuses a window shorter
+than `max_seq_len` with `attention_backend = "sdpa"` (see
+[Validation rules](../configuration/validation-rules.md#flash-attention-and-masked-runs)).
 
 ### KV cache placement
 
@@ -146,12 +215,14 @@ silent-incorrectness risk. Keep them module-level.
 
 `sdpa_backend` (default `"auto"`) selects flash / mem-efficient / cudnn /
 math via a context manager. `"auto"` lets PyTorch pick. Cached multi-token
-appends use `causal_lower_right` without a dense mask or kernel fallback,
-so a pinned flash backend stays enabled.
+appends without `valid_keys` or a sliding window shorter than their keys use
+`causal_lower_right` without a dense mask or kernel fallback, so a pinned
+flash backend stays enabled.
 The CUDA flash kernel takes no dense mask, so under `"flash"` a forward
 that passes one to SDPA on CUDA (packed documents, padded frames,
-attention groups) raises a `ValueError`, and the training setup refuses
-the configs that build one (see
+attention groups, a sliding window shorter than the keys) raises a
+`ValueError`, and the training
+setup refuses the configs that build one (see
 [Validation rules](../configuration/validation-rules.md#flash-attention-and-masked-runs)).
 Capturing attention weights computes attention without SDPA and is not
 affected.
@@ -166,11 +237,13 @@ exactly as under `"sdpa"`, and `sdpa_backend` applies to it as it does there.
 Under `"sdpa"` it is a dense `(B, 1, S, S)` bool mask, which is not a
 FlashAttention-2 shape, so SDPA runs the mem-efficient kernel. Under
 `"flex"` it is a FlexAttention `BlockMask`, unless a key padding mask
-applies: the mask predicate compiles into
+applies or a sliding window alone narrows a forward of fewer than 128 tokens
+(see [Sliding window](#sliding-window)): the mask predicate compiles into
 the attention kernel, fully-masked blocks are skipped rather than computed,
 and GQA goes through `enable_gqa`, so repeated K/V heads are never
 materialized. The setting only matters for a masked forward; an unpacked
-batch takes the `is_causal` fast path either way.
+batch without a sliding window shorter than its sequence takes the
+`is_causal` fast path either way.
 
 Measured on one H200 with torch 2.14.1, 134M params (`dim=768`, 12 layers,
 12 heads), forward+backward, 8 documents per sequence, median of 3 runs
@@ -350,6 +423,42 @@ applies the GPT-2 / Llama convention:
   (of size 1 without data parallelism), so FSDP2 shards the meta-device
   model before init, and each packed weight is drawn whole, at the same
   scales but with other values.
+- Under expert parallelism, each rank draws every routed expert of a
+  layer, in order, and keeps its own; the others go to a spare tensor
+  shaped like the rank's own. Without tensor parallelism the whole model
+  is initialized before `apply_expert_parallel` slices the experts, so
+  the ranks hold slices of one draw. Under tensor parallelism it is
+  initialized after the slicing: the EP ranks start with different
+  experts, and the routers, shared experts and every other weight start
+  equal on every EP rank. Unpacked experts, and the weights drawn after
+  them, get the values of the same build without EP. Packed weights
+  there are DTensors, drawn whole once per EP rank, in rank order, each
+  rank keeping the draw in its own place, and what they and the weights
+  drawn after them get depends on the device:
+  - On a GPU, each shard of a DTensor draw starts at its own place in
+    the generator's stream, and the stream then moves on by the whole
+    tensor, so the weights drawn after the packed experts get the values
+    of the build without EP. The packed experts are that build's too
+    only at a `dp_shard` of at least `num_experts`, where each rank
+    draws at most one expert of a weight, at the same place in the
+    stream and in the same size as without EP.
+  - On a CPU mesh, a DTensor draw fills only the rank's own shard.
+    FSDP2 gives each `dp_shard` rank `ceil(n / dp_shard)` of a packed
+    weight's `n` experts (fewer, or none, on the last ranks), so under
+    EP a rank draws its share of the `num_experts / ep` experts its
+    weight holds `ep` times, and without EP its share of all
+    `num_experts` once. At a `dp_shard` of 1 both come to
+    `num_experts`, and the packed experts are the matching slice of the
+    build without EP. At a larger `dp_shard` they hold other values, and
+    the weights drawn after them get the values of the build without EP
+    only when `ceil(num_experts / dp_shard)` equals
+    `ep * ceil(num_experts / (ep * dp_shard))`, as when `dp_shard`
+    divides `num_experts / ep`. They do not with 2 experts at
+    `dp_shard` 2 x `ep` 2 x `tp` 1, where `dp_shard` rank 0 draws two
+    experts and rank 1 none, against one each without EP, or with 4
+    experts at `dp_shard` 4 x `ep` 2 x `tp` 2: there every weight drawn
+    after the first MoE layer differs from the build without EP, though
+    it is still equal on every EP rank.
 - Biases and norm weights are left at their defaults (zeros and ones).
 - Meta-device parameters are skipped — `init_weights_and_freqs()` runs
   after materialization.
@@ -388,7 +497,7 @@ pattern for registering new components.
 
 ## Where to read next
 
-- [Parallelism order](parallelism-order.md) — how TP, EP, FP8, AC, and
+- [Parallelism order](parallelism-order.md): how FP8, TP, EP, AC, and
   FSDP2 are layered on top of this module tree.
 - [Data flow](data-flow.md) — the training-loop path that feeds this
   forward pass.

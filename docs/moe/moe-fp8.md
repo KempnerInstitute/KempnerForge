@@ -30,7 +30,9 @@ def _filter_fn(module, fqn):
 `convert_to_float8_training` walks the model, asks the filter for
 each `Linear`, and only replaces the module when the filter returns
 True. The real filter also counts the `Linear` layers and records each
-one the shape check keeps out, for a startup warning.
+one the shape check keeps out, for a startup warning, and under tensor
+parallelism it checks each rank's shard of a `Linear` the TP plan
+splits (see [FP8 § Exclusion rules](../distributed/fp8.md#exclusion-rules)).
 
 ## Why experts are excluded
 
@@ -127,13 +129,14 @@ edit `apply_float8` directly.
 
 Three separate constraints:
 
-- **FP8 + TP**: Not supported.
-  [`JobConfig.validate`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/job.py)
-  raises when `train.mixed_precision = "fp8"` and `distributed.tp > 1`.
-  Reason: torchao's `Float8Linear` does not compose with the DTensor
-  sharding of the TP plan, and the float8 all-gather also calls
-  `aten.is_pinned` on `DTensor`, which has no sharding strategy yet. See
-  [FP8 § TP incompatibility](../distributed/fp8.md#tp-incompatibility).
+- **FP8 + TP**: Fine, except on pipeline stages. The build converts to
+  float8 before the TP plan, which gives the attention projections
+  torchao's float8 styles; an MoE block's experts get no TP plan, so they
+  stay whole and in bf16 on every TP rank. MoE runs without
+  SequenceParallel, so the output head stays whole too and converts if
+  its dimensions are multiples of 16. The FSDP2 float8 all-gather stays
+  off under TP. See
+  [FP8 § Under tensor parallelism](../distributed/fp8.md#under-tensor-parallelism).
 - **FP8 + EP**: Fine. Experts are excluded from FP8, so EP — which
   operates on experts — is orthogonal to the conversion.
 - **FP8 + MoE without EP**: Fine. Non-expert Linears convert, expert
@@ -148,7 +151,7 @@ Three separate constraints:
   — EP compatibility notes with FP8.
 - [Capacity and dispatch § Path A](capacity-and-dispatch.md#path-a-grouped-gemm-bf16fp16)
   — the grouped-GEMM path that bypasses `Float8Linear`.
-- [Parallelism order § Float8 before AC and FSDP](../architecture/parallelism-order.md)
-  — where FP8 conversion sits in the apply sequence.
-- [Validation rules](../configuration/validation-rules.md) — the
-  FP8 + TP config check.
+- [Parallelism order § Float8 first](../architecture/parallelism-order.md):
+  where FP8 conversion sits in the apply sequence.
+- [Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp):
+  the config check that refuses FP8 with TP on pipeline stages.

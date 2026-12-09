@@ -10,9 +10,11 @@ Stage assignment:
 
 Application order when combining parallelisms:
   1. Build per-stage model via build_stage_module()
-  2. Tensor parallelism (per stage, via apply_tensor_parallel) — must see raw blocks
-  3. Activation checkpointing (per stage, via apply_ac)
-  4. FSDP2 (per stage, via apply_fsdp2 with reshard_after_forward=False)
+  2. Float8 training (per stage, via apply_float8), when FP8 is on
+  3. Tensor parallelism (per stage, via apply_tensor_parallel): must see the
+     blocks before AC wraps them
+  4. Activation checkpointing (per stage, via apply_ac)
+  5. FSDP2 (per stage, via apply_fsdp2 with reshard_after_forward=False)
 
 Note on FSDP reshard policy:
   The training entry wraps each stage with reshard_after_forward=False: the
@@ -258,6 +260,9 @@ class PipelineStageModule(nn.Module):
     ) -> torch.Tensor:
         """Forward pass for this pipeline stage.
 
+        The stage builds its attention mask from the ids and from
+        ``model.sliding_window``, as ``Transformer.forward`` does.
+
         Args:
             x: For stage 0: token IDs of shape (batch, seq_len).
                For other stages: hidden states of shape (batch, seq_len, dim).
@@ -295,6 +300,7 @@ class PipelineStageModule(nn.Module):
             device=x.device,
             doc_ids=doc_ids,
             group_ids=attention_group_ids,
+            sliding_window=self.config.sliding_window,
         )
 
         if self.is_first and self.token_embedding is not None:

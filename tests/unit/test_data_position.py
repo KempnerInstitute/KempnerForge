@@ -196,14 +196,41 @@ def _mixture(
     return cls(_Indices(1_000), batch_size=batch, sampler=sampler, config=_CONFIG)
 
 
-def test_mixture_on_another_data_parallel_size_is_refused():
-    loader = _mixture(4, 0, 4)
-    iterator = iter(loader)
+def _mixture_order() -> list[int]:
+    """The mixture's epoch-0 global order, as one rank draws it."""
+    return list(MixtureSampler([0, 600, 1000], [0.5, 0.5], num_replicas=1, rank=0, seed=SEED))
+
+
+def _per_rank_mixture_state() -> dict:
+    """A mixture position as saved before mixtures dealt one global order."""
+    return {
+        "epoch": 0,
+        "batch_size": 4,
+        "dataset_length": 1_000,
+        "sampler": {
+            "epoch": 0,
+            "seed": SEED,
+            "num_replicas": 4,
+            "rank": 0,
+            "epoch_weights": [[0, [0.5, 0.5]]],
+        },
+        "samples_consumed": 40,
+        "batches_yielded": 10,
+    }
+
+
+def test_mixture_resumes_the_global_order_on_another_data_parallel_size():
+    loaders = [_mixture(4, r, 4) for r in range(4)]
+    iterators = [iter(loader) for loader in loaders]
     for _ in range(10):
-        next(iterator)
-    state = loader.state_dict()
-    with pytest.raises(DataPositionError, match="data-parallel size 4 on data-parallel size 2"):
-        _mixture(2, 0, 4).load_state_dict(state)
+        for iterator in iterators:
+            next(iterator)
+    state = loaders[0].state_dict()
+    order = _mixture_order()
+    for rank in range(2):
+        resumed = _mixture(2, rank, 4)
+        resumed.load_state_dict(state)
+        assert next(iter(resumed)).tolist() == order[160 + rank : 168 : 2]
 
 
 def test_mixture_continues_each_rank_at_another_batch_size():
@@ -241,7 +268,7 @@ def test_legacy_state_on_another_data_parallel_size_is_refused(saved, remedy):
 def test_a_mixture_position_in_a_single_dataset_run_names_the_mixture():
     """A mixture's per-rank count, loaded into a run without a mixture, says what it is."""
     with pytest.raises(DataPositionError, match="one rank's samples of a mixture"):
-        _loader(_Indices(1_000), 2, 0, 4).load_state_dict(_mixture_state(4))
+        _loader(_Indices(1_000), 2, 0, 4).load_state_dict(_per_rank_mixture_state())
 
 
 def test_check_state_refuses_what_load_state_dict_refuses_and_moves_nothing():
@@ -253,8 +280,9 @@ def test_check_state_refuses_what_load_state_dict_refuses_and_moves_nothing():
     loader = _loader(_Indices(4_096), 2, 0, 4)
     loader.check_state(state)
     assert loader.state_dict()["global_position"] == 0
-    with pytest.raises(DataPositionError, match="draws each rank's samples"):
-        _mixture(2, 0, 4).check_state(_mixture_state(4))
+    _mixture(2, 0, 4).check_state(_mixture_state(4))
+    with pytest.raises(DataPositionError, match="per-rank order"):
+        _mixture(4, 0, 4).check_state(_per_rank_mixture_state())
     with pytest.raises(DataPositionError, match="streaming data position"):
         loader.check_state({"stream": {}, "epoch": 0, "batches_yielded": 3})
 
@@ -364,14 +392,14 @@ def _mixture_state(replicas: int) -> dict:
     ("saved_state", "resumed_loader", "reason"),
     [
         (lambda: _legacy_state(1, 100), lambda: _loader(_Indices(4_096), 2, 0, 4), "predates"),
-        (lambda: _mixture_state(4), lambda: _mixture(2, 0, 4), "draws each rank's samples"),
+        (_per_rank_mixture_state, lambda: _mixture(4, 0, 4), "per-rank order"),
     ],
     ids=["legacy_checkpoint", "mixture"],
 )
 def test_warm_start_starts_the_data_fresh_when_the_position_cannot_carry_over(
     tmp_path, caplog, monkeypatch, saved_state, resumed_loader, reason
 ):
-    """A ``load_path`` warm start on another data-parallel size warns instead of refusing.
+    """A ``load_path`` warm start of a position this loader cannot place warns instead of refusing.
 
     The ``kempnerforge`` logger stops propagation once configured, which importing the
     training entry in ``_restore`` may do first, so the test lets records reach
@@ -896,23 +924,20 @@ def test_a_changed_topology_without_the_flag_refuses_on_every_rank(four_rank_che
     assert len({r["error"] for r in resumed}) == 1, "the ranks refused for different reasons"
 
 
-def test_a_mixture_on_a_changed_topology_with_the_flag_restarts_the_data(four_rank_checkpoints):
-    """A mixture's position has no counterpart on 2 ranks, so the data restarts.
-
-    The flag opts in, so the resume does not raise: every rank warns and reads its
-    first batches, as a fresh loader does.
-    """
-    root, _ = four_rank_checkpoints
+def test_a_mixture_on_a_changed_topology_with_the_flag_keeps_the_exact_data_position(
+    four_rank_checkpoints,
+):
+    """A mixture saved on 4 ranks continues its global order at sample 800 on 2 ranks."""
+    root, saved = four_rank_checkpoints
     resumed = _resume_job(root, 2, "mixture", lenient=True)
+    order = _mixture_order()
+    dealt = [r["mixture"]["read"][i] for i in range(200) for r in saved]
+    assert dealt == order[:800]
     for rank, report in enumerate(resumed):
         assert report["error"] is None, report["error"]
-        fresh = _mixture(2, rank, 4)
-        iterator = iter(fresh)
-        assert report["read"] == [i for _ in range(5) for i in next(iterator).tolist()]
+        assert report["read"] == order[800 + rank : 840 : 2]
         assert report["draw"] == report["fresh"], f"rank {rank} restored a saved RNG stream"
-        restarted = [w for w in report["warnings"] if "does not carry over" in w]
-        assert restarted and "starts at its first sample" in restarted[0], report["warnings"]
-        assert "draws each rank's samples" in restarted[0]
+        assert not [w for w in report["warnings"] if "does not carry over" in w]
 
 
 @pytest.mark.parametrize("lenient", [True, False], ids=["flag", "no_flag"])

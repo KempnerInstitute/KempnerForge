@@ -56,6 +56,10 @@ DIM = 8
 DATA_PG_TIMEOUT_S = 30
 DATA_BUILD_DEADLINE_S = 15
 AGREEMENT_TIMEOUT_S = 5
+EVAL_SET = "no-such-org/no-such-eval-set"
+UNREACHABLE = f"ConnectionError: Couldn't reach '{EVAL_SET}' on the Hub (OfflineModeIsEnabled)"
+EVAL_SET_DEADLINE_S = 30
+EVAL_SET_PG_TIMEOUT_S = 60
 
 
 def _fake_batches(n: int) -> list[dict[str, torch.Tensor]]:
@@ -2446,13 +2450,16 @@ class TestBuildDataPipeline:
         assert data.mixture_weights == {"a": 1.0, "b": 3.0}
 
     @staticmethod
-    def _small_source_mixture(tmp_path, **data) -> JobConfig:
-        """A [[data.datasets]] source 'tiny' of 2 samples beside 'web' of 58, at seq_len 16."""
+    def _small_source_mixture(tmp_path, tiny_tokens: int = 10, **data) -> JobConfig:
+        """A [[data.datasets]] source 'tiny' of ``tiny_tokens`` tokens beside 'web', at seq_len 16.
+
+        The default leaves 'tiny' with no sample.
+        """
         import numpy as np
 
         from kempnerforge.config.data import DatasetSource
 
-        for name, tokens in (("tiny", 2 * 17), ("web", 1000)):
+        for name, tokens in (("tiny", tiny_tokens), ("web", 1000)):
             (tmp_path / name).mkdir()
             np.save(tmp_path / name / "shard_0.npy", np.arange(tokens, dtype=np.uint16))
         config = make_config(seq_len=16)
@@ -2466,27 +2473,38 @@ class TestBuildDataPipeline:
         )
         return config
 
-    def test_a_mixture_source_smaller_than_the_data_parallel_size_is_refused_by_name(
+    def test_a_mixture_source_smaller_than_the_data_parallel_size_is_drawn(
         self, monkeypatch, tmp_path
     ):
-        """The 2-sample source with its positive weight on 4 data-parallel ranks."""
+        """A 2-sample source with its positive weight on 4 data-parallel ranks builds."""
+        import kempnerforge.training.data_pipeline as dp
+
+        config = self._small_source_mixture(tmp_path, tiny_tokens=2 * 17)
+        drawn = []
+        for rank in range(4):
+            monkeypatch.setattr(dp, "get_dp_info", lambda _mesh, rank=rank: (rank, 4))
+            sampler = dp.build_data_pipeline(config, _runtime()).mixture_sampler
+            assert sampler is not None
+            drawn += list(sampler)
+        assert {0, 1} <= set(drawn)
+
+    def test_an_empty_mixture_source_is_refused_by_name(self, tmp_path):
+        """The source with no sample and a positive weight."""
         import kempnerforge.training.data_pipeline as dp
 
         config = self._small_source_mixture(tmp_path)
-        monkeypatch.setattr(dp, "get_dp_info", lambda _mesh: (1, 4))
 
-        with pytest.raises(ValueError, match=r"^Sub-dataset 'tiny' has fewer samples \(2\) than"):
+        with pytest.raises(ValueError, match=r"^Sub-dataset 'tiny' has no samples"):
             dp.build_data_pipeline(config, _runtime())
 
     @pytest.mark.parametrize("temperature", [1.0, 10.0])
-    def test_a_small_source_that_a_step_zero_phase_turns_off_builds(
+    def test_an_empty_source_that_a_step_zero_phase_turns_off_builds(
         self, monkeypatch, tmp_path, temperature
     ):
-        """A data phase gives the 2-sample source weight 0 from step 0, on 3 data-parallel ranks.
+        """A data phase gives the empty source weight 0 from step 0, on 3 data-parallel ranks.
 
-        The mixture builds, and every rank yields ``len()`` samples, none from
-        that source, also when ``mix_temperature`` gives a zero weight a positive
-        probability.
+        The mixture builds, and every rank yields ``len()`` samples, also when
+        ``mix_temperature`` gives a zero weight a positive probability.
         """
         import kempnerforge.training.data_pipeline as dp
 
@@ -2502,14 +2520,13 @@ class TestBuildDataPipeline:
             sampler = data.mixture_sampler
             assert sampler is not None
             drawn = list(sampler)
-            assert len(drawn) == len(sampler)
-            assert not any(index < 2 for index in drawn)
+            assert len(drawn) == len(sampler) > 0
 
     @pytest.mark.parametrize(
         ("weights", "refusal"),
         [
-            ({"tiny": 0.5}, r"Sub-dataset 'tiny' has fewer samples \(2\) than data-parallel ranks"),
-            ({"web": 2.0}, r"Sub-dataset 'tiny' has fewer samples \(2\) than data-parallel ranks"),
+            ({"tiny": 0.5}, r"Sub-dataset 'tiny' has no samples"),
+            ({"web": 2.0}, r"Sub-dataset 'tiny' has no samples"),
             (
                 {"tiny": 0.0, "web": 0.0},
                 r"MixtureSampler\(weights=\.\.\.\): weights must sum to > 0",
@@ -2554,10 +2571,10 @@ class TestBuildDataPipeline:
     @pytest.mark.parametrize(
         "later", [{"tiny": 0.5}, {"web": 2.0}], ids=["weights_it", "leaves_it_at_its_base_weight"]
     )
-    def test_a_later_phase_that_weights_a_small_source_fails_before_training(
+    def test_a_later_phase_that_weights_an_empty_source_fails_before_training(
         self, monkeypatch, tmp_path, later
     ):
-        """The 2-sample source has weight 0 from step 0; a phase at step 50 weights it again.
+        """The empty source has weight 0 from step 0; a phase at step 50 weights it again.
 
         A phase that does not list a source gives it its base weight, so either
         phase is refused when the phase state is built, before training, not when
@@ -2577,15 +2594,14 @@ class TestBuildDataPipeline:
 
         with pytest.raises(
             ValueError,
-            match=r"^Data phase at step 50: Sub-dataset 'tiny' has fewer samples \(2\) than "
-            r"data-parallel ranks \(3\)",
+            match=r"^Data phase at step 50: Sub-dataset 'tiny' has no samples",
         ):
             dp.build_phase_state(config, data, 0)
 
     def test_a_later_phase_is_checked_against_a_mixture_another_builder_made(self, tmp_path):
         """A ``data_fn`` built the mixture itself, with the weights the step-0 phase sets.
 
-        A phase at step 50, after ``max_steps``, that weights the 2-sample source
+        A phase at step 50, after ``max_steps``, that weights the empty source
         again is refused when the phase state is built, on 3 data-parallel ranks.
         """
         from torch.utils.data import TensorDataset
@@ -2603,7 +2619,7 @@ class TestBuildDataPipeline:
         )
         assert config.train.max_steps < 50
         mixture = MixtureDataset(
-            [TensorDataset(torch.arange(2)), TensorDataset(torch.arange(58))], ["tiny", "web"]
+            [TensorDataset(torch.arange(0)), TensorDataset(torch.arange(58))], ["tiny", "web"]
         )
         sampler = MixtureSampler(
             mixture.cumulative_sizes, [0.0, 3.0], num_replicas=3, rank=1, names=["tiny", "web"]
@@ -2618,8 +2634,7 @@ class TestBuildDataPipeline:
 
         with pytest.raises(
             ValueError,
-            match=r"^Data phase at step 50: Sub-dataset 'tiny' has fewer samples \(2\) than "
-            r"data-parallel ranks \(3\)",
+            match=r"^Data phase at step 50: Sub-dataset 'tiny' has no samples",
         ):
             dp.build_phase_state(config, data, 0)
 
@@ -2628,7 +2643,10 @@ class TestBuildDataPipeline:
         import kempnerforge.training.data_pipeline as dp
 
         config = self._small_source_mixture(
-            tmp_path, anneal_start_step=50, anneal_weights={"tiny": 0.0, "web": 0.0}
+            tmp_path,
+            tiny_tokens=2 * 17,
+            anneal_start_step=50,
+            anneal_weights={"tiny": 0.0, "web": 0.0},
         )
         data = dp.build_data_pipeline(config, _runtime())
 
@@ -3325,6 +3343,20 @@ class TestBuildModel:
         assert calls.get("apply_tensor_parallel") is True
         assert stage.inited is True
         assert stage.emptied_to is not None
+
+    def test_pp_with_tp_converts_to_float8_before_tensor_parallelism(self, monkeypatch):
+        """A stage under TP takes Float8 first, sized by the TP degree, as the other builds do."""
+        stage, calls = FakeStageModule(), {}
+        entry = _stub_pp(monkeypatch, stage, calls)
+        order: list = []
+        for name in ("apply_float8", "apply_tensor_parallel"):
+            monkeypatch.setattr(entry, name, lambda *a, _n=name, **k: order.append((_n, k)))
+        config = make_config()
+        config.distributed.pp = 2
+        config.train.mixed_precision = "fp8"
+        mesh = FakeMesh(("pp", "tp"), coords={"tp": (0, 2)})
+        entry.build_model(config, _pp_runtime(mesh), "LOSS")
+        assert order == [("apply_float8", {"tp": 2}), ("apply_tensor_parallel", {})]
 
     @pytest.mark.parametrize(
         ("fp32_master_weights", "dtype"), [(False, torch.bfloat16), (True, torch.float32)]
@@ -4771,6 +4803,47 @@ class TestVlmSourceBuilders:
             dp.build_data_pipeline(config, _runtime())
 
 
+def _unreachable_eval_set(self, *, dataset_name: str, **kwargs: Any) -> None:
+    """``HuggingFaceDataset.__init__`` for an eval set the Hub cannot serve offline."""
+    raise ConnectionError(f"Couldn't reach '{dataset_name}' on the Hub (OfflineModeIsEnabled)")
+
+
+def _three_eval_rows(self, *, seq_len: int, **kwargs: Any) -> None:
+    """``HuggingFaceDataset.__init__`` packing three rows of ``seq_len + 1`` tokens, counting up."""
+    import numpy as np
+
+    self._packed_sequences = list(np.arange(3 * (seq_len + 1)).reshape(3, seq_len + 1))
+
+
+def _build_hf_eval_set(rank: int, world: int, port: int, builds: bool, out_dir: str) -> None:
+    """Build the loader of a Hugging Face eval set on each gloo rank; record its rows or the error.
+
+    The set packs three rows when ``builds`` and cannot be reached otherwise. A rank that raises
+    stays in the group: a rank's exit ends a gloo collective its peers wait in at once, while NCCL
+    leaves them waiting, so a rank left waiting here fails the test's deadline as under NCCL.
+    """
+    from kempnerforge.config.eval import EvalConfig
+    from kempnerforge.data.dataset import HuggingFaceDataset
+    from kempnerforge.training.data_pipeline import build_eval_dataloader
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=EVAL_SET_PG_TIMEOUT_S)):
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                init = _three_eval_rows if builds else _unreachable_eval_set
+                patch.setattr(HuggingFaceDataset, "__init__", init)
+                config = make_config()
+                config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+                runtime = dataclasses.replace(
+                    _runtime(), rank=rank, local_rank=rank, world_size=world
+                )
+                mark(out_dir, rank)
+                dataset = build_eval_dataloader(config, runtime).dataset
+            outcome = str([dataset[i]["input_ids"].tolist() for i in range(len(dataset))])
+        except Exception as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
 class TestEvalDataloaderBuilder:
     def test_mmap_eval_source(self, monkeypatch, mmap_data_dir):
         import kempnerforge.training.data_pipeline as dp
@@ -4809,6 +4882,96 @@ class TestEvalDataloaderBuilder:
         config.eval = EvalConfig(enabled=True, hf_dataset_name="wikitext")
         assert dp.build_eval_dataloader(config, _runtime()) == "torch_loader_OBJ"
 
+    def test_hf_eval_raises_its_build_error_when_not_distributed(self, monkeypatch):
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.config.eval import EvalConfig
+
+        monkeypatch.setattr(dp.HuggingFaceDataset, "__init__", _unreachable_eval_set)
+        monkeypatch.setattr(dp.dist, "is_initialized", lambda: False)
+        config = make_config()
+        config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+        with pytest.raises(ConnectionError, match="Couldn't reach") as raised:
+            dp.build_eval_dataloader(config, _runtime())
+        assert not hasattr(raised.value, "__notes__")
+
+    def test_rank_zero_raises_its_own_build_error_when_it_cannot_send_it(self, monkeypatch):
+        """A failed send of rank 0's outcome leaves rank 0 raising its build error, noting the
+        failure, so the cause of the run's end stays on rank 0."""
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.config.eval import EvalConfig
+
+        def lost_peer(objects, src):
+            raise RuntimeError("Connection closed by peer")
+
+        monkeypatch.setattr(dp.HuggingFaceDataset, "__init__", _unreachable_eval_set)
+        monkeypatch.setattr(dp.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dp.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(dp.dist, "broadcast_object_list", lost_peer)
+        config = make_config()
+        config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+        with pytest.raises(ConnectionError, match="Couldn't reach") as raised:
+            dp.build_eval_dataloader(config, _runtime())
+        assert raised.value.__notes__ == [
+            "Rank 0 could not send this error to the other ranks: "
+            "RuntimeError: Connection closed by peer"
+        ]
+
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_a_rank_without_a_build_error_raises_a_failed_send_naming_the_eval_set(
+        self, monkeypatch, rank
+    ):
+        """A failed broadcast of rank 0's outcome raises on a rank without a build error, rank 0
+        after it built the set included, with a note naming the eval set, so a bare collective
+        error still says which step of the run it ended."""
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.config.eval import EvalConfig
+
+        def lost_peer(objects, src):
+            raise RuntimeError("Connection closed by peer")
+
+        monkeypatch.setattr(dp.HuggingFaceDataset, "__init__", _three_eval_rows)
+        monkeypatch.setattr(dp.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dp.dist, "get_rank", lambda: rank)
+        monkeypatch.setattr(dp.dist, "broadcast_object_list", lost_peer)
+        config = make_config()
+        config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+        with pytest.raises(RuntimeError, match="Connection closed by peer") as raised:
+            dp.build_eval_dataloader(config, _runtime())
+        assert raised.value.__notes__ == [
+            f"Rank 0's outcome for the eval set from {EVAL_SET} (validation) could not be broadcast"
+        ]
+
+    def test_rank_zero_sends_a_build_error_it_cannot_format(self, monkeypatch):
+        """Rank 0 sends a build error whose summary cannot be formatted, a malformed
+        ``SyntaxError`` here, by its type's name and then raises it, so no other rank is left
+        waiting for an outcome that rank 0 never sends."""
+        import kempnerforge.training.data_pipeline as dp
+        from kempnerforge.config.eval import EvalConfig
+
+        class Unprintable:
+            def __str__(self) -> str:
+                raise RuntimeError("no message")
+
+        malformed = SyntaxError(Unprintable(), ("eval.py", 1, 1, "eval set\n"))
+        sent: list = []
+
+        def raise_malformed(self, **kwargs: Any) -> None:
+            raise malformed
+
+        def record(objects, src):
+            sent.extend(objects)
+
+        monkeypatch.setattr(dp.HuggingFaceDataset, "__init__", raise_malformed)
+        monkeypatch.setattr(dp.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dp.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(dp.dist, "broadcast_object_list", record)
+        config = make_config()
+        config.eval = EvalConfig(enabled=True, hf_dataset_name=EVAL_SET)
+        with pytest.raises(SyntaxError) as raised:
+            dp.build_eval_dataloader(config, _runtime())
+        assert raised.value is malformed
+        assert sent == [(0, "<unprintable SyntaxError>")]
+
     def test_no_source_configured_returns_none(self):
         import kempnerforge.training.data_pipeline as dp
         from kempnerforge.config.eval import EvalConfig
@@ -4825,6 +4988,39 @@ class TestEvalDataloaderBuilder:
         item = ds[0]
         assert item["input_ids"].tolist() == [0, 1, 2, 3]
         assert item["labels"].tolist() == [1, 2, 3, 4]
+
+
+def _eval_set_outcomes(tmp_path: Path, builds: bool) -> dict[int, str]:
+    """How building the Hugging Face eval set's loader ended on each of two gloo ranks.
+
+    The ranks get 240 s to start, ``EVAL_SET_DEADLINE_S`` to build and 60 s to exit, so a rank
+    left waiting fails the test within the deadline; each test's 360 s timeout covers all three.
+    """
+    return run_to_outcomes(
+        _build_hf_eval_set,
+        2,
+        (builds,),
+        tmp_path / "outcomes",
+        part="build_eval_dataloader()",
+        part_s=EVAL_SET_DEADLINE_S,
+    )
+
+
+class TestHuggingFaceEvalSetAcrossRanks:
+    @pytest.mark.timeout(360)
+    def test_every_rank_gets_the_rows_rank_zero_built(self, tmp_path):
+        rows = "[[0, 1, 2, 3], [5, 6, 7, 8], [10, 11, 12, 13]]"
+        assert _eval_set_outcomes(tmp_path, builds=True) == {0: rows, 1: rows}
+
+    @pytest.mark.timeout(360)
+    def test_an_error_building_it_on_rank_zero_raises_on_every_rank(self, tmp_path):
+        """Rank 0 raises its own error, and the other rank one naming it, at once, instead of
+        waiting for rows that rank 0 never sends."""
+        assert _eval_set_outcomes(tmp_path, builds=False) == {
+            0: UNREACHABLE,
+            1: f"RuntimeError: Rank 0 could not build the eval set from {EVAL_SET} "
+            f"(validation): {UNREACHABLE}",
+        }
 
 
 class FakeSchedule:

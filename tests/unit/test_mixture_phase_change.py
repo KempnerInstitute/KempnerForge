@@ -5,7 +5,7 @@ weights from the samples the epoch has not drawn yet, so a dataset that no
 weighting of the epoch oversamples repeats no sample in the epoch. A resume at
 any step draws what the uninterrupted run draws, weights that differ at a
 resume apply from the saved position, and a run whose weights never change
-inside an epoch draws what the sampler always drew.
+inside an epoch draws the fixed-weight global order, dealt to the ranks.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ BATCH = 10
 CPU = RuntimeContext(
     rank=0, local_rank=0, world_size=1, device=torch.device("cpu"), device_mesh=None
 )
-BASE_KEYS = {"epoch", "seed", "num_replicas", "rank"}
+BASE_KEYS = {"epoch", "seed", "num_replicas", "rank", "order"}
 
 
 @pytest.fixture
@@ -228,36 +228,37 @@ def _reference(
     shuffle: bool,
     drop_last: bool,
 ) -> list[int]:
-    """One rank's epoch as the sampler draws it under fixed weights.
+    """One rank's epoch as the sampler deals it under fixed weights.
 
-    Each dataset with a positive target is permuted with the epoch generator,
-    split across ranks, and drawn to its target, wrapping around when the
-    target exceeds the rank's share; the whole list is then shuffled.
+    Every dataset is permuted with the epoch generator and drawn to its share
+    of a global epoch of as many draws as the mixture holds samples, wrapping
+    around when the share exceeds its size; the draws are shuffled together
+    and dealt round-robin to the ranks, the order cut (``drop_last``) or
+    repeated from its start to fill the last round.
     """
     sizes = [hi - lo for lo, hi in zip(cumulative, cumulative[1:], strict=False)]
     probs = [w / sum(weights) for w in weights]
-    total = sum(s // replicas if drop_last else -(-s // replicas) for s in sizes)
+    total = cumulative[-1]
     targets = [round(p * total) for p in probs]
     diff = total - sum(targets)
     by_prob = sorted(range(len(probs)), key=lambda i: -probs[i])
     for i in range(abs(diff)):
         targets[by_prob[i % len(probs)]] += 1 if diff > 0 else -1
     g = torch.Generator().manual_seed(seed + epoch)
+    pools = [
+        torch.randperm(size, generator=g).tolist() if shuffle else list(range(size))
+        for size in sizes
+    ]
     order: list[int] = []
-    for size, offset, target in zip(sizes, cumulative, targets, strict=False):
-        if target <= 0 or size == 0:
-            continue
-        indices = torch.randperm(size, generator=g).tolist() if shuffle else list(range(size))
-        if drop_last:
-            indices = indices[: size - size % replicas]
-        else:
-            indices += [indices[k % size] for k in range(-size % replicas)]
-        share = indices[rank::replicas]
-        if share:
-            order.extend(offset + share[k % len(share)] for k in range(target))
+    for pool, offset, target in zip(pools, cumulative, targets, strict=False):
+        order.extend(offset + pool[k % len(pool)] for k in range(target))
     if shuffle:
         order = [order[p] for p in torch.randperm(len(order), generator=g).tolist()]
-    return order
+    if drop_last:
+        order = order[: len(order) - len(order) % replicas]
+    else:
+        order += [order[k % len(order)] for k in range(-len(order) % replicas)]
+    return order[rank::replicas]
 
 
 @pytest.mark.parametrize("shuffle", [True, False])
@@ -266,9 +267,8 @@ def _reference(
 def test_weights_that_change_only_between_epochs_draw_the_same_lists(shuffle, drop_last, replicas):
     """No change, a change at an epoch's first sample, and a skip: the fixed-weight lists.
 
-    Every weighted dataset has a sample for each rank, which the sampler
-    requires; without drop_last, datasets of 1 and 2 samples get theirs from
-    the padding.
+    The skip is 5 samples per rank, given as the global position all ranks
+    read; without drop_last, datasets of 1 and 2 samples sit beside larger ones.
     """
     cumulative = [0, 3, 43, 46, 106] if drop_last else [0, 1, 41, 43, 103]
     before, after = [1.0, 3.0, 1.0, 0.5], [0.0, 1.0, 2.0, 4.0]
@@ -283,7 +283,7 @@ def test_weights_that_change_only_between_epochs_draw_the_same_lists(shuffle, dr
         assert list(sampler) == _reference(cumulative, after, replicas, rank, epoch=0, **options)
 
         sampler.set_epoch(1)
-        sampler.set_skip(5)
+        sampler.set_position(5 * replicas)
         expected = _reference(cumulative, after, replicas, rank, epoch=1, **options)
         assert list(sampler) == expected[5:]
         assert [position for position, _ in sampler.state_dict()["epoch_weights"]] == [0]
@@ -294,7 +294,7 @@ def test_a_change_to_the_same_weights_inside_an_epoch_changes_nothing():
     full = list(sampler)
 
     sampler.update_weights([2.0, 4.0])
-    sampler.set_skip(250)
+    sampler.set_position(250)
 
     assert list(sampler) == full[250:]
     assert [position for position, _ in sampler.state_dict()["epoch_weights"]] == [0]
@@ -308,7 +308,7 @@ def _in_order(sizes: list[int], weights: list[float], position: int, new: list[f
     sampler = MixtureSampler(cumulative, weights, num_replicas=1, rank=0, shuffle=False)
     drawn = list(sampler)[:position]
     sampler.update_weights(new)
-    sampler.set_skip(position)
+    sampler.set_position(position)
     return drawn + list(sampler)
 
 
@@ -347,7 +347,7 @@ def test_several_changes_never_repeat_a_dataset_no_weighting_oversamples():
     epoch = list(sampler)[:200]
     for position, weights in ((200, [3.0, 1.0, 2.0]), (500, [1.0, 3.0, 2.0])):
         sampler.update_weights(weights)
-        sampler.set_skip(position)
+        sampler.set_position(position)
         epoch = epoch[:position] + list(sampler)
 
     c = [i for i in epoch if i >= 600]
@@ -360,17 +360,17 @@ def test_several_changes_never_repeat_a_dataset_no_weighting_oversamples():
     ("cumulative", "replicas", "drop_last", "position", "after", "lengths", "drawn"),
     [
         ([0, 60, 120, 180], 2, True, 30, [2.0, 2.0, 1.0], [90, 90], 24),
-        ([0, 1, 61, 121], 3, False, 5, [1.0, 1.0, 1.0], [41, 41, 41], 36),
+        ([0, 1, 61, 121], 3, False, 5, [1.0, 1.0, 1.0], [41, 41, 41], 35),
     ],
     ids=["even", "one_sample_dataset"],
 )
 def test_a_dataset_entering_mid_epoch_draws_each_ranks_own_share(
     cumulative, replicas, drop_last, position, after, lengths, drawn
 ):
-    """The last dataset has weight 0 until ``position``, then draws disjoint shares.
+    """The last dataset has weight 0 until ``position`` per rank, then draws disjoint shares.
 
-    A dataset of one sample padded across three ranks gives every rank a share
-    of it, so the ranks' lists keep the same length through the change.
+    The change applies at the global position all ranks reached, so the ranks'
+    lists keep the same length through it, also beside a dataset of one sample.
     """
     entering: list[int] = []
     for rank in range(replicas):
@@ -379,7 +379,7 @@ def test_a_dataset_entering_mid_epoch_draws_each_ranks_own_share(
         )
         epoch = list(sampler)[:position]
         sampler.update_weights(after)
-        sampler.set_skip(position)
+        sampler.set_position(position * replicas)
         epoch += list(sampler)
         assert len(epoch) == lengths[rank]
         entering += [i for i in epoch if i >= cumulative[2]]
@@ -392,7 +392,7 @@ def test_a_change_at_the_largest_seed_draws_the_rest_of_the_epoch():
     sampler = MixtureSampler([0, 100, 200], [1.0, 1.0], num_replicas=1, rank=0, seed=2**64 - 1)
     epoch = list(sampler)[:40]
     sampler.update_weights([3.0, 1.0])
-    sampler.set_skip(40)
+    sampler.set_position(40)
     epoch += list(sampler)
 
     b = [i for i in epoch if i >= 100]
@@ -406,7 +406,7 @@ def test_the_state_records_a_change_until_the_next_epoch():
     sampler.update_weights([3.0, 1.0])
     pending = sampler.state_dict()
 
-    sampler.set_skip(40)
+    sampler.set_position(40)
     list(sampler)
     applied = sampler.state_dict()
     sampler.set_epoch(1)
@@ -429,14 +429,14 @@ def test_a_resumed_sampler_replays_the_recorded_change(temperature):
     sampler = build()
     list(sampler)
     sampler.update_weights([3.0, 1.0], temperature=temperature)
-    sampler.set_skip(40)
+    sampler.set_position(40)
     rest = list(sampler)
     state = _roundtrip(sampler.state_dict())
 
     resumed = build()
     resumed.load_state_dict(state)
     resumed.update_weights([3.0, 1.0], temperature=temperature)
-    resumed.set_skip(70)
+    resumed.set_position(70)
 
     assert list(resumed) == rest[30:]
     assert state["epoch_weights"][1][1] == pytest.approx(
@@ -445,11 +445,13 @@ def test_a_resumed_sampler_replays_the_recorded_change(temperature):
 
 
 def test_a_state_without_a_record_rebuilds_the_epoch_with_the_current_weights():
-    """A checkpoint from before the record resumes as it did then."""
+    """A state saved before the epoch's first pass records no weights for it."""
     resumed = MixtureSampler([0, 100, 200], [1.0, 1.0], num_replicas=1, rank=0, seed=2)
-    resumed.load_state_dict({"epoch": 0, "seed": 2, "num_replicas": 1, "rank": 0})
+    resumed.load_state_dict(
+        {"epoch": 0, "seed": 2, "num_replicas": 1, "rank": 0, "order": "global"}
+    )
     resumed.update_weights([3.0, 1.0])
-    resumed.set_skip(70)
+    resumed.set_position(70)
 
     expected = _reference(
         [0, 100, 200], [3.0, 1.0], 1, 0, seed=2, epoch=0, shuffle=True, drop_last=True
@@ -458,13 +460,17 @@ def test_a_state_without_a_record_rebuilds_the_epoch_with_the_current_weights():
 
 
 def test_a_record_for_another_number_of_datasets_is_dropped(caplog, monkeypatch):
-    state = {"epoch": 0, "epoch_weights": [[0, [0.5, 0.5]], [40, [0.75, 0.25]]]}
+    state = {
+        "epoch": 0,
+        "order": "global",
+        "epoch_weights": [[0, [0.5, 0.5]], [40, [0.75, 0.25]]],
+    }
     sampler = MixtureSampler([0, 100, 200, 300], [1.0, 1.0, 1.0], num_replicas=1, rank=0)
 
     monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
     with caplog.at_level(logging.WARNING, logger="kempnerforge.data.sampler"):
         sampler.load_state_dict(state)
-    sampler.set_skip(70)
+    sampler.set_position(70)
 
     assert "for 2 datasets but this mixture has 3" in caplog.text
     expected = _reference(
