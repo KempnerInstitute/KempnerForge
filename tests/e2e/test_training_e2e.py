@@ -1144,6 +1144,29 @@ def test_fp8_moe_fsdp_4gpu(tmp_path):
 
 
 @pytest.mark.e2e
+@requires_gpus(4)
+def test_fp8_tp_fsdp_4gpu(tmp_path):
+    """4 GPU TP=2 + FSDP=2 with FP8: Float8 runs before the TP plan, without the float8
+    all-gather, and every Linear of the debug model converts."""
+    result = _run_training(
+        [
+            DEBUG_CONFIG,
+            "--train.max_steps=10",
+            "--metrics.log_interval=5",
+            "--train.compute_precision=fp8",
+            "--distributed.tp=2",
+            "--distributed.dp_shard=2",
+            f"--checkpoint.dir={tmp_path}/ckpt",
+        ],
+        nproc=4,
+    )
+    _assert_training_complete(result, expected_steps=10)
+    output = result.stdout + result.stderr
+    expected = "fsdp_float8_all_gather=False, tp=2, converted 29 of 29"
+    assert expected in output, traceback_or_tail(output, 2000)
+
+
+@pytest.mark.e2e
 @requires_gpus(1)
 @pytest.mark.parametrize(
     "geometry",

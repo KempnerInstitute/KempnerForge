@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import logging
+import math
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
-from kempnerforge.config.schema import TrainConfig
+from kempnerforge.config.schema import ModelConfig, TrainConfig
+from kempnerforge.model.transformer import Transformer
+from tests.gloo_ranks import gloo_group, spawn
 
 
 class TestFP8Config:
@@ -32,16 +39,43 @@ class TestFP8Config:
         assert TrainConfig(compute_precision="bf16").param_dtype == torch.bfloat16
         assert TrainConfig(compute_precision="fp32").param_dtype == torch.float32
 
-    def test_fp8_plus_tp_rejected(self):
-        """FP8 + TP is not supported — should fail config validation."""
+    @pytest.mark.parametrize("num_experts", [0, 4], ids=["dense", "moe"])
+    def test_fp8_plus_tp_accepted(self, num_experts):
+        """FP8 + TP passes config validation: Float8 runs before the TP plan (#565)."""
         from kempnerforge.config.schema import DistributedConfig, JobConfig, ModelConfig
 
-        with pytest.raises(ValueError, match="FP8.*Tensor Parallelism.*not yet supported"):
+        JobConfig(
+            model=ModelConfig(
+                dim=256, n_layers=4, n_heads=4, vocab_size=32000, num_experts=num_experts
+            ),
+            train=TrainConfig(compute_precision="fp8"),
+            distributed=DistributedConfig(tp=2, dp_shard=2),
+        ).validate(world_size=4)
+
+    def test_fp8_plus_tp_plus_pp_rejected(self):
+        """FP8 with TP on pipeline stages is untested, so validation still refuses it."""
+        from kempnerforge.config.schema import DistributedConfig, JobConfig, ModelConfig
+
+        with pytest.raises(
+            ValueError,
+            match=r"fp8' with tensor parallelism is not supported with pipeline parallelism yet "
+            r"\(distributed.tp=2, distributed.pp=2\)",
+        ):
             JobConfig(
                 model=ModelConfig(dim=256, n_layers=4, n_heads=4, vocab_size=32000),
                 train=TrainConfig(compute_precision="fp8"),
-                distributed=DistributedConfig(tp=2, dp_shard=2),
+                distributed=DistributedConfig(tp=2, pp=2),
             ).validate(world_size=4)
+
+    def test_fp8_plus_pp_without_tp_accepted(self):
+        """Only the TP + PP combination is refused; FP8 with PP alone still validates."""
+        from kempnerforge.config.schema import DistributedConfig, JobConfig, ModelConfig
+
+        JobConfig(
+            model=ModelConfig(dim=256, n_layers=4, n_heads=4, vocab_size=32000),
+            train=TrainConfig(compute_precision="fp8"),
+            distributed=DistributedConfig(pp=2, dp_shard=2),
+        ).validate(world_size=4)
 
     def test_fp8_plus_fsdp_accepted(self):
         """FP8 + FSDP (no TP) should pass config validation."""
@@ -328,3 +362,502 @@ class TestFloat8Alignment:
         out.float().sum().backward()
         assert torch.isfinite(out).all()
         assert all(p.grad is not None for p in model.parameters())
+
+
+TP_LAYOUTS = {
+    "tp2": ((2,), ("tp",)),
+    "dp_shard2_tp2": ((2, 2), ("dp_shard", "tp")),
+}
+"""Gloo CPU meshes: tensor parallelism alone, and under FSDP2 on a ``dp_shard`` dimension."""
+
+TP_MODELS = {
+    "dense": {},
+    "tied": {"tie_embeddings": True},
+    "moe": {"num_experts": 4, "moe_top_k": 2},
+}
+"""SequenceParallel is on for the dense model and off for the tied and MoE ones."""
+
+
+def _tp_config(name: str = "dense", **overrides) -> ModelConfig:
+    """A small model of ``TP_MODELS[name]``, with ``overrides`` laid over it.
+
+    Without overrides, every projection splits over two TP ranks into multiples of 16.
+    """
+    geometry = {"dim": 64, "n_layers": 2, "n_heads": 4, "vocab_size": 256, "max_seq_len": 64}
+    return ModelConfig(**{**geometry, **TP_MODELS[name], **overrides})
+
+
+def _gloo_float8_all_gather() -> None:
+    """Let gloo all-gather torchao's float8 tensors by moving their bytes as uint8, as NCCL can.
+
+    Gloo has no float8 dtypes, so the float8 all-gathers that the float8 styles run under
+    SequenceParallel fail on it with "Invalid scalar type". torchao's own handler still unwraps
+    and rewraps each tensor; only the collective it calls moves the bytes as uint8 and waits for
+    them. Call it on each rank before the first forward.
+    """
+    import torchao.float8.float8_ops as float8_ops
+
+    gather = torch.ops._c10d_functional.all_gather_into_tensor.default
+    handler = float8_ops.FLOAT8_OPS_TABLE[gather]
+
+    def gather_as_bytes(op, args, kwargs=None):
+        def collective(data, *rest, **kw):
+            out = op(data.view(torch.uint8), *rest, **kw)
+            return torch.ops._c10d_functional.wait_tensor(out).view(data.dtype)
+
+        return handler(collective, args, kwargs)
+
+    float8_ops.FLOAT8_OPS_TABLE[gather] = gather_as_bytes
+
+
+def _tp_placement(param: torch.Tensor):
+    """The placement of ``param`` on the ``tp`` mesh dimension, or None when ``tp`` does not
+    shard it."""
+    names = param.device_mesh.mesh_dim_names if isinstance(param, DTensor) else None
+    if not names or "tp" not in names:
+        return None
+    return param.placements[names.index("tp")]
+
+
+def _load_full(model: torch.nn.Module, reference: torch.nn.Module) -> None:
+    """Copy ``reference``'s parameters into ``model``, sharded as ``model``'s are."""
+    expected = dict(reference.named_parameters())
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            full = expected[name].detach()
+            if isinstance(param, DTensor):
+                full = distribute_tensor(full, param.device_mesh, param.placements)
+            param.copy_(full)
+
+
+def _train(model: torch.nn.Module, steps: int = 3) -> list[float]:
+    """The cross-entropy loss of each of ``steps`` AdamW steps, on the same batches each call."""
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    generator = torch.Generator().manual_seed(1)
+    losses = []
+    for _ in range(steps):
+        tokens = torch.randint(0, 256, (2, 32), generator=generator)
+        loss = F.cross_entropy(model(tokens).flatten(0, 1).float(), tokens.flatten())
+        loss.backward()
+        optimizer.step()
+        optimizer.zero_grad()
+        losses.append(loss.item())
+    return losses
+
+
+class TestFloat8TensorParallelPlan:
+    """Every TP plan gives a projection that ``apply_float8`` converted torchao's float8 style,
+    with the plain style's layouts, and keeps the plain style for one left in high precision."""
+
+    @pytest.mark.parametrize("sequence_parallel", [True, False], ids=["sp", "no-sp"])
+    def test_block_plan_styles_only_the_converted_projections(self, sequence_parallel):
+        """head_dim 8 with one KV head keeps k_proj and v_proj (8x64) in high precision."""
+        from torch.distributed.tensor.parallel import ColwiseParallel
+        from torchao.float8.float8_tensor_parallel import (
+            Float8ColwiseParallel,
+            Float8RowwiseParallel,
+        )
+
+        from kempnerforge.distributed.parallel import apply_float8
+        from kempnerforge.distributed.tensor_parallel import _build_block_tp_plan
+
+        model = Transformer(_tp_config(n_heads=8, n_kv_heads=1))
+        apply_float8(model, enable_fsdp_float8_all_gather=False)
+        plan = _build_block_tp_plan(model.layers["0"], sequence_parallel=sequence_parallel)
+        layout = Shard(1) if sequence_parallel else Replicate()
+        column = {
+            "attention.q_proj": Float8ColwiseParallel,
+            "attention.k_proj": ColwiseParallel,
+            "attention.v_proj": ColwiseParallel,
+            "mlp.gate_proj": Float8ColwiseParallel,
+            "mlp.up_proj": Float8ColwiseParallel,
+        }
+        for name, style in column.items():
+            assert type(plan[name]) is style, name
+            assert plan[name].input_layouts == (layout,), name
+            assert plan[name].output_layouts == (Shard(-1),), name
+        for name in ("attention.o_proj", "mlp.down_proj"):
+            assert type(plan[name]) is Float8RowwiseParallel, name
+            assert plan[name].input_layouts == (Shard(-1),), name
+            assert plan[name].output_layouts == (layout,), name
+        assert type(model.layers["0"].attention.k_proj) is torch.nn.Linear
+
+    def test_cross_attention_plan_styles_the_converted_projections(self):
+        from torchao.float8.float8_tensor_parallel import (
+            Float8ColwiseParallel,
+            Float8RowwiseParallel,
+        )
+
+        from kempnerforge.config.vlm import CrossAttentionConfig
+        from kempnerforge.distributed.parallel import apply_float8
+        from kempnerforge.distributed.tensor_parallel import _build_cross_attention_tp_plan
+
+        model = Transformer(
+            _tp_config("tied"), vlm_config=CrossAttentionConfig(cross_attention_every_n_layers=1)
+        )
+        apply_float8(model, enable_fsdp_float8_all_gather=False)
+        plan = _build_cross_attention_tp_plan(model.cross_attention_layers["0"])
+        for name in ("attn.q_proj", "attn.k_proj", "attn.v_proj", "mlp.gate_proj", "mlp.up_proj"):
+            assert type(plan[name]) is Float8ColwiseParallel, name
+            assert plan[name].input_layouts == (Replicate(),), name
+        for name in ("attn.o_proj", "mlp.down_proj"):
+            assert type(plan[name]) is Float8RowwiseParallel, name
+            assert plan[name].output_layouts == (Replicate(),), name
+
+    @staticmethod
+    def _plans(monkeypatch, model: torch.nn.Module) -> list[tuple[torch.nn.Module, dict]]:
+        """The ``(module, plan)`` of every ``parallelize_module`` call, which then does nothing."""
+        from kempnerforge.distributed import tensor_parallel
+
+        calls = []
+        monkeypatch.setattr(tensor_parallel, "get_tp_mesh", lambda mesh: mesh)
+        monkeypatch.setattr(
+            tensor_parallel,
+            "parallelize_module",
+            lambda module, mesh, plan: calls.append((module, plan)),
+        )
+        tensor_parallel.apply_tensor_parallel(model, SimpleNamespace(size=lambda: 2))
+        return calls
+
+    def test_output_head_plan_styles_a_converted_head(self, monkeypatch):
+        """Under SequenceParallel the head gathers its sequence-sharded input in float8."""
+        from torchao.float8.float8_tensor_parallel import Float8ColwiseParallel
+
+        from kempnerforge.distributed.parallel import apply_float8
+
+        model = Transformer(_tp_config())
+        apply_float8(model, enable_fsdp_float8_all_gather=False)
+        calls = self._plans(monkeypatch, model)
+        (head,) = [plan["proj"] for module, plan in calls if module is model.output_head]
+        assert type(head) is Float8ColwiseParallel
+        assert head.input_layouts == (Shard(1),)
+        assert head.output_layouts == (Replicate(),)
+
+    def test_a_model_without_float8_keeps_the_plain_styles(self, monkeypatch):
+        from torch.distributed.tensor.parallel import (
+            ColwiseParallel,
+            RowwiseParallel,
+            SequenceParallel,
+        )
+
+        calls = self._plans(monkeypatch, Transformer(_tp_config()))
+        styles = {type(style) for _, plan in calls for style in plan.values()}
+        assert styles == {ColwiseParallel, RowwiseParallel, SequenceParallel}
+
+
+class TestTPShardDims:
+    """``tp_shard_dims`` names each Linear the TP plan splits, with the weight dim it splits."""
+
+    BLOCK = {
+        "attention.q_proj": 0,
+        "attention.k_proj": 0,
+        "attention.v_proj": 0,
+        "attention.o_proj": 1,
+        "mlp.gate_proj": 0,
+        "mlp.up_proj": 0,
+        "mlp.down_proj": 1,
+    }
+
+    def _layers(self, indices, names=None) -> dict[str, int]:
+        names = self.BLOCK if names is None else names
+        return {f"layers.{i}.{name}": self.BLOCK[name] for i in indices for name in names}
+
+    def test_dense_model_splits_the_head_under_sequence_parallelism(self):
+        from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+
+        dims = tp_shard_dims(Transformer(_tp_config()))
+        assert dims == {**self._layers(range(2)), "output_head.proj": 0}
+
+    def test_tied_model_keeps_the_head_whole(self):
+        from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+
+        assert tp_shard_dims(Transformer(_tp_config("tied"))) == self._layers(range(2))
+
+    def test_moe_model_keeps_the_experts_router_and_head_whole(self):
+        from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+
+        attention = [name for name in self.BLOCK if name.startswith("attention.")]
+        dims = tp_shard_dims(Transformer(_tp_config("moe")))
+        assert dims == self._layers(range(2), attention)
+
+    def test_cross_attention_blocks_are_split(self):
+        from kempnerforge.config.vlm import CrossAttentionConfig
+        from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+
+        model = Transformer(
+            _tp_config("tied"), vlm_config=CrossAttentionConfig(cross_attention_every_n_layers=1)
+        )
+        cross = {
+            f"cross_attention_layers.{i}.{name.replace('attention.', 'attn.')}": dim
+            for i in range(2)
+            for name, dim in self.BLOCK.items()
+        }
+        assert tp_shard_dims(model) == {**self._layers(range(2)), **cross}
+
+    def test_a_pipeline_stage_keeps_its_head_whole(self):
+        """A stage runs without SequenceParallel, so even an untied head is not split."""
+        from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
+        from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+
+        stage = PipelineStageModule(
+            _tp_config(n_layers=4), stage_id=1, num_stages=2, layer_range=(2, 4)
+        )
+        assert stage.output_head is not None
+        assert tp_shard_dims(stage) == self._layers(range(2, 4))
+
+
+class TestFloat8LocalShapes:
+    """With ``tp > 1``, ``apply_float8`` checks each split Linear's shard on a TP rank (#565)."""
+
+    @staticmethod
+    def _warnings(caplog) -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "kempnerforge.distributed.parallel" and r.levelno == logging.WARNING
+        ]
+
+    @pytest.mark.parametrize(
+        ("geometry", "kept", "named"),
+        [
+            pytest.param(
+                dict(n_heads=8, n_kv_heads=2),
+                {"attention.k_proj", "attention.v_proj"},
+                "layers.*.attention.k_proj (16x64, 8x64 per TP rank) x2",
+                id="kv-16x64",
+            ),
+            pytest.param(
+                dict(ffn_hidden_dim=48),
+                {"mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"},
+                "layers.*.mlp.down_proj (64x48, 64x24 per TP rank) x2",
+                id="ffn-48",
+            ),
+            pytest.param(
+                dict(vocab_size=272),
+                {"output_head.proj"},
+                "output_head.proj (272x64, 136x64 per TP rank) x1",
+                id="vocab-272",
+            ),
+        ],
+    )
+    def test_a_shard_not_a_multiple_of_16_stays_in_high_precision(
+        self, caplog, monkeypatch, geometry, kept, named
+    ):
+        """Each Linear here converts without TP; split over two ranks, its shard does not."""
+        from kempnerforge.distributed.parallel import apply_float8
+
+        whole = Transformer(_tp_config(**geometry))
+        apply_float8(whole, enable_fsdp_float8_all_gather=False)
+        assert TestFloat8Alignment._kept(whole) == set()
+
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        model = Transformer(_tp_config(**geometry))
+        with caplog.at_level(logging.INFO, logger="kempnerforge.distributed.parallel"):
+            apply_float8(model, tp=2)
+        assert TestFloat8Alignment._kept(model) == kept
+        warnings = self._warnings(caplog)
+        assert len(warnings) == 1
+        assert named in warnings[0]
+
+    def test_a_linear_tensor_parallelism_keeps_whole_is_checked_whole(self):
+        """An MoE model runs without SequenceParallel, so its head stays whole and converts."""
+        from torchao.float8.float8_linear import Float8Linear
+
+        from kempnerforge.distributed.parallel import apply_float8
+
+        model = Transformer(_tp_config("moe", vocab_size=272))
+        apply_float8(model, tp=2)
+        assert isinstance(model.output_head.proj, Float8Linear)
+
+    def test_an_uneven_split_stays_in_high_precision(self, caplog, monkeypatch):
+        from torchao.float8.float8_linear import Float8Linear
+
+        from kempnerforge.distributed.parallel import apply_float8
+
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        model = Transformer(_tp_config(dim=96, n_heads=6, ffn_hidden_dim=192, vocab_size=272))
+        with caplog.at_level(logging.INFO, logger="kempnerforge.distributed.parallel"):
+            apply_float8(model, tp=3)
+        assert TestFloat8Alignment._kept(model) == {"output_head.proj"}
+        assert isinstance(model.layers["0"].attention.q_proj, Float8Linear)
+        (warning,) = self._warnings(caplog)
+        assert "output_head.proj (272x96, split unevenly over 3 TP ranks) x1" in warning
+
+    def test_the_tp_degree_is_one_without_a_tp_dimension(self):
+        """No mesh, or a mesh without ``tp``, gives a TP degree of 1, so no shard is split."""
+        from kempnerforge.distributed.parallel import _tp_size
+
+        assert _tp_size(None) == 1
+        assert _tp_size(SimpleNamespace(mesh_dim_names=("dp_shard",))) == 1
+
+
+class TestFloat8AllGatherUnderTensorParallelism:
+    """The FSDP2 float8 all-gather is on by default without TP and off with it (#565)."""
+
+    def test_on_without_tp_and_off_with_it(self, caplog, monkeypatch):
+        from torchao.float8.float8_linear import Float8Linear
+        from torchao.float8.fsdp_utils import WeightWithDynamicFloat8CastTensor
+
+        from kempnerforge.distributed.parallel import apply_float8
+
+        whole = Transformer(_tp_config())
+        apply_float8(whole)
+        weight = whole.layers["0"].attention.q_proj.weight
+        assert isinstance(weight, WeightWithDynamicFloat8CastTensor)
+
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        split = Transformer(_tp_config())
+        with caplog.at_level(logging.INFO, logger="kempnerforge.distributed.parallel"):
+            apply_float8(split, tp=2)
+        assert isinstance(split.layers["0"].attention.q_proj, Float8Linear)
+        assert not any(isinstance(p, WeightWithDynamicFloat8CastTensor) for p in split.parameters())
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("fsdp_float8_all_gather=False, tp=2, converted 15 of 15" in m for m in messages)
+
+    def test_asking_for_it_with_tp_raises_before_converting(self):
+        from torchao.float8.float8_linear import Float8Linear
+
+        from kempnerforge.distributed.parallel import apply_float8
+
+        model = Transformer(_tp_config())
+        with pytest.raises(
+            ValueError,
+            match=r"enable_fsdp_float8_all_gather=True is not supported with tensor parallelism "
+            r"\(tp=2\)",
+        ):
+            apply_float8(model, enable_fsdp_float8_all_gather=True, tp=2)
+        assert not any(isinstance(m, Float8Linear) for m in model.modules())
+
+
+def _check_tp_matches_unsharded(rank: int, world: int, port: int, layout: str, name: str) -> None:
+    from torchao.float8.float8_linear import Float8Linear
+    from torchao.float8.fsdp_utils import WeightWithDynamicFloat8CastTensor
+
+    from kempnerforge.distributed.parallel import (
+        apply_float8,
+        build_parallel_model,
+        default_mp_policy,
+    )
+
+    sizes, names = TP_LAYOUTS[layout]
+    _gloo_float8_all_gather()
+    with gloo_group(rank, world, port):
+        torch.manual_seed(0)
+        config = _tp_config(name)
+        reference = Transformer(config)
+        model = build_parallel_model(
+            config,
+            torch.device("cpu"),
+            init_device_mesh("cpu", sizes, mesh_dim_names=names),
+            fp8=True,
+            param_dtype=torch.float32,
+            mp_policy=default_mp_policy(torch.float32),
+        )
+        _load_full(model, reference)
+        apply_float8(reference, enable_fsdp_float8_all_gather=False)
+
+        def linears(each: torch.nn.Module) -> dict[str, type]:
+            return {n: type(m) for n, m in each.named_modules() if isinstance(m, torch.nn.Linear)}
+
+        assert linears(model) == linears(reference)
+        assert Float8Linear in linears(model).values()
+        for param in model.parameters():
+            local = param.to_local() if isinstance(param, DTensor) else param
+            assert not isinstance(local, WeightWithDynamicFloat8CastTensor), type(local).__name__
+        torch.testing.assert_close(_train(model), _train(reference), rtol=0, atol=1e-4)
+
+        from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+
+        split = tp_shard_dims(reference)
+        for fqn, module in model.named_modules():
+            if isinstance(module, torch.nn.Linear):
+                expected = Shard(split[fqn]) if fqn in split else None
+                assert _tp_placement(module.weight) == expected, fqn
+
+
+@pytest.mark.timeout(120)
+class TestFloat8TensorParallelTraining:
+    """On gloo CPU ranks, a float8 model built with tensor parallelism, alone or under FSDP2,
+    converts the Linears an unsharded float8 copy converts, splits each as the TP plan says,
+    keeps the float8 all-gather off, and trains as that copy does: the same loss at each of
+    three AdamW steps from the same weights and batches. The dense model runs SequenceParallel,
+    whose float8 all-gathers move their bytes as uint8 on gloo (``_gloo_float8_all_gather``);
+    the tied and MoE models run without it."""
+
+    @pytest.mark.parametrize(
+        ("layout", "name"),
+        [
+            pytest.param("tp2", "dense", id="tp2-dense-sp"),
+            pytest.param("tp2", "tied", id="tp2-tied"),
+            pytest.param("tp2", "moe", id="tp2-moe"),
+            pytest.param("dp_shard2_tp2", "dense", id="dp_shard2_tp2-dense-sp"),
+        ],
+    )
+    def test_matches_the_unsharded_float8_model(self, layout, name):
+        spawn(_check_tp_matches_unsharded, math.prod(TP_LAYOUTS[layout][0]), layout, name)
+
+
+def _check_vlm_build(rank: int, world: int, port: int, arch: str) -> None:
+    from torchao.float8.float8_linear import Float8Linear
+    from torchao.float8.fsdp_utils import WeightWithDynamicFloat8CastTensor
+
+    from kempnerforge.config.adapter import AdapterConfig
+    from kempnerforge.config.vision import VisionEncoderConfig
+    from kempnerforge.config.vlm import CrossAttentionConfig, JointDecoderConfig, MoMaConfig
+    from kempnerforge.distributed.parallel import build_parallel_model
+
+    vlm = {
+        "joint_decoder": lambda: JointDecoderConfig(max_text_len=32),
+        "cross_attention": lambda: CrossAttentionConfig(
+            max_text_len=32, cross_attention_every_n_layers=1
+        ),
+        "moma": lambda: MoMaConfig(
+            max_text_len=32,
+            moma_experts_per_modality={"image": 2, "text": 2},
+            moma_gumbel_noise=False,
+        ),
+    }[arch]()
+    with gloo_group(rank, world, port):
+        torch.manual_seed(0)
+        model = build_parallel_model(
+            _tp_config("tied"),
+            torch.device("cpu"),
+            init_device_mesh("cpu", (2,), mesh_dim_names=("tp",)),
+            vision_config=VisionEncoderConfig(type="random", feature_dim=96, num_tokens=8),
+            adapter_config=AdapterConfig(),
+            vlm_config=vlm,
+            param_dtype=torch.float32,
+            fp8=True,
+        )
+        blocks = [model.transformer.layers["0"].attention]
+        if arch == "cross_attention":
+            blocks.append(model.transformer.cross_attention_layers["0"].attn)
+        for attention in blocks:
+            for proj, dim in ((attention.q_proj, 0), (attention.o_proj, 1)):
+                assert isinstance(proj, Float8Linear), type(proj).__name__
+                assert _tp_placement(proj.weight) == Shard(dim), type(proj.weight).__name__
+        for param in model.transformer.parameters():
+            local = param.to_local() if isinstance(param, DTensor) else param
+            assert not isinstance(local, WeightWithDynamicFloat8CastTensor), type(local).__name__
+        modules = model.transformer.named_modules()
+        assert not [n for n, m in modules if ".experts." in n and isinstance(m, Float8Linear)]
+
+        pixels = torch.randn(2, 3, 32, 32, generator=torch.Generator().manual_seed(1))
+        tokens = torch.randint(0, 128, (2, 16), generator=torch.Generator().manual_seed(2))
+        logits, _ = model(pixels, tokens)
+        assert torch.isfinite(logits).all()
+        logits.float().logsumexp(-1).mean().backward()
+        for attention in blocks:
+            assert attention.o_proj.weight.grad.full_tensor().any()
+
+
+@pytest.mark.timeout(120)
+class TestFloat8TensorParallelVLM:
+    """The VLM build converts the transformer to float8 before tensor parallelism too, for each
+    arch that runs it: the attention projections are float8 and split, the float8 all-gather
+    stays off, MoMa's experts stay in high precision, and a forward and backward run on two gloo
+    CPU ranks."""
+
+    @pytest.mark.parametrize("arch", ["joint_decoder", "cross_attention", "moma"])
+    def test_the_vlm_build_trains_in_float8_under_tp(self, arch):
+        spawn(_check_vlm_build, 2, arch)

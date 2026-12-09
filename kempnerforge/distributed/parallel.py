@@ -2,12 +2,13 @@
 
 Applies parallelism to Transformer models in the correct order.
 
-Application order (critical — wrong order causes silent correctness bugs):
-  1. Tensor parallelism (apply_tensor_parallel) — must see raw blocks
-  2. Expert parallelism (apply_expert_parallel) — partitions MoE experts
-  3. Float8 training (apply_float8) — wraps Linear → Float8Linear
-  4. Activation checkpointing (apply_ac) — wraps blocks in CheckpointWrapper
-  5. FSDP2 (apply_fsdp2) — shards everything (uses float8 all-gather if enabled)
+Application order (critical: a wrong order causes silent correctness bugs):
+  1. Float8 training (apply_float8): swaps Linear for Float8Linear, which the TP
+     plan then gives torchao's float8 styles
+  2. Tensor parallelism (apply_tensor_parallel): must see the blocks before AC wraps them
+  3. Expert parallelism (apply_expert_parallel): partitions MoE experts
+  4. Activation checkpointing (apply_ac): wraps blocks in CheckpointWrapper
+  5. FSDP2 (apply_fsdp2): shards everything (uses float8 all-gather if enabled)
 
 For convenience, ``build_parallel_model`` combines all steps including
 model creation, meta-device initialization, and optional torch.compile.
@@ -82,6 +83,13 @@ def get_dp_mesh(device_mesh: DeviceMesh) -> DeviceMesh:
             f"No DP dimensions in mesh {dim_names}. "
             "Use has_dp_mesh() to check before calling get_dp_mesh()."
         )
+
+
+def _tp_size(device_mesh: DeviceMesh | None) -> int:
+    """The size of ``device_mesh``'s ``tp`` dimension, or 1 without one."""
+    if device_mesh is None or "tp" not in device_mesh.mesh_dim_names:  # type: ignore[reportOperatorIssue]
+        return 1
+    return device_mesh["tp"].size()
 
 
 def default_mp_policy(
@@ -294,34 +302,46 @@ def _keep_tied_head(
     return lambda module, fqn: fqn != "output_head.proj" and filter_fn(module, fqn)
 
 
-def apply_float8(model: Transformer, enable_fsdp_float8_all_gather: bool = True) -> None:
+def apply_float8(
+    model: Transformer, enable_fsdp_float8_all_gather: bool | None = None, *, tp: int = 1
+) -> None:
     """Apply Float8 training (torchao) to the model.
 
     Converts nn.Linear modules to Float8Linear for E4M3 forward / E5M2 backward
     with dynamic tensorwise scaling. Master weights keep their dtype (bf16, or fp32).
 
-    Must be called AFTER apply_tensor_parallel / apply_expert_parallel
-    and BEFORE apply_ac / apply_fsdp2. The shape check below reads each Linear's
-    global ``in_features`` and ``out_features``, which are its weight's dimensions
-    only without TP; config validation rejects FP8 with TP.
+    Must be called BEFORE apply_tensor_parallel, whose plan gives each converted
+    Linear torchao's float8 styles, and BEFORE apply_ac / apply_fsdp2. Expert
+    parallelism never touches a Linear this converts, so it may run either side.
 
     Routed MoE experts are excluded because they use grouped GEMM
     (torch._grouped_mm), which bypasses Float8Linear.forward(). The shared expert
     is a plain Linear call; the same name filter excludes it, by convention.
 
-    A Linear whose ``in_features`` or ``out_features`` is not a multiple of
-    ``FP8_DIM_MULTIPLE`` (16) stays in high precision, because torch._scaled_mm
-    rejects it on CUDA. One warning names each such layer with its shape, and the
-    info line counts the converted Linears.
+    A Linear stays in high precision unless both dimensions of its weight on each
+    rank are multiples of ``FP8_DIM_MULTIPLE`` (16), because torch._scaled_mm
+    rejects any other weight on CUDA. With ``tp > 1``, a Linear that tensor
+    parallelism splits (``tp_shard_dims``) has ``1 / tp`` of its ``out_features``
+    (column-parallel) or ``in_features`` (row-parallel) on each rank, so that
+    dimension must divide by ``tp * 16``. One warning names each Linear kept in
+    high precision with its shape, and with its shard's shape on a rank under
+    tensor parallelism, and the info line counts the converted Linears.
 
     Args:
-        model: Transformer model.
+        model: Transformer model, before tensor parallelism.
         enable_fsdp_float8_all_gather: If True, FSDP2 all-gathers use float8
             (halves communication volume). Requires FSDP2 to be applied after.
-            Must be False when TP is active — the float8 weight wrapper calls
-            aten.is_pinned on DTensors, which has no sharding strategy yet.
+            None, the default, turns it on without tensor parallelism and off
+            with it.
+        tp: The tensor-parallel degree that apply_tensor_parallel will shard the
+            model over, 1 without tensor parallelism.
 
     Raises:
+        ValueError: If ``enable_fsdp_float8_all_gather`` is True with ``tp > 1``.
+            Unless ``precompute_float8_dynamic_scale_for_fsdp`` runs after each
+            optimizer step, which the training loop does not do, torchao's float8
+            all-gather reduces a weight's amax over the FSDP mesh only, so each TP
+            rank would cast its shard with a scale of its own, not the weight's.
         ValueError: If the model has Linear layers but none of them converts, so an
             FP8 run would train entirely in high precision.
     """
@@ -333,11 +353,26 @@ def apply_float8(model: Transformer, enable_fsdp_float8_all_gather: bool = True)
         convert_to_float8_training,
     )
 
+    if enable_fsdp_float8_all_gather is None:
+        enable_fsdp_float8_all_gather = tp == 1
+    elif enable_fsdp_float8_all_gather and tp > 1:
+        raise ValueError(
+            f"enable_fsdp_float8_all_gather=True is not supported with tensor parallelism "
+            f"(tp={tp}): without precompute_float8_dynamic_scale_for_fsdp after each "
+            "optimizer step, torchao's float8 all-gather casts each TP rank's shard of a "
+            "weight with that shard's own scale, not the weight's. Leave it None, which "
+            "turns it off under tensor parallelism, or pass False."
+        )
     config = dataclasses.replace(
         Float8LinearConfig.from_recipe_name(Float8LinearRecipeName.TENSORWISE),
         enable_fsdp_float8_all_gather=enable_fsdp_float8_all_gather,
     )
 
+    split: dict[str, int] = {}
+    if tp > 1:
+        from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+
+        split = tp_shard_dims(model)
     unaligned: dict[str, int] = {}
     counts = {"converted": 0, "linear": 0}
 
@@ -349,18 +384,27 @@ def apply_float8(model: Transformer, enable_fsdp_float8_all_gather: bool = True)
         - Shared expert: a plain Linear call, excluded with the routed experts by convention
         - Router gate: small output dim (num_experts) often not divisible by 16,
           which torch._scaled_mm requires. Also not compute-bound.
-        - Any other Linear with a dimension not divisible by 16, which torch._scaled_mm
-          rejects in its first call. Each is recorded by name, with layer indices
-          collapsed to ``*``, and by shape, for the warning.
+        - Any other Linear whose weight on a rank has a dimension not divisible by 16,
+          which torch._scaled_mm rejects in its first call. Each is recorded by name,
+          with layer indices collapsed to ``*``, and by shape, for the warning.
         """
         if not isinstance(module, torch.nn.Linear):
             return False
         counts["linear"] += 1
         if "experts" in fqn or "shared_expert" in fqn or "router" in fqn:
             return False
-        if module.in_features % FP8_DIM_MULTIPLE or module.out_features % FP8_DIM_MULTIPLE:
+        shape = [module.out_features, module.in_features]
+        parts = [1, 1]
+        if fqn in split:
+            parts[split[fqn]] = tp
+        if any(size % (n * FP8_DIM_MULTIPLE) for size, n in zip(shape, parts, strict=True)):
             pattern = ".".join("*" if part.isdigit() else part for part in fqn.split("."))
-            key = f"{pattern} ({module.out_features}x{module.in_features})"
+            described = f"{shape[0]}x{shape[1]}"
+            if fqn in split and all(size % n == 0 for size, n in zip(shape, parts, strict=True)):
+                described += f", {shape[0] // parts[0]}x{shape[1] // parts[1]} per TP rank"
+            elif fqn in split:
+                described += f", split unevenly over {tp} TP ranks"
+            key = f"{pattern} ({described})"
             unaligned[key] = unaligned.get(key, 0) + 1
             return False
         counts["converted"] += 1
@@ -376,20 +420,23 @@ def apply_float8(model: Transformer, enable_fsdp_float8_all_gather: bool = True)
             f"Float8 converted 0 of {counts['linear']} Linear layers, so "
             "train.compute_precision='fp8' would train entirely in high precision. Experts, "
             "shared experts and routers are excluded by name, and torch._scaled_mm needs both "
-            f"dimensions of a weight divisible by {FP8_DIM_MULTIPLE}, which these are not: "
-            f"{kept or 'none'}. Make those dimensions multiples of {FP8_DIM_MULTIPLE}, or "
-            "train in bf16."
+            f"dimensions of a weight on each rank divisible by {FP8_DIM_MULTIPLE}, which these "
+            f"are not: {kept or 'none'}. Make those dimensions multiples of "
+            f"{FP8_DIM_MULTIPLE} (times distributed.tp for a dimension tensor parallelism "
+            "splits), or train in bf16."
         )
 
+    tp_note = f"tp={tp}, " if tp > 1 else ""
     logger.info(
         f"Applied Float8 training: recipe=TENSORWISE, "
-        f"fsdp_float8_all_gather={enable_fsdp_float8_all_gather}, "
+        f"fsdp_float8_all_gather={enable_fsdp_float8_all_gather}, {tp_note}"
         f"converted {counts['converted']} of {counts['linear']} Linear layers"
     )
     if unaligned:
         logger.warning(
             f"Float8 kept {sum(unaligned.values())} Linear layer(s) in high precision because "
-            f"torch._scaled_mm needs both dimensions divisible by {FP8_DIM_MULTIPLE}: {kept}"
+            f"torch._scaled_mm needs both dimensions divisible by {FP8_DIM_MULTIPLE} on each "
+            f"rank: {kept}"
         )
 
 
@@ -711,7 +758,7 @@ def _build_vlm(
       3. They are composed into a ``VLMWrapper`` and the image-prefix length
          is cross-checked against ``model_config.max_seq_len`` now that
          ``num_tokens`` is known from the encoder.
-      4. TP / EP / Float8 / AC are applied to the transformer only.
+      4. Float8 / TP / EP / AC are applied to the transformer only, in that order.
       5. FSDP2 is applied component-by-component (transformer blocks,
          transformer root, adapter, and vision encoder unless no step of
          the run trains it, or, for an encoder without parameters, unless the
@@ -780,11 +827,11 @@ def _build_vlm(
             f"({vlm_config.max_text_len}) = {required}"
         )
 
+    if fp8:
+        apply_float8(transformer, tp=_tp_size(device_mesh))
     if tp_enabled:
         apply_tensor_parallel(transformer, device_mesh)  # type: ignore[reportArgumentType]
     apply_expert_parallel(transformer, device_mesh)
-    if fp8:
-        apply_float8(transformer)
     apply_ac(transformer, ac_mode)
 
     if any(True for _ in encoder.parameters()):
@@ -886,8 +933,8 @@ def build_parallel_model(
     Dispatches on ``vlm_config`` (``None`` -> text-only path). Non-VLM
     configurations follow the original order:
 
-      - TP enabled:  meta-device init -> TP -> EP -> [Float8] -> AC -> FSDP -> materialize
-      - TP disabled: create on device -> EP -> [Float8] -> AC -> FSDP
+      - TP enabled:  meta-device init -> [Float8] -> TP -> EP -> AC -> FSDP -> materialize
+      - TP disabled: create on device -> [Float8] -> EP -> AC -> FSDP
 
     VLM configurations follow the order documented on ``_build_vlm``.
 
@@ -945,10 +992,10 @@ def build_parallel_model(
     if tp_enabled:
         with torch.device("meta"):
             model = model_builder(model_config)
+        if fp8:
+            apply_float8(model, tp=_tp_size(device_mesh))
         apply_tensor_parallel(model, device_mesh)  # type: ignore[reportArgumentType]
         apply_expert_parallel(model, device_mesh)
-        if fp8:
-            apply_float8(model)
         apply_ac(model, ac_mode)
         if device_mesh is not None:
             apply_fsdp2(model, device_mesh, mp_policy=mp_policy)
@@ -957,9 +1004,9 @@ def build_parallel_model(
         model.to(dtype=param_dtype)
     else:
         model = model_builder(model_config).to(device=device, dtype=param_dtype)
-        apply_expert_parallel(model, device_mesh)
         if fp8:
             apply_float8(model)
+        apply_expert_parallel(model, device_mesh)
         apply_ac(model, ac_mode)
         if device_mesh is not None:
             apply_fsdp2(model, device_mesh, mp_policy=mp_policy)

@@ -598,6 +598,17 @@ class JobConfig:
                     f"n_kv_heads ({self.model.n_kv_heads}) must be divisible by "
                     f"tp ({self.distributed.tp})"
                 )
+            if (
+                self.distributed.pp == 1
+                and self.model.tp_sequence_parallel
+                and self.train.seq_len % self.distributed.tp != 0
+            ):
+                raise ValueError(
+                    f"train.seq_len ({self.train.seq_len}) must be divisible by "
+                    f"tp ({self.distributed.tp}): tensor parallelism runs this model with "
+                    "sequence parallelism, which gives every tp rank an equal slice of each "
+                    "sequence between blocks. Change train.seq_len or distributed.tp."
+                )
             if isinstance(self.vlm, CrossAttentionConfig):
                 ca_heads = self.vlm.resolved_heads(self.model.n_heads)
                 for name, heads in zip(("n_heads", "n_kv_heads"), ca_heads, strict=True):
@@ -627,11 +638,13 @@ class JobConfig:
                         "model.moe_expert_ffn_multiplier, rounded to a multiple of 16."
                     )
 
-        if self.train.is_fp8 and self.distributed.tp > 1:
+        if self.train.is_fp8 and self.distributed.tp > 1 and self.distributed.pp > 1:
             raise ValueError(
-                "FP8 + Tensor Parallelism is not yet supported (torchao Float8Linear "
-                "does not compose with DTensor sharding). Use FP8 with FSDP only, "
-                "or TP without FP8."
+                "train.compute_precision='fp8' with tensor parallelism is not supported with "
+                f"pipeline parallelism yet (distributed.tp={self.distributed.tp}, "
+                f"distributed.pp={self.distributed.pp}): torchao's float8 tensor-parallel "
+                "styles have not been tested on pipeline stages. Set distributed.pp = 1 or "
+                "distributed.tp = 1, or train in bf16."
             )
         if self.train.is_fp8 and self.model.dim % FP8_DIM_MULTIPLE:
             raise ValueError(

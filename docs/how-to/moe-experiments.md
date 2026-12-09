@@ -261,9 +261,10 @@ at bf16 regardless.
 FP8 + EP composes fine — they're orthogonal (EP moves experts across
 ranks, FP8 wouldn't touch them anyway).
 
-FP8 + TP does **not** compose: `JobConfig.validate` rejects it
-because `Float8Linear`'s DTensor strategy is incomplete. See
-[FP8 § TP incompatibility](../distributed/fp8.md#tp-incompatibility).
+FP8 + TP composes too: TP splits the attention projections, which FP8
+converts before the TP plan gives them torchao's float8 styles, while
+the experts stay whole and in bf16 as before. See
+[FP8 § Under tensor parallelism](../distributed/fp8.md#under-tensor-parallelism).
 
 ### MoE + PP: not supported
 

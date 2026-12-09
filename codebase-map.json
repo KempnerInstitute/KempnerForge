@@ -1423,12 +1423,13 @@
         "_is_checkpointed(module) -> bool",
         "_routing_contexts() -> (forward, recompute) contexts (the recompute takes the forward's aten.topk outputs and runs as a Recomputing)",
         "_RoutingCheckpointWrapper (CheckpointWrapper of a block holding an MoEMLP under full AC; runs eagerly under torch.compile)",
-        "apply_float8(model, enable_fsdp_float8_all_gather)",
+        "apply_float8(model, enable_fsdp_float8_all_gather=None, *, tp=1) (runs before TP; keeps a Linear in high precision unless both dims of its shard on each rank divide by 16; the FSDP2 float8 all-gather is on by default without TP and off with it)",
         "_keep_tied_head(model, filter_fn) -> filter (keeps an output head tied to the token embedding out of Float8 conversion)",
         "apply_fsdp2(model, device_mesh, mp_policy, reshard_after_forward) (text-only path; shares _fsdp_wrap_transformer_blocks with VLM)",
         "_apply_fsdp_vlm(wrapper, device_mesh, mp_policy, reshard_after_forward) (VLM-aware FSDP: inner Transformer per-block + adapter + encoder wrap unless no step of the run trains it)",
         "_fsdp_wrap_transformer_blocks(transformer, dp_mesh, policy, reshard_after_forward) (EP-MoE-aware per-block FSDP wrap; iterates transformer.layers and transformer.cross_attention_layers)",
         "_has_ep_moe(module) -> bool",
+        "_tp_size(device_mesh) -> int",
         "has_dp_mesh(device_mesh) -> bool",
         "get_dp_mesh(device_mesh) -> DeviceMesh",
         "default_mp_policy(param_dtype) -> MixedPrecisionPolicy",
@@ -1440,6 +1441,10 @@
         "tests/distributed/test_fsdp.py::TestGetDpMesh",
         "tests/unit/test_fp8.py::TestApplyFloat8",
         "tests/unit/test_fp8.py::TestFloat8Alignment",
+        "tests/unit/test_fp8.py::TestFloat8LocalShapes",
+        "tests/unit/test_fp8.py::TestFloat8AllGatherUnderTensorParallelism",
+        "tests/unit/test_fp8.py::TestFloat8TensorParallelTraining",
+        "tests/unit/test_fp8.py::TestFloat8TensorParallelVLM",
         "tests/unit/test_distributed.py::TestDefaultMpPolicy",
         "tests/unit/test_distributed.py::TestApplyFsdpVLMGuards",
         "tests/unit/test_distributed.py::TestBuildParallelModelVLM",
@@ -1462,7 +1467,11 @@
         "get_tp_mesh(device_mesh) -> DeviceMesh | None",
         "_build_block_tp_plan(block, *, sequence_parallel) -> dict",
         "_build_mlp_tp_plan(mlp, *, sequence_parallel, prefix='mlp') -> dict (no entries for an MoEMLP; every expert's projections, with replicated layouts, for a MoMaFFN)",
-        "_build_cross_attention_tp_plan(block) -> dict"
+        "_build_cross_attention_tp_plan(block) -> dict",
+        "tp_shard_dims(model) -> dict[str, int] (the weight dim the TP plan splits, by the name of each Linear it shards; apply_float8 reads it)",
+        "_with_float8_styles(module, plan) -> dict (Float8ColwiseParallel / Float8RowwiseParallel, same layouts, for each converted Float8Linear)",
+        "_sequence_parallel(model) -> bool",
+        "_splits_output_head(model, sequence_parallel) -> bool"
       ],
       "tested_by": [
         "tests/unit/test_distributed.py::TestBuildBlockTPPlan",
@@ -1470,7 +1479,10 @@
         "tests/unit/test_distributed.py::TestBuildCrossAttentionTPPlan",
         "tests/unit/test_cross_attention.py::TestCrossAttentionTensorParallel",
         "tests/unit/test_moma.py::TestMoMaTensorParallel",
-        "tests/distributed/test_tp.py"
+        "tests/distributed/test_tp.py",
+        "tests/unit/test_fp8.py::TestFloat8TensorParallelPlan",
+        "tests/unit/test_fp8.py::TestTPShardDims",
+        "tests/unit/test_fp8.py::TestFloat8TensorParallelTraining"
       ]
     },
     "kempnerforge/distributed/expert_parallel.py": {
@@ -2083,7 +2095,7 @@
           "TestDataConfig(2)",
           "TestMetricsConfig(2)",
           "TestProfilingConfig(1)",
-          "TestJobConfig(16)",
+          "TestJobConfig(18)",
           "TestCrossAttentionUnderTensorParallelism(4)",
           "TestMoMaUnderTensorParallelism(2)",
           "TestTomlLoading(12)",
@@ -2096,7 +2108,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 214
+        "count": 216
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [
@@ -2474,11 +2486,17 @@
       },
       "tests/unit/test_fp8.py": {
         "classes": [
-          "TestFP8Config(10)",
+          "TestFP8Config(12)",
           "TestApplyFloat8(5)",
-          "TestFloat8Alignment(4)"
+          "TestFloat8Alignment(4)",
+          "TestFloat8TensorParallelPlan(4)",
+          "TestTPShardDims(5)",
+          "TestFloat8LocalShapes(4)",
+          "TestFloat8AllGatherUnderTensorParallelism(2)",
+          "TestFloat8TensorParallelTraining(1)",
+          "TestFloat8TensorParallelVLM(1)"
         ],
-        "count": 19
+        "count": 38
       },
       "tests/unit/test_packing.py": {
         "classes": [

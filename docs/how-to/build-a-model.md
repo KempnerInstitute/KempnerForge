@@ -265,9 +265,9 @@ build_parallel_model(model_config, device, mesh, ...)
     │              OR build_moe(router_type, ...)  ← registry["router"] for the
     │                                                router + registry["mlp"] for
     │                                                each expert
+    ├─ apply_float8(...)            [if compute_precision == "fp8"]
     ├─ apply_tensor_parallel(...)   [if tp > 1]
     ├─ apply_expert_parallel(...)   [if ep > 1]
-    ├─ apply_float8(...)            [if compute_precision == "fp8"]
     ├─ apply_ac(...)                [if activation_checkpointing]
     └─ fully_shard(...)             [FSDP2]
 ```

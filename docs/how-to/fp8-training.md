@@ -16,14 +16,16 @@ page is the researcher-facing decision and workflow.
 | You're on A100 / V100 or older | no (`torch._scaled_mm` raises; FP8 does not run) |
 | Model is dense (no MoE) or MoE with heavy attention | yes |
 | Model is tiny (dim < ~1024) | marginal |
-| You need TP (`distributed.tp > 1`) | **blocked** — see below |
+| You need TP (`distributed.tp > 1`) | yes, without PP; see [Compatibility matrix](#compatibility-matrix) |
 | You need the absolute-best eval loss at small step counts | maybe not — see [Accuracy tradeoff](#accuracy-tradeoff) |
 
-Where the gain comes from on Hopper: the FSDP2 all-gather moves half
-the bytes, and the converted matmuls run as FP8 GEMMs, whose peak is
-twice the bf16 peak. How much of that reaches end-to-end throughput
-depends on the model and batch shape, so compare `tok/s` against a bf16
-run of the same config; the logged MFU uses the bf16 peak for both
+Where the gain comes from on Hopper: without TP, the FSDP2 all-gather
+moves half the bytes (under TP it stays in bf16, and the
+SequenceParallel all-gathers move float8 instead), and the converted
+matmuls run as FP8 GEMMs, whose peak is twice the bf16 peak. How much
+of that reaches end-to-end throughput depends on the model and batch
+shape, so compare `tok/s` against a bf16 run of the same config; the
+logged MFU uses the bf16 peak for both
 ([MFU § FP8 caveat](../metrics-and-profiling/mfu.md#fp8-caveat)). No FP8
 throughput measurement has been published for this repo yet;
 [Reference § Benchmarks](../reference/benchmarks.md) covers bf16 runs
@@ -40,9 +42,10 @@ compute_precision = "fp8"
 
 That's the whole surface. `build_model` picks it up via
 [`TrainConfig.is_fp8`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/training.py),
-`build_parallel_model` calls `apply_float8(model)` after TP/EP and
-before AC/FSDP2, and the master weights stay bf16, or fp32 with
-`fp32_master_weights = true` (FP8 is a compute dtype only). No per-layer knobs.
+`build_parallel_model` calls `apply_float8(model)` first, before TP,
+EP, AC and FSDP2 (passing the TP degree when TP is on), and the master
+weights stay bf16, or fp32 with `fp32_master_weights = true` (FP8 is a
+compute dtype only). No per-layer knobs.
 
 ### Reference config
 
@@ -59,7 +62,7 @@ compile_model = true                # torch.compile pairs well with FP8
 
 [distributed]
 dp_shard = -1                       # FSDP over all 16 ranks
-# tp is absent → defaults to 1 (TP is not allowed with FP8)
+# tp is absent → defaults to 1
 ```
 
 The config header has the tuning rationale: doubling `batch_size` to
@@ -71,18 +74,20 @@ activations OOM.
 
 | Pairing | Works? | Notes |
 |---------|:------:|-------|
-| FP8 + FSDP2 | yes | Primary path. `enable_fsdp_float8_all_gather=True` is on by default. |
-| FP8 + TP | **no** | Config validation rejects this; see [`JobConfig.validate`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/job.py). |
+| FP8 + FSDP2 | yes | Primary path. `enable_fsdp_float8_all_gather=True` is on by default without TP. |
+| FP8 + TP | yes | Float8 runs before the TP plan, which gives converted projections torchao's float8 styles; the FSDP2 float8 all-gather stays off. See [FP8 § Under tensor parallelism](../distributed/fp8.md#under-tensor-parallelism). |
 | FP8 + EP | yes | Experts and the router are excluded from FP8 conversion; attention and dense blocks still use FP8. |
 | FP8 + `torch.compile` | yes | Recommended combination. |
 | FP8 + PP | yes | PP stages compose with FP8 the same way as bf16. |
+| FP8 + TP + PP | **no** | Config validation rejects this until it is tested; see [`JobConfig.validate`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/job.py). |
 
-The TP block is explicit and hard:
+The TP + PP block is explicit:
 
 ```
-FP8 + Tensor Parallelism is not yet supported (torchao Float8Linear
-does not compose with DTensor sharding). Use FP8 with FSDP only, or
-TP without FP8.
+train.compute_precision='fp8' with tensor parallelism is not supported with
+pipeline parallelism yet (distributed.tp=4, distributed.pp=2): torchao's
+float8 tensor-parallel styles have not been tested on pipeline stages. Set
+distributed.pp = 1 or distributed.tp = 1, or train in bf16.
 ```
 
 ## Verify it's actually running
@@ -109,7 +114,15 @@ vocabulary has 50257 tokens:
 
 ```
 Applied Float8 training: recipe=TENSORWISE, fsdp_float8_all_gather=True, converted 56 of 57 Linear layers
-Float8 kept 1 Linear layer(s) in high precision because torch._scaled_mm needs both dimensions divisible by 16: output_head.proj (50257x512) x1
+Float8 kept 1 Linear layer(s) in high precision because torch._scaled_mm needs both dimensions divisible by 16 on each rank: output_head.proj (50257x512) x1
+```
+
+With tensor parallelism the line names the degree, and the FSDP2 float8
+all-gather is off. For `configs/train/7b_12gpu_tp4.toml` with
+`--train.compute_precision=fp8`:
+
+```
+Applied Float8 training: recipe=TENSORWISE, fsdp_float8_all_gather=False, tp=4, converted 225 of 225 Linear layers
 ```
 
 For a deeper check, profile one step:
@@ -141,8 +154,9 @@ Pulled from the filter in
   compute-bound; embeddings and norms because they aren't `nn.Linear`.
 - **Kept in bf16**: a layer from the converted list whose
   `in_features` or `out_features` is not a multiple of 16, which
-  `torch._scaled_mm` rejects. The startup warning names each one with
-  its shape.
+  `torch._scaled_mm` rejects, or, under tensor parallelism, whose shard
+  on each rank is not. The startup warning names each one with its
+  shape, and its shard's under TP.
 
 For an MoE model this means attention, dense-block MLPs and the output
 head are FP8, but the routed and shared experts run in bf16, so FP8
@@ -180,7 +194,10 @@ train in bf16 while the rest of the model runs in FP8. To run them in
 FP8 as well, make the dimension a multiple of 16: pad `vocab_size`
 (50272 instead of GPT-2's 50257), raise `n_kv_heads` so that
 `n_kv_heads * head_dim` is a multiple of 16, or pick an
-`ffn_hidden_dim` that is.
+`ffn_hidden_dim` that is. Under tensor parallelism the warning shows
+each kept layer's shard on a rank, such as `(16x64, 8x64 per TP rank)`:
+a dimension that TP splits must be a multiple of `16 * tp`, so a
+smaller `tp` or a wider dimension converts it.
 
 **`ValueError: train.compute_precision='fp8' needs model.dim divisible by 16`.**
 Every projection and the output head has `model.dim` on one side, so
@@ -204,19 +221,19 @@ is either excluded by name or has a dimension that is not a multiple of
 layers the shape check kept; make those dimensions multiples of 16, or
 train in bf16.
 
-**`ValueError: FP8 + Tensor Parallelism is not yet supported`.** The
-config validator ran. Either set `distributed.tp = 1` (and let FSDP
-handle sharding) or drop `compute_precision = "fp8"`.
+**`ValueError: train.compute_precision='fp8' with tensor parallelism is not supported with pipeline parallelism yet`.**
+FP8 with TP has not been tested on pipeline stages. Set
+`distributed.pp = 1` or `distributed.tp = 1`, or train in bf16.
 
 **`RuntimeError: torch._scaled_mm is only supported on CUDA devices with compute capability >= 9.0 or 8.9` in the first step.**
 The GPU is older than FP8 support (an A100 or older). FP8 does not fall
 back to bf16 matmuls there; train with `compute_precision = "bf16"` on
 this cluster.
 
-**`aten.is_pinned` DTensor error at model build.** `apply_float8` was
-called on a model with tensor-parallel weights outside the config path;
-the config check rejects FP8 with `tp > 1`. Build with `tp = 1`, or
-train without FP8.
+**`ValueError: enable_fsdp_float8_all_gather=True is not supported with tensor parallelism`.**
+`apply_float8` was called directly with the FSDP2 float8 all-gather on
+and `tp > 1`. Leave `enable_fsdp_float8_all_gather` at its default,
+`None`, which turns it off under TP, or pass `False`.
 
 **Loss diverges in the first ~50 steps.** Expected early-step noise
 is subtle; an actual divergence usually means the LR is set for
@@ -236,10 +253,10 @@ slightly larger than bf16 matmul. Drop `batch_size` or switch to
   `apply_float8` does, the E4M3/E5M2 math, and master weight handling.
 - [Distributed § FSDP2 § Mixed precision policy](../distributed/fsdp2.md#mixed-precision-policy)
   — how FSDP2 sees FP8 (as bf16 with attached scale tensors).
-- [Architecture § Parallelism order](../architecture/parallelism-order.md)
-  — why FP8 runs between EP and AC.
-- [Configuration § Validation rules](../configuration/validation-rules.md)
-  — the `FP8 + TP` check.
+- [Architecture § Parallelism order](../architecture/parallelism-order.md):
+  why FP8 runs first, before TP.
+- [Configuration § Validation rules](../configuration/validation-rules.md#fp8--tp--pp):
+  the `FP8 + TP + PP` check.
 - [Debug training regressions](debug-training-regressions.md) — the
   profiler workflow to verify FP8 kernels are firing.
 - [`configs/train/7b_16gpu_fp8.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_fp8.toml)

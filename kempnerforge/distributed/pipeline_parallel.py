@@ -10,9 +10,11 @@ Stage assignment:
 
 Application order when combining parallelisms:
   1. Build per-stage model via build_stage_module()
-  2. Tensor parallelism (per stage, via apply_tensor_parallel) — must see raw blocks
-  3. Activation checkpointing (per stage, via apply_ac)
-  4. FSDP2 (per stage, via apply_fsdp2 with reshard_after_forward=False)
+  2. Float8 training (per stage, via apply_float8), when FP8 is on
+  3. Tensor parallelism (per stage, via apply_tensor_parallel): must see the
+     blocks before AC wraps them
+  4. Activation checkpointing (per stage, via apply_ac)
+  5. FSDP2 (per stage, via apply_fsdp2 with reshard_after_forward=False)
 
 Note on FSDP reshard policy:
   The training entry wraps each stage with reshard_after_forward=False: the
