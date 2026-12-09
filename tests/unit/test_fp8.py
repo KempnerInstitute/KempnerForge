@@ -47,7 +47,11 @@ class TestFP8Config:
 
         JobConfig(
             model=ModelConfig(
-                dim=256, n_layers=4, n_heads=4, vocab_size=32000, num_experts=num_experts
+                dim=256,
+                n_layers=4,
+                n_heads=4,
+                vocab_size=32000,
+                moe=MoEConfig(num_experts=num_experts),
             ),
             train=TrainConfig(mixed_precision="fp8"),
             distributed=DistributedConfig(tp=2, dp_shard=2),
@@ -371,7 +375,7 @@ TP_LAYOUTS = {
 TP_MODELS = {
     "dense": {},
     "tied": {"tie_embeddings": True},
-    "moe": {"num_experts": 4, "moe_top_k": 2},
+    "moe": {"moe": MoEConfig(num_experts=4, top_k=2)},
 }
 """SequenceParallel is on for the dense model and off for the tied and MoE ones."""
 
