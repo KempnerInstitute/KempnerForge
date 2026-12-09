@@ -202,6 +202,13 @@ class TestFlatMoEKeys:
         assert "model.num_experts -> model.moe.num_experts" in messages[0]
         assert "model.moe_top_k -> model.moe.top_k" in messages[0]
 
+    def test_a_key_flat_in_both_layers_is_named_once(self, tmp_path):
+        path = _write(tmp_path, "flat.toml", {"model": {"num_experts": 4}})
+        config, messages = _load(path, cli_args=["--model.num_experts=8"])
+        assert config.model.moe.num_experts == 8
+        assert len(messages) == 1
+        assert messages[0].count("model.num_experts ->") == 1
+
     @pytest.mark.parametrize(
         ("toml", "args"),
         [
@@ -263,6 +270,19 @@ class TestFlatMoEKeys:
         with pytest.raises(ValueError, match=refusal):
             load_config(cli_args=["--model.moe=4", "--model.num_experts=8"])
 
+    def test_flat_keywords_that_repeat_moe_keep_its_other_fields(self):
+        config = ModelConfig(**SMALL, moe=dict(EVERY_FIELD))
+        with pytest.warns(DeprecationWarning, match="Pass moe=MoEConfig"):
+            same = dataclasses.replace(config, num_experts=EVERY_FIELD["num_experts"])
+        assert same.moe == config.moe
+
+    def test_the_moe_table_given_with_flat_keywords_is_left_as_it_is(self):
+        moe = {"num_experts": 4}
+        with pytest.warns(DeprecationWarning, match="Pass moe=MoEConfig"):
+            config = ModelConfig(**SMALL, moe=moe, moe_top_k=2)
+        assert (config.moe.num_experts, config.moe.top_k) == (4, 2)
+        assert moe == {"num_experts": 4}
+
     def test_flat_keywords_build_the_nested_config_with_a_warning(self):
         with pytest.warns(DeprecationWarning, match="Pass moe=MoEConfig") as caught:
             flat = ModelConfig(**SMALL, **FLAT_EVERY_FIELD)
@@ -305,6 +325,8 @@ class TestShippedConfigs:
     def test_every_toml_block_in_the_docs_uses_the_nested_form(self):
         pages = [REPO_ROOT / "README.md", *sorted((REPO_ROOT / "docs").rglob("*.md"))]
         pages += sorted((REPO_ROOT / "examples").rglob("*.md"))
+        pages += [REPO_ROOT / "CONTRIBUTING.md", REPO_ROOT / "kempnerforge" / "README.md"]
+        pages += sorted((REPO_ROOT / "benchmarks").rglob("*.md"))
         block = re.compile(r"^```toml\n(.*?)^```", re.S | re.M)
         parsed, flat = 0, []
         for page in pages:
