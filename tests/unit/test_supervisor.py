@@ -88,11 +88,10 @@ class FakeScheduler:
     a checkpoint at ``step``, as the job's training would, or ``(state, step, elapsed, limit)``
     with the run time in seconds and the time limit as ``sacct`` prints it, in minutes; it is
     otherwise 600 s into a 2880-minute limit. ``existing`` holds jobs that are in the queue
-    before any submission. ``scancel`` turns a job ``CANCELLED``, unless
-    ``refuse_cancel`` says how many cancels to refuse first; ``lose_cancel_reply`` says how
-    many cancels take effect but report an error, as when the reply is lost. A state of ``""``
-    prints nothing,
-    as ``sacct`` does for a job its accounting has no record of.
+    before any submission. ``scancel`` turns a job ``CANCELLED``, unless ``refuse_cancel`` says
+    how many cancels to refuse first; ``lose_cancel_reply`` says how many cancels take effect
+    but report an error, as when the reply is lost. A state of ``""`` prints nothing, as
+    ``sacct`` does for a job its accounting has no record of.
     """
 
     def __init__(
@@ -228,11 +227,13 @@ class TestResubmit:
         assert supervisor.run().finished
         assert len(scheduler.commands("sbatch")) == 2
 
-    def test_a_resubmission_asks_for_the_largest_size_again(self, tmp_path):
-        """A job that ran on fewer nodes after a step-down is resubmitted at the first size."""
+    @pytest.mark.parametrize("end", ["PREEMPTED", ("COMPLETED", 50, LIMIT_SEC, LIMIT_MIN)])
+    def test_a_resubmission_asks_for_the_largest_size_again(self, tmp_path, end):
+        """A job that ran on fewer nodes after a step-down is resubmitted at the first size,
+        after a preemption or a stop at its time limit."""
         supervisor, scheduler, _ = _supervise(
             tmp_path,
-            [["PENDING"], ["RUNNING", "PREEMPTED"], [("COMPLETED", 100)]],
+            [["PENDING"], ["RUNNING", end], [("COMPLETED", 100)]],
             nodes=(8, 4),
             pending_limit_sec=POLL,
         )
@@ -481,13 +482,15 @@ class TestTimeLimit:
         train.max_steps; the next job resumes and finishes the run."""
         monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
         at_limit = ("COMPLETED", 50, LIMIT_SEC - 900, LIMIT_MIN)
-        supervisor, scheduler, _ = _supervise(
+        supervisor, scheduler, clock = _supervise(
             tmp_path, [[("RUNNING", 40), at_limit], [("COMPLETED", 100)]]
         )
         with caplog.at_level(logging.WARNING):
             result = supervisor.run()
         assert result == SupervisorResult(True, result.reason, 1)
         assert scheduler.nodes() == [8, 8]
+        assert len(scheduler.commands("sacct")) == 3
+        assert clock.sleeps == [POLL] * 3
         assert (
             f"Job 100 completed at its time limit ({LIMIT_SEC - 900} s of {LIMIT_SEC} s) with the "
             f"newest checkpoint at step 50 of 100; submitting it again (restart 1 of 10)"
@@ -508,6 +511,16 @@ class TestTimeLimit:
         result = supervisor.run()
         assert not result.finished
         assert "SLURM gives no time limit for it" in result.reason
+        assert len(scheduler.commands("sbatch")) == 1
+
+    @pytest.mark.parametrize("state", ["FAILED", "TIMEOUT"])
+    def test_a_save_that_missed_the_limit_stops(self, tmp_path, state):
+        """A worker whose emergency save did not finish before the limit ends FAILED or
+        TIMEOUT at that limit, and only a completion there is submitted again."""
+        supervisor, scheduler, _ = _supervise(tmp_path, [[(state, 50, LIMIT_SEC, LIMIT_MIN)]])
+        result = supervisor.run()
+        assert not result.finished
+        assert f"Job 100 ended {state}" in result.reason
         assert len(scheduler.commands("sbatch")) == 1
 
     def test_a_stop_at_the_time_limit_counts_against_max_restarts(self, tmp_path):
