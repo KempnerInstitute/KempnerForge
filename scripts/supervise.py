@@ -10,7 +10,8 @@ preemption or a node failure, on fewer nodes while a size waits in the queue pas
 Usage:
     uv run python scripts/supervise.py --nodes=8,4,2 \
         scripts/slurm/multinode.sh configs/train/7b.toml \
-        --data.dataset_path=<your shards> --train.max_steps=50000
+        --data.dataset_path=<your shards> --train.max_steps=50000 \
+        --checkpoint.ignore_rank_state_mismatch=true
 
 Arguments after the config that the supervisor does not take are config overrides, passed to
 every job. Exits 0 when the newest checkpoint reaches train.max_steps, 1 when the supervisor
@@ -41,7 +42,12 @@ def _node_counts(text: str) -> list[int]:
 
 
 def _exit_on_signal(signum: int, frame: FrameType | None) -> None:
-    """Turn SIGTERM into ``SystemExit``, so the supervisor names the job it leaves behind."""
+    """Turn the first SIGTERM into ``SystemExit`` and ignore the rest.
+
+    In a batch job SLURM signals ``uv run`` as well as the supervisor, and ``uv run`` passes its
+    copy on; a second ``SystemExit`` would cut short the message naming the job left behind.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise SystemExit(128 + signum)
 
 

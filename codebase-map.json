@@ -2074,7 +2074,7 @@
       ]
     },
     "scripts/supervise.py": {
-      "purpose": "Supervisor CLI: SCRIPT CONFIG [overrides] with --nodes, --max-restarts, --pending-limit-sec, --poll-interval-sec, --sbatch-arg (repeated) and --job-id; unknown arguments are config overrides for every job; exits 0 when finished, 1 when it stops otherwise, 2 on a bad argument; on SIGTERM names the worker job it leaves behind",
+      "purpose": "Supervisor CLI: SCRIPT CONFIG [overrides] with --nodes, --max-restarts, --pending-limit-sec, --poll-interval-sec, --sbatch-arg (repeated) and --job-id; unknown arguments are config overrides for every job; exits 0 when finished, 1 when it stops otherwise, 2 on a bad argument; on the first SIGTERM names the worker job it leaves behind and ignores later ones (SLURM signals uv run too, which passes its copy on)",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_supervisor.py::TestSuperviseScript"
@@ -2280,9 +2280,9 @@
           "TestFixedSize(10)",
           "TestAdoptedJob(3)",
           "TestSlurmCommands(8)",
-          "TestSuperviseScript(4)"
+          "TestSuperviseScript(6)"
         ],
-        "count": 73
+        "count": 75
       },
       "tests/unit/test_slurm_scripts.py": {
         "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, an srun script unless it is already set, so a lead set at submit time reaches the srun ranks but not singlenode.sh's, which keep torchrun's 30, and under each the default forced-exit timer fires before the launcher can kill the ranks",

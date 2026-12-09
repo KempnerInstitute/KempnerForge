@@ -10,6 +10,7 @@ import importlib.util
 import json
 import logging
 import math
+import os
 import signal
 import subprocess
 from pathlib import Path
@@ -783,6 +784,51 @@ class TestSuperviseScript:
         assert built["kwargs"]["max_restarts"] == 20
         assert built["kwargs"]["sbatch_args"] == ["--partition=p", "--time=3-00:00:00"]
         assert built["kwargs"]["poll_interval_sec"] == DEFAULT_POLL_INTERVAL_SEC
+
+    def test_the_first_sigterm_stops_the_supervisor_and_the_rest_are_ignored(self):
+        script = _supervise_script()
+        previous = signal.getsignal(signal.SIGTERM)
+        try:
+            with pytest.raises(SystemExit) as stopped:
+                script._exit_on_signal(signal.SIGTERM, None)
+            assert stopped.value.code == 128 + signal.SIGTERM
+            assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    def test_a_second_sigterm_still_lets_it_name_the_job_it_leaves(self, monkeypatch):
+        """In a batch job the supervisor gets SIGTERM from SLURM and again from uv run; the
+        second arrives while it writes the message."""
+        script = _supervise_script()
+        warned = []
+
+        class Stopped:
+            job_id = "77"
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def run(self):
+                script._exit_on_signal(signal.SIGTERM, None)
+
+        def warn(message):
+            os.kill(os.getpid(), signal.SIGTERM)
+            warned.append(message)
+
+        def unexpected(signum, frame):
+            raise AssertionError("a SIGTERM reached the test's own handler")
+
+        monkeypatch.setattr(script, "Supervisor", Stopped)
+        monkeypatch.setattr(script.logger, "warning", warn)
+        previous = signal.signal(signal.SIGTERM, unexpected)
+        try:
+            with pytest.raises(SystemExit) as stopped:
+                script.main(["--nodes=4", SCRIPT, CONFIG])
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        assert stopped.value.code == 128 + signal.SIGTERM
+        assert len(warned) == 1
+        assert "start the supervisor with --job-id=77" in warned[0]
 
     def test_a_stopped_supervisor_names_the_job_it_leaves(self, monkeypatch, caplog):
         """SIGTERM at the supervisor's own time limit leaves the worker running, and the log
