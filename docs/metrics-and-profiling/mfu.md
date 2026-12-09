@@ -20,6 +20,14 @@ flops_per_token = 6 * active_params  +  12 * n_layers * dim * seq_len
 forward and two in backward for weight + activation gradients). `12*L*D*S`
 covers the attention-score computation, which scales with sequence length.
 
+With `model.sliding_window = W`, a query attends to at most `W` keys, so the
+attention term counts `min(seq_len, W)` positions, for dense and MoE models
+alike:
+
+```
+flops_per_token = 6 * active_params  +  12 * n_layers * dim * min(seq_len, W)
+```
+
 ## Dense active params
 
 ```python
@@ -100,6 +108,8 @@ Key moves:
 
 The attention term (`12 * n_layers * dim * seq_len`) uses the full
 `n_layers` regardless of MoE vs dense — attention runs in every layer.
+Under a sliding window it counts `min(seq_len, W)` positions, as for a
+dense model.
 
 ## VLM runs: `train/mfu_vlm`
 
@@ -270,5 +280,5 @@ length, parallelism strategy):
 - [Configuration § `[model]`](../configuration/config-sections.md) —
   `n_layers`, `dim`, `n_heads`, `n_kv_heads`, `computed_ffn_hidden_dim`,
   `moe_frequency`, `moe_top_k`, `moe_shared_experts`,
-  `moe_expert_ffn_multiplier` all feed the formula.
+  `moe_expert_ffn_multiplier` and `sliding_window` all feed the formula.
 - [FP8](../distributed/fp8.md) — when to override `gpu_peak_tflops`.

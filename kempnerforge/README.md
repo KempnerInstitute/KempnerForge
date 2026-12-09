@@ -25,7 +25,7 @@ PyTorch-native framework for fault-tolerant distributed training of foundation m
 ## Features
 
 **Architecture**
-- Decoder-only Transformer: RoPE, GQA, SwiGLU, RMSNorm, `torch.compile`
+- Decoder-only Transformer: RoPE, GQA, SwiGLU, RMSNorm, optional sliding-window attention, `torch.compile`
 - Mixture-of-Experts: softmax top-k and DeepSeek-V3 sigmoid routers, shared experts, configurable frequency
 
 **Parallelism**
