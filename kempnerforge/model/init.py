@@ -43,6 +43,10 @@ def _init_packed_experts(moe: MoEMLP, std: float, residual_std: float) -> None:
     only the rank's own experts, every expert of the layer is drawn and the rank's
     own are kept (see ``_init_experts``): a DTensor weight is drawn once for each
     expert-parallel rank, in rank order, and the draw in the rank's own place is kept.
+    On a CPU mesh a DTensor draw fills only the rank's own shard, so those draws move
+    the generator on as without expert parallelism only when the rank's shard holds
+    ``1 / ep`` as many experts as its shard of all ``num_experts`` would (see
+    docs/architecture/model.md).
     """
     names = ("gate_w", "up_w", "down_w") if moe._is_swiglu else ("up_w", "down_w")
     weights = [getattr(moe, name) for name in names]
@@ -73,9 +77,10 @@ def _init_experts(moe: MoEMLP, names: dict[int, str], std: float, residual_std: 
     ``local_expert_start``. It draws the other experts too, into spare tensors shaped
     and placed like its own, and keeps only its own: the generator moves on as in the
     same build without expert parallelism, so the ranks' experts differ and every
-    parameter drawn later gets that build's values. Unpacked experts are drawn
-    parameter by parameter by their names (see ``_init_parameter``), packed ones by
-    ``_init_packed_experts``.
+    parameter drawn later gets that build's values, except after packed DTensor
+    weights on some CPU meshes (see ``_init_packed_experts``). Unpacked experts are
+    drawn parameter by parameter by their names (see ``_init_parameter``), packed ones
+    by ``_init_packed_experts``.
     """
     if moe.packed_experts:
         _init_packed_experts(moe, std, residual_std)
@@ -117,7 +122,8 @@ def init_weights(model: nn.Module, config: ModelConfig) -> None:
     ``apply_expert_parallel``, as under tensor parallelism, draws every expert of
     the layer and keeps its own, so the ranks start with different experts, and the
     weights drawn after them get the values of the same build without expert
-    parallelism.
+    parallelism, except after packed DTensor weights on some CPU meshes (see
+    ``_init_packed_experts``).
 
     Only the modules in ``_RESETS_OWN_STATE`` are reset, and only with deterministic
     fills: a blanket ``reset_parameters()`` would also run ``nn.Linear``'s kaiming

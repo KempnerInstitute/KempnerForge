@@ -119,11 +119,12 @@ the meta device and initialized after the apply step, when each rank
 holds only its own experts. `init_weights` then draws every expert of
 the layer, in order, and keeps the rank's own, the others going to a
 spare tensor shaped like them. The EP ranks start with different
-experts, the routers, shared experts and every other weight start equal
-on every rank, and every weight drawn after the experts gets the values
-of the same build without EP. See
+experts, and the routers, shared experts and every other weight start
+equal on every rank. Unpacked experts, and every weight drawn after
+them, get the values of the same build without EP. See
 [Model § Weight initialization](../architecture/model.md#weight-initialization)
-for what packed experts get on a CPU and on a GPU.
+for what packed experts, and the weights drawn after them, get on a GPU
+and on a CPU mesh.
 
 ## Checkpoints
 
