@@ -487,9 +487,10 @@ def _architecture_problems(config: ModelConfig) -> list[str]:
     transformers builds a dense export as Llama and an MoE export as Mixtral: both have
     SwiGLU MLPs or experts, RMSNorm and no query or key norm, and Mixtral routes with
     softmax top-k in every layer, with no shared experts. Weights of any other part
-    would be dropped or left at their random init. The export reads the checkpoint into
-    the built-in ``Transformer``, so a ``model_type`` that names another registered
-    model is one such setting too.
+    would be dropped or left at their random init. Llama has no sliding window, so it
+    would attend past a ``sliding_window``; Mixtral takes the window. The export reads
+    the checkpoint into the built-in ``Transformer``, so a ``model_type`` that names
+    another registered model is one such setting too.
     """
     arch = "Mixtral" if config.is_moe else "Llama"
     problems = []
@@ -514,6 +515,10 @@ def _architecture_problems(config: ModelConfig) -> list[str]:
         problems.append(f"norm_type={str(config.norm_type)!r}: {arch} norms are RMSNorm")
     if config.qk_norm:
         problems.append(f"qk_norm=True: {arch} has no query or key norm")
+    if config.sliding_window is not None and not config.is_moe:
+        problems.append(
+            f"sliding_window={config.sliding_window}: Llama attends to every earlier position"
+        )
     return problems
 
 
@@ -525,17 +530,17 @@ def _build_hf_config(
     ``torch_dtype`` names ``dtype``, the dtype the weights are written in, so
     ``from_pretrained(..., dtype="auto")`` loads them at that precision. A dense model
     becomes a Llama config and an MoE model a Mixtral config, whose
-    ``intermediate_size`` is the expert width. With ``check_architecture`` False, a
-    model that its architecture cannot hold gets one too, and a warning that names
-    what transformers would drop.
+    ``intermediate_size`` is the expert width and which carries ``sliding_window``.
+    With ``check_architecture`` False, a model that its architecture cannot hold gets
+    one too, and a warning that names what transformers would drop.
 
     Raises:
         ValueError: ``dim`` is not divisible by ``n_heads``, or, with
             ``check_architecture``, the model has what its architecture lacks: a
             ``model_type`` other than the built-in ``Transformer``'s, MLPs or experts
-            that are not SwiGLU, LayerNorm, or a query and key norm, and for an MoE model
-            shared experts, dense layers between its MoE layers, or a router other than
-            softmax top-k.
+            that are not SwiGLU, LayerNorm, or a query and key norm, for a dense model a
+            sliding window, and for an MoE model shared experts, dense layers between its
+            MoE layers, or a router other than softmax top-k.
     """
     if config.dim % config.n_heads != 0:
         raise ValueError(
@@ -582,6 +587,8 @@ def _build_hf_config(
         hf_config["num_local_experts"] = config.moe.num_experts
         hf_config["num_experts_per_tok"] = config.moe.top_k
         hf_config["router_aux_loss_coef"] = config.moe.aux_loss_weight
+        if config.sliding_window is not None:
+            hf_config["sliding_window"] = config.sliding_window
     else:
         hf_config["architectures"] = ["LlamaForCausalLM"]
         hf_config["model_type"] = "llama"

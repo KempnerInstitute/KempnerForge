@@ -145,9 +145,8 @@ class BatchStream:
         except StopIteration:
             raise RuntimeError(
                 "dataloader yielded no batches for this rank: the dataset is "
-                "smaller than batch_size x dp_size, a streaming shard is "
-                "exhausted, or a mixture phase weighted this rank's only "
-                "source to zero"
+                "smaller than batch_size x dp_size, or a streaming shard is "
+                "exhausted"
             ) from None
 
 

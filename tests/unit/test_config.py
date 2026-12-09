@@ -744,6 +744,72 @@ class TestProfilingConfig:
 
 
 class TestJobConfig:
+    BOTH_SOURCES = {
+        "data": (
+            "Set only one of data.dataset_path = '/shards' and data.hf_dataset_name = 'corpus': "
+            "this run would train on data.dataset_path and ignore data.hf_dataset_name. Clear "
+            "one on the command line: --data.dataset_path= to train on data.hf_dataset_name, or "
+            "--data.hf_dataset_name= to train on data.dataset_path."
+        ),
+        "eval": (
+            "Set only one of eval.dataset_path = '/shards' and eval.hf_dataset_name = 'corpus': "
+            "evaluation, in the training loop or in scripts/eval.py, would read "
+            "eval.dataset_path and ignore eval.hf_dataset_name. Clear one on the command line: "
+            "--eval.dataset_path= to evaluate on eval.hf_dataset_name, or "
+            "--eval.hf_dataset_name= to evaluate on eval.dataset_path."
+        ),
+    }
+
+    @pytest.mark.parametrize("section", ["data", "eval"])
+    def test_conflicting_dataset_sources(self, tmp_path, section):
+        """A source from the TOML and the other from the command line are refused with both
+        values, the source the run would read and both flags; either flag clears the conflict."""
+        toml = tmp_path / "job.toml"
+        toml.write_text(f'[{section}]\ndataset_path = "/shards"\n')
+        args = [f"--{section}.hf_dataset_name=corpus"]
+        if section == "eval":
+            args.append("--eval.enabled=true")
+
+        with pytest.raises(ValueError, match=f"^{re.escape(self.BOTH_SOURCES[section])}$"):
+            load_config(str(toml), cli_args=args).validate()
+        load_config(str(toml), cli_args=[*args, f"--{section}.dataset_path="]).validate()
+        load_config(str(toml), cli_args=[*args, f"--{section}.hf_dataset_name="]).validate()
+
+    def test_vlm_run_with_both_data_sources_is_refused_for_dataset_path(self, tmp_path):
+        """An image VLM run reads data.hf_dataset_name, so it gets the error that names
+        data.dataset_path, the field it never reads, and passes once that is cleared."""
+        toml = tmp_path / "vlm.toml"
+        toml.write_text(
+            "[model]\ndim = 64\nn_layers = 2\nn_heads = 4\nn_kv_heads = 4\nvocab_size = 256\n"
+            "max_seq_len = 64\n"
+            "[train]\nbatch_size = 1\nseq_len = 64\n"
+            '[data]\ndataset_path = "/shards"\nhf_dataset_name = "corpus"\n'
+            '[vision_encoder]\ntype = "random"\nfeature_dim = 96\nnum_tokens = 8\n'
+            "[vlm]\nmax_text_len = 32\n"
+        )
+        unread = r"these \[data\] fields would be ignored: data\.dataset_path = '/shards'\. "
+        with pytest.raises(ValueError, match=unread):
+            load_config(str(toml), cli_args=[]).validate()
+        load_config(str(toml), cli_args=["--data.dataset_path="]).validate()
+
+    def test_disabled_eval_with_both_sources_is_refused(self, tmp_path):
+        """scripts/eval.py turns evaluation on and reads the same [eval], so both sources are
+        refused with evaluation disabled too."""
+        toml = tmp_path / "job.toml"
+        toml.write_text(
+            '[eval]\nenabled = false\ndataset_path = "/shards"\nhf_dataset_name = "corpus"\n'
+        )
+        with pytest.raises(ValueError, match=f"^{re.escape(self.BOTH_SOURCES['eval'])}$"):
+            load_config(str(toml), cli_args=[]).validate()
+
+    def test_dataset_mixture_takes_precedence_over_single_sources(self, tmp_path):
+        toml = tmp_path / "mixture.toml"
+        toml.write_text(
+            '[data]\ndataset_path = "/shards"\nhf_dataset_name = "corpus"\n'
+            '[[data.datasets]]\npath = "/mixture/shards"\n'
+        )
+        load_config(str(toml), cli_args=[]).validate()
+
     def test_validate_seq_len_exceeds_max(self):
         config = JobConfig(
             model=ModelConfig(max_seq_len=512),
@@ -1592,7 +1658,8 @@ class TestFlexSdpaBackendWarning:
     def test_warning_names_the_forwards_that_ignore_sdpa_backend(self, caplog):
         assert self._messages(caplog, attention_backend="flex", sdpa_backend="math") == [
             "With attention_backend='flex', only a forward given a BlockMask (document or "
-            "attention-group ids without a key padding mask) runs FlexAttention, which ignores "
+            "attention-group ids, or a sliding window shorter than a sequence of at least 128 "
+            "tokens, without a key padding mask) runs FlexAttention, which ignores "
             "sdpa_backend='math'. Every other forward runs exactly as with "
             "attention_backend='sdpa', and sdpa_backend applies to it as it does there."
         ]

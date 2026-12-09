@@ -176,7 +176,8 @@ A packed batch's `doc_ids`, and its `attention_group_ids` when a
 collator emits them, go to `schedule.step()` on every stage as keyword
 arguments. The schedule splits them into microbatches with the tokens
 and hands each stage its rows, and each stage builds its own attention
-mask from them, as `Transformer.forward` does. They never travel between
+mask from them and from `model.sliding_window`, as `Transformer.forward`
+does. They never travel between
 stages as activations: `PipelineStage` makes every tensor it receives
 require grad, which an integer tensor cannot.
 

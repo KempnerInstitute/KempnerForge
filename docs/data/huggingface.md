@@ -154,6 +154,10 @@ For HF eval sets, rank 0 tokenizes and broadcasts the packed tensor
 to all ranks via `torch.distributed.broadcast`. This is a deliberate
 choice to avoid `load_dataset` file-lock (`flock`) failures on
 cluster filesystems (Lustre, VAST) where parallel opens crash.
+When rank 0 cannot build the set, it broadcasts why in place of the
+tensor: it raises its own error, and every other rank raises a
+`RuntimeError` naming it at once, instead of waiting in the broadcast
+until the process-group timeout.
 
 ## Limitations
 

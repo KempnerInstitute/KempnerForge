@@ -53,9 +53,11 @@ transformers builds a dense export as `LlamaForCausalLM` and an MoE export
 as `MixtralForCausalLM`. Both have SwiGLU MLPs or experts and RMSNorm, and
 neither has a query or key norm, so `dcp-to-hf` refuses, before it reads the
 checkpoint, a model with an `activation` other than `"silu"`,
-`norm_type = "layernorm"` or `qk_norm = true`, and an MoE model with what
-Mixtral lacks (see [MoE](#moe)). It names each setting; transformers would
-load such an export with those parts dropped or left random. It refuses a
+`norm_type = "layernorm"` or `qk_norm = true`, a dense model with a
+`sliding_window`, since Llama attends to every earlier position, and an MoE
+model with what Mixtral lacks (see [MoE](#moe)). It names each setting;
+transformers would load such an export with those parts dropped or left
+random, or attending past the window. It refuses a
 `model_type` other than `"transformer"` the same way: the export reads the
 checkpoint into the built-in `Transformer`, so the weights only a model
 registered under another name has would not be exported.
@@ -68,6 +70,10 @@ An MoE model exports as `MixtralForCausalLM`, under the names a Mixtral
 checkpoint uses (see [Key mapping](#key-mapping)); transformers 5 packs each
 layer's experts when it loads them. Packed experts (`moe.packed_experts`) are
 written as one tensor per expert, like unpacked ones.
+
+Mixtral takes a sliding window, so the export of an MoE model with
+`model.sliding_window` writes it to `config.json`, and transformers masks the
+same keys the model does.
 
 A Mixtral model routes with softmax top-k in every layer and has no shared
 experts, so besides the settings above `dcp-to-hf` refuses an MoE model with
@@ -301,7 +307,8 @@ names that dtype instead of `bfloat16`.
 For MoE the architecture is `MixtralForCausalLM`, `intermediate_size`
 is the width of one expert (`computed_expert_ffn_hidden_dim`), and three
 extra fields (`num_local_experts`, `num_experts_per_tok`,
-`router_aux_loss_coef`) are added.
+`router_aux_loss_coef`) are added, with `sliding_window` when
+`model.sliding_window` is set.
 
 Not included: tokenizer files. Copy `tokenizer.json`, `tokenizer_config.json`,
 `special_tokens_map.json`, etc. from the source HF repo separately

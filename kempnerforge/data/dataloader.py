@@ -28,7 +28,12 @@ from torch.utils.data.dataloader import _MultiProcessingDataLoaderIter
 
 from kempnerforge.config.schema import DataConfig
 from kempnerforge.data.dataset import StreamingHuggingFaceDataset
-from kempnerforge.data.sampler import DistributedSampler, MixtureSampler
+from kempnerforge.data.sampler import (
+    GLOBAL_ORDER,
+    PER_RANK_ORDER_REFUSAL,
+    DistributedSampler,
+    MixtureSampler,
+)
 from kempnerforge.resilience.signal_handler import ignore_shutdown_signals_in_worker
 
 logger = logging.getLogger(__name__)
@@ -235,8 +240,8 @@ class DataPositionError(ValueError):
     """A saved data position that this loader cannot resume from.
 
     ``load_state_dict`` raises it when the saved position has no exact
-    counterpart for this loader, such as a mixture position saved on another
-    data-parallel size, and ``check_state`` raises it without changing the
+    counterpart for this loader, such as a mixture position saved in the per-rank
+    order of an earlier version, and ``check_state`` raises it without changing the
     loader. A rank's view of the data, such as a stream's data file sizes, can
     differ from another's, so ``CheckpointManager.apply_dataloader_state``
     shares every rank's verdict before any rank applies a position, and every
@@ -264,15 +269,28 @@ def _stream_change(key: str, saved: Any, now: Any) -> str:
     return "source " + ", ".join(parts)
 
 
+def _in_global_order(state: dict) -> bool:
+    """Whether ``state``'s position counts samples of a global order a mixture can resume.
+
+    A mixture's sampler state without ``order = "global"`` records its weights at
+    per-rank positions, and a state without ``global_position`` counts one rank's
+    samples.
+    """
+    sampler_state = state.get("sampler", {})
+    per_rank_record = (
+        "epoch_weights" in sampler_state and sampler_state.get("order") != GLOBAL_ORDER
+    )
+    return "global_position" in state and not per_rank_record
+
+
 class StatefulDataLoader:
     """Stateful wrapper around PyTorch DataLoader.
 
     Tracks iteration progress so training can resume from the exact
-    position after a checkpoint load. With a ``DistributedSampler`` the
-    position is the number of samples of the epoch's global order that all
-    data-parallel ranks consumed together, so it resumes exactly on another
-    data-parallel size or batch size. With any other sampler it is this
-    rank's sample count, which resumes on the data-parallel size that saved it.
+    position after a checkpoint load. The position is the number of samples
+    of the epoch's global order that all data-parallel ranks consumed
+    together, for a ``DistributedSampler`` and a ``MixtureSampler`` alike, so
+    it resumes exactly on another data-parallel size or batch size.
 
     The worker processes ignore SIGTERM, so ``close()`` shuts them down, and
     a process does so at exit for every loader whose workers are still alive.
@@ -332,15 +350,8 @@ class StatefulDataLoader:
         )
 
     def _consumed(self) -> int:
-        """Samples consumed this epoch.
-
-        All ranks' samples for a ``DistributedSampler``, else this rank's.
-        """
-        if isinstance(self.sampler, DistributedSampler):
-            per_batch = self.batch_size * self.sampler.num_replicas
-        else:
-            per_batch = self.batch_size
-        return self._start + self._batches_yielded * per_batch
+        """Samples of the epoch's global order all ranks consumed this epoch."""
+        return self._start + self._batches_yielded * self.batch_size * self.sampler.num_replicas
 
     def __iter__(self) -> _SizedLoaderIterator:
         """Start a pass at the loader's position and return an iterator over it.
@@ -350,10 +361,8 @@ class StatefulDataLoader:
         """
         self.sampler.set_epoch(self._epoch)
         consumed = self._consumed()
-        if consumed > 0 and isinstance(self.sampler, DistributedSampler):
+        if consumed > 0:
             self.sampler.set_position(consumed)
-        elif consumed > 0:
-            self.sampler.set_skip(consumed)
         self._iterator = self._base_seed.iterate(self._dataloader)
         if self._dataloader.num_workers > 0:
             _close_at_exit(self)
@@ -410,10 +419,8 @@ class StatefulDataLoader:
         """Return checkpoint state.
 
         Keys: ``epoch``, ``batch_size``, ``dataset_length``, ``sampler`` (which
-        holds the shuffle seed), the position, ``batches_yielded`` and
-        ``base_seed_rng_state``. The position is ``global_position``, the samples
-        all ranks consumed this epoch, for a ``DistributedSampler``, and
-        ``samples_consumed``, this rank's samples, for any other sampler.
+        holds the shuffle seed), ``global_position``, the samples all ranks
+        consumed this epoch, ``batches_yielded`` and ``base_seed_rng_state``.
         ``batches_yielded`` is the position in whole batches of this loader's
         size, for versions that predate the position: the batches this rank took
         this epoch in a run that never changed size, and the position divided by
@@ -429,22 +436,21 @@ class StatefulDataLoader:
             "dataset_length": len(self.dataset) if isinstance(self.dataset, Sized) else None,
             "sampler": self.sampler.state_dict(),
             _BASE_SEED_KEY: self._base_seed.saved,
+            "global_position": consumed,
+            "batches_yielded": consumed // (self.batch_size * self.sampler.num_replicas),
         }
-        if isinstance(self.sampler, DistributedSampler):
-            state["global_position"] = consumed
-            state["batches_yielded"] = consumed // (self.batch_size * self.sampler.num_replicas)
-        else:
-            state["samples_consumed"] = consumed
-            state["batches_yielded"] = consumed // self.batch_size
         return state
 
     def load_state_dict(self, state: dict) -> None:
         """Restore from checkpoint, on another data-parallel size or batch size where exact.
 
         A ``global_position`` resumes exactly on any data-parallel size and batch
-        size. A per-rank position resumes exactly on the data-parallel size that
-        saved it, at any batch size. A checkpoint that predates the saved batch
-        size counts batches, so it resumes as before, only on the saved
+        size. A mixture takes only a ``global_position``: a mixture position saved
+        before mixtures dealt one global order counts one rank's samples of a
+        per-rank order this version does not build, so it is refused on any
+        size. For a single dataset, a per-rank position resumes exactly on the
+        data-parallel size that saved it, at any batch size. A checkpoint that
+        predates the saved batch size counts batches, so it resumes as before, only on the saved
         data-parallel size and exact only at the saved batch size, which it does
         not record. A position with no full batch left in its epoch starts the
         next epoch, except one saved while a ``restart`` of a loader without
@@ -464,9 +470,10 @@ class StatefulDataLoader:
         warning when the saving run would have drawn none there.
 
         Raises:
-            DataPositionError: The data-parallel size changed and the saved
-                position is per rank (a mixture's, or one that predates the saved
-                batch size), or the state is a streaming position.
+            DataPositionError: A mixture loads a position without
+                ``global_position`` (one saved in the per-rank order of an earlier
+                version), the data-parallel size changed and the saved position is
+                per rank, or the state is a streaming position.
         """
         self.check_state(state)
         self.close()
@@ -475,8 +482,7 @@ class StatefulDataLoader:
         saved_replicas = sampler_state.get("num_replicas", replicas)
         saved_batch = state.get("batch_size")
         epoch = state.get("epoch", 0)
-        global_order = isinstance(self.sampler, DistributedSampler)
-        if global_order and "global_position" in state:
+        if "global_position" in state:
             start = state["global_position"]
         else:
             per_rank = state.get("samples_consumed")
@@ -488,7 +494,7 @@ class StatefulDataLoader:
                         f"assumes the batch size is unchanged ({self.batch_size}); with "
                         f"another batch size at the save, samples are skipped or repeated"
                     )
-            start = per_rank * replicas if global_order else per_rank
+            start = per_rank * replicas
 
         self._epoch = epoch
         self.sampler.load_state_dict(sampler_state)
@@ -498,12 +504,7 @@ class StatefulDataLoader:
         persistent = self._dataloader.persistent_workers
         saved_seed = state.get(_BASE_SEED_KEY)
         restart_pending = _BASE_SEED_KEY in state and saved_seed is None and not persistent
-        if (
-            isinstance(sampler, DistributedSampler)
-            and start > 0
-            and sampler.samples_after(start) < self.batch_size
-            and not restart_pending
-        ):
+        if start > 0 and sampler.samples_after(start) < self.batch_size and not restart_pending:
             logger.info(
                 f"Saved data position {start} leaves no full batch in epoch {epoch} on "
                 f"data-parallel size {replicas}; resuming at the start of epoch {epoch + 1}"
@@ -541,23 +542,18 @@ class StatefulDataLoader:
                 "map-style dataset (data.hf_streaming changed), so it has no sample to "
                 "resume at."
             )
+        if isinstance(self.sampler, MixtureSampler) and not _in_global_order(state):
+            raise DataPositionError(PER_RANK_ORDER_REFUSAL)
         replicas = self.sampler.num_replicas
         saved_replicas = state.get("sampler", {}).get("num_replicas", replicas)
-        global_order = isinstance(self.sampler, DistributedSampler)
-        if not (global_order and "global_position" in state) and saved_replicas != replicas:
-            raise DataPositionError(self._refusal(state, saved_replicas, global_order))
+        if "global_position" not in state and saved_replicas != replicas:
+            raise DataPositionError(self._refusal(state, saved_replicas))
 
-    def _refusal(self, state: dict, saved_replicas: int, global_order: bool) -> str:
+    def _refusal(self, state: dict, saved_replicas: int) -> str:
         """Why a position saved on ``saved_replicas`` ranks cannot resume here, and the way out."""
         replicas = self.sampler.num_replicas
         ranks = "rank" if saved_replicas == 1 else "ranks"
-        if not global_order:
-            why = (
-                "a mixture draws each rank's samples separately, so a position on one "
-                "data-parallel size has no counterpart on another"
-            )
-            remedy = f"Resume on {saved_replicas} data-parallel {ranks}."
-        elif "samples_consumed" in state:
+        if "samples_consumed" in state:
             why = (
                 "it counts one rank's samples of a mixture, which have no counterpart on "
                 "another data-parallel size"

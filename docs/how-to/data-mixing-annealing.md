@@ -68,13 +68,17 @@ over the sub-datasets and drives it with a
 [`MixtureSampler`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/data/sampler.py).
 The sampler:
 
-- Partitions each sub-dataset's indices across data-parallel ranks
-  (stride-based, like `DistributedSampler`).
-- Allocates `target_counts[i] = round(prob[i] × total_per_rank)` indices
-  per epoch from each source and over- or undersamples to match
-  the target.
+- Builds one global sample order per epoch, the same at any
+  data-parallel size, with `total` draws: as many as the mixture holds
+  samples.
+- Gives each source a target of `round(prob[i] × total)` draws, fixed
+  so the targets add up to `total`, and over- or undersamples the
+  source to meet its target.
 - Interleaves the drawn indices with one final shuffle so the model
   sees a randomly mixed order, not source-blocked batches.
+- Deals the order to the data-parallel ranks round-robin, like
+  `DistributedSampler`: rank `r` reads positions `r`, `r + dp_size`, ...
+  of it.
 
 Every sample returned by `MixtureDataset.__getitem__` includes a
 `dataset_idx` key so the training loop can slot the per-batch loss into

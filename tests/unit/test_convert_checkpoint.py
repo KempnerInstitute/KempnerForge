@@ -1001,6 +1001,29 @@ class TestMixtralExport:
         with torch.no_grad():
             torch.testing.assert_close(model.eval()(tokens).logits, source(tokens))
 
+    def test_a_sliding_window_reaches_transformers_and_matches_the_logits(self, tmp_path):
+        """Mixtral masks the keys outside its window as the model does, so the export
+        attends as trained; at 16 tokens a window of 5 changes the logits."""
+        transformers = pytest.importorskip("transformers")
+        config = _moe_config(sliding_window=5)
+        source = _random_dcp(tmp_path / "dcp", config, std=0.05).eval()
+        dcp_to_hf(str(tmp_path / "dcp"), str(tmp_path / "hf"), config, dtype=torch.float32)
+        written = json.loads((tmp_path / "hf" / "config.json").read_text())
+        assert written["sliding_window"] == 5
+        model = transformers.AutoModelForCausalLM.from_pretrained(
+            tmp_path / "hf", dtype=torch.float32
+        ).eval()
+        windowless = Transformer(replace(config, sliding_window=None)).eval()
+        windowless.load_state_dict(source.state_dict())
+        tokens = torch.randint(0, 256, (2, 16), generator=torch.Generator().manual_seed(0))
+        with torch.no_grad():
+            expected = source(tokens)
+            torch.testing.assert_close(model(tokens).logits, expected)
+            assert not torch.allclose(windowless(tokens), expected)
+
+    def test_a_model_without_a_window_writes_no_sliding_window(self):
+        assert "sliding_window" not in _build_hf_config(_moe_config())
+
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
     def test_packed_experts_are_written_one_tensor_per_expert(self, tmp_path, dtype):
         """A packed model writes the names an unpacked one does, each expert's slice of the
@@ -1161,6 +1184,10 @@ class TestLlamaExport:
             ({"norm_type": "layernorm"}, "norm_type='layernorm': Llama norms are RMSNorm"),
             ({"activation": "gelu"}, "activation='gelu': Llama MLPs are SwiGLU"),
             ({"activation": "relu"}, "activation='relu': Llama MLPs are SwiGLU"),
+            (
+                {"sliding_window": 8},
+                "sliding_window=8: Llama attends to every earlier position",
+            ),
         ],
     )
     def test_refuses_what_llama_cannot_hold_before_reading(
