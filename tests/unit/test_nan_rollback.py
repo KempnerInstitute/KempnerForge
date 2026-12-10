@@ -5,10 +5,11 @@ load an auto-resume makes, so with ``train.nan_rollback_lr_factor = 1`` the step
 checkpoint run again bit for bit as in a run that never saw the NaNs: the model, the AdamW
 moments, the schedule, the data position of a ``StatefulDataLoader`` and the RNG dropout
 draws from all come back. A cut multiplies every later rate by the factor, once per
-rollback, and the cut and the rollback count carry over a resume. The rollbacks are
-bounded, and the loop stops as before when none is left, when no checkpoint is there to go
-back to, or when the checkpoint's weights are not finite. Without ``nan_max_rollbacks``
-the NaN stop is the one it always was.
+rollback, and the cut and the rollback count carry over a resume. A checkpoint that a
+shutdown saved inside a run of NaN steps is never the one a rollback goes back to. The
+rollbacks are bounded, and the loop stops as before when none is left, when no checkpoint
+is there to go back to, or when the checkpoint's weights are not finite. Without
+``nan_max_rollbacks`` the NaN stop is the one it always was.
 
 The cases run ``run_training`` in one process with the real checkpoint manager;
 ``tests/unit/test_shutdown_agreement.py`` runs rollbacks over gloo ranks.
@@ -438,6 +439,34 @@ class TestRollBack:
         assert "holds no complete checkpoint at or before it" in run.errors()[0]
         assert not (tmp_path / "latest").exists()
 
+    def test_a_checkpoint_saved_inside_a_nan_streak_is_never_the_target(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """A shutdown at skipped step 6 saves it with a NaN count of 1 and the weights of step
+        5. The requeued run trips at once and rolls back past it to step 4, which moves it
+        aside, then saves step 6 afresh and goes on to step 10."""
+        stopped = _train(
+            monkeypatch,
+            caplog,
+            tmp_path,
+            nan_visits={5: 1},
+            shutdown_after=6,
+            max_steps=10,
+            nan_max_rollbacks=1,
+        )
+        assert stopped.end == (6, 5 * 2 * 4)
+        assert _saved(tmp_path, 6, "consecutive_nans") == 1
+        resumed = _train(
+            monkeypatch, caplog, tmp_path, nan_visits={6: 1}, max_steps=10, nan_max_rollbacks=1
+        )
+        aside = tmp_path / ROLLED_BACK_DIR / "1"
+        events = [(e["to_step"], e["moved"]) for e in resumed.events()]
+        assert events == [(4, [str(aside / "step_6")])]
+        assert _saved(aside, 6, "consecutive_nans") == 1
+        assert _saved(tmp_path, 6, "consecutive_nans") is None
+        assert resumed.errors() == []
+        assert resumed.end == (10, 10 * 2 * 4)
+
     def test_a_checkpoint_with_non_finite_weights_stops_the_run(
         self, tmp_path, monkeypatch, caplog
     ):
@@ -562,6 +591,29 @@ class TestRewind:
         (tmp_path / "step_3").mkdir()
         assert manager.rewind(3, 1) == (None, [])
         assert _names(tmp_path) == ["step_3"]
+
+    def test_a_checkpoint_saved_inside_a_nan_streak_is_never_picked(self, tmp_path):
+        """``step_4`` and ``step_6`` record a NaN count, as the emergency checkpoint of a shutdown
+        inside a run of NaN steps does. A depth of 2 counts ``step_3`` and ``step_2`` alone, and
+        both skipped checkpoints, newer than the one picked, move aside with ``step_3``."""
+        manager = _manager(tmp_path)
+        manager.save(2)
+        manager.save(3)
+        manager.save(4, extra={"consecutive_nans": 2})
+        manager.save(6, extra={"consecutive_nans": 1})
+        aside = tmp_path / ROLLED_BACK_DIR / "1"
+        assert manager.rewind(6, 2) == (
+            tmp_path / "step_2",
+            [aside / "step_3", aside / "step_4", aside / "step_6"],
+        )
+        assert (tmp_path / "latest").resolve().name == "step_2"
+
+    def test_with_only_checkpoints_saved_inside_a_nan_streak_nothing_changes(self, tmp_path):
+        manager = _manager(tmp_path)
+        manager.save(4, extra={"consecutive_nans": 1})
+        assert manager.rewind(4, 1) == (None, [])
+        assert _names(tmp_path) == ["latest", "step_4"]
+        assert (tmp_path / "latest").resolve().name == "step_4"
 
     def test_a_failed_move_raises_with_latest_naming_the_checkpoint_picked(
         self, tmp_path, monkeypatch

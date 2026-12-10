@@ -1456,6 +1456,18 @@ ROLLED_BACK_DIR = "rolled_back"
 """Where ``CheckpointManager.rewind`` moves the checkpoints newer than the one it rolls back to."""
 
 
+def _saved_nan_count(ckpt_dir: Path) -> int:
+    """The NaN count ``ckpt_dir``'s ``train_state.pt`` records; 0 without the file or the count.
+
+    Only an emergency checkpoint that a shutdown writes inside a run of NaN steps records one
+    (see ``checkpoint_extra``). The file is read as a load reads it (see ``_load_train_state``).
+    """
+    path = ckpt_dir / _TRAIN_STATE_FILE
+    if not path.exists():
+        return 0
+    return int(_load_train_state(path).get("consecutive_nans", 0))
+
+
 def _step_dirs(base: Path) -> list[tuple[int, Path]]:
     """The checkpoint directories in ``base``, as ``(step, path)`` pairs sorted by step.
 
@@ -1782,24 +1794,29 @@ class CheckpointManager:
 
         Rank 0 picks, among the complete ``step_N`` directories of ``checkpoint.dir`` (see
         ``is_complete_checkpoint``) with ``N <= step``, the ``depth``-th newest, or the oldest
-        when there are fewer. It points `latest` at it, as a commit does, then moves every
-        ``step_N`` newer than it, complete or not, into ``rolled_back/<k>/`` of the directory,
-        ``<k>`` the first number not taken there, and syncs both directories. So a requeued run
-        resumes the checkpoint picked, retention counts none of the moved ones, and no later
-        save writes into one of them. `latest` moves first, so a failure partway leaves it naming
-        a complete checkpoint. Nothing is removed. Rank 0 broadcasts what it did, or why it
-        failed, over the manager's gloo group.
+        when there are fewer. It never picks one whose ``train_state.pt`` records a NaN count, as
+        the emergency checkpoint a shutdown writes inside a run of NaN steps does: that holds the
+        weights from before the run under a later step, so a rollback to it would replay the
+        rest of the run with no update before it trips again. ``depth`` counts the others alone;
+        one without ``train_state.pt``, or without the count, can be picked. It points `latest`
+        at the checkpoint picked, as a commit does, then moves every ``step_N`` newer than it,
+        complete or not, skipped or not, into ``rolled_back/<k>/`` of the directory, ``<k>`` the
+        first number not taken there, and syncs both directories. So a requeued run resumes the
+        checkpoint picked, retention counts none of the moved ones, and no later save writes into
+        one of them. `latest` moves first, so a failure partway leaves it naming a complete
+        checkpoint. Nothing is removed. Rank 0 broadcasts what it did, or why it failed, over the
+        manager's gloo group.
 
         Every rank must call this once no save is in flight, after ``wait()``.
 
         Returns:
             On every rank, the checkpoint picked and the directories moved, as their new paths;
-            ``(None, [])`` when no complete checkpoint has a step at or below ``step``, in which
-            case nothing changes.
+            ``(None, [])`` when no complete checkpoint that records no NaN count has a step at or
+            below ``step``, in which case nothing changes.
 
         Raises:
-            Exception: On rank 0, what listing the checkpoints, pointing `latest` or a move
-                raised, such as an ``OSError``.
+            Exception: On rank 0, what listing the checkpoints, reading a train state, pointing
+                `latest` or a move raised, such as an ``OSError``.
             RuntimeError: On every other rank, naming rank 0's error.
         """
         outcome: list[dict[str, Any]] = [{"target": None, "moved": [], "error": None}]
@@ -1841,9 +1858,21 @@ class CheckpointManager:
             for number, path in found
             if number <= step and is_complete_checkpoint(path, self._pp_size)
         ]
-        if not complete:
+        eligible: list[tuple[int, Path]] = []
+        for number, path in reversed(complete):
+            nans = _saved_nan_count(path)
+            if nans:
+                logger.info(
+                    f"Not rolling back to {path}: its train state records {nans} NaN steps in a "
+                    "row, so a shutdown saved it inside a run of NaN steps"
+                )
+                continue
+            eligible.append((number, path))
+            if len(eligible) == depth:
+                break
+        if not eligible:
             return None, []
-        target_step, target = complete[-min(depth, len(complete))]
+        target_step, target = eligible[-1]
         latest = self._latest_link()
         if not latest.exists() or latest.resolve() != target.resolve():
             self._point_latest(target)

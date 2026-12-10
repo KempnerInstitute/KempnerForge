@@ -55,9 +55,9 @@ class TrainConfig:
     ``nan_action`` and ``nan_max_consecutive`` set the training loop's ``NaNDetector``:
     its response to a NaN/Inf step, and how many in a row stop the loop.
     ``nan_max_rollbacks`` lets the loop roll back that many times instead of stopping:
-    to the ``nan_rollback_depth``-th newest checkpoint in ``checkpoint.dir``, with the
-    base learning rates multiplied by ``nan_rollback_lr_factor`` at each rollback. The
-    default of 0 never rolls back.
+    to the ``nan_rollback_depth``-th newest checkpoint in ``checkpoint.dir`` that no
+    shutdown saved inside a run of NaN steps, with the base learning rates multiplied by
+    ``nan_rollback_lr_factor`` at each rollback. The default of 0 never rolls back.
 
     ``grad_reduce_dtype`` is the dtype FSDP2 reduces gradients in (reduce-scatter and, with
     replicas, all-reduce) for every unit the training build wraps with the language model's
