@@ -21,6 +21,7 @@ import dataclasses
 import json
 import logging
 from collections.abc import Iterable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -28,17 +29,22 @@ from typing import Any
 
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 from torch import nn
+from torch.distributed.checkpoint.state_dict import get_model_state_dict
 
 import kempnerforge.training.entry as entry
 import kempnerforge.training.loop as loop
 from kempnerforge.checkpoint.manager import ROLLED_BACK_DIR, CheckpointManager
-from kempnerforge.config.checkpoint import CheckpointConfig
+from kempnerforge.config.checkpoint import AsyncCheckpointMode, CheckpointConfig
 from kempnerforge.config.data import DataConfig, TrainingPhase
+from kempnerforge.config.vlm import DEFAULT_MODULE_PATTERNS, FreezeSpec
 from kempnerforge.data.dataloader import StatefulDataLoader
 from kempnerforge.data.sampler import DistributedSampler
+from kempnerforge.metrics.tracker import MetricsTracker
 from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.training.data_pipeline import DataPipeline
+from kempnerforge.training.freeze import apply_freeze_specs
 from kempnerforge.training.hooks import HookRunner, NaNStepContext, StepContext, TrainingHook
 from kempnerforge.training.loop import StepResult, TrainingSession, text_step
 from tests.gloo_ranks import gloo_group, spawn
@@ -47,8 +53,10 @@ from tests.unit.test_train_entry import (
     FakeMixtureDataset,
     FakeMixtureSampler,
     FakeShutdownHandler,
+    TinyVlmModel,
     _bad_update_on,
     _stub_entry,
+    _vlm_config,
     make_config,
 )
 
@@ -108,6 +116,16 @@ class _Recorder(TrainingHook):
         self.end = (step, tokens_seen)
 
 
+class _WriteEndsOnWait(Future[None]):
+    """An async save's write whose files are already on disk, but that reports itself still
+    running until a ``wait()`` takes its result."""
+
+    def result(self, timeout: float | None = None) -> None:
+        if not self.done():
+            self.set_result(None)
+        return super().result(timeout)
+
+
 @dataclass
 class _Run:
     """What a ``_train`` run left: each step's last ``on_step_end`` row, every row in order,
@@ -151,19 +169,23 @@ def _train(
     max_steps: int = 8,
     interval: int = 2,
     keep_last_n: int = 3,
+    async_mode: AsyncCheckpointMode = AsyncCheckpointMode.disabled,
     phases: Iterable[TrainingPhase] = (),
     **train: Any,
 ) -> _Run:
     """``run_training`` of a seeded ``DropoutModel`` under AdamW on a decaying schedule.
 
-    The real checkpoint manager saves in ``root`` every ``interval`` steps. The data comes from
-    a shuffled ``StatefulDataLoader`` over ``Tokens``, unless ``data`` is given. The iteration
-    that starts at step ``s`` reports a NaN loss on its first ``nan_visits[s]`` visits, three
-    NaN steps in a row stop or roll back, and ``train`` sets the rest of ``[train]``.
+    The real checkpoint manager saves in ``root`` every ``interval`` steps, in ``async_mode``.
+    The data comes from a shuffled ``StatefulDataLoader`` over ``Tokens``, unless ``data`` is
+    given. The iteration that starts at step ``s`` reports a NaN loss on its first
+    ``nan_visits[s]`` visits, two NaN steps in a row stop or roll back, and ``train`` sets the
+    rest of ``[train]``.
     """
     train.setdefault("nan_max_consecutive", 2)
     config = make_config(max_steps=max_steps, **train)
-    config.checkpoint = CheckpointConfig(dir=str(root), interval=interval, keep_last_n=keep_last_n)
+    config.checkpoint = CheckpointConfig(
+        dir=str(root), interval=interval, keep_last_n=keep_last_n, async_mode=async_mode
+    )
     if phases:
         config.data = DataConfig(phases=list(phases))
     torch.manual_seed(0)
@@ -595,6 +617,89 @@ class TestRollBack:
         trip = calls.index("trip")
         assert calls[trip + 1 : trip + 3] == ["wait", "rewind"]
 
+    def test_a_save_still_pending_at_the_trip_is_drained_and_timed_first(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """Each async save reports its write still running until a wait, so no step drains
+        step 4's save before steps 6 and 7 trip the rollback. The rollback drains it, logs that
+        as ``checkpoint/wait_sec`` at step 6, the run's first drain, and goes back to it."""
+        save = dcp.save
+
+        def write_now(state_dict, *, checkpoint_id, process_group=None, planner=None):
+            save(
+                state_dict,
+                checkpoint_id=checkpoint_id,
+                process_group=process_group,
+                planner=planner,
+            )
+            return _WriteEndsOnWait()
+
+        drains: list[int] = []
+        log_eval = MetricsTracker.log_eval
+
+        def record(tracker, metrics, step):
+            if "checkpoint/wait_sec" in metrics:
+                drains.append(step)
+            log_eval(tracker, metrics, step)
+
+        monkeypatch.setattr("kempnerforge.checkpoint.async_save.dcp.async_save", write_now)
+        monkeypatch.setattr(MetricsTracker, "log_eval", record)
+        run = _train(
+            monkeypatch,
+            caplog,
+            tmp_path,
+            nan_visits={5: 1, 6: 1},
+            async_mode=AsyncCheckpointMode.async_,
+            nan_max_rollbacks=1,
+        )
+        assert drains[0] == 6
+        assert [(e["to_step"], Path(e["checkpoint"]).name) for e in run.events()] == [(4, "step_4")]
+        assert run.end == (8, 8 * 2 * 4)
+
+    def test_a_vlm_rollback_refuses_a_checkpoint_saved_under_another_freeze(
+        self, tmp_path, monkeypatch
+    ):
+        """A VLM run's rollback compares the freeze its checkpoint records with the run's, as a
+        resume does. The run freezes the head, and ``step_4`` records it as trainable, as a
+        checkpoint saved under another freeze would, so the trip at step 6 raises rather than
+        load it."""
+        config = _vlm_config(
+            freeze=[FreezeSpec("head")],
+            module_patterns={**DEFAULT_MODULE_PATTERNS, "head": ["proj.*"]},
+        )
+        config.train = dataclasses.replace(
+            config.train,
+            batch_size=2,
+            seq_len=4,
+            max_steps=8,
+            nan_max_consecutive=2,
+            nan_max_rollbacks=1,
+        )
+        config.checkpoint = CheckpointConfig(dir=str(tmp_path), interval=2, keep_last_n=3)
+        config.optimizer.fused = False
+        assert config.vlm is not None
+        model = TinyVlmModel()
+        apply_freeze_specs(model, config.vlm.freeze, config.vlm.module_patterns)
+        _stub_entry(monkeypatch, model, real_checkpoints=True)
+        visits: dict[int, int] = {}
+
+        def step_fn(session: TrainingSession, step: int) -> StepResult:
+            visits[step] = visits.get(step, 0) + 1
+            nan = step in (5, 6) and visits[step] == 1
+            return StepResult(loss=float("nan") if nan else 1.0, grad_norm=0.5, text_tokens=8)
+
+        class TrainableHeadOnRecord(TrainingHook):
+            def on_checkpoint_save(self, step: int, path: str) -> None:
+                if step == 4:
+                    record = Path(path) / "step_4" / "metadata.json"
+                    meta = json.loads(record.read_text())
+                    meta["vlm_freeze"] = [{"module": "head", "frozen": False}]
+                    record.write_text(json.dumps(meta))
+
+        with pytest.raises(ValueError, match=r"VLM freeze mismatch at .*step_4"):
+            entry.run_training(config, step_fn=step_fn, hooks=HookRunner([TrainableHeadOnRecord()]))
+        assert visits == {0: 1, 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
+
 
 def _manager(root: Path) -> CheckpointManager:
     model = nn.Linear(2, 2)
@@ -727,6 +832,17 @@ class TestRewind:
         assert manager.rewind(4, 1) == (None, [])
         assert _names(tmp_path) == ["latest", "step_4"]
         assert (tmp_path / "latest").resolve().name == "step_4"
+
+    def test_an_import_without_a_train_state_can_be_picked(self, tmp_path):
+        """``step_0`` holds the model's shards alone, as an ``hf-to-dcp`` import a run starts
+        from does: with no optimizer state it is complete without ``train_state.pt``, and it
+        records no NaN count, so a depth of 2 picks it after ``step_2``."""
+        manager = _saves(tmp_path, 2)
+        weights = get_model_state_dict(nn.Linear(2, 2))
+        dcp.save({"model": weights}, checkpoint_id=str(tmp_path / "step_0"))
+        aside = tmp_path / ROLLED_BACK_DIR / "1"
+        assert manager.rewind(2, 2) == (tmp_path / "step_0", [aside / "step_2"])
+        assert (tmp_path / "latest").resolve().name == "step_0"
 
     def test_a_failed_move_raises_with_latest_naming_the_checkpoint_picked(
         self, tmp_path, monkeypatch

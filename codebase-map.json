@@ -2976,10 +2976,10 @@
       "tests/unit/test_nan_rollback.py": {
         "classes": [
           "TestRollbacksOffByDefault(1)",
-          "TestRollBack(14)",
-          "TestRewind(11)"
+          "TestRollBack(16)",
+          "TestRewind(12)"
         ],
-        "count": 26
+        "count": 29
       }
     },
     "integration": {
