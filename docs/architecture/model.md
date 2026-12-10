@@ -274,7 +274,7 @@ run under `sdpa_backend`, such as MoT's, the cross-attention layers' or a vision
 encoder's, runs them only where PyTorch picks the flash backend for it, which is
 rare on the GPUs where `"auto"` tries cuDNN attention first.
 
-- FP8: `train.mixed_precision = "fp8"` converts linear layers only, so
+- FP8: `train.compute_precision = "fp8"` converts linear layers only, so
   attention inputs stay bf16 and run the bf16 kernels. FlashAttention-3's FP8
   attention, forward-only in PyTorch's prototype, is not used.
 - `torch.compile`: the kernels are registered with PyTorch's dispatcher, so a
