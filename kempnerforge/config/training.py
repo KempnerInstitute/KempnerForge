@@ -39,12 +39,13 @@ class ActivationCheckpointing(StrEnum):
 class TrainConfig:
     """Training hyperparameters.
 
-    ``compute_precision`` is the precision training runs in, not a mixed-precision mode:
-    the parameters, their gradients and the optimizer state are kept in it too, unless
-    ``fp32_master_weights`` keeps them in fp32 (see :attr:`param_dtype` and
-    :attr:`master_dtype`). ``"fp16"`` stays in its ``Literal`` only so the config loader
-    passes it on to ``__post_init__``, which rejects it with the reason; without it the
-    loader would fail first with a generic Literal error.
+    ``compute_precision`` is the precision training runs in, not a mixed-precision mode.
+    The parameters, their gradients and the optimizer state are kept in :attr:`param_dtype`:
+    bf16 for ``"bf16"`` and for ``"fp8"``, whose FP8 is a compute mode only, and fp32 for
+    ``"fp32"``. ``fp32_master_weights`` keeps them in fp32 instead (:attr:`master_dtype`).
+    ``"fp16"`` stays in its ``Literal`` only so the config loader passes it on to
+    ``__post_init__``, which rejects it with the reason; without it the loader would fail
+    first with a generic Literal error.
 
     ``mixed_precision`` is the deprecated old name of ``compute_precision``. A TOML, the
     command line and any table the config loader builds a config from still take it, with
