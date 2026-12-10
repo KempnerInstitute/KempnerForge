@@ -130,10 +130,14 @@ top_k       = 2
 router      = "sigmoid_topk"   # or "softmax_topk" (default)
 ```
 
-[`build_moe()`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py)
+[`build_router()`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py)
 forwards the right kwargs to whichever router is selected (only
 `sigmoid_topk` consumes `sequence_aux_loss_weight` and
-`bias_schedule`).
+`bias_schedule`). Every MoE layer builder makes its router there,
+`build_moe` included, so each registered router works with each layer
+`moe.type` names. On an MoE model, a `router` that nothing registers
+fails to load with a `ValueError` listing the registered names; a
+plugin's router is registered by listing its module in `plugins`.
 
 ## Shared experts
 

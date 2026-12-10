@@ -4,7 +4,7 @@ The component registry is a two-level map
 `category → name → builder`, lives in
 [`kempnerforge/config/registry.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/registry.py),
 and is the single indirection that lets configs pick components by
-string. Sixteen categories ship populated: fourteen hold components
+string. Seventeen categories ship populated: fifteen hold components
 that a config field selects, and two hold declarations that adapters
 register with. You can add your own builder under any component
 category (or create a new category) without touching the core
@@ -37,6 +37,7 @@ with it).
 | `scheduler` | `cosine`, `linear`, `wsd`, `constant`, `rex`, `none` | `scheduler.name` | `register_scheduler` |
 | `loss` | `cross_entropy`, `chunked_cross_entropy` | `train.loss_fn` | `register_loss` |
 | `norm` | `rmsnorm`, `layernorm` | `model.norm_type`, `adapter.pre_norm` | none |
+| `moe` | `standard` | `model.moe.type` | none |
 | `router` | `softmax_topk`, `sigmoid_topk` | `model.moe.router` | none |
 | `mlp` | `swiglu`, `standard_gelu`, `standard_relu` | `model.activation` (mapped) | none |
 | `adapter` | `mlp_2layer`, `linear`, `avgpool`, `attentional_pool` | `adapter.type` | `register_adapter` |
@@ -100,6 +101,15 @@ each stage from its blocks, so `JobConfig` refuses any other
 `model_type` on those runs, and `validate` checks both again (see
 [Validation rules](validation-rules.md#model-type)).
 
+`model.moe.type` and `model.moe.router` are plain strings too, which
+`JobConfig` checks the same way on an MoE model (`moe.num_experts > 0`),
+against the `moe` and `router` categories: core's `standard` layer and
+its `softmax_topk` and `sigmoid_topk` routers pass whatever was imported.
+A dense model checks neither, and a MoMa run, which builds its own
+expert-choice experts, refuses any `moe.type` but `standard` (see
+[Validation rules](validation-rules.md#moe-type-and-router)). See
+[An MoE layer](#an-moe-layer) for what a `moe` builder takes and returns.
+
 ## Consumers
 
 Where each category is looked up in the codebase:
@@ -111,7 +121,8 @@ Where each category is looked up in the codebase:
 | `scheduler` | `registry.get_scheduler(name)` in [`kempnerforge/training/scheduler.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/scheduler.py) |
 | `loss` | `registry.get_loss(config.loss_fn)` in [`kempnerforge/training/loss.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/loss.py) |
 | `norm` | `registry.get("norm", norm_type)` in [`kempnerforge/model/norm.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/norm.py) |
-| `router` | `registry.get("router", router_type)` in [`kempnerforge/model/moe.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py) |
+| `moe` | `registry.get("moe", config.moe.type)` in `build_moe_layer`, [`kempnerforge/model/moe.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py) |
+| `router` | `registry.get("router", router_type)` in `build_router`, [`kempnerforge/model/moe.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py) |
 | `mlp` | `registry.get("mlp", key)` in [`kempnerforge/model/mlp.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/mlp.py) |
 | `adapter` | `registry.get_adapter(adapter_config.type)` in [`kempnerforge/model/adapter.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/adapter.py) |
 | `vision_encoder` | `registry.get_vision_encoder(vision_config.type)` in [`kempnerforge/distributed/parallel.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/parallel.py) and [`kempnerforge/model/vlm.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/vlm.py) |
@@ -125,9 +136,9 @@ Where each category is looked up in the codebase:
 
 ## Registering a new builder
 
-Every component category but `norm`, `router` and `mlp` has a decorator,
+Every component category but `norm`, `moe`, `router` and `mlp` has a decorator,
 the `register_<category>` method in the Decorator column above. Those
-three are registered with `register("category", "name", fn)` at
+four are registered with `register("category", "name", fn)` at
 module-import time, and the two declaration categories through the
 arguments of `register_adapter`. All routes land in the same `_stores`
 dict.
@@ -160,6 +171,39 @@ registry.register("norm", "my_norm", _build_my_norm)
 ```
 
 Configs then pick it up via `[model] norm_type = "my_norm"`.
+
+### An MoE layer
+
+A `moe` builder takes the `ModelConfig` and returns the MoE layer of one
+block, an `MoEMLP` or a subclass of it. `TransformerBlock`, and
+`MoTBlock` once per modality, call `build_moe_layer(config)`, which looks
+`model.moe.type` up and raises `TypeError` when the builder returns
+anything else: expert and tensor parallelism, activation checkpointing,
+weight init, the checkpoint's expert layout, and the model's MoE losses
+and expert counts find MoE layers by that class. `build_router` builds
+the router `model.moe.router` names, as core's `standard` layer does, so
+every registered router works with the new layer.
+
+```python
+from kempnerforge.config.registry import registry
+from kempnerforge.model.moe import MoEMLP, build_router
+
+def _build_my_moe(config):
+    moe = config.moe
+    router = build_router(
+        config.dim,
+        moe.num_experts,
+        moe.top_k,
+        router_type=moe.router,
+        sequence_aux_loss_weight=moe.sequence_aux_loss_weight,
+        bias_schedule=moe.bias_schedule,
+    )
+    return MyMoE(router, build_my_experts(config))
+
+registry.register("moe", "my_moe", _build_my_moe)
+```
+
+Configs then pick it up via `[model.moe] type = "my_moe"`.
 
 ### Adapters declare the fields they use
 
@@ -277,7 +321,8 @@ dataset_type = "my_corpus"   # registered by the module above
 
 That ordering is the point: the `__post_init__` validators that resolve
 a name against the registry (`video.dataset_type`, `adapter.type`,
-`vision_encoder.type`, `model.model_type`, …) and the loader's check of
+`vision_encoder.type`, `model.model_type`, `model.moe.type`,
+`model.moe.router`, …) and the loader's check of
 `scheduler.name`, `model.norm_type` and `model.activation` run during the
 overlay, so a later import would be too late. It keeps experiments
 standalone: a run registers its own components without any core module

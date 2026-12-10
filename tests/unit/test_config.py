@@ -19,6 +19,7 @@ import torch
 
 from kempnerforge.config import JobConfig, ModelConfig, MoEConfig, load_config, loader
 from kempnerforge.config.loader import _parse_cli_overrides
+from kempnerforge.config.model import CORE_MOE_TYPE, CORE_ROUTERS
 from kempnerforge.config.registry import Registry, registry
 from kempnerforge.config.schema import (
     ActivationCheckpointing,
@@ -1348,6 +1349,23 @@ class TestJobConfig:
         with pytest.raises(ValueError, match=refusal):
             _vlm_job("moma", num_experts=experts).validate(world_size=1)
 
+    def test_moma_refuses_another_moe_type(self):
+        """MoMa builds its experts without the ``moe`` registry, so a MoMa job refuses any
+        ``model.moe.type`` but the core one when it is built and again in ``validate``. A
+        dense job of another arch checks no MoE field."""
+        refusal = (
+            r"^model\.moe\.type = 'kf_moe' is not supported with vlm\.arch='moma': MoMa builds "
+            r"its expert groups from vlm\.moma_experts_per_modality and never looks "
+            r"model\.moe\.type up"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            _vlm_job("moma", moe_type="kf_moe")
+        job = _vlm_job("moma")
+        job.model.moe.type = "kf_moe"
+        with pytest.raises(ValueError, match=refusal):
+            job.validate(world_size=1)
+        _vlm_job("mot", moe_type="kf_moe").validate(world_size=1)
+
 
 def _vlm_job(
     arch: str | None,
@@ -1357,6 +1375,7 @@ def _vlm_job(
     pp: int = 1,
     n_heads: int = 4,
     num_experts: int = 0,
+    moe_type: str = CORE_MOE_TYPE,
     tie_embeddings: bool = False,
 ) -> JobConfig:
     """A small job on ``tp * ep * pp`` ranks, text-only when ``arch`` is None, that is
@@ -1380,7 +1399,7 @@ def _vlm_job(
             n_heads=n_heads,
             vocab_size=256,
             max_seq_len=128,
-            moe=MoEConfig(num_experts=num_experts, top_k=1),
+            moe=MoEConfig(num_experts=num_experts, top_k=1, type=moe_type),
             tie_embeddings=tie_embeddings,
         ),
         train=TrainConfig(seq_len=64),
@@ -2531,6 +2550,21 @@ class TestRegistry:
 
         for name in ["rmsnorm", "layernorm"]:
             assert callable(registry.get("norm", name))
+
+    def test_builtin_moe_registered(self):
+        from kempnerforge.model import moe as _  # noqa: F401
+
+        assert callable(registry.get("moe", CORE_MOE_TYPE))
+
+    def test_core_routers_are_the_routers_core_registers(self):
+        """``JobConfig`` passes ``CORE_ROUTERS`` before any model module registers them."""
+        from kempnerforge.model import router as _  # noqa: F401
+
+        owners = registry._owners["router"]
+        core = {
+            name for name in registry.list("router") if owners[name].startswith("kempnerforge.")
+        }
+        assert core == set(CORE_ROUTERS)
 
 
 class TestDottedDictOverrides:

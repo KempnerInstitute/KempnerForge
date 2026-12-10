@@ -10,7 +10,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import kempnerforge.model.router  # noqa: F401
+from kempnerforge.config.model import CORE_MOE_TYPE
 from kempnerforge.config.registry import registry
+from kempnerforge.config.schema import ModelConfig
 from kempnerforge.model.mlp import build_mlp
 
 if TYPE_CHECKING:
@@ -387,6 +389,34 @@ class MoEMLP(nn.Module):
         return output.view(B, L, D)
 
 
+def build_router(
+    dim: int,
+    num_experts: int,
+    top_k: int,
+    router_type: str = "softmax_topk",
+    sequence_aux_loss_weight: float = 0.0,
+    bias_schedule: str = "constant",
+) -> nn.Module:
+    """Build the router ``router_type`` names from the ``router`` registry.
+
+    Every router builder gets ``dim``, ``num_experts`` and ``top_k``, and ``sigmoid_topk``
+    also gets ``sequence_aux_loss_weight`` and ``bias_schedule``, which no other router
+    receives. Every MoE layer builder makes its router here, so each registered router
+    works with each registered MoE type.
+
+    Raises:
+        KeyError: Nothing is registered under ``router_type``.
+    """
+    router_builder = registry.get("router", router_type)
+    router_kwargs: dict[str, object] = {}
+    if router_type == "sigmoid_topk":
+        router_kwargs = {
+            "sequence_aux_loss_weight": sequence_aux_loss_weight,
+            "bias_schedule": bias_schedule,
+        }
+    return router_builder(dim, num_experts, top_k, **router_kwargs)
+
+
 def build_moe(
     dim: int,
     hidden_dim: int,
@@ -409,7 +439,7 @@ def build_moe(
         num_experts: Number of routed experts.
         top_k: Experts selected per token.
         activation: MLP activation (registry key).
-        router_type: Router registry key.
+        router_type: Router registry key, built by ``build_router``.
         shared_experts: Number of shared experts (always active). They are built
             as one MLP ``shared_experts * hidden_dim`` wide, which computes the sum
             of that many ``hidden_dim``-wide experts (the DeepSeek-V2/V3 layout),
@@ -425,14 +455,14 @@ def build_moe(
             f"shared_experts must be >= 0, got {shared_experts}. Pass the number of "
             "shared experts every token goes through, or 0 for none."
         )
-    router_builder = registry.get("router", router_type)
-    router_kwargs: dict[str, object] = {}
-    if router_type == "sigmoid_topk":
-        router_kwargs = {
-            "sequence_aux_loss_weight": sequence_aux_loss_weight,
-            "bias_schedule": bias_schedule,
-        }
-    router = router_builder(dim, num_experts, top_k, **router_kwargs)
+    router = build_router(
+        dim,
+        num_experts,
+        top_k,
+        router_type=router_type,
+        sequence_aux_loss_weight=sequence_aux_loss_weight,
+        bias_schedule=bias_schedule,
+    )
 
     experts = nn.ModuleList([build_mlp(dim, hidden_dim, activation) for _ in range(num_experts)])
 
@@ -448,3 +478,47 @@ def build_moe(
         gradient_scale=gradient_scale,
         packed_experts=packed_experts,
     )
+
+
+def build_moe_layer(config: ModelConfig) -> MoEMLP:
+    """Build the MoE layer ``config.moe.type`` names with the builder registered under ``moe``.
+
+    A ``moe`` builder takes the whole ``ModelConfig``, so a type can read fields of its own,
+    and returns an ``MoEMLP``, a subclass included: expert and tensor parallelism,
+    activation checkpointing, weight init, the checkpoint expert layout and the model's MoE
+    losses and expert counts find MoE layers by that class. Core registers
+    ``CORE_MOE_TYPE``, the layer ``build_moe`` builds from the ``[model.moe]`` settings.
+
+    Raises:
+        KeyError: Nothing is registered under ``config.moe.type``.
+        TypeError: The builder returned something other than an ``MoEMLP``.
+    """
+    layer = registry.get("moe", config.moe.type)(config)
+    if not isinstance(layer, MoEMLP):
+        raise TypeError(
+            f"model.moe.type = {config.moe.type!r} built a {type(layer).__name__}, not an "
+            "MoEMLP. A 'moe' builder must return an MoEMLP or a subclass of it: expert and "
+            "tensor parallelism, activation checkpointing, weight init, the checkpoint expert "
+            "layout and the MoE losses find MoE layers by that class."
+        )
+    return layer
+
+
+def _build_standard_moe(config: ModelConfig) -> MoEMLP:
+    return build_moe(
+        dim=config.dim,
+        hidden_dim=config.computed_expert_ffn_hidden_dim,
+        num_experts=config.moe.num_experts,
+        top_k=config.moe.top_k,
+        activation=config.activation,
+        router_type=config.moe.router,
+        shared_experts=config.moe.shared_experts,
+        capacity_factor=config.moe.capacity_factor,
+        gradient_scale=config.moe.gradient_scale,
+        sequence_aux_loss_weight=config.moe.sequence_aux_loss_weight,
+        bias_schedule=config.moe.bias_schedule,
+        packed_experts=config.moe.packed_experts,
+    )
+
+
+registry.register("moe", CORE_MOE_TYPE, _build_standard_moe)

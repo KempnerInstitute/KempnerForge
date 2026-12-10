@@ -4,6 +4,8 @@ The 13 MoE fields used to be flat on ``ModelConfig`` (``num_experts``, ``moe_top
 They now live in ``MoEConfig``, the ``[model.moe]`` table. The flat names still load from a
 TOML, the command line, a saved config or keywords, and still read as attributes, each with
 a warning; a layer that sets a field both ways, to different values, is refused.
+``MoEConfig.type`` never had a flat name. It and ``router`` name registered components,
+which ``JobConfig`` checks on an MoE model.
 """
 
 from __future__ import annotations
@@ -21,7 +23,8 @@ import torch.nn.functional as F
 
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import _instantiate_from_dict, load_config
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import CORE_MOE_TYPE, CORE_ROUTERS, ModelConfig
+from kempnerforge.config.registry import registry
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.loop import add_moe_losses
 
@@ -60,7 +63,10 @@ EVERY_FIELD = {
     "expert_ffn_multiplier": 0.5,
     "router_z_loss_weight": 0.001,
 }
-"""A value other than the default for every ``MoEConfig`` field."""
+"""A value other than the default for every ``MoEConfig`` field with a flat name."""
+
+NEVER_FLAT = {"type"}
+"""The ``MoEConfig`` fields that never had a flat name."""
 
 FLAT_EVERY_FIELD = {flat: EVERY_FIELD[name] for flat, name in RENAMED.items()}
 
@@ -121,10 +127,12 @@ def _load(*args, **kwargs) -> tuple[JobConfig, list[str]]:
 class TestNestedMoEConfig:
     """``[model.moe]`` and ``--model.moe.<field>`` set ``ModelConfig.moe``."""
 
-    def test_a_nested_toml_table_sets_the_moe_fields(self, tmp_path):
-        path = _write(tmp_path, "nested.toml", {"model": SMALL, "model.moe": EVERY_FIELD})
+    def test_a_nested_toml_table_sets_the_moe_fields(self, tmp_path, isolated_registry):
+        isolated_registry.register("moe", "kf_nested_moe", registry.get("moe", CORE_MOE_TYPE))
+        table = {**EVERY_FIELD, "type": "kf_nested_moe"}
+        path = _write(tmp_path, "nested.toml", {"model": SMALL, "model.moe": table})
         config, flat = _load(path, cli_args=[])
-        assert dataclasses.asdict(config.model.moe) == EVERY_FIELD
+        assert dataclasses.asdict(config.model.moe) == table
         assert config.model.is_moe
         assert flat == []
 
@@ -166,6 +174,77 @@ class TestNestedMoEConfig:
         assert config.is_moe is is_moe
 
 
+MOE = ["--model.moe.num_experts=4", "--model.moe.top_k=2"]
+
+NAMED = {
+    "type": ("moe", "MoE layer", (CORE_MOE_TYPE,)),
+    "router": ("router", "router", CORE_ROUTERS),
+}
+"""Each ``MoEConfig`` field that names a component: its registry category, the component in
+the refusal, and the names core registers there."""
+
+
+def _unregistered(field: str, value: str) -> str:
+    """The refusal of ``value`` as ``model.moe.<field>``, at load and in ``validate``."""
+    category, what, core = NAMED[field]
+    return (
+        f"model.moe.{field} = {value!r} is not registered under {category!r}. Registered "
+        f"{category!r} names: {sorted({*core, *registry.list(category)})}. A plugin's {what} "
+        "is registered once the module that registers it is imported, as load_config does for "
+        "the modules listed in 'plugins'."
+    )
+
+
+class TestMoENames:
+    """``model.moe.type`` and ``model.moe.router`` name registered components, which
+    ``JobConfig`` checks on an MoE model when it is built and again in ``validate``."""
+
+    def test_type_defaults_to_the_core_layer(self):
+        assert ModelConfig().moe.type == CORE_MOE_TYPE
+        config, _ = _load(REPO_ROOT / "configs/train/debug_moe.toml", cli_args=[])
+        assert config.model.moe.type == CORE_MOE_TYPE
+
+    def test_a_registered_type_loads_from_the_command_line(self, isolated_registry):
+        isolated_registry.register("moe", "kf_cli_moe", registry.get("moe", CORE_MOE_TYPE))
+        config, flat = _load(cli_args=[*MOE, "--model.moe.type=kf_cli_moe"])
+        config.validate(world_size=1)
+        assert config.model.moe.type == "kf_cli_moe"
+        assert flat == []
+
+    @pytest.mark.parametrize("field", sorted(NAMED))
+    def test_an_unregistered_name_is_refused_when_the_config_loads(self, field):
+        with pytest.raises(ValueError) as excinfo:
+            load_config(cli_args=[*MOE, f"--model.moe.{field}=kf_missing"])
+        assert str(excinfo.value) == _unregistered(field, "kf_missing")
+
+    @pytest.mark.parametrize("field", sorted(NAMED))
+    def test_validate_refuses_a_name_changed_after_the_config_was_built(self, field):
+        config = load_config(cli_args=MOE)
+        setattr(config.model.moe, field, "kf_missing")
+        with pytest.raises(ValueError) as excinfo:
+            config.validate(world_size=1)
+        assert str(excinfo.value) == _unregistered(field, "kf_missing")
+
+    def test_a_dense_model_checks_neither_name(self):
+        config = load_config(cli_args=["--model.moe.type=kf_missing", "--model.moe.router=kf_x"])
+        config.validate(world_size=1)
+        assert (config.model.moe.type, config.model.moe.router) == ("kf_missing", "kf_x")
+
+    def test_core_names_pass_before_their_modules_register_them(self, monkeypatch):
+        """With nothing registered under ``moe`` or ``router``, as before core's model modules
+        are imported, core's names load and the refusals list them alone."""
+        monkeypatch.setitem(registry._stores, "moe", {})
+        monkeypatch.setitem(registry._stores, "router", {})
+        for router in CORE_ROUTERS:
+            args = [*MOE, f"--model.moe.type={CORE_MOE_TYPE}", f"--model.moe.router={router}"]
+            load_config(cli_args=args).validate(world_size=1)
+        with pytest.raises(ValueError, match=r"Registered 'moe' names: \['standard'\]\. "):
+            load_config(cli_args=[*MOE, "--model.moe.type=kf_missing"])
+        listed = r"Registered 'router' names: \['sigmoid_topk', 'softmax_topk'\]\. "
+        with pytest.raises(ValueError, match=listed):
+            load_config(cli_args=[*MOE, "--model.moe.router=kf_missing"])
+
+
 class TestFlatMoEKeys:
     """The flat names still work, with a warning, and conflict with the nested ones."""
 
@@ -173,7 +252,9 @@ class TestFlatMoEKeys:
         from kempnerforge.config.model import FLAT_MOE_KEYS, MoEConfig
 
         assert FLAT_MOE_KEYS == RENAMED
-        assert set(RENAMED.values()) == {f.name for f in dataclasses.fields(MoEConfig)}
+        fields = {f.name for f in dataclasses.fields(MoEConfig)}
+        assert set(RENAMED.values()) == fields - NEVER_FLAT
+        assert fields > NEVER_FLAT
         assert not set(RENAMED) & {f.name for f in dataclasses.fields(ModelConfig)}
 
     def test_flat_toml_keys_load_with_one_warning(self, tmp_path):

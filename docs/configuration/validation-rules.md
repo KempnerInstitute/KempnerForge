@@ -367,6 +367,10 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   [`ModelConfig`](#modelconfig)).
 - `model.model_type` must name a registered model, and the built-in one
   on a VLM or pipeline-parallel run (see [Model type](#model-type)).
+- On an MoE model, `model.moe.type` and `model.moe.router` must name a
+  registered MoE layer and router, and a MoMa run takes no
+  `model.moe.type` but the built-in one (see
+  [MoE type and router](#moe-type-and-router)).
 - `model.sliding_window` is refused with `[vlm]` (see
   [Sliding window](#sliding-window)).
 
@@ -395,6 +399,29 @@ refuse such a `model_type` too, for a caller that builds a model from a
 config changed in code: `build_parallel_model` with a VLM config,
 `build_vlm_wrapper` and `PipelineStageModule` (`build_stage_module`) raise
 a `ValueError` before they build anything.
+
+### MoE type and router
+
+```
+model.moe.num_experts > 0 && model.moe.type not registered under "moe"         →  ValueError
+model.moe.num_experts > 0 && model.moe.router not registered under "router"    →  ValueError
+vlm.arch = "moma" && model.moe.type != "standard"                               →  ValueError
+```
+
+These checks run with the model-type checks: when `JobConfig` is built,
+after `load_config` imports the modules in `plugins`, and again in
+`validate`. Core's `"standard"` layer and its `"softmax_topk"` and
+`"sigmoid_topk"` routers pass whatever was imported; any other name must
+be registered, and the error lists the registered names. A dense model
+(`model.moe.num_experts = 0`) checks neither name, as `MoEConfig` checks
+none of its fields then. A run would otherwise fail on the name only when
+it builds the model, after the process group is up.
+
+MoMa builds its expert-choice experts from `vlm.moma_experts_per_modality`
+and never looks `model.moe.type` up, so another type would name a layer
+the run does not train. The error names the setting and the arch: set
+`model.moe.type = "standard"`, or train the named layer under another
+`vlm.arch` with `model.moe.num_experts > 0`.
 
 ### Sliding window
 

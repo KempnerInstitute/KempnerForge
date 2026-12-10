@@ -91,7 +91,7 @@ The MoE fields are a table of their own, `ModelConfig.moe`: `[model.moe]` in TOM
 | `num_experts` | `int` | `0` | `0` → dense; `>0` → MoE |
 | `top_k` | `int` | `2` | experts selected per token |
 | `frequency` | `int` | `1` | MoE every N layers (1=all, 2=alternating) |
-| `router` | `str` | `"softmax_topk"` | `router` registry key |
+| `router` | `str` | `"softmax_topk"` | `router` registry key: core's `softmax_topk` or `sigmoid_topk`, or a router a plugin registered; on an MoE model a name nothing registers fails to load (see [Validation rules](validation-rules.md#moe-type-and-router)) |
 | `shared_experts` | `int` | `0` | shared experts that always process every token |
 | `aux_loss_weight` | `float` | `0.01` | coefficient in training loss |
 | `capacity_factor` | `float` | `0.0` | `0` → no drop; `>0` → cap the routes per expert across its top-`k` slots (typical `1.25`) |
@@ -101,6 +101,7 @@ The MoE fields are a table of their own, `ModelConfig.moe`: `[model.moe]` in TOM
 | `packed_experts` | `bool` | `False` | pack expert weights into one tensor per projection; initialized as unpacked experts are, so from one seed both layouts start with the same weights outside tensor-parallel builds (see [Model § Weight initialization](../architecture/model.md#weight-initialization)) |
 | `expert_ffn_multiplier` | `float` | `1.0` | expert FFN hidden width relative to dense (`0.5` → fine-grained) |
 | `router_z_loss_weight` | `float` | `0.0` | router-logit z-loss coefficient (`0` = off) |
+| `type` | `str` | `"standard"` | `moe` registry key: core's `MoEMLP` or an MoE layer a plugin registered (see [Registry § An MoE layer](registry.md#an-moe-layer)); on an MoE model a name nothing registers fails to load, and a MoMa run refuses any other name (see [Validation rules](validation-rules.md#moe-type-and-router)) |
 
 `ModelConfig`'s computed properties: `is_moe` (`moe.num_experts > 0`),
 `head_dim`, `computed_ffn_hidden_dim`, `computed_expert_ffn_hidden_dim`,
@@ -116,7 +117,8 @@ ways, to different values, is refused. That includes
 `dataclasses.replace(config, num_experts=8)` whenever `config.moe.num_experts`
 differs, since `replace` passes the current `moe` along with the old keyword; write
 `dataclasses.replace(config, moe=dataclasses.replace(config.moe, num_experts=8))`
-instead. These names will be removed in a later release.
+instead. These names will be removed in a later release. `type` never had a
+flat key.
 
 ## `[train]`: `TrainConfig`
 

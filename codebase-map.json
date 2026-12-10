@@ -64,7 +64,7 @@
       ],
       "classes": {
         "MoEConfig": {
-          "purpose": "MoE settings, ModelConfig.moe and the [model.moe] table: num_experts (0 = dense), top_k, frequency, router, shared_experts, aux_loss_weight, capacity_factor, sequence_aux_loss_weight, gradient_scale, bias_schedule, packed_experts, expert_ffn_multiplier, router_z_loss_weight; __post_init__ runs the MoE checks when num_experts > 0"
+          "purpose": "MoE settings, ModelConfig.moe and the [model.moe] table: num_experts (0 = dense), top_k, frequency, router, shared_experts, aux_loss_weight, capacity_factor, sequence_aux_loss_weight, gradient_scale, bias_schedule, packed_experts, expert_ffn_multiplier, router_z_loss_weight, type (the moe registry key of the MoE layer, CORE_MOE_TYPE by default; no flat name); __post_init__ runs the MoE checks when num_experts > 0, and JobConfig checks that type and router are registered"
         },
         "ModelConfig": {
           "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, QK-norm, sliding_window: one causal window for every layer, None for full causal attention) and moe: MoEConfig (a dict given for it is built into one, so ModelConfig(**asdict(config)) rebuilds config, and any other value is refused); the deprecated flat MoE names (num_experts, moe_*) move into moe as keywords and read it as read-only properties, each with a DeprecationWarning",
@@ -82,8 +82,13 @@
         "nest_flat_moe_keys(table, prefix) -> (dict, list) (moves the deprecated flat MoE keys, FLAT_MOE_KEYS, into moe; refuses a flat key and moe that set one field to different values)",
         "flat_moe_keys_renamed(keys, prefix) -> str (each flat key with its new name, for the deprecation warnings)"
       ],
+      "globals": [
+        "CORE_MOE_TYPE (the moe registry key core's MoE layer registers under)",
+        "CORE_ROUTERS (the router registry keys core registers)"
+      ],
       "tested_by": [
         "tests/unit/test_moe_config.py::TestNestedMoEConfig",
+        "tests/unit/test_moe_config.py::TestMoENames",
         "tests/unit/test_moe_config.py::TestFlatMoEKeys",
         "tests/unit/test_moe_config.py::TestFlatAndNestedTrainAlike"
       ]
@@ -205,12 +210,16 @@
           "methods": [
             "validate(world_size)",
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
+            "_check_moe_names() (on an MoE model, refuses a model.moe.type or model.moe.router nothing registers under moe or router; refuses any model.moe.type but CORE_MOE_TYPE with MoMa; runs in __post_init__ and again in validate)",
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
             "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window shorter than model.max_seq_len under attention_backend='sdpa' included; the training setup calls it on CUDA)"
           ]
         }
       },
+      "functions": [
+        "_refuse_unregistered(setting, name, category, core, what) (refuses a name that neither core nor the registry holds under category, listing the registered names; _check_model_type and _check_moe_names share it)"
+      ],
       "tested_by": [
         "tests/unit/test_config.py::TestModelConfig",
         "tests/unit/test_config.py::TestTrainConfig",
@@ -226,6 +235,7 @@
         "tests/unit/test_model_type.py::TestUnregisteredModelType",
         "tests/unit/test_model_type.py::TestBuiltInModelType",
         "tests/unit/test_model_type.py::TestPluginModelType",
+        "tests/unit/test_moe_config.py::TestMoENames",
         "tests/unit/test_sliding_window.py::TestConfig",
         "tests/unit/test_config.py::TestEvalConfig",
         "tests/unit/test_mixing.py::TestDatasetSource",
@@ -359,7 +369,7 @@
     "kempnerforge/model/transformer.py": {
       "classes": {
         "TransformerBlock": {
-          "purpose": "Single pre-norm transformer block (attention + MLP with residuals). Used on text-only / Joint-Decoder / Cross-Attention paths",
+          "purpose": "Single pre-norm transformer block (attention + MLP with residuals; an MoE block's MLP is the layer build_moe_layer builds for model.moe.type). Used on text-only / Joint-Decoder / Cross-Attention paths",
           "methods": [
             "forward(x, rope_cos, rope_sin, *, kv_cache, attn_mask)"
           ]
@@ -449,7 +459,7 @@
           ]
         },
         "MoTBlock": {
-          "purpose": "Pre-norm block: per-modality attn_norm + MoTAttention + per-modality mlp_norm + per-modality FFN. Dense FFN branches' down_proj zero-init for warm-start identity. MoE FFN branches (when (i+1) % moe.frequency == 0) skip zero-init",
+          "purpose": "Pre-norm block: per-modality attn_norm + MoTAttention + per-modality mlp_norm + per-modality FFN. Dense FFN branches' down_proj zero-init for warm-start identity. MoE FFN branches (when (i+1) % moe.frequency == 0), one build_moe_layer per modality, skip zero-init",
           "methods": [
             "forward(streams, rope)"
           ]
@@ -778,14 +788,21 @@
         }
       },
       "functions": [
+        "build_router(dim, num_experts, top_k, router_type, sequence_aux_loss_weight, bias_schedule) -> nn.Module (the router registered under router_type; only sigmoid_topk gets the last two)",
         "build_moe(dim, hidden_dim, num_experts, top_k, activation, router_type, shared_experts, capacity_factor, gradient_scale, sequence_aux_loss_weight, bias_schedule, packed_experts) -> MoEMLP",
+        "build_moe_layer(config) -> MoEMLP (the layer the builder registered under moe for config.moe.type builds; TypeError unless an MoEMLP or a subclass; TransformerBlock and MoTBlock call it)",
+        "_build_standard_moe(config) -> MoEMLP (build_moe with the [model.moe] settings)",
         "grouped_expert_forward(x_sorted, tokens_per_expert, experts) -> Tensor",
         "grouped_expert_forward_packed(x_sorted, tokens_per_expert, up_w, down_w, gate_w, activation) -> Tensor",
         "_apply_capacity(weights, indices, num_experts, capacity_factor)"
       ],
+      "registry": [
+        "registry.register('moe', CORE_MOE_TYPE) _build_standard_moe(config)"
+      ],
       "tested_by": [
         "tests/unit/test_moe.py::TestMoEMLP",
         "tests/unit/test_moe.py::TestMoETransformer",
+        "tests/unit/test_moe.py::TestMoELayerRegistry",
         "tests/unit/test_moe.py::TestSigmoidTopKRouter",
         "tests/unit/test_moe.py::TestSigmoidMoEIntegration",
         "tests/unit/test_moe.py::TestSharedExperts",
@@ -796,7 +813,7 @@
         "tests/unit/test_moe.py::TestEPAttributes",
         "tests/unit/test_moe.py::TestGradientScaling",
         "tests/unit/test_moe.py::TestSetMoeStep",
-        "tests/unit/test_moe.py::TestMoeSigmoidConfigValidation",
+        "tests/unit/test_moe.py::TestMoESigmoidConfigValidation",
         "tests/unit/test_moe.py::TestPackedExperts"
       ]
     },
@@ -2201,20 +2218,20 @@
           "TestDataConfig(2)",
           "TestMetricsConfig(2)",
           "TestProfilingConfig(1)",
-          "TestJobConfig(22)",
+          "TestJobConfig(23)",
           "TestCrossAttentionUnderTensorParallelism(4)",
           "TestMoMaUnderTensorParallelism(2)",
           "TestTomlLoading(12)",
           "TestCliOverrides(11)",
           "TestScalarCoercion(13)",
           "TestCliParsing(6)",
-          "TestRegistry(12)",
+          "TestRegistry(14)",
           "TestEvalConfig(7)",
           "TestDottedDictOverrides(13)",
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 220
+        "count": 223
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [
@@ -2469,6 +2486,7 @@
         "classes": [
           "TestMoEMLP(9)",
           "TestMoETransformer(10)",
+          "TestMoELayerRegistry(7)",
           "TestSigmoidTopKRouter(9)",
           "TestSigmoidMoEIntegration(5)",
           "TestSharedExperts(6)",
@@ -2483,16 +2501,17 @@
           "TestPackedExperts(17)",
           "TestIdleExperts(6)"
         ],
-        "count": 119
+        "count": 126
       },
       "tests/unit/test_moe_config.py": {
         "classes": [
           "TestNestedMoEConfig(7)",
+          "TestMoENames(6)",
           "TestFlatMoEKeys(17)",
           "TestShippedConfigs(3)",
           "TestFlatAndNestedTrainAlike(1)"
         ],
-        "count": 28
+        "count": 34
       },
       "tests/unit/test_router.py": {
         "classes": [

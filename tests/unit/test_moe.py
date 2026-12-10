@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
+from kempnerforge.config.model import CORE_MOE_TYPE
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import (
     DistributedConfig,
@@ -24,7 +25,8 @@ from kempnerforge.config.schema import (
 )
 from kempnerforge.distributed.parallel import apply_fsdp2
 from kempnerforge.model.mlp import StandardMLP, SwiGLUMLP, build_mlp
-from kempnerforge.model.moe import MoEMLP, build_moe
+from kempnerforge.model.moe import MoEMLP, build_moe, build_router
+from kempnerforge.model.mot import MoTBlock
 from kempnerforge.model.router import SigmoidTopKRouter, SoftmaxTopKRouter
 from kempnerforge.model.transformer import Transformer, TransformerBlock
 from tests.gloo_ranks import exit_rank
@@ -277,6 +279,179 @@ class TestMoETransformer:
         model = Transformer(config)
         actual = sum(p.numel() for p in model.parameters())
         assert actual == config.num_params_estimate
+
+
+def _direct_moe(config: ModelConfig) -> MoEMLP:
+    """A ``moe`` builder that calls ``build_moe`` with every ``[model.moe]`` setting."""
+    moe = config.moe
+    return build_moe(
+        dim=config.dim,
+        hidden_dim=config.computed_expert_ffn_hidden_dim,
+        num_experts=moe.num_experts,
+        top_k=moe.top_k,
+        activation=config.activation,
+        router_type=moe.router,
+        shared_experts=moe.shared_experts,
+        capacity_factor=moe.capacity_factor,
+        gradient_scale=moe.gradient_scale,
+        sequence_aux_loss_weight=moe.sequence_aux_loss_weight,
+        bias_schedule=moe.bias_schedule,
+        packed_experts=moe.packed_experts,
+    )
+
+
+class _PluginMoE(MoEMLP):
+    """An ``MoEMLP`` subclass that a test registers under ``moe``."""
+
+
+def _plugin_moe(config: ModelConfig) -> _PluginMoE:
+    """A ``moe`` builder of ``_PluginMoE``, with the router ``build_router`` builds."""
+    moe = config.moe
+    router = build_router(
+        config.dim,
+        moe.num_experts,
+        moe.top_k,
+        router_type=moe.router,
+        sequence_aux_loss_weight=moe.sequence_aux_loss_weight,
+        bias_schedule=moe.bias_schedule,
+    )
+    experts = torch.nn.ModuleList(
+        build_mlp(config.dim, config.computed_expert_ffn_hidden_dim, config.activation)
+        for _ in range(moe.num_experts)
+    )
+    return _PluginMoE(router, experts)
+
+
+_MODALITIES = ("image", "text")
+
+_BLOCKS = {
+    "text": lambda config: TransformerBlock(config, layer_idx=0),
+    "mot": lambda config: MoTBlock(config, modalities=_MODALITIES, layer_idx=0),
+}
+
+
+def _moe_layers(block: torch.nn.Module) -> list[torch.nn.Module]:
+    """The MoE layer of a ``TransformerBlock``, or one per modality of a ``MoTBlock``."""
+    return list(block.mlp.values()) if isinstance(block, MoTBlock) else [block.mlp]
+
+
+def _layer_types(block: str, layer: type) -> list[type]:
+    """The types of the MoE layers a ``block`` holds when each is a ``layer``."""
+    return [layer] * (len(_MODALITIES) if block == "mot" else 1)
+
+
+_MOE_SETTINGS = {
+    "softmax": dict(num_experts=4, top_k=2),
+    "sigmoid-shared-packed": dict(
+        num_experts=4,
+        top_k=2,
+        router="sigmoid_topk",
+        shared_experts=2,
+        packed_experts=True,
+        capacity_factor=1.25,
+        gradient_scale=True,
+        sequence_aux_loss_weight=0.01,
+        bias_schedule="cosine_decay",
+        expert_ffn_multiplier=0.5,
+    ),
+}
+
+
+class TestMoELayerRegistry:
+    """Both blocks build the MoE layer ``model.moe.type`` names from the ``moe`` registry."""
+
+    def test_the_default_type_is_the_core_layer(self):
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
+        assert config.moe.type == CORE_MOE_TYPE
+        assert type(registry.get("moe", CORE_MOE_TYPE)(config)) is MoEMLP
+
+    @pytest.mark.parametrize("block", sorted(_BLOCKS))
+    @pytest.mark.parametrize("settings", _MOE_SETTINGS.values(), ids=_MOE_SETTINGS.keys())
+    def test_the_core_type_builds_what_build_moe_builds(self, isolated_registry, block, settings):
+        """From one seed, the block holds the same layers and weights as one whose MoE
+        layers ``build_moe`` builds directly."""
+        isolated_registry.register("moe", "kf_direct", _direct_moe)
+        built = {}
+        for moe_type in (CORE_MOE_TYPE, "kf_direct"):
+            torch.manual_seed(0)
+            config = ModelConfig(**_SMALL, moe=MoEConfig(**settings, type=moe_type))
+            built[moe_type] = _BLOCKS[block](config)
+        core, direct = built[CORE_MOE_TYPE], built["kf_direct"]
+        assert [type(layer) for layer in _moe_layers(core)] == _layer_types(block, MoEMLP)
+        assert [type(layer) for layer in _moe_layers(direct)] == _layer_types(block, MoEMLP)
+        core_state, direct_state = core.state_dict(), direct.state_dict()
+        assert list(core_state) == list(direct_state)
+        for name, value in core_state.items():
+            assert value.shape == direct_state[name].shape, name
+            assert torch.equal(value, direct_state[name]), name
+
+    @pytest.mark.parametrize("block", sorted(_BLOCKS))
+    def test_a_registered_subclass_is_built_with_the_router_moe_router_names(
+        self, isolated_registry, block
+    ):
+        isolated_registry.register("moe", "kf_plugin_moe", _plugin_moe)
+        moe = MoEConfig(
+            num_experts=4,
+            top_k=2,
+            type="kf_plugin_moe",
+            router="sigmoid_topk",
+            sequence_aux_loss_weight=0.01,
+            bias_schedule="cosine_decay",
+        )
+        layers = _moe_layers(_BLOCKS[block](ModelConfig(**_SMALL, moe=moe)))
+        assert [type(layer) for layer in layers] == _layer_types(block, _PluginMoE)
+        for layer in layers:
+            assert type(layer.router) is SigmoidTopKRouter
+            assert layer.router.sequence_aux_loss_weight == 0.01
+            assert layer.router.bias_schedule == "cosine_decay"
+
+    def test_the_model_finds_a_registered_subclass(self, isolated_registry):
+        """The model's MoE losses and expert counts reach the subclass's layers."""
+        isolated_registry.register("moe", "kf_plugin_moe", _plugin_moe)
+        moe = MoEConfig(num_experts=4, top_k=2, frequency=2, type="kf_plugin_moe")
+        model = Transformer(ModelConfig(**_SMALL, moe=moe)).to(DEVICE)
+        with torch.no_grad():
+            model(torch.randint(0, 1000, (2, 32), device=DEVICE))
+        counts = model.get_expert_counts()
+        assert sorted(counts) == [1, 3]
+        assert all(c.sum().item() == 2 * 32 * 2 for c in counts.values())
+        assert model.get_moe_aux_loss().item() > 0
+
+    @pytest.mark.parametrize("block", sorted(_BLOCKS))
+    def test_a_builder_that_returns_no_moe_mlp_is_refused(self, isolated_registry, block):
+        def dense(config: ModelConfig) -> torch.nn.Module:
+            return build_mlp(config.dim, config.computed_ffn_hidden_dim, config.activation)
+
+        isolated_registry.register("moe", "kf_dense", dense)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, type="kf_dense"))
+        refusal = (
+            r"^model\.moe\.type = 'kf_dense' built a SwiGLUMLP, not an MoEMLP\. A 'moe' "
+            r"builder must return an MoEMLP or a subclass of it: "
+        )
+        with pytest.raises(TypeError, match=refusal):
+            _BLOCKS[block](config)
+
+    def test_build_router_gives_the_sigmoid_settings_to_sigmoid_topk_alone(self):
+        settings = dict(sequence_aux_loss_weight=0.01, bias_schedule="cosine_decay")
+        softmax = build_router(16, 4, 2, router_type="softmax_topk", **settings)
+        sigmoid = build_router(16, 4, 2, router_type="sigmoid_topk", **settings)
+        assert type(softmax) is SoftmaxTopKRouter
+        assert (softmax.num_experts, softmax.top_k) == (4, 2)
+        assert type(sigmoid) is SigmoidTopKRouter
+        assert (sigmoid.num_experts, sigmoid.top_k) == (4, 2)
+        assert (sigmoid.sequence_aux_loss_weight, sigmoid.bias_schedule) == (0.01, "cosine_decay")
+
+    def test_build_router_gives_a_registered_router_dim_experts_and_top_k(self, isolated_registry):
+        calls = []
+
+        def router(dim: int, num_experts: int, top_k: int) -> SoftmaxTopKRouter:
+            calls.append((dim, num_experts, top_k))
+            return SoftmaxTopKRouter(dim, num_experts, top_k)
+
+        isolated_registry.register("router", "kf_router", router)
+        built = build_router(16, 4, 2, router_type="kf_router", sequence_aux_loss_weight=0.01)
+        assert type(built) is SoftmaxTopKRouter
+        assert calls == [(16, 4, 2)]
 
 
 class TestSigmoidTopKRouter:

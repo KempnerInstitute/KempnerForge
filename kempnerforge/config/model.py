@@ -30,6 +30,10 @@ CORE_MLP_KEY_ACTIVATIONS: dict[str, Activation] = {
 
 CORE_MODEL_TYPE = "transformer"
 
+CORE_MOE_TYPE = "standard"
+
+CORE_ROUTERS = ("softmax_topk", "sigmoid_topk")
+
 FLEX_BLOCK_SIZE = 128
 
 FLEX_MIN_HEAD_DIM = 16
@@ -42,6 +46,12 @@ class MoEConfig:
     ``num_experts > 0`` makes every ``frequency``-th block an MoE layer whose router sends
     each token to ``top_k`` of ``num_experts`` experts. The default, 0, builds a dense
     model, and ``__post_init__`` then checks none of the fields.
+
+    ``type`` names the MoE layer, a builder registered under ``moe``: core's
+    ``CORE_MOE_TYPE`` or a plugin's. ``router`` names a router registered under ``router``:
+    one of core's ``CORE_ROUTERS`` or a plugin's. ``JobConfig`` refuses either name when
+    nothing registers it on an MoE model, and any ``type`` but ``CORE_MOE_TYPE`` on a MoMa
+    run, whose experts the registry does not build.
     """
 
     num_experts: int = 0
@@ -57,6 +67,7 @@ class MoEConfig:
     packed_experts: bool = False
     expert_ffn_multiplier: float = 1.0
     router_z_loss_weight: float = 0.0
+    type: str = CORE_MOE_TYPE
 
     def __post_init__(self) -> None:
         if self.num_experts <= 0:

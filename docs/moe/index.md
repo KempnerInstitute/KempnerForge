@@ -40,6 +40,7 @@ On the command line they are `--model.moe.<field>=<value>`, such as
 | `num_experts` | `0` | `>0` enables MoE layers |
 | `top_k` | `2` | Number of experts each token routes to |
 | `router` | `"softmax_topk"` | Router type (see [Routers](routers.md)) |
+| `type` | `"standard"` | MoE layer type, a builder registered under `moe` (see [MoE layer type](#moe-layer-type)) |
 | `frequency` | `1` | Every Nth layer is MoE; others are dense |
 | `shared_experts` | `0` | Number of experts applied to every token on top of routed, built as one MLP that many times the expert width (see [Routers § Shared experts](routers.md#shared-experts)) |
 | `capacity_factor` | `0.0` | `>0` caps the routes each expert keeps across its top-`k` slots (see [Capacity and dispatch](capacity-and-dispatch.md)) |
@@ -54,7 +55,8 @@ On the command line they are `--model.moe.<field>=<value>`, such as
 All fields live in
 [`kempnerforge/config/model.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/model.py)
 (`MoEConfig`). The flat names they had under `[model]` before, `num_experts` and
-`moe_<field>` such as `moe_top_k`, still load with a deprecation warning; see
+`moe_<field>` such as `moe_top_k`, still load with a deprecation warning; `type`
+never had one. See
 [Config sections § `[model.moe]`](../configuration/config-sections.md#modelmoe-moeconfig-all-defaults-produce-a-dense-model).
 
 ## MoE layer placement
@@ -64,6 +66,19 @@ All fields live in
 DeepSeek-V2/V3 recipe. The dense layers use a plain `SwiGLUMLP`; only
 the MoE blocks hit the routing, dispatch, and aux-loss machinery on
 this section.
+
+## MoE layer type
+
+Each MoE block builds its layer with `build_moe_layer(config)`, once per
+modality in a MoT block: it calls the builder registered under `moe` for
+`moe.type`. Core's `"standard"` is the `MoEMLP` this section describes,
+built by `build_moe` from the `[model.moe]` settings. A plugin can
+register another layer, an `MoEMLP` or a subclass of it, and build its
+router with `build_router`; see
+[Build a model § Register an MoE layer](../how-to/build-a-model.md#register-an-moe-layer).
+On an MoE model a `type` or `router` that nothing registers fails to
+load, and a MoMa run, whose expert-choice experts the registry does not
+build, refuses any `type` but `"standard"`.
 
 ## Cross-section constraints
 
