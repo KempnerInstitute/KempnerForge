@@ -22,6 +22,7 @@ import json
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +39,9 @@ from kempnerforge.data.dataloader import StatefulDataLoader
 from kempnerforge.data.sampler import DistributedSampler
 from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.training.data_pipeline import DataPipeline
-from kempnerforge.training.hooks import HookRunner, StepContext, TrainingHook
+from kempnerforge.training.hooks import HookRunner, NaNStepContext, StepContext, TrainingHook
 from kempnerforge.training.loop import StepResult, TrainingSession, text_step
+from tests.gloo_ranks import gloo_group, spawn
 from tests.unit.test_train_entry import (
     VOCAB,
     FakeMixtureDataset,
@@ -517,6 +519,82 @@ class TestRollBack:
         assert samplers[0].calls == [([0.0, 1.0], 1.0)]
         assert samplers[1].calls == [([0.0, 1.0], 1.0), ([0.25, 0.75], 1.0), ([0.0, 1.0], 1.0)]
 
+    def test_an_emergency_checkpoint_after_a_rollback_saves_the_count(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The shutdown lands on step 5, which no scheduled save keeps, so its emergency
+        checkpoint saves the rollback count and the cut base rate itself."""
+        run = _train(
+            monkeypatch,
+            caplog,
+            tmp_path,
+            nan_visits={5: 1, 6: 1},
+            shutdown_after=7,
+            max_steps=10,
+            nan_max_rollbacks=1,
+        )
+        assert run.end == (5, 5 * 2 * 4)
+        assert _saved(tmp_path, 5, "nan_rollbacks") == 1
+        assert _saved(tmp_path, 5, "scheduler")["base_lrs"] == pytest.approx([RATE / 2])
+
+    def test_the_cut_sets_initial_lr_to_the_cut_base_rate(self, tmp_path, monkeypatch, caplog):
+        """Each group's ``initial_lr`` follows the cut, as a resume sets it."""
+        seen: list[float] = []
+
+        class InitialRate(TrainingHook):
+            def on_step_end(self, ctx: StepContext) -> None:
+                seen.append(ctx.optimizer.param_groups[0]["initial_lr"])
+
+        _train(
+            monkeypatch,
+            caplog,
+            tmp_path,
+            nan_visits={5: 1, 6: 1},
+            hooks=[InitialRate()],
+            nan_max_rollbacks=1,
+        )
+        assert seen == pytest.approx([RATE] * 5 + [RATE / 2] * 4)
+
+    def test_a_rollback_restarts_the_nan_count_at_its_checkpoints(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The first step after the rollback is NaN again; it starts a new run of NaN steps,
+        since the checkpoint saved no count, so the run goes on to step 8."""
+        run = _train(monkeypatch, caplog, tmp_path, nan_visits={4: 2, 5: 1}, nan_max_rollbacks=1)
+        assert [event["to_step"] for event in run.events()] == [4]
+        assert run.errors() == []
+        assert run.end == (8, 7 * 2 * 4)
+
+    def test_a_rollback_drains_the_save_before_it_rewinds(self, tmp_path, monkeypatch, caplog):
+        calls: list[str] = []
+        wait, rewind = CheckpointManager.wait, CheckpointManager.rewind
+
+        def spy_wait(self):
+            calls.append("wait")
+            return wait(self)
+
+        def spy_rewind(self, step, depth):
+            calls.append("rewind")
+            return rewind(self, step, depth)
+
+        class Trip(TrainingHook):
+            def on_nan_step(self, ctx: NaNStepContext) -> None:
+                if ctx.rollback_recommended:
+                    calls.append("trip")
+
+        monkeypatch.setattr(CheckpointManager, "wait", spy_wait)
+        monkeypatch.setattr(CheckpointManager, "rewind", spy_rewind)
+        _train(
+            monkeypatch,
+            caplog,
+            tmp_path,
+            nan_visits={5: 1, 6: 1},
+            hooks=[Trip()],
+            nan_max_rollbacks=1,
+        )
+        trip = calls.index("trip")
+        assert calls[trip + 1 : trip + 3] == ["wait", "rewind"]
+
 
 def _manager(root: Path) -> CheckpointManager:
     model = nn.Linear(2, 2)
@@ -536,6 +614,41 @@ def _saves(root: Path, *steps: int) -> CheckpointManager:
 
 def _names(root: Path) -> list[str]:
     return sorted(p.name for p in root.iterdir() if p.name != ".owner")
+
+
+def _check_a_failed_rewind_raises_on_every_rank(
+    rank: int, world: int, port: int, root: str
+) -> None:
+    """Rank 0's move of ``step_4`` fails. Rank 0 raises that ``OSError`` and rank 1 a
+    ``RuntimeError`` naming it, neither waits for the other, and ``latest``, which moves first,
+    already names ``step_2``."""
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=30)):
+        manager = _saves(Path(root), 2, 4)
+        rename = Path.rename
+
+        def refuse(self, target):
+            if self.name.startswith("step_"):
+                raise OSError("read-only file system")
+            return rename(self, target)
+
+        error: BaseException | None = None
+        with pytest.MonkeyPatch.context() as patch:
+            if rank == 0:
+                patch.setattr(Path, "rename", refuse)
+            try:
+                manager.rewind(4, 2)
+            except (OSError, RuntimeError) as e:
+                error = e
+        if rank == 0:
+            assert isinstance(error, OSError), error
+            assert str(error) == "read-only file system"
+        else:
+            assert type(error) is RuntimeError, error
+            assert str(error) == (
+                "Rank 0 could not rewind the checkpoints: OSError: read-only file system"
+            )
+        assert (Path(root) / "latest").resolve().name == "step_2"
+        assert (Path(root) / "step_4").is_dir()
 
 
 class TestRewind:
@@ -632,3 +745,9 @@ class TestRewind:
         monkeypatch.undo()
         assert (tmp_path / "latest").resolve().name == "step_2"
         assert (tmp_path / "step_4").is_dir()
+
+    @pytest.mark.timeout(240)
+    def test_a_failed_rewind_raises_on_every_rank(self, tmp_path, monkeypatch):
+        """Two gloo ranks: the other rank gets rank 0's error from the broadcast and raises."""
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+        spawn(_check_a_failed_rewind_raises_on_every_rank, 2, str(tmp_path))
