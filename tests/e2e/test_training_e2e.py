@@ -1170,7 +1170,8 @@ def test_fp8_tp_fsdp_4gpu(tmp_path):
 @requires_gpus(4)
 def test_fp8_tp_pp_4gpu(tmp_path):
     """4 GPU TP=2 x PP=2 with FP8: each stage converts to float8 before its TP plan, without
-    the float8 all-gather, and every Linear of stage 0 (two blocks) converts."""
+    the float8 all-gather, every Linear of stage 0 (two blocks) converts, and every logged
+    loss is finite (a NaN step only warns under the default ``train.nan_action``)."""
     result = _run_training(
         [
             DEBUG_CONFIG,
@@ -1189,6 +1190,8 @@ def test_fp8_tp_pp_4gpu(tmp_path):
     output = result.stdout + result.stderr
     expected = "fsdp_float8_all_gather=False, tp=2, converted 14 of 14"
     assert expected in output, traceback_or_tail(output, 2000)
+    losses = [float(v) for v in re.findall(r"\[step \d+\] loss=(\S+)", output)]
+    assert losses and all(0.0 < v < 100.0 for v in losses), traceback_or_tail(output, 2000)
 
 
 @pytest.mark.e2e
