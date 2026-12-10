@@ -63,14 +63,15 @@ def _shipped_tomls() -> list[Path]:
 def _documentation() -> list[Path]:
     """The Markdown pages, scripts and modules that show command lines or TOML blocks.
 
-    ``CHANGELOG.md`` records history, and tests are fixtures, so neither is read.
+    ``CHANGELOG.md`` records history and ``tests/`` holds the alias tests, which use the old
+    name on purpose, so neither is read. Every ``.md``, ``.py`` and ``.sh`` file under
+    ``docs/``, ``examples/`` and ``plugins/`` is, the example tests included, which is what
+    starts CI's ``unit-tests (doc pages)`` leg.
     """
     pages = [page for page in ROOT.glob("*.md") if page.name != "CHANGELOG.md"]
     for directory in ("docs", "kempnerforge", "scripts", "configs", "examples", "plugins"):
         pages += [
-            path
-            for path in (ROOT / directory).rglob("*")
-            if path.suffix in {".md", ".py", ".sh"} and "tests" not in path.relative_to(ROOT).parts
+            path for path in (ROOT / directory).rglob("*") if path.suffix in {".md", ".py", ".sh"}
         ]
     return sorted(pages)
 
