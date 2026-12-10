@@ -278,7 +278,7 @@ class TestRollbacksOffByDefault:
         assert len(run.errors()) == 1
         assert "Too many consecutive NaNs at step 6" in run.errors()[0]
         assert "Nothing rolls back on its own" in run.errors()[0]
-        assert sorted(p.name for p in tmp_path.iterdir()) == [
+        assert _entries(tmp_path) == [
             ".owner",
             "latest",
             "step_2",
@@ -415,7 +415,7 @@ class TestRollBack:
             }
         ]
         assert (aside / ".metadata").is_file()
-        assert sorted(p.name for p in root.iterdir()) == [
+        assert _entries(root) == [
             ".owner",
             "latest",
             ROLLED_BACK_DIR,
@@ -847,8 +847,15 @@ def _saves(root: Path, *steps: int) -> CheckpointManager:
     return manager
 
 
+def _entries(root: Path) -> list[str]:
+    """The names in ``root``, without the ``.nfs*`` files an NFS mount keeps for a file that
+    was removed while still open."""
+    return sorted(p.name for p in root.iterdir() if not p.name.startswith(".nfs"))
+
+
 def _names(root: Path) -> list[str]:
-    return sorted(p.name for p in root.iterdir() if p.name != ".owner")
+    """``_entries`` of ``root`` without the run's ``.owner`` claim."""
+    return [name for name in _entries(root) if name != ".owner"]
 
 
 def _check_a_failed_rewind_raises_on_every_rank(
