@@ -2873,6 +2873,15 @@
         ],
         "count": 52
       },
+      "tests/unit/test_claude_plugin.py": {
+        "classes": [
+          "TestMarketplace(4)",
+          "TestSkills(1)",
+          "TestInstallLine(1)"
+        ],
+        "note": "Reads files only: the root .claude-plugin/marketplace.json, the plugin.json and skills/<name>/SKILL.md files of the plugin it lists, and the install line of docs/claude-ready.md, README.md and kempnerforge/README.md. CI's unit-tests (doc pages) leg runs it too",
+        "count": 6
+      },
       "tests/unit/test_check_dependency_floors.py": {
         "classes": [
           "TestDeclaredRequirements(10)",
