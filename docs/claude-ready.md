@@ -13,9 +13,9 @@ From a fresh clone:
 /reload-plugins
 ```
 
-The first command points the plugin system at this repo's `.claude-plugin/marketplace.json`. Use the absolute path to the checkout; relative paths like `.` are accepted silently but do not actually register the marketplace.
+The first command points the plugin system at this repo's `.claude-plugin/marketplace.json`. Use the absolute path to the checkout, or a relative path that starts with `./`, such as `./` from the checkout root; a bare `.` does not work.
 
-Before installing, verify the marketplace registered: `/plugin marketplace list` should show `kempnerforge` under "Configured marketplaces". If it does not appear, the add silently failed and you need to re-check the absolute path.
+Before installing, verify the marketplace registered: `/plugin marketplace list` should show `kempnerforge` under "Configured marketplaces". If it does not appear, the add did not work; re-check the path.
 
 The third command installs the `kempnerforge` plugin from the `kempnerforge` marketplace, exposing skills under the `kempnerforge:` namespace. The fourth reloads the session so skills are immediately available.
 
@@ -92,7 +92,7 @@ To add a new skill:
 1. Create `plugins/kempnerforge/skills/<name>/SKILL.md` with `name` / `description` frontmatter and the Preflight / Context / Procedure / Verification / Gotchas sections.
 2. In the Preflight section, call `uv run python scripts/check_env.py --requires <tags>` with the minimal tag list your skill needs.
 3. If your skill runs a code path not yet covered by `check_env`, add a new tag to `scripts/check_env.py` and a unit test in `tests/unit/test_check_env.py`.
-4. Bump `version` in `plugins/kempnerforge/.claude-plugin/plugin.json` and the README badge.
+4. Bump `version` in `plugins/kempnerforge/.claude-plugin/plugin.json` and the `agent-ready` badges in `README.md` and `kempnerforge/README.md`.
 
 See the existing skills under `plugins/kempnerforge/skills/` for the reference layout.
 
