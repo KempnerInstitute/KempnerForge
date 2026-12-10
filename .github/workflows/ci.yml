@@ -47,6 +47,7 @@ jobs:
               - "!.github/workflows/docs.yml"
               - "!docs/**"
               - "!examples/**"
+              - "!.claude-plugin/**"
               - "!plugins/**"
               - "!benchmarks/**"
       - uses: dorny/paths-filter@v3
@@ -64,6 +65,7 @@ jobs:
               - "examples/**/*.py"
               - "examples/**/*.sh"
               - "examples/**/*.toml"
+              - ".claude-plugin/*.json"
               - "plugins/**/*.md"
               - "plugins/**/*.py"
               - "plugins/**/*.sh"

@@ -5,7 +5,9 @@ at the repository root, and ``/plugin install kempnerforge@kempnerforge`` instal
 that name from the directory its ``source`` names. That directory holds the plugin's own
 manifest, ``.claude-plugin/plugin.json``, and one ``skills/<name>/SKILL.md`` per skill. The
 plugin's version is set in ``plugin.json`` alone, since Claude Code takes that value when the
-marketplace entry sets one too.
+marketplace entry sets one too. Each install line in the docs names a listed plugin, as
+``<plugin>@kempnerforge`` or as ``<plugin> --marketplace <source>``, after any flags that take a
+value.
 """
 
 from __future__ import annotations
@@ -19,7 +21,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
 INSTALL_PAGES = ("docs/claude-ready.md", "README.md", "kempnerforge/README.md")
-INSTALL = re.compile(r"(?:/|\bclaude )plugin install ([^\s`]+)")
+INSTALL = re.compile(
+    r"(?:/|\bclaude )plugin (?:install|i) (?:-\S+ \S+ )*"
+    r"([\w.][\w.-]*)(?:@([\w.-]+)| --marketplace )"
+)
 
 
 def _marketplace() -> dict:
@@ -42,11 +47,12 @@ class TestMarketplace:
         market = _marketplace()
         assert market["name"] == "kempnerforge"
         assert market["owner"]["name"]
-        assert [entry["name"] for entry in market["plugins"]] == ["kempnerforge"]
+        assert "kempnerforge" in {entry["name"] for entry in market["plugins"]}
 
     def test_each_entry_names_a_directory_that_holds_a_plugin_manifest(self):
         for entry in _marketplace()["plugins"]:
             assert entry["source"].startswith("./")
+            assert ".." not in Path(entry["source"]).parts
             plugin = _plugin_dir(entry)
             assert plugin.is_relative_to(ROOT) and plugin.is_dir()
             assert (plugin / ".claude-plugin" / "plugin.json").is_file()
@@ -73,7 +79,9 @@ class TestInstallLine:
     @pytest.mark.parametrize("page", INSTALL_PAGES)
     def test_the_page_installs_a_listed_plugin_from_this_marketplace(self, page):
         market = _marketplace()
-        listed = {f"{entry['name']}@{market['name']}" for entry in market["plugins"]}
+        names = {entry["name"] for entry in market["plugins"]}
         installs = INSTALL.findall((ROOT / page).read_text())
         assert installs
-        assert sorted(set(installs) - listed) == []
+        stray = {(name, at) for name, at in installs if name not in names}
+        stray |= {(name, at) for name, at in installs if at not in ("", market["name"])}
+        assert sorted(stray) == []
