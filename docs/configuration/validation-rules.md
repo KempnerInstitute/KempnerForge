@@ -743,20 +743,6 @@ bf16 run fails on every rank in its first forward, and an FP8 run fails
 only on the ranks whose slice is short while the others wait in a
 collective.
 
-### FP8 + TP + PP
-
-```
-train.is_fp8 && distributed.tp > 1 && distributed.pp > 1  →  ValueError
-```
-
-FP8 trains with tensor parallelism: the build converts the model to
-float8 before the TP plan, which gives each converted projection
-torchao's float8 styles (see
-[Tensor parallelism § FP8](../distributed/tensor-parallelism.md#fp8)).
-Pipeline stages with both have not been tested, so the combination is
-refused; FP8 with PP alone, or with TP alone, passes. The error names
-both degrees, such as `(distributed.tp=4, distributed.pp=2)`.
-
 ### FP8 geometry
 
 ```

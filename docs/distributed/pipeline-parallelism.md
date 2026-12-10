@@ -87,10 +87,11 @@ apply_ac(model, tc.activation_checkpointing)
 apply_fsdp2(model, device_mesh, mp_policy=mp_policy)
 ```
 
-`JobConfig.validate` refuses FP8 with TP on pipeline stages until that
-path is tested, so the first listing's FP8 branch does not run yet; FP8
-with PP alone does (see
-[Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp)).
+With FP8, a stage under TP converts to float8 before its TP plan, with
+the TP degree, so the plan gives its projections torchao's float8 styles
+and the FSDP2 float8 all-gather stays off; a stage without TP converts
+once it is on the device, with that all-gather on (see
+[FP8 § Under tensor parallelism](fp8.md#under-tensor-parallelism)).
 
 With `train.compile_model` (the default), `build_model` then compiles
 the stage in place with `model.compile()`, so it stays the FSDP2 module

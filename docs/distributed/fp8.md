@@ -164,9 +164,17 @@ called before each step, the two matched to within 1e-6, and without
 TP the float8 all-gather matched exactly. Calling it in the training
 loop would let the all-gather run under TP.
 
-Config validation refuses FP8 with tensor parallelism on pipeline
-stages, which has not been tested; FP8 with either alone passes (see
-[Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp)).
+Pipeline stages follow the same order: with `distributed.pp > 1`,
+`build_model` converts each stage to float8 on the meta device, with the
+TP degree, before `apply_tensor_parallel` (see
+[Pipeline parallelism § Application order with PP](pipeline-parallelism.md#application-order-with-pp)).
+A stage runs TP without SequenceParallel, so its activations stay
+replicated between blocks, and its output head stays whole on every TP
+rank, in float8 when both of its dimensions are multiples of 16. On gloo
+CPU ranks, a pipeline of two such stages (`pp = 2, tp = 2`, and
+`pp = 2, dp_shard = 2, tp = 2` with full activation checkpointing) trains
+as the unsharded float8 model does: the same loss at each of three steps,
+to within 1e-4.
 
 ## Application order
 
@@ -283,5 +291,5 @@ different `mixed_precision` to transition phases.
   styles the TP plan gives converted projections.
 - [Parallelism order](../architecture/parallelism-order.md) (see
   **Float8 first**): why FP8 runs before TP.
-- [Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp):
-  the config-level check that refuses FP8 with TP on pipeline stages.
+- [Pipeline parallelism § Application order with PP](pipeline-parallelism.md#application-order-with-pp):
+  where a stage converts to float8, with and without TP.

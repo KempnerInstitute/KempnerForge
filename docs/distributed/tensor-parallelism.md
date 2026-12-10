@@ -175,8 +175,8 @@ shard is not aligned in bf16, with a startup warning that shows the
 shard, such as
 `layers.*.attention.k_proj (16x64, 8x64 per TP rank) x32` (see
 [FP8 § Exclusion rules](fp8.md#exclusion-rules)). The FSDP2 float8
-all-gather stays off under TP, and `JobConfig.validate` refuses FP8 with
-TP on pipeline stages, which has not been tested (see
+all-gather stays off under TP. A pipeline stage takes the same styles,
+without SequenceParallel, and keeps its output head whole (see
 [FP8 § Under tensor parallelism](fp8.md#under-tensor-parallelism)).
 
 ## Head divisibility

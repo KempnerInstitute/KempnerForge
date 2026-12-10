@@ -173,7 +173,7 @@ The [documentation site](../docs/index.md) is the canonical reference. Key entry
 
 ## MoE engineering roadmap
 
-Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, and FSDP2 compatibility are complete and validated at multi-node scale. FP8 training is complete for FSDP runs and tested on one node; it also runs with tensor parallelism, though not with tensor and pipeline parallelism together. Remaining work toward DeepSeek-V3 production quality:
+Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, and FSDP2 compatibility are complete and validated at multi-node scale. FP8 training is complete for FSDP runs and tested on one node; it also runs with tensor parallelism, with or without pipeline parallelism. Remaining work toward DeepSeek-V3 production quality:
 
 | Feature | Status | Impact |
 |---------|:------:|--------|
