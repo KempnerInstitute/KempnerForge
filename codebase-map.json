@@ -367,7 +367,8 @@
         "Transformer": {
           "purpose": "Full decoder-only transformer (embed -> blocks -> norm -> head). Branches on isinstance(config.vlm, MoTConfig) to build MoTBlocks + per-modality mot_norms + per-modality forward path; on isinstance(config.vlm, CrossAttentionConfig) to interleave CrossAttentionBlocks at cadence; otherwise the JD / text-only path. Forward accepts a `modality: ModalityContext` kwarg with cross-arg invariants vs kv_caches. Refuses model.sliding_window with a MoT config",
           "methods": [
-            "forward(tokens, *, modality, kv_caches, doc_ids, position_ids, attention_group_ids) (builds one attention mask per forward, model.sliding_window included; decoding against kv_caches keeps to the window)",
+            "forward(tokens, *, modality, kv_caches, doc_ids, position_ids, attention_group_ids, valid_keys) (builds one attention mask per forward, model.sliding_window included; decoding against kv_caches keeps to the window; kv_caches may be one SlidingWindowKVCache of model.sliding_window slots per layer, whose returned keys the mask covers)",
+            "_check_window_caches(caches, n_caches) (refuses SlidingWindowKVCache without model.sliding_window, mixed with KVCache, of another window, or at different fill levels)",
             "init_weights_and_freqs() (ties a tied output head to the embedding again after to_empty, then initializes)",
             "get_moe_aux_loss()",
             "get_moe_router_z_loss()",
@@ -398,7 +399,8 @@
         "tests/unit/test_model.py::TestMoT",
         "tests/unit/test_mot.py::TestMoTMoEAccessors",
         "tests/unit/test_sliding_window.py::TestWindowedAttention",
-        "tests/unit/test_sliding_window.py::TestKVCacheDecode"
+        "tests/unit/test_sliding_window.py::TestKVCacheDecode",
+        "tests/unit/test_window_kv_cache.py::TestRefusals"
       ]
     },
     "kempnerforge/model/modality.py": {
@@ -606,13 +608,30 @@
         "KVCache": {
           "purpose": "Pre-allocated KV cache for autoregressive generation",
           "methods": [
-            "update(k_new, v_new)"
+            "update(k_new, v_new)",
+            "keys_for(new_len) (every cached key plus the appended ones)",
+            "keep_rows(rows)"
+          ]
+        },
+        "SlidingWindowKVCache": {
+          "purpose": "KV cache of model.sliding_window slots for windowed decoding: per row the last W keys valid_keys kept, oldest first, after empty slots; each update returns the held keys the appended tokens can see, then theirs, and keeps the last W kept ones. Same logits as KVCache to float tolerance at every query that sees a key",
+          "methods": [
+            "update(k_new, v_new)",
+            "keys_for(new_len) (the held keys the append sees, at most W - 1 when every appended key is kept and at most W otherwise, plus the appended ones)",
+            "plan_update(keep) (which keys the next update keeps, from valid_keys; returns the validity over the keys it returns)",
+            "check_valid_keys(valid_keys) (refuses valid_keys that keep other earlier keys than the cache holds)",
+            "keep_rows(rows)"
+          ],
+          "properties": [
+            "sliding_window",
+            "positions",
+            "seq_len"
           ]
         },
         "Attention": {
           "purpose": "Grouped-Query Attention with RoPE, SDPA or FlexAttention over the one attn_mask built per forward, optional QK-norm, lower-right causal bias for tokens appended to a KV cache, attention weight capture",
           "methods": [
-            "forward(x, rope_cos, rope_sin, *, kv_cache, attn_mask) (refuses a dense attn_mask under sdpa_backend=flash on CUDA)",
+            "forward(x, rope_cos, rope_sin, *, kv_cache, attn_mask) (refuses a dense attn_mask under sdpa_backend=flash on CUDA, and a SlidingWindowKVCache append whose keys outnumber its window without attn_mask)",
             "_sdpa_context()",
             "_attention_with_weights(q, k, v, seq_len, attn_mask, kv_cache)",
             "_every_head(weights) (gathers the captured weights' heads over the tp mesh dimension under tensor parallelism)"
@@ -628,7 +647,10 @@
         "tests/unit/test_generate.py::TestKVCache",
         "tests/unit/test_packing.py::TestPackedAttentionMask",
         "tests/unit/test_hooks.py::TestAttentionWeightCapture",
-        "tests/unit/test_hooks.py::TestAttentionWeightCaptureParallel"
+        "tests/unit/test_hooks.py::TestAttentionWeightCaptureParallel",
+        "tests/unit/test_window_kv_cache.py::TestDecodingMatchesTheFullCache",
+        "tests/unit/test_window_kv_cache.py::TestSlots",
+        "tests/unit/test_window_kv_cache.py::TestRefusals"
       ]
     },
     "kempnerforge/model/masking.py": {
@@ -835,11 +857,12 @@
     "kempnerforge/model/generate.py": {
       "functions": [
         "sample(logits, temperature, top_k, top_p) -> Tensor",
-        "generate(model, prompt_tokens, max_new_tokens, *, temperature, top_k, top_p, eos_token_id) -> Tensor"
+        "generate(model, prompt_tokens, max_new_tokens, *, temperature, top_k, top_p, eos_token_id, window_cache) -> Tensor (window_cache=True decodes a windowed model against SlidingWindowKVCache when the window is shorter than prompt + max_new_tokens)"
       ],
       "tested_by": [
         "tests/unit/test_generate.py::TestSampling",
-        "tests/unit/test_generate.py::TestGenerate"
+        "tests/unit/test_generate.py::TestGenerate",
+        "tests/unit/test_generate.py::TestWindowCache"
       ]
     },
     "kempnerforge/model/hooks.py": {
@@ -2083,7 +2106,7 @@
       "entry": "main()"
     },
     "scripts/generate.py": {
-      "purpose": "Text generation — load model, sample from prompts, interactive REPL",
+      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_ep_checkpoint.py::TestUnfixedCheckpoint"
@@ -2423,6 +2446,14 @@
         ],
         "count": 42
       },
+      "tests/unit/test_window_kv_cache.py": {
+        "classes": [
+          "TestDecodingMatchesTheFullCache(4)",
+          "TestSlots(5)",
+          "TestRefusals(6)"
+        ],
+        "count": 15
+      },
       "tests/unit/test_loss.py": {
         "classes": [
           "TestCrossEntropy(2)",
@@ -2518,9 +2549,12 @@
         "classes": [
           "TestKVCache(3)",
           "TestSampling(6)",
-          "TestGenerate(12)"
+          "TestGenerate(13)",
+          "TestWindowCache(3)",
+          "TestGenerateScriptOverrides(2)",
+          "TestGenerateScriptWindowCache(2)"
         ],
-        "count": 21
+        "count": 29
       },
       "tests/unit/test_convert_checkpoint.py": {
         "classes": [
