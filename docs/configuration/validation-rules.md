@@ -387,6 +387,8 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   undo it (see
   [NaN detection § Automatic rollback](../resilience/nan-detection.md#automatic-rollback)).
   `validate` checks both again, for a config changed after it was built.
+  A `keep_last_n` equal to the depth passes, but retention also counts
+  the emergency checkpoints a rollback skips, so keep it above the depth.
 
 ### Model type
 

@@ -802,6 +802,34 @@ class TestRollBack:
         )
         assert [event["to_step"] for event in flat.events()] == [4]
 
+    def test_a_keep_last_n_at_the_depth_falls_short_with_a_warning(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """With ``keep_last_n`` and the depth both 2, a shutdown at skipped step 6 saves it with
+        a NaN count, and retention, which counts that emergency checkpoint too, removes step 2.
+        The requeued run's rollback skips step 6 and finds step 4 alone, so it goes back there
+        rather than to step 2, and a WARNING says why."""
+        settings: dict[str, Any] = {
+            "max_steps": 10,
+            "keep_last_n": 2,
+            "nan_max_rollbacks": 1,
+            "nan_rollback_depth": 2,
+        }
+        _train(monkeypatch, caplog, tmp_path, nan_visits={5: 1}, shutdown_after=6, **settings)
+        assert sorted(path.name for path in tmp_path.glob("step_*")) == ["step_4", "step_6"]
+        resumed = _train(monkeypatch, caplog, tmp_path, nan_visits={6: 1}, **settings)
+        assert [event["to_step"] for event in resumed.events()] == [4]
+        warnings = [
+            record.getMessage()
+            for record in resumed.log
+            if record.getMessage().startswith("A rollback at step")
+        ]
+        assert len(warnings) == 1
+        assert f"A rollback at step 6 goes back to {tmp_path / 'step_4'}" in warnings[0]
+        assert "1 can be rolled back to, fewer than train.nan_rollback_depth = 2" in warnings[0]
+        assert "It skipped 1 saved inside a run of NaN steps and 0 without" in warnings[0]
+        assert "so keep keep_last_n above the depth" in warnings[0]
+
 
 def _manager(root: Path) -> CheckpointManager:
     model = nn.Linear(2, 2)
@@ -947,6 +975,35 @@ class TestRewind:
         assert manager.rewind(1, 1) == (None, [])
         assert _names(tmp_path) == ["latest", "step_0", "step_2"]
         assert (tmp_path / "latest").resolve().name == "step_2"
+
+    def test_a_rewind_short_of_the_depth_warns_with_what_it_skipped(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """``step_0`` is an import without ``train_state.pt`` and ``step_4`` records a NaN count,
+        so a depth of 3 finds ``step_2`` alone to go back to. The rewind goes there, and one
+        WARNING gives the count it could use and the two it skipped, one for each reason."""
+        manager = _manager(tmp_path)
+        manager.save(2)
+        manager.save(4, extra={"consecutive_nans": 2})
+        weights = get_model_state_dict(nn.Linear(2, 2))
+        dcp.save({"model": weights}, checkpoint_id=str(tmp_path / "step_0"))
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="kempnerforge"):
+            target, moved = manager.rewind(4, 3)
+        assert (target, moved) == (
+            tmp_path / "step_2",
+            [tmp_path / ROLLED_BACK_DIR / "1" / "step_4"],
+        )
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.getMessage().startswith("A rollback at step")
+        ]
+        assert len(warnings) == 1
+        assert f"A rollback at step 4 goes back to {tmp_path / 'step_2'}" in warnings[0]
+        assert "1 can be rolled back to, fewer than train.nan_rollback_depth = 3" in warnings[0]
+        assert "It skipped 1 saved inside a run of NaN steps and 1 without" in warnings[0]
 
     def test_a_failed_move_raises_with_latest_naming_the_checkpoint_picked(
         self, tmp_path, monkeypatch

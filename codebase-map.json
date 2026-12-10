@@ -1710,7 +1710,7 @@
             "_newest_saved_beside(resolved, num_stages) -> Path (resolved, or the newest step_N beside it that is_complete_checkpoint accepts with num_stages and the train state when resolved is not, the rule resolve_resume_path applies)",
             "_shard_dir(ckpt_dir, layout) -> Path (where this rank reads the shards: the top of a flat checkpoint, also for a pipeline stage, or this rank's pp{k}/; refuses a stage checkpoint without PP or at another pp_size, naming both layouts and the dcp-to-hf, hf-to-dcp, load_path route)",
             "_cleanup() (prunes beyond keep_last_n among the step_N directories _step_dirs lists, never latest's target, the directory in flight or pending, or a dyn_ckpt_window milestone; any other step_* entry is neither counted nor removed)",
-            "rewind(step, depth) -> (Path | None, list[Path]) (collective: rank 0 picks the depth-th newest complete step_N at or below step, or the oldest when there are fewer, never one without a train_state.pt, as an hf-to-dcp import has none, nor one whose train_state.pt records a NaN count, as a shutdown's emergency checkpoint inside a run of NaN steps does, counting depth among the others; points latest at it, then moves every newer step_N, a skipped one included, into rolled_back/<k>/, and broadcasts what it did or its error over the gloo group; (None, []) when no such checkpoint qualifies; the automatic NaN rollback's rewind, called after wait())",
+            "rewind(step, depth) -> (Path | None, list[Path]) (collective: rank 0 picks the depth-th newest complete step_N at or below step, or the oldest when there are fewer, never one without a train_state.pt, as an hf-to-dcp import has none, nor one whose train_state.pt records a NaN count, as a shutdown's emergency checkpoint inside a run of NaN steps does, counting depth among the others, with a WARNING of how many qualify and how many it skipped for each reason when fewer than depth do; points latest at it, then moves every newer step_N, a skipped one included, into rolled_back/<k>/, and broadcasts what it did or its error over the gloo group; (None, []) when no such checkpoint qualifies; the automatic NaN rollback's rewind, called after wait())",
             "_point_latest(ckpt_dir) (latest swapped to ckpt_dir in one rename of a temp link, then the base directory synced; _commit_latest and rewind)"
           ]
         }
@@ -2995,10 +2995,10 @@
       "tests/unit/test_nan_rollback.py": {
         "classes": [
           "TestRollbacksOffByDefault(1)",
-          "TestRollBack(19)",
-          "TestRewind(12)"
+          "TestRollBack(20)",
+          "TestRewind(13)"
         ],
-        "count": 32
+        "count": 34
       }
     },
     "integration": {

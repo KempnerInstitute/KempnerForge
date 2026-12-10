@@ -385,7 +385,9 @@ On a NaN-skipped step with rollbacks allowed:
    later step, so a rollback to it would replay the rest of the run with
    no update before it trips again. `nan_rollback_depth` counts the other
    checkpoints alone, and one whose `train_state.pt` lacks the count is
-   picked as any other. Rank 0 points `latest` at
+   picked as any other. With fewer of them than the depth, rank 0 logs a
+   WARNING with how many there are and how many it skipped for each
+   reason. Rank 0 points `latest` at
    the checkpoint picked, then moves every `step_N` newer than it, a
    skipped one included, into `<checkpoint.dir>/rolled_back/<k>/`, `<k>`
    the first number not taken there, as the
@@ -495,6 +497,13 @@ the last two):
   depth names;
 - `nan_max_rollbacks` above 0 with a `vlm.freeze_schedule`, since a
   rollback past a freeze stage would not undo it.
+
+A `keep_last_n` equal to the depth passes, but retention also counts the
+emergency checkpoints a rollback skips. After a shutdown inside a run of
+NaN steps, a requeued run's rollback can then find fewer checkpoints
+than the depth and go back to a newer one than the depth names, with the
+WARNING above. Keep `keep_last_n` above `nan_rollback_depth` to leave
+room for them.
 
 `nan_rollback_depth` must be at least 1, and `nan_rollback_lr_factor`
 in `(0, 1]`. Before its first step, the loop also refuses a

@@ -1798,14 +1798,16 @@ class CheckpointManager:
         does it pick one whose ``train_state.pt`` records a NaN count, as the emergency checkpoint
         a shutdown writes inside a run of NaN steps does: that holds the weights from before the
         run under a later step, so a rollback to it would replay the rest of the run with no
-        update before it trips again. ``depth`` counts the others alone. It points `latest` at
-        the checkpoint picked, as a commit does, then moves every ``step_N`` newer than it,
-        complete or not, skipped or not, into ``rolled_back/<k>/`` of the directory, ``<k>`` the
-        first number not taken there, and syncs both directories. So a requeued run resumes the
-        checkpoint picked, retention counts none of the moved ones, and no later save writes into
-        one of them. `latest` moves first, so a failure partway leaves it naming a complete
-        checkpoint. Nothing is removed. Rank 0 broadcasts what it did, or why it failed, over the
-        manager's gloo group.
+        update before it trips again. ``depth`` counts the others alone. When there are fewer of
+        them than ``depth``, a WARNING gives how many there are and how many it skipped for each
+        reason: retention also counts the emergency checkpoints it skips, so a ``keep_last_n``
+        equal to the depth can leave it short. It points `latest` at the checkpoint picked, as a
+        commit does, then moves every ``step_N`` newer than it, complete or not, skipped or not,
+        into ``rolled_back/<k>/`` of the directory, ``<k>`` the first number not taken there, and
+        syncs both directories. So a requeued run resumes the checkpoint picked, retention counts
+        none of the moved ones, and no later save writes into one of them. `latest` moves first,
+        so a failure partway leaves it naming a complete checkpoint. Nothing is removed. Rank 0
+        broadcasts what it did, or why it failed, over the manager's gloo group.
 
         Every rank must call this once no save is in flight, after ``wait()``.
 
@@ -1859,8 +1861,10 @@ class CheckpointManager:
             if number <= step and is_complete_checkpoint(path, self._pp_size)
         ]
         eligible: list[tuple[int, Path]] = []
+        stateless = inside_nan_run = 0
         for number, path in reversed(complete):
             if not (path / _TRAIN_STATE_FILE).exists():
+                stateless += 1
                 logger.info(
                     f"Not rolling back to {path}: it has no {_TRAIN_STATE_FILE}, as an "
                     "hf-to-dcp import does, so its load would restore the weights alone"
@@ -1868,6 +1872,7 @@ class CheckpointManager:
                 continue
             nans = _saved_nan_count(path)
             if nans:
+                inside_nan_run += 1
                 logger.info(
                     f"Not rolling back to {path}: its train state records {nans} NaN steps in a "
                     "row, so a shutdown saved it inside a run of NaN steps"
@@ -1876,6 +1881,16 @@ class CheckpointManager:
             eligible.append((number, path))
             if len(eligible) == depth:
                 break
+        if len(eligible) < depth:
+            outcome = f"goes back to {eligible[-1][1]}" if eligible else "has none to go back to"
+            logger.warning(
+                f"A rollback at step {step} {outcome}: of the checkpoints in {self.base_dir} at "
+                f"or before the step, {len(eligible)} can be rolled back to, fewer than "
+                f"train.nan_rollback_depth = {depth}. It skipped {inside_nan_run} saved inside a "
+                f"run of NaN steps and {stateless} without {_TRAIN_STATE_FILE}. Retention "
+                "(checkpoint.keep_last_n) also counts the emergency checkpoints a rollback skips, "
+                "so keep keep_last_n above the depth"
+            )
         if not eligible:
             return None, []
         target_step, target = eligible[-1]
