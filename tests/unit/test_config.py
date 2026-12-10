@@ -223,6 +223,40 @@ class TestModelConfig:
         with pytest.raises(ValueError, match="Unknown attention_backend"):
             ModelConfig(attention_backend="flash3")
 
+    def test_flash_attention_impl_defaults_to_none(self):
+        assert ModelConfig().flash_attention_impl is None
+
+    def test_flash_attention_impl_accepts_fa3_which_torch_lists(self):
+        assert "FA3" in torch.nn.attention.list_flash_attention_impls()
+        model = ModelConfig(sdpa_backend="flash", flash_attention_impl="FA3")
+        assert model.flash_attention_impl == "FA3"
+
+    @pytest.mark.parametrize("impl", ["FA4", "fa3", "FA2", "flash", 3])
+    def test_flash_attention_impl_rejects_anything_else(self, impl):
+        match = re.escape(
+            f"Unknown flash_attention_impl: {impl!r}. Options: 'FA3', or None for PyTorch's "
+            "default FlashAttention-2"
+        )
+        with pytest.raises(ValueError, match=match):
+            ModelConfig(sdpa_backend="flash", flash_attention_impl=impl)
+
+    @pytest.mark.parametrize("backend", ["auto", "efficient", "cudnn", "math"])
+    def test_flash_attention_impl_needs_sdpa_backend_flash(self, backend):
+        match = f"flash_attention_impl='FA3' needs sdpa_backend='flash', got '{backend}'"
+        with pytest.raises(ValueError, match=match):
+            ModelConfig(sdpa_backend=backend, flash_attention_impl="FA3")
+
+    def test_flash_attention_impl_needs_attention_backend_sdpa(self):
+        match = "flash_attention_impl='FA3' needs attention_backend='sdpa', got 'flex'"
+        with pytest.raises(ValueError, match=match):
+            ModelConfig(attention_backend="flex", sdpa_backend="flash", flash_attention_impl="FA3")
+
+    def test_flash_attention_impl_is_set_and_unset_from_the_cli(self):
+        overrides = ["--model.sdpa_backend=flash", "--model.flash_attention_impl=FA3"]
+        assert load_config(cli_args=overrides).model.flash_attention_impl == "FA3"
+        unset = load_config(cli_args=[*overrides, "--model.flash_attention_impl=None"])
+        assert unset.model.flash_attention_impl is None
+
     def test_flex_rejects_head_dim_below_16(self):
         """FlexAttention's Triton template does not lower below head_dim 16."""
         with pytest.raises(ValueError, match="head_dim >= 16"):
