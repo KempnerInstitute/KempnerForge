@@ -16,7 +16,7 @@ page is the researcher-facing decision and workflow.
 | You're on A100 / V100 or older | no (`torch._scaled_mm` raises; FP8 does not run) |
 | Model is dense (no MoE) or MoE with heavy attention | yes |
 | Model is tiny (dim < ~1024) | marginal |
-| You need TP (`distributed.tp > 1`) | yes, without PP; see [Compatibility matrix](#compatibility-matrix) |
+| You need TP (`distributed.tp > 1`) | yes, with or without PP; see [Compatibility matrix](#compatibility-matrix) |
 | You need the absolute-best eval loss at small step counts | maybe not — see [Accuracy tradeoff](#accuracy-tradeoff) |
 
 Where the gain comes from on Hopper: without TP, the FSDP2 all-gather
