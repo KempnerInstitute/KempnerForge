@@ -1,0 +1,14 @@
+{
+  "name": "kempnerforge",
+  "owner": {
+    "name": "Kempner Institute",
+    "email": "kempner_hpc_cluster@harvard.edu"
+  },
+  "description": "The KempnerForge plugin, shipped in the KempnerForge repository.",
+  "plugins": [
+    {
+      "name": "kempnerforge",
+      "source": "./plugins/kempnerforge"
+    }
+  ]
+}

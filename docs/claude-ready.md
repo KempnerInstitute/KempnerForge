@@ -92,7 +92,7 @@ To add a new skill:
 1. Create `plugins/kempnerforge/skills/<name>/SKILL.md` with `name` / `description` frontmatter and the Preflight / Context / Procedure / Verification / Gotchas sections.
 2. In the Preflight section, call `uv run python scripts/check_env.py --requires <tags>` with the minimal tag list your skill needs.
 3. If your skill runs a code path not yet covered by `check_env`, add a new tag to `scripts/check_env.py` and a unit test in `tests/unit/test_check_env.py`.
-4. Bump `plugins[0].version` in `.claude-plugin/marketplace.json` and the README badge.
+4. Bump `version` in `plugins/kempnerforge/.claude-plugin/plugin.json` and the README badge.
 
 See the existing skills under `plugins/kempnerforge/skills/` for the reference layout.
 
@@ -105,7 +105,7 @@ See the existing skills under `plugins/kempnerforge/skills/` for the reference l
 
 ## Versioning
 
-Plugin version is declared in `.claude-plugin/marketplace.json` under `plugins[0].version`. Bumps follow the repo's semver track. Skills are developed in lockstep with the plugin version; there is no independent per-skill version in v0.1.
+Plugin version is declared in `plugins/kempnerforge/.claude-plugin/plugin.json` under `version`, and only there: the plugin's entry in `.claude-plugin/marketplace.json` sets none, because Claude Code takes the `plugin.json` value when both set one. Bumps follow the repo's semver track. Skills are developed in lockstep with the plugin version; there is no independent per-skill version in v0.1.
 
 ## Manual fallback
 
