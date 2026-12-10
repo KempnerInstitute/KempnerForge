@@ -238,6 +238,59 @@ Under `attention_backend = "flex"`, only a forward given a `BlockMask` runs
 FlexAttention, which `sdpa_backend` does not select. Every other forward runs
 exactly as under `"sdpa"`, and `sdpa_backend` applies to it as it does there.
 
+### Flash-attention implementations
+
+`flash_attention_impl` (default `None`) runs a PyTorch prototype flash-attention
+implementation behind SDPA's flash backend in place of its default
+FlashAttention-2. Its one value is `"FA3"` (FlashAttention-3), a name
+`torch.nn.attention.list_flash_attention_impls()` returns. PyTorch marks it a
+prototype and does not use it unless asked. It does not ship its kernels either:
+activating it imports a module built from
+[flash-attention](https://github.com/Dao-AILab/flash-attention), which
+KempnerForge does not depend on, so you install it yourself.
+
+| Value | Module PyTorch imports | GPU | Install |
+|-------|------------------------|-----|---------|
+| `"FA3"` | `flash_attn_interface` | Hopper (compute capability 9.0, such as H100 and H200) | build the `hopper/` directory of flash-attention: `cd hopper && python setup.py install` |
+
+PyTorch also lists `"FA4"`, which the field refuses. flash-attn-4 has only beta
+releases (`pip install --pre flash-attn-4`), and PyTorch before 2.14 unpacks two
+values from its forward, which returns five, so under KempnerForge's
+`torch>=2.12` floor it would pass setup and fail at the first forward.
+
+A set value needs `attention_backend = "sdpa"` and `sdpa_backend = "flash"`,
+checked when the config is built. Only `"flash"` pins the backend the
+implementation replaces: under `"auto"` PyTorch picks the kernel, and on GPUs
+of compute capability 9.x or 10.x (Hopper, data-center Blackwell) with cuDNN
+newer than 9.15.0 it tries cuDNN attention first. `"flash"` takes no attention
+mask, so the runs that build one are
+refused as before (see
+[Validation rules](../configuration/validation-rules.md#flash-attention-and-masked-runs)).
+
+The training setup, `scripts/eval.py` and `scripts/generate.py` activate it
+once per process, before the first forward
+(`kempnerforge.training.runtime.apply_flash_attention_impl`), and refuse a
+process that cannot run it (see
+[Validation rules](../configuration/validation-rules.md#flash-attention-implementations-at-setup)).
+Code that builds the model from the config without these setups, such as a
+direct `build_parallel_model` call, does not activate it and runs
+FlashAttention-2 under `"flash"`. The kernels are registered process-wide, for
+every SDPA call that runs the flash backend on CUDA. Attention that does not run
+under `sdpa_backend`, such as MoT's, the cross-attention layers' or a vision
+encoder's, runs them only where PyTorch picks the flash backend for it, which is
+rare on the GPUs where `"auto"` tries cuDNN attention first.
+
+- FP8: `train.compute_precision = "fp8"` converts linear layers only, so
+  attention inputs stay bf16 and run the bf16 kernels. FlashAttention-3's FP8
+  attention, forward-only in PyTorch's prototype, is not used.
+- `torch.compile`: the kernels are registered with PyTorch's dispatcher, so a
+  compiled model calls them too, and PyTorch's own tests cover compiled
+  FlashAttention-3 forward and backward.
+- Inputs: the kernels take bf16 or fp16 and no dropout; `Attention` passes no
+  dropout.
+
+`None` changes nothing: SDPA runs as it did before the field existed.
+
 ### Attention backend
 
 `attention_backend` (default `"sdpa"`) chooses the form of path 1's mask.

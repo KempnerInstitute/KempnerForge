@@ -79,7 +79,8 @@ code; the names after it are the core pieces it orders.
    `resolve_shutdown_timeouts`). A malformed `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`
    stops the run before any rank joins the process group.
 2. **The runtime before any build phase** (`start_runtime`;
-   `setup_distributed`). The config is checked for the world size before the
+   `setup_distributed`). The config is checked for the world size, and
+   `model.flash_attention_impl` activated when it is set, before the
    process group starts, and the model is built on the runtime's device and
    mesh, its initial weights drawn from the RNGs seeded with `train.seed`.
 3. **The shutdown handler before the first build phase, and retired last**
