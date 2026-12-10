@@ -197,7 +197,7 @@
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
             "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window shorter than model.max_seq_len under attention_backend='sdpa' included; the training setup calls it on CUDA)",
-            "_check_nan_rollbacks() (with train.nan_max_rollbacks, refuses a nan_rollback_depth above a positive checkpoint.keep_last_n and a vlm.freeze_schedule; runs in __post_init__)"
+            "_check_nan_rollbacks() (with train.nan_max_rollbacks, refuses a nan_rollback_depth above a positive checkpoint.keep_last_n and a vlm.freeze_schedule; runs in __post_init__ and again in validate)"
           ]
         }
       },
@@ -1134,7 +1134,7 @@
         "_step_counts(session, result) -> (tokens, documents, encoder_images) over the DP ranks",
         "_shutdown_if_requested(session, step, tokens_seen, saved_this_step, nan_skipped, log_vote) -> bool (the per-step vote, one all-reduce of the shutdown flag and CheckpointManager.flushing: a shutdown on any rank writes or drains the emergency checkpoint; otherwise a pending async save that no rank is still writing is drained, which moves latest; the all-reduce is timed, and with log_vote, set on a logged step, the mean since the last logged vote is logged as distributed/shutdown_vote_ms)",
         "_record_vote(session, seconds, step, log) (adds a vote's time and, with log, logs the mean in ms as distributed/shutdown_vote_ms; nothing without a control group)",
-        "_roll_back(session, step) -> (step, tokens_seen) | None (the automatic NaN rollback: with a rollback left, drains the pending save, CheckpointManager.rewind to the nan_rollback_depth-th newest checkpoint, loads it as an exact resume with the data position and phase of its step, cuts the base rates by nan_rollback_lr_factor once per rollback since that checkpoint, logs one Recovery event line of JSON; None, with an error logged, when no rollback is left, no checkpoint qualifies or the loaded parameters are not finite)",
+        "_roll_back(session, step) -> (step, tokens_seen) | None (the automatic NaN rollback: with a rollback left, drains the pending save, CheckpointManager.rewind to the nan_rollback_depth-th newest checkpoint that no shutdown saved inside a run of NaN steps, loads it as an exact resume with the data position and phase of its step, cuts the base rates by nan_rollback_lr_factor once per rollback since that checkpoint, logs one Recovery event line of JSON; None, with an error logged, when no rollback is left, no checkpoint qualifies or the loaded parameters are not finite, after the event is logged)",
         "_reset_phases(session, step) (the data phase active at step, as a resume starts it: the mixture's built weights back when no phase starts at or before step, then build_phase_state)",
         "_cut_learning_rates(session, factor) (multiplies the scheduler's base_lrs and each param group's lr by factor and sets initial_lr to the new base rate)"
       ],
@@ -1665,7 +1665,7 @@
             "_newest_saved_beside(resolved, num_stages) -> Path (resolved, or the newest step_N beside it that is_complete_checkpoint accepts with num_stages and the train state when resolved is not, the rule resolve_resume_path applies)",
             "_shard_dir(ckpt_dir, layout) -> Path (where this rank reads the shards: the top of a flat checkpoint, also for a pipeline stage, or this rank's pp{k}/; refuses a stage checkpoint without PP or at another pp_size, naming both layouts and the dcp-to-hf, hf-to-dcp, load_path route)",
             "_cleanup() (prunes beyond keep_last_n among the step_N directories _step_dirs lists, never latest's target, the directory in flight or pending, or a dyn_ckpt_window milestone; any other step_* entry is neither counted nor removed)",
-            "rewind(step, depth) -> (Path | None, list[Path]) (collective: rank 0 picks the depth-th newest complete step_N at or below step, or the oldest when there are fewer, points latest at it, then moves every newer step_N into rolled_back/<k>/, and broadcasts what it did or its error over the gloo group; (None, []) when no complete checkpoint qualifies; the automatic NaN rollback's rewind, called after wait())",
+            "rewind(step, depth) -> (Path | None, list[Path]) (collective: rank 0 picks the depth-th newest complete step_N at or below step, or the oldest when there are fewer, never one whose train_state.pt records a NaN count, as a shutdown's emergency checkpoint inside a run of NaN steps does, counting depth among the others; points latest at it, then moves every newer step_N, a skipped one included, into rolled_back/<k>/, and broadcasts what it did or its error over the gloo group; (None, []) when no such checkpoint qualifies; the automatic NaN rollback's rewind, called after wait())",
             "_point_latest(ckpt_dir) (latest swapped to ckpt_dir in one rename of a temp link, then the base directory synced; _commit_latest and rewind)"
           ]
         }
@@ -1677,6 +1677,7 @@
         "_sync_dir(directory) (best-effort fsync of a directory: a refusal such as EINVAL or ENOTSUP is logged at debug, any other error as a warning; never raises)",
         "_sync_checkpoint_dirs(ckpt_dir) (_sync_dir of each pp{k} stage directory, then the step directory, before _commit_latest moves latest to it, since neither DCP's shards and .metadata rename nor rank 0's train_state.pt and metadata.json renames sync their directory)",
         "_step_dirs(base) -> list[(step, path)] (the directories whose whole name is step_ and ASCII digits, sorted by step; step_best or step_3_old is never a step)",
+        "_saved_nan_count(ckpt_dir) -> int (the consecutive_nans a checkpoint's train_state.pt records, read through _load_train_state; 0 without the file or the key; rewind skips a checkpoint that records one)",
         "_remove_stale_temp_files(base) (only .train_state.pt.<hex>.tmp and .metadata.json.<hex>.tmp at the top of each step_N directory that is not a link, and latest.<host>-<pid>-<hex>.tmp in base, each logged at INFO; a directory it cannot list or a file it cannot remove is a warning and the rest are swept; only the owner of base calls it)",
         "_intersect_freeze_meta_by_module(saved, expected) -> (saved_filt, expected_filt) (cross-arch drop-zero-match rule)",
         "_read_metadata(ckpt_dir) -> dict (the JSON object metadata.json holds; ValueError when it is absent, unreadable or not an object)",
@@ -2174,7 +2175,7 @@
           "TestDataConfig(2)",
           "TestMetricsConfig(2)",
           "TestProfilingConfig(1)",
-          "TestJobConfig(23)",
+          "TestJobConfig(24)",
           "TestCrossAttentionUnderTensorParallelism(4)",
           "TestMoMaUnderTensorParallelism(2)",
           "TestTomlLoading(12)",
@@ -2187,7 +2188,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 225
+        "count": 226
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [
@@ -2915,10 +2916,10 @@
       "tests/unit/test_nan_rollback.py": {
         "classes": [
           "TestRollbacksOffByDefault(1)",
-          "TestRollBack(9)",
-          "TestRewind(8)"
+          "TestRollBack(14)",
+          "TestRewind(11)"
         ],
-        "count": 18
+        "count": 26
       }
     },
     "integration": {

@@ -375,6 +375,7 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   `vlm.freeze_schedule`, since a rollback past a freeze stage would not
   undo it (see
   [NaN detection § Automatic rollback](../resilience/nan-detection.md#automatic-rollback)).
+  `validate` checks both again, for a config changed after it was built.
 
 ### Model type
 

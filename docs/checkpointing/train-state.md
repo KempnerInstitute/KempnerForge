@@ -386,8 +386,9 @@ KempnerForge uses this for:
 - `nan_rollbacks`: the automatic rollbacks the run has made, saved only
   when it is not zero. `run_training` restores it with the train state,
   so a resumed run makes no more than `train.nan_max_rollbacks` in all,
-  and a rollback cuts the learning rate by the factor once for each
-  rollback made since the checkpoint it returns to (see
+  unless it was stopped between a rollback and its next save, and a
+  rollback cuts the learning rate by the factor once for each rollback
+  made since the checkpoint it returns to (see
   [NaN detection § Automatic rollback](../resilience/nan-detection.md#automatic-rollback)).
 
 Custom training workflows can use it for anything

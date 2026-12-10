@@ -333,9 +333,10 @@ most recent checkpoint. It holds the weights from just before the NaN
 storm, so whatever state caused the explosion is baked in. That also
 holds for an emergency checkpoint a shutdown wrote during the storm:
 skipped steps leave the weights as they were, so it carries the
-pre-storm weights under a later step. A storm that a bad update started
-leaves no such checkpoint (see
-[A shutdown after a bad update](#a-shutdown-after-a-bad-update)).
+pre-storm weights under a later step. An
+[automatic rollback](#automatic-rollback) never goes back to such a
+checkpoint. A storm that a bad update started leaves no such checkpoint
+(see [A shutdown after a bad update](#a-shutdown-after-a-bad-update)).
 
 ## Automatic rollback
 
@@ -351,38 +352,45 @@ nan_rollback_depth = 1         # 1: the newest checkpoint; 2: the one before it
 nan_rollback_lr_factor = 0.5   # each rollback multiplies the base learning rates by 0.5
 ```
 
-The step that trips `rollback_recommended` runs its `on_nan_step` hooks
-first, as without rollbacks. Then:
+On a NaN-skipped step with rollbacks allowed:
 
-1. **The ranks agree.** With rollbacks allowed, every NaN-skipped step
-   reduces the recommendation over the loop's control group (one
-   all-reduce of a flag), so every rank rolls back when any rank's count
-   calls for it, and no rank rolls back alone. The counts are equal on
-   every rank anyway, since the NaN flag is reduced over the ranks; the
-   vote keeps the ranks together should the counts ever differ.
+1. **The ranks agree.** The step reduces the recommendation over the
+   loop's control group (one all-reduce of a flag) before its
+   `on_nan_step` hooks run, so the hooks get the agreed value, every rank
+   rolls back when any rank's count calls for it, and no rank rolls back
+   alone. The counts are equal on every rank anyway, since the NaN flag
+   is reduced over the ranks; the vote keeps the ranks together should
+   the counts ever differ. The step that trips it then runs its
+   `on_nan_step` hooks, as without rollbacks.
 2. **A rollback is left?** The run counts its rollbacks, and each
    checkpoint saves the count when it is not zero, so a resumed run
-   carries it on and makes no more than `nan_max_rollbacks` in all. With
-   none left, the loop stops as without rollbacks, logging `Too many
-   consecutive NaNs at step N after K rollbacks`.
+   carries it on and makes no more than `nan_max_rollbacks` in all,
+   unless it was stopped between a rollback and its next save (see
+   below). With none left, the loop stops as without rollbacks, logging
+   `Too many consecutive NaNs at step N after K rollbacks`.
 3. **The checkpoint.** Any async save still in flight is drained. Then
    rank 0 picks, among the complete `step_N` directories of
    `checkpoint.dir` at or before the current step, the
    `nan_rollback_depth`-th newest, or the oldest when there are fewer
-   (`CheckpointManager.rewind`). It points `latest` at it, then moves
-   every `step_N` newer than it into `<checkpoint.dir>/rolled_back/<k>/`,
-   `<k>` the first number not taken there, as the
+   (`CheckpointManager.rewind`). It never picks one whose
+   `train_state.pt` records a NaN count, as the emergency checkpoint of a
+   shutdown inside a run of NaN steps does: that holds the weights from
+   before the run under a later step, so a rollback to it would replay
+   the rest of the run with no update before it trips again.
+   `nan_rollback_depth` counts the other checkpoints alone, and one
+   without the count is picked as any other. Rank 0 points `latest` at
+   the checkpoint picked, then moves every `step_N` newer than it, a
+   skipped one included, into `<checkpoint.dir>/rolled_back/<k>/`, `<k>`
+   the first number not taken there, as the
    [manual rewind](../checkpointing/auto-resume.md#loading-a-specific-step)
    asks you to. Every rank gets what rank 0 did, or its error. With no
-   complete checkpoint at or before the step, the loop stops.
+   such checkpoint at or before the step, the loop stops.
 4. **The load.** Each rank loads the checkpoint as an auto-resume does
    (`CheckpointManager.load` with `exact_resume`): the model, or under
    FSDP2 this rank's shards, the optimizer state, the scheduler, this
    rank's RNG streams and the data position, then the data phase of its
    step. The NaN count and the documents seen are the checkpoint's; the
-   rollback count is not, so it only grows. If the loaded parameters are
-   not finite, as when an update wrote NaN into the weights on the very
-   step a scheduled save kept, the loop stops.
+   rollback count is not, so it only grows.
 5. **The learning rate.** Each param group starts at the rate a resume
    from that checkpoint starts at, and the scheduler's base rates, each
    group's `initial_lr` and its `lr` are then multiplied by
@@ -391,7 +399,11 @@ first, as without rollbacks. Then:
    `nan_rollback_lr_factor ** k` times the run's first schedule,
    whichever checkpoint it goes back to.
 6. **The event.** Rank 0 logs one `Recovery event` line of JSON at
-   WARNING, then the loop goes on from the checkpoint's step:
+   WARNING. If the loaded parameters are not finite, as when an update
+   wrote NaN into the weights on the very step a scheduled save kept,
+   the loop then stops with an error; otherwise it goes on from the
+   checkpoint's step. From a run with `nan_max_consecutive = 2`,
+   `nan_rollback_depth = 2` and a save every 2 steps:
 
    ```text
    Recovery event: {"event": "nan_rollback", "step": 8, "consecutive_nans": 2, "rollback": 1, "max_rollbacks": 3, "to_step": 4, "checkpoint": "checkpoints/step_4", "lr_factor": 0.5, "lr": [0.00015], "moved": ["checkpoints/rolled_back/1/step_6"]}
@@ -410,7 +422,11 @@ the checkpoint's own rollback count, since both reach a checkpoint only
 with the next save. With `nan_rollback_lr_factor = 1` nothing is cut:
 the steps after the checkpoint run again on the same weights, data and
 random streams, so a NaN that those produce is likely to come back. The
-cut is what changes the run.
+cut is what changes the run, from the first update on: the first step
+after the checkpoint runs on the checkpoint's own weights, before any
+update at the cut rate, so a NaN in that step comes back on every
+rollback to the checkpoint. A larger `nan_rollback_depth` goes back past
+it.
 
 ### How the cut composes with the schedule
 
@@ -430,7 +446,10 @@ shows, and it has the same edges:
   only; without `muon_adam_lr` the fallback takes the cut with them.
 - With `optimizer.lr_multipliers` set, a resume after a cut logs a
   warning that the restored peak rates differ from those the optimizer
-  was built with. That is expected: the resumed run keeps the cut.
+  was built with. That is expected: the resumed run keeps the cut. A
+  rollback to a checkpoint saved before an earlier cut logs the same
+  warning, naming the cut rates as those the optimizer was built at;
+  the rollback still applies the full cut.
 - Under `schedule_free_adamw` the rate also weighs each step in the
   average the optimizer keeps, so after a cut later steps move that
   average less.
@@ -452,12 +471,14 @@ shows, and it has the same edges:
 
 ### Settings a rollback refuses
 
-A config refuses, when it loads:
+A config refuses, when it loads (and `JobConfig.validate` again, for
+the last two):
 
 - `nan_max_rollbacks` above 0 with `nan_action = "raise"`, which raises
   at the first NaN step, before any rollback;
-- `nan_rollback_depth` above a positive `checkpoint.keep_last_n`, which
-  removes the checkpoint the depth names;
+- `nan_max_rollbacks` above 0 with a `nan_rollback_depth` above a
+  positive `checkpoint.keep_last_n`, which removes the checkpoint the
+  depth names;
 - `nan_max_rollbacks` above 0 with a `vlm.freeze_schedule`, since a
   rollback past a freeze stage would not undo it.
 
