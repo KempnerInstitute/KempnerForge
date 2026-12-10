@@ -22,7 +22,7 @@ from kempnerforge.config.model import CORE_MODEL_TYPE
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.config.vlm import CrossAttentionConfig, MoMaConfig, MoTConfig, VLMConfig
-from kempnerforge.model.attention import Attention, KVCache
+from kempnerforge.model.attention import Attention, KVCache, SlidingWindowKVCache
 from kempnerforge.model.cross_attention import CrossAttentionBlock
 from kempnerforge.model.embedding import OutputHead, TokenEmbedding
 from kempnerforge.model.init import init_weights
@@ -91,7 +91,7 @@ class TransformerBlock(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         *,
-        kv_cache: KVCache | None = None,
+        kv_cache: KVCache | SlidingWindowKVCache | None = None,
         attn_mask: torch.Tensor | BlockMask | None = None,
     ) -> torch.Tensor:
         """Run attention and the MLP over the residual stream.
@@ -477,12 +477,39 @@ class Transformer(nn.Module):
                 f"match residual shape {residual_shape}"
             )
 
+    def _check_window_caches(self, caches: list[SlidingWindowKVCache], n_caches: int) -> None:
+        """Refuse ``SlidingWindowKVCache``s that do not hold this model's window.
+
+        Args:
+            caches: The ``SlidingWindowKVCache``s among the ``kv_caches`` given.
+            n_caches: How many caches were given.
+
+        Raises:
+            ValueError: If the model has no ``sliding_window``, ``kv_caches`` mixes
+                kinds of cache, or a cache holds another number of slots than the
+                window.
+        """
+        window = self.config.sliding_window
+        if window is None:
+            raise ValueError(
+                "kv_caches holds SlidingWindowKVCache, which keeps only the keys a sliding "
+                "window sees, but model.sliding_window is not set, so every earlier key is "
+                "seen. Decode with KVCache."
+            )
+        sizes = sorted({cache.sliding_window for cache in caches})
+        if len(caches) != n_caches or sizes != [window]:
+            raise ValueError(
+                f"kv_caches needs one SlidingWindowKVCache of model.sliding_window = {window} "
+                f"slots per layer, or a KVCache for every layer; got {len(caches)} "
+                f"SlidingWindowKVCache of {sizes} slots among {n_caches} caches"
+            )
+
     def forward(
         self,
         tokens: torch.Tensor | None = None,
         *,
         modality: ModalityContext | None = None,
-        kv_caches: list[KVCache] | None = None,
+        kv_caches: list[KVCache] | list[SlidingWindowKVCache] | None = None,
         doc_ids: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         attention_group_ids: torch.Tensor | None = None,
@@ -523,8 +550,10 @@ class Transformer(nn.Module):
                 their RoPE positions continue from the cache fill level.
                 Under ``model.sliding_window`` each appended token attends to
                 the last ``sliding_window`` keys only, its own included (see
-                ``valid_keys``), though the cache keeps every position.
-                Cross-arg invariant:
+                ``valid_keys``). A ``KVCache`` still keeps every position; a
+                ``SlidingWindowKVCache`` of ``sliding_window`` slots per layer
+                keeps only those keys and gives the same logits to float
+                tolerance. Cross-arg invariant:
                 ``kv_caches`` forbids ``modality.prefix_embeds``,
                 ``modality.output_slice``, ``modality.image_features``,
                 ``modality.modality_ids``, ``modality.key_padding_mask`` and
@@ -543,7 +572,12 @@ class Transformer(nn.Module):
                 or cache slots, so the skipped keys use none of it: a
                 right-padded row decodes as it would alone, and a prompt
                 prefilled in one forward or in chunks gives the same logits at
-                the positions ``valid_keys`` keeps, wherever it skips keys.
+                the positions ``valid_keys`` keeps, wherever it skips keys. A
+                ``SlidingWindowKVCache`` holds only the keys valid when they
+                were appended, so a forward whose ``valid_keys`` keeps other
+                earlier keys among the last ``sliding_window`` than the cache
+                holds is refused; a forward without ``valid_keys`` keeps every
+                key (see ``SlidingWindowKVCache.check_valid_keys``).
             doc_ids: Optional per-token document IDs for packed sequences,
                 shape ``(batch, seq_len)`` over the residual stream. Enables
                 block-diagonal causal attention that isolates documents within
@@ -719,10 +753,20 @@ class Transformer(nn.Module):
             )
         self._validate_modality_ids(modality_ids, (batch, seq_len))
         window = self.config.sliding_window
-        if cached or (valid_keys is not None and window is not None):
-            keys = valid_keys
-            if keys is None and window is not None and window < cached + seq_len:
-                keys = torch.ones(batch, cached + seq_len, dtype=torch.bool, device=text.device)
+        held, keys = cached, valid_keys
+        window_caches = [
+            cache for cache in kv_caches or [] if isinstance(cache, SlidingWindowKVCache)
+        ]
+        if window_caches:
+            assert kv_caches is not None
+            self._check_window_caches(window_caches, len(kv_caches))
+            window_caches[0].check_valid_keys(valid_keys)
+            appended = None if valid_keys is None else valid_keys[:, cached:]
+            plans = [cache.plan_update(appended) for cache in window_caches]
+            held, keys = window_caches[0].keys_for(seq_len) - seq_len, plans[0]
+        if held or (keys is not None and window is not None):
+            if keys is None and window is not None and window < held + seq_len:
+                keys = torch.ones(batch, held + seq_len, dtype=torch.bool, device=text.device)
             attn_mask = (
                 None
                 if keys is None
