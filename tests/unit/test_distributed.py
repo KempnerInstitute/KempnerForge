@@ -12,7 +12,7 @@ import torch.distributed as dist
 from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, SequenceParallel
 
-from kempnerforge.config.schema import ModelConfig
+from kempnerforge.config.schema import ModelConfig, MoEConfig
 from kempnerforge.config.vlm import CrossAttentionConfig
 from kempnerforge.distributed import tensor_parallel
 from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
@@ -259,8 +259,7 @@ class TestApplyTensorParallelSequenceParallel:
             n_layers=2,
             n_heads=4,
             vocab_size=128,
-            num_experts=num_experts,
-            moe_top_k=1,
+            moe=MoEConfig(num_experts=num_experts, top_k=1),
             tie_embeddings=tie_embeddings,
         )
 
@@ -343,8 +342,7 @@ def _cross_attention_model(
         n_heads=4,
         vocab_size=128,
         activation=activation,
-        num_experts=num_experts,
-        moe_top_k=1,
+        moe=MoEConfig(num_experts=num_experts, top_k=1),
         tie_embeddings=tie_embeddings,
     )
     return Transformer(config, vlm_config=CrossAttentionConfig(cross_attention_every_n_layers=1))

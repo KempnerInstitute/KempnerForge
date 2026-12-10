@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 from torch.overrides import TorchFunctionMode
 
-from kempnerforge.config.schema import ModelConfig, OptimizerConfig
+from kempnerforge.config.schema import ModelConfig, MoEConfig, OptimizerConfig
 from kempnerforge.distributed.parallel import apply_ac
 from kempnerforge.model.mlp import build_mlp
 from kempnerforge.model.moe import MoEMLP, build_moe
@@ -777,7 +777,7 @@ class TestMuonRouting:
     def test_moe_router_gate_follows_muon_router(self, muon_router):
         """The router gate goes to Muon only with muon_router; the experts go to Muon always,
         and the output head never."""
-        model = self._model(num_experts=4, moe_top_k=2, moe_router="sigmoid_topk")
+        model = self._model(moe=MoEConfig(num_experts=4, top_k=2, router="sigmoid_topk"))
         moe = model.layers["0"].mlp
         options = {} if muon_router is None else {"muon_router": muon_router}
         muon, adam = _split(build_optimizer(model, OptimizerConfig(name="muon", **options)))
@@ -862,7 +862,7 @@ class TestMuonRouting:
         """At debug level, each orthogonalized name with its indices as *, and its count, named
         without the torch.compile and activation-checkpoint wrappers."""
         monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
-        model = self._model(n_layers=2, num_experts=4, moe_top_k=2)
+        model = self._model(n_layers=2, moe=MoEConfig(num_experts=4, top_k=2))
         if wrapper == "compile":
             model = torch.compile(model)
         elif wrapper == "checkpoint":
@@ -890,7 +890,7 @@ class TestMuonRouting:
             return ""
 
         monkeypatch.setattr("kempnerforge.training.optimizer._name_patterns", name_patterns)
-        model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        model = self._model(moe=MoEConfig(num_experts=4, top_k=2, packed_experts=True))
         with caplog.at_level(logging.INFO, logger="kempnerforge.training.optimizer"):
             build_optimizer(model, OptimizerConfig(name="muon"))
         levels = [r.levelno for r in caplog.records if r.name == "kempnerforge.training.optimizer"]
@@ -901,7 +901,7 @@ class TestMuonRouting:
     def test_packed_experts_follow_muon_packed_experts(self, muon_packed_experts):
         """Packed 3-D expert weights go to Muon in batched groups after the others, by default
         and with muon_packed_experts, and to AdamW with it off."""
-        model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        model = self._model(moe=MoEConfig(num_experts=4, top_k=2, packed_experts=True))
         moe = model.layers["0"].mlp
         packed = {moe.up_w, moe.down_w, moe.gate_w}
         options = {"muon_packed_experts": muon_packed_experts}
@@ -923,7 +923,7 @@ class TestMuonRouting:
     def test_packed_experts_keep_their_modules_rate(self):
         """Under lr_multipliers, a batched group keeps the module, rate and decay of the group
         it came from."""
-        model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        model = self._model(moe=MoEConfig(num_experts=4, top_k=2, packed_experts=True))
         moe = model.layers["0"].mlp
         config = OptimizerConfig(
             name="muon", lr=0.02, muon_packed_experts=True, lr_multipliers={"experts": 0.5}
@@ -979,7 +979,7 @@ class TestMuonRouting:
         """Left to AdamW, the build says which flag gives them to Muon; on Muon, its debug list
         names them apart from the matrices it orthogonalizes whole."""
         monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
-        model = self._model(num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        model = self._model(moe=MoEConfig(num_experts=4, top_k=2, packed_experts=True))
         config = OptimizerConfig(name="muon", muon_packed_experts=muon_packed_experts)
         with caplog.at_level(logging.DEBUG, logger="kempnerforge.training.optimizer"):
             build_optimizer(model, config)

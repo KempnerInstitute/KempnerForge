@@ -25,7 +25,7 @@ from kempnerforge.checkpoint.manager import (
     derived_buffer_owners,
     drop_derived_model_keys,
 )
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.schema import CheckpointConfig, JobConfig, OptimizerConfig
 from kempnerforge.distributed.parallel import apply_fsdp2
 from kempnerforge.model.router import SigmoidTopKRouter
@@ -42,9 +42,7 @@ def _config(**overrides) -> ModelConfig:
         n_heads=4,
         vocab_size=64,
         max_seq_len=16,
-        num_experts=4,
-        moe_top_k=2,
-        moe_router="sigmoid_topk",
+        moe=MoEConfig(num_experts=4, top_k=2, router="sigmoid_topk"),
     )
     return ModelConfig(**{**base, **overrides})
 

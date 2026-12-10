@@ -62,21 +62,21 @@ class TransformerBlock(nn.Module):
 
         self.mlp_norm = build_norm(config.norm_type, config.dim, eps=config.norm_eps)
 
-        use_moe = config.is_moe and ((layer_idx + 1) % config.moe_frequency == 0)
+        use_moe = config.is_moe and ((layer_idx + 1) % config.moe.frequency == 0)
         if use_moe:
             self.mlp = build_moe(
                 dim=config.dim,
                 hidden_dim=config.computed_expert_ffn_hidden_dim,
-                num_experts=config.num_experts,
-                top_k=config.moe_top_k,
+                num_experts=config.moe.num_experts,
+                top_k=config.moe.top_k,
                 activation=config.activation,
-                router_type=config.moe_router,
-                shared_experts=config.moe_shared_experts,
-                capacity_factor=config.moe_capacity_factor,
-                gradient_scale=config.moe_gradient_scale,
-                sequence_aux_loss_weight=config.moe_sequence_aux_loss_weight,
-                bias_schedule=config.moe_bias_schedule,
-                packed_experts=config.moe_packed_experts,
+                router_type=config.moe.router,
+                shared_experts=config.moe.shared_experts,
+                capacity_factor=config.moe.capacity_factor,
+                gradient_scale=config.moe.gradient_scale,
+                sequence_aux_loss_weight=config.moe.sequence_aux_loss_weight,
+                bias_schedule=config.moe.bias_schedule,
+                packed_experts=config.moe.packed_experts,
             )
         else:
             self.mlp = build_mlp(

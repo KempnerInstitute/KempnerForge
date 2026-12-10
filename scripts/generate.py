@@ -46,7 +46,7 @@ def _load_model(config, device, dtype):
 
     A checkpoint whose MoE layers hold fewer experts than the model, as one saved with
     expert parallelism before each rank's experts were saved under their global index,
-    or hold them in the other expert layout (``model.moe_packed_experts``), is refused (see
+    or hold them in the other expert layout (``model.moe.packed_experts``), is refused (see
     ``check_saved_experts``). A checkpoint that predates a derived
     buffer, such as the sigmoid router's FP32 masters, loads with the buffer derived
     from the loaded state (see ``drop_derived_model_keys``).

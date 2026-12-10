@@ -85,7 +85,7 @@ def estimate_model_flops_per_token(config: ModelConfig, seq_len: int | None = No
 
     Uses the PaLM paper approximation: ``6*P + 12*L*D*S``
 
-    For MoE: uses active params, ``moe_top_k`` routed plus ``moe_shared_experts``
+    For MoE: uses active params, ``moe.top_k`` routed plus ``moe.shared_experts``
     shared experts per MoE layer (not all experts), each at the expert FFN width
     ``computed_expert_ffn_hidden_dim``; dense layers keep the dense FFN width.
     Excludes embedding (table lookup, not matmul). Includes output projection.
@@ -93,7 +93,7 @@ def estimate_model_flops_per_token(config: ModelConfig, seq_len: int | None = No
     GQA internally, so the hardware performs full attention compute. Under
     ``config.sliding_window`` it counts ``min(S, sliding_window)`` positions for
     ``S``, the most keys a query attends to.
-    Router FLOPS (dim × num_experts) are intentionally omitted — negligible.
+    Router FLOPS (dim × moe.num_experts) are intentionally omitted — negligible.
     Each MLP, dense or expert, counts ``config.mlp_matrices`` weight matrices.
 
     Args:
@@ -143,12 +143,12 @@ def _moe_flops_per_token(config: ModelConfig, seq_len: int) -> int:
     mlp_params = config.mlp_matrices * config.dim * config.computed_ffn_hidden_dim
     expert_mlp_params = config.mlp_matrices * config.dim * config.computed_expert_ffn_hidden_dim
 
-    n_moe_layers = sum(1 for i in range(config.n_layers) if (i + 1) % config.moe_frequency == 0)
+    n_moe_layers = sum(1 for i in range(config.n_layers) if (i + 1) % config.moe.frequency == 0)
     n_dense_layers = config.n_layers - n_moe_layers
 
     dense_active = n_dense_layers * (attn_params + mlp_params)
-    routed_mlp = config.moe_top_k * expert_mlp_params
-    shared_mlp = config.moe_shared_experts * expert_mlp_params
+    routed_mlp = config.moe.top_k * expert_mlp_params
+    shared_mlp = config.moe.shared_experts * expert_mlp_params
     moe_active = n_moe_layers * (attn_params + routed_mlp + shared_mlp)
 
     output_params = config.vocab_size * config.dim

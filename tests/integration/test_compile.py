@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from kempnerforge.config.model import FLEX_BLOCK_SIZE
-from kempnerforge.config.schema import ActivationCheckpointing, ModelConfig
+from kempnerforge.config.schema import ActivationCheckpointing, ModelConfig, MoEConfig
 from kempnerforge.distributed.parallel import build_parallel_model
 from kempnerforge.model.router import SigmoidTopKRouter, SoftmaxTopKRouter
 from kempnerforge.model.transformer import Transformer
@@ -314,10 +314,7 @@ class TestCompiledMoECheckpointing:
             n_heads=2,
             vocab_size=256,
             max_seq_len=64,
-            num_experts=4,
-            moe_top_k=2,
-            moe_router=router,
-            moe_router_z_loss_weight=0.001,
+            moe=MoEConfig(num_experts=4, top_k=2, router=router, router_z_loss_weight=0.001),
         )
         device = torch.device("cuda")
         runs = []

@@ -18,7 +18,7 @@ import pytest
 import torch
 
 from kempnerforge.config.adapter import AdapterConfig
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import (
     CrossAttentionConfig,
@@ -337,9 +337,7 @@ class TestFreezeStageHook:
                 n_kv_heads=2,
                 vocab_size=256,
                 max_seq_len=128,
-                num_experts=4,
-                moe_top_k=2,
-                moe_frequency=2,
+                moe=MoEConfig(num_experts=4, top_k=2, frequency=2),
             ),
             VisionEncoderConfig(type="random", feature_dim=96, num_tokens=8),
             AdapterConfig(),

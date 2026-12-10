@@ -26,7 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from kempnerforge.config.adapter import AdapterConfig
-from kempnerforge.config.schema import ModelConfig
+from kempnerforge.config.schema import ModelConfig, MoEConfig
 from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import MoMaConfig, MoTConfig, VLMConfig
 from kempnerforge.distributed.parallel import build_parallel_model
@@ -66,7 +66,7 @@ def _config(
 
 
 def test_mot_finegrained_experts():
-    """MoT MoE experts honor moe_expert_ffn_multiplier (fine-grained)."""
+    """MoT MoE experts honor moe.expert_ffn_multiplier (fine-grained)."""
     from kempnerforge.model.moe import MoEMLP
 
     cfg = ModelConfig(
@@ -75,10 +75,7 @@ def test_mot_finegrained_experts():
         n_heads=4,
         vocab_size=128,
         max_seq_len=64,
-        num_experts=4,
-        moe_top_k=2,
-        moe_frequency=1,
-        moe_expert_ffn_multiplier=0.5,
+        moe=MoEConfig(num_experts=4, top_k=2, frequency=1, expert_ffn_multiplier=0.5),
     )
     block = MoTBlock(cfg, modalities=("image", "text"), layer_idx=0)
     moe = block.mlp["text"]
@@ -94,10 +91,7 @@ def test_mot_shared_experts_are_n_times_as_wide():
         n_heads=4,
         vocab_size=128,
         max_seq_len=64,
-        num_experts=4,
-        moe_top_k=2,
-        moe_shared_experts=3,
-        moe_expert_ffn_multiplier=0.5,
+        moe=MoEConfig(num_experts=4, top_k=2, shared_experts=3, expert_ffn_multiplier=0.5),
     )
     block = MoTBlock(cfg, modalities=("image", "text"), layer_idx=0)
     for modality in ("image", "text"):
@@ -663,10 +657,7 @@ def _mot_moe(router: str = "softmax_topk") -> Transformer:
     """MoT with 4 experts, top-2, in layers 1 and 3: four routers, one per layer and modality."""
     return _build_vlm(
         MoTConfig(max_text_len=32),
-        num_experts=4,
-        moe_top_k=2,
-        moe_frequency=2,
-        moe_router=router,
+        moe=MoEConfig(num_experts=4, top_k=2, frequency=2, router=router),
     )
 
 
@@ -758,9 +749,7 @@ class TestMoTMoEAccessors:
             n_heads=4,
             vocab_size=256,
             max_seq_len=64,
-            num_experts=4,
-            moe_top_k=2,
-            moe_frequency=2,
+            moe=MoEConfig(num_experts=4, top_k=2, frequency=2),
         )
         model = Transformer(cfg)
         model(torch.randint(0, 256, (2, 16)))

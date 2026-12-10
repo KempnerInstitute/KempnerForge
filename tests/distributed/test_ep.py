@@ -20,7 +20,7 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor
 
 from kempnerforge.checkpoint.manager import CheckpointManager
-from kempnerforge.config.schema import CheckpointConfig, ModelConfig
+from kempnerforge.config.schema import CheckpointConfig, ModelConfig, MoEConfig
 from kempnerforge.distributed.expert_parallel import apply_expert_parallel
 from kempnerforge.distributed.parallel import apply_fsdp2, build_parallel_model, default_mp_policy
 from kempnerforge.model.moe import MoEMLP
@@ -33,8 +33,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 _BASE = dict(dim=128, n_layers=2, n_heads=4, n_kv_heads=2, vocab_size=512, max_seq_len=32)
-EP_CONFIG = ModelConfig(**_BASE, num_experts=4, moe_top_k=2)
-EP_CONFIG_PACKED = ModelConfig(**_BASE, num_experts=4, moe_top_k=2, moe_packed_experts=True)
+EP_CONFIG = ModelConfig(**_BASE, moe=MoEConfig(num_experts=4, top_k=2))
+EP_CONFIG_PACKED = ModelConfig(**_BASE, moe=MoEConfig(num_experts=4, top_k=2, packed_experts=True))
 
 
 @pytest.fixture
@@ -66,7 +66,7 @@ class TestEPApply:
         apply_expert_parallel(model, ep_only_mesh)
 
         ep_size = ep_only_mesh["ep"].size()
-        expected_local = EP_CONFIG.num_experts // ep_size
+        expected_local = EP_CONFIG.moe.num_experts // ep_size
 
         for layer in model.layers.values():
             if isinstance(layer.mlp, MoEMLP):
@@ -81,7 +81,7 @@ class TestEPApply:
 
         ep_rank = ep_only_mesh["ep"].get_local_rank()
         ep_size = ep_only_mesh["ep"].size()
-        experts_per_rank = EP_CONFIG.num_experts // ep_size
+        experts_per_rank = EP_CONFIG.moe.num_experts // ep_size
 
         for layer in model.layers.values():
             if isinstance(layer.mlp, MoEMLP):
@@ -109,7 +109,7 @@ class TestEPApply:
 
         for layer in model.layers.values():
             if isinstance(layer.mlp, MoEMLP):
-                assert len(layer.mlp.experts) == EP_CONFIG.num_experts
+                assert len(layer.mlp.experts) == EP_CONFIG.moe.num_experts
                 assert layer.mlp.ep_world_size == 1
 
 
@@ -232,7 +232,7 @@ class TestEPPacked:
         apply_expert_parallel(model, ep_only_mesh)
 
         ep_size = ep_only_mesh["ep"].size()
-        experts_per_rank = EP_CONFIG_PACKED.num_experts // ep_size
+        experts_per_rank = EP_CONFIG_PACKED.moe.num_experts // ep_size
 
         for layer in model.layers.values():
             if isinstance(layer.mlp, MoEMLP):
@@ -329,15 +329,15 @@ class TestEPCheckpoint:
         index = dcp.FileSystemReader(f"{shared_tmp_dir}/step_1").read_metadata()
         for layer in range(config.n_layers):
             prefix = f"model.layers.{layer}.mlp"
-            if config.moe_packed_experts:
-                assert index.state_dict_metadata[f"{prefix}.up_w"].size[0] == config.num_experts
+            if config.moe.packed_experts:
+                assert index.state_dict_metadata[f"{prefix}.up_w"].size[0] == config.moe.num_experts
             else:
                 held = {
                     int(key.split(".")[5])
                     for key in index.state_dict_metadata
                     if key.startswith(f"{prefix}.experts.")
                 }
-                assert held == set(range(config.num_experts))
+                assert held == set(range(config.moe.num_experts))
 
         resumed, resumed_optimizer = build(seed=1)
         CheckpointManager(ckpt, resumed, resumed_optimizer).load()
@@ -401,11 +401,13 @@ class TestEPCopiesStayEqual:
             n_kv_heads=8,
             vocab_size=8192,
             max_seq_len=DRIFT_SEQ,
-            num_experts=8,
-            moe_top_k=2,
-            moe_shared_experts=1,
-            moe_packed_experts=packed,
-            moe_router_z_loss_weight=1e-3,
+            moe=MoEConfig(
+                num_experts=8,
+                top_k=2,
+                shared_experts=1,
+                packed_experts=packed,
+                router_z_loss_weight=1e-3,
+            ),
         )
         torch.manual_seed(0)
         model = build_parallel_model(

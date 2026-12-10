@@ -33,6 +33,7 @@ from kempnerforge.config.schema import (
     CheckpointConfig,
     DynamicCheckpointWindow,
     ModelConfig,
+    MoEConfig,
     OptimizerConfig,
 )
 from kempnerforge.model.transformer import Transformer
@@ -4693,7 +4694,9 @@ class TestMuonResume:
 
     DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     MODEL_CONFIG = ModelConfig(dim=64, n_layers=2, n_heads=2, vocab_size=4096, max_seq_len=64)
-    PACKED_MOE = dataclasses.replace(MODEL_CONFIG, num_experts=4, moe_packed_experts=True)
+    PACKED_MOE = dataclasses.replace(
+        MODEL_CONFIG, moe=MoEConfig(num_experts=4, packed_experts=True)
+    )
 
     def _build(self, seed, **overrides):
         torch.manual_seed(seed)
@@ -4881,7 +4884,12 @@ class TestMuonResume:
         from kempnerforge.checkpoint.manager import CheckpointManager
 
         config = ModelConfig(
-            dim=64, n_layers=1, n_heads=2, vocab_size=256, max_seq_len=64, num_experts=4
+            dim=64,
+            n_layers=1,
+            n_heads=2,
+            vocab_size=256,
+            max_seq_len=64,
+            moe=MoEConfig(num_experts=4),
         )
         model = Transformer(config).to(self.DEVICE)
         opt = build_optimizer(model, OptimizerConfig(name="muon", lr=1e-3, fused=False))
@@ -5382,7 +5390,12 @@ class TestOptimizerTypeChangeOnResume:
         """
         torch.manual_seed(4)
         config = ModelConfig(
-            dim=16, n_layers=1, n_heads=2, vocab_size=32, max_seq_len=16, num_experts=4
+            dim=16,
+            n_layers=1,
+            n_heads=2,
+            vocab_size=32,
+            max_seq_len=16,
+            moe=MoEConfig(num_experts=4),
         )
         model = Transformer(config)
         start = 0 if rank is None else 2 * rank

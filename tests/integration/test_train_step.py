@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from kempnerforge.config.schema import ModelConfig, OptimizerConfig
+from kempnerforge.config.schema import ModelConfig, MoEConfig, OptimizerConfig
 from kempnerforge.model.moe import MoEMLP
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.optimizer import build_optimizer
@@ -25,13 +25,15 @@ MOE_SIGMOID_CONFIG = ModelConfig(
     n_heads=2,
     vocab_size=256,
     max_seq_len=64,
-    num_experts=4,
-    moe_top_k=2,
-    moe_router="sigmoid_topk",
-    moe_sequence_aux_loss_weight=0.01,
-    moe_gradient_scale=True,
-    moe_bias_schedule="cosine_decay",
-    moe_aux_loss_weight=0.01,
+    moe=MoEConfig(
+        num_experts=4,
+        top_k=2,
+        router="sigmoid_topk",
+        sequence_aux_loss_weight=0.01,
+        gradient_scale=True,
+        bias_schedule="cosine_decay",
+        aux_loss_weight=0.01,
+    ),
 )
 
 
@@ -175,7 +177,7 @@ class TestMoESigmoidTrainStep:
         aux_loss = model.get_moe_aux_loss()
         assert aux_loss.item() > 0, "Sigmoid sequence aux loss should be > 0"
 
-        total_loss = loss + MOE_SIGMOID_CONFIG.moe_aux_loss_weight * aux_loss
+        total_loss = loss + MOE_SIGMOID_CONFIG.moe.aux_loss_weight * aux_loss
         total_loss.backward()
         optimizer.step()
         optimizer.zero_grad()
@@ -193,7 +195,7 @@ class TestMoESigmoidTrainStep:
         logits = model(tokens)
         loss = F.cross_entropy(logits.view(-1, logits.size(-1)), labels.view(-1))
         aux_loss = model.get_moe_aux_loss()
-        total_loss = loss + MOE_SIGMOID_CONFIG.moe_aux_loss_weight * aux_loss
+        total_loss = loss + MOE_SIGMOID_CONFIG.moe.aux_loss_weight * aux_loss
         total_loss.backward()
 
         for name, param in model.named_parameters():
@@ -250,7 +252,7 @@ class TestMoESigmoidTrainStep:
             logits = model(tokens)
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), labels.view(-1))
             aux_loss = model.get_moe_aux_loss()
-            total = loss + mc.moe_aux_loss_weight * aux_loss
+            total = loss + mc.moe.aux_loss_weight * aux_loss
             total.backward()
             optimizer.step()
             optimizer.zero_grad()

@@ -347,7 +347,7 @@ tests/
    from kempnerforge.config.registry import registry
    registry.register("router", "my_router", _build_my_router)
    ```
-3. Wire it up via config — a string field selects the registered builder (e.g., `moe_router = "sigmoid_topk"`).
+3. Wire it up via config — a string field selects the registered builder (e.g., `router = "sigmoid_topk"` under `[model.moe]`).
 4. Add unit tests for shapes, dtypes, edge cases, and backward/gradient flow.
 5. If it changes distributed behavior, add distributed tests.
 

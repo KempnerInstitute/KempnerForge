@@ -19,7 +19,7 @@
 | kv_heads | 4 |
 | experts | 8 |
 | top_k | 2 |
-| moe_frequency | 1 (all layers MoE) |
+| moe.frequency | 1 (all layers MoE) |
 | router | softmax_topk |
 | ffn_hidden | auto (1.3x) |
 
