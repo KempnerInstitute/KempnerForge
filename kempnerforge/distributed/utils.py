@@ -310,7 +310,11 @@ def run_keeping_own_error(
 
 
 def agree_across_ranks(
-    error: BaseException | None, what: str, *, group: dist.ProcessGroup | None = None
+    error: BaseException | None,
+    what: str,
+    *,
+    group: dist.ProcessGroup | None = None,
+    device: torch.device | str = "cpu",
 ) -> None:
     """Barrier on ``group`` that raises on every rank if any rank's ``what`` failed.
 
@@ -323,11 +327,13 @@ def agree_across_ranks(
     re-raises its own, with the all-reduce's failure in a note, not chained to
     it, and a rank without one raises the all-reduce's failure with a note
     naming ``what`` (see ``run_keeping_own_error``). Without an initialized
-    process group, ``error`` is raised if set.
+    process group, ``error`` is raised if set. The flags are all-reduced on
+    ``device``, which ``group``'s backend must reduce on: the CPU for gloo, this
+    rank's GPU for NCCL.
     """
     failed: list[int] = []
     if dist.is_initialized():
-        flags = torch.zeros(dist.get_world_size(group), dtype=torch.int32)
+        flags = torch.zeros(dist.get_world_size(group), dtype=torch.int32, device=device)
         flags[dist.get_rank(group)] = int(error is not None)
         run_keeping_own_error(lambda: dist.all_reduce(flags, group=group), error, what)
         failed = flags.nonzero().flatten().tolist()

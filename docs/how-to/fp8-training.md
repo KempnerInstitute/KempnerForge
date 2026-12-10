@@ -225,6 +225,15 @@ is either excluded by name or has a dimension that is not a multiple of
 layers the shape check kept; make those dimensions multiples of 16, or
 train in bf16.
 
+**`ValueError: train.compute_precision='fp8' with pipeline parallelism (...) needs every stage to run some Linear in FP8`.**
+Under pipeline parallelism each stage must convert some `Linear`, and
+only the last stage holds the output head, which at `pp = 1` can be the
+one `Linear` that converts. Config validation builds each stage on the
+meta device and names the first one whose projections would all stay
+in bf16, with each one's shape on a rank. Make those dimensions
+multiples of 16 (times `distributed.tp` for a dimension tensor
+parallelism splits), or train in bf16.
+
 **`RuntimeError: torch._scaled_mm is only supported on CUDA devices with compute capability >= 9.0 or 8.9` in the first step.**
 The GPU is older than FP8 support (an A100 or older). FP8 does not fall
 back to bf16 matmuls there; train with `compute_precision = "bf16"` on

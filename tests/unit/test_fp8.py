@@ -16,7 +16,7 @@ from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tenso
 from kempnerforge.config.schema import ModelConfig, TrainConfig
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.runtime import PipelineBundle, RuntimeContext
-from tests.gloo_ranks import gloo_group, spawn
+from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, spawn, write_outcome
 
 
 class TestFP8Config:
@@ -76,6 +76,72 @@ class TestFP8Config:
             train=TrainConfig(compute_precision="fp8"),
             distributed=DistributedConfig(pp=2, dp_shard=2),
         ).validate(world_size=4)
+
+    @pytest.mark.parametrize(
+        ("overrides", "world", "kept"),
+        [
+            pytest.param(
+                [
+                    "--distributed.tp=2",
+                    "--model.dim=48",
+                    "--model.n_heads=6",
+                    "--model.n_kv_heads=6",
+                ],
+                4,
+                "layers.*.attention.q_proj (48x48, 24x48 per TP rank) x2",
+                id="tp2",
+            ),
+            pytest.param(
+                ["--model.dim=64", "--model.n_heads=4", "--model.head_dim_override=10"],
+                2,
+                "layers.*.attention.q_proj (40x64) x2",
+                id="tp1",
+            ),
+        ],
+    )
+    def test_fp8_with_pp_refuses_a_stage_that_converts_no_linear(self, overrides, world, kept):
+        """With FP8 and PP, a stage none of whose Linears would convert is refused, naming the
+        stage and the shapes, before any process group exists: its ranks alone would fail at
+        build. The debug model at pp = 2 has two blocks a stage, and only the last stage holds
+        the output head, which converts. ``training=False`` builds the whole model, so it
+        passes."""
+        from kempnerforge.config.loader import load_config
+
+        path = Path(__file__).resolve().parents[2] / "configs" / "train" / "debug.toml"
+        args = [
+            "--train.compute_precision=fp8",
+            "--distributed.pp=2",
+            "--distributed.dp_shard=1",
+            "--train.grad_accum_steps=2",
+            "--model.ffn_hidden_dim=40",
+            *overrides,
+        ]
+        config = load_config(path, cli_args=args)
+        with pytest.raises(ValueError) as refused:
+            config.validate(world_size=world)
+        message = str(refused.value)
+        assert "but stage 0 (blocks 0 to 1) would keep all 14 of its Linear layers" in message
+        assert kept in message, message
+        config.validate(world_size=world, training=False)
+
+    def test_fp8_with_pp_accepts_stages_that_each_convert_a_linear(self):
+        """The refused tp = 2 geometry with an MLP that splits into multiples of 16 validates:
+        every stage converts its MLP projections, and its attention stays in bf16."""
+        from kempnerforge.config.loader import load_config
+
+        path = Path(__file__).resolve().parents[2] / "configs" / "train" / "debug.toml"
+        args = [
+            "--train.compute_precision=fp8",
+            "--distributed.pp=2",
+            "--distributed.tp=2",
+            "--distributed.dp_shard=1",
+            "--train.grad_accum_steps=2",
+            "--model.dim=48",
+            "--model.n_heads=6",
+            "--model.n_kv_heads=6",
+            "--model.ffn_hidden_dim=64",
+        ]
+        load_config(path, cli_args=args).validate(world_size=4)
 
     def test_fp8_plus_fsdp_accepted(self):
         """FP8 + FSDP (no TP) should pass config validation."""
@@ -998,6 +1064,64 @@ class TestFloat8TensorParallelPipeline:
     )
     def test_trains_as_the_same_model_without_pipeline_stages(self, layout, ac, seed):
         spawn(_check_tp_pipeline, math.prod(PP_TP_LAYOUTS[layout]), layout, ac, seed)
+
+    @pytest.mark.timeout(360)
+    def test_a_stage_that_converts_no_linear_fails_the_build_on_every_rank(self, tmp_path):
+        """``build_model`` without ``JobConfig.validate``: stage 0's one block has no Linear
+        whose shard on a TP rank divides by 16, so ``apply_float8`` refuses it, while stage 1
+        converts its output head and builds. Every rank agrees on the stage build, so stage 1's
+        ranks raise too instead of waiting for stage 0 in the schedule. The ranks get 240 s to
+        start, 60 s to build and 60 s to exit; the 360 s timeout covers all three and the 5 s
+        grace period for stopping them."""
+        outcomes = run_to_outcomes(
+            _build_a_stage_that_converts_no_linear,
+            4,
+            (),
+            tmp_path / "outcomes",
+            part="the pipeline stage build",
+            part_s=60,
+        )
+        for rank in (0, 1):
+            assert outcomes[rank].startswith("ValueError: Float8 converted 0 of 7 Linear layers"), (
+                outcomes[rank]
+            )
+        for rank in (2, 3):
+            assert outcomes[rank] == (
+                "RuntimeError: Pipeline stage build failed on ranks [0, 1]"
+            ), outcomes[rank]
+
+
+def _build_a_stage_that_converts_no_linear(rank: int, world: int, port: int, out_dir: str) -> None:
+    from kempnerforge.config.schema import DistributedConfig, JobConfig
+    from kempnerforge.training.entry import build_model
+
+    config = JobConfig(
+        model=_tp_config(dim=48, n_heads=6, n_kv_heads=6, ffn_hidden_dim=40),
+        train=TrainConfig(
+            compute_precision="fp8",
+            batch_size=1,
+            seq_len=32,
+            grad_accum_steps=2,
+            compile_model=False,
+        ),
+        distributed=DistributedConfig(pp=2, dp_shard=1, tp=2),
+    )
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (2, 1, 2), mesh_dim_names=("pp", "dp_shard", "tp"))
+        runtime = RuntimeContext(
+            rank=rank,
+            local_rank=rank,
+            world_size=world,
+            device=torch.device("cpu"),
+            device_mesh=mesh,
+        )
+        mark(out_dir, rank)
+        try:
+            build_model(config, runtime, _cross_entropy)
+            outcome = "built"
+        except Exception as error:
+            outcome = f"{type(error).__name__}: {error}"
+        write_outcome(out_dir, rank, outcome)
 
 
 def _check_vlm_build(rank: int, world: int, port: int, arch: str) -> None:

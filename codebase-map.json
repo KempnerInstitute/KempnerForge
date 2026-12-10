@@ -1440,6 +1440,7 @@
         "_routing_contexts() -> (forward, recompute) contexts (the recompute takes the forward's aten.topk outputs and runs as a Recomputing)",
         "_RoutingCheckpointWrapper (CheckpointWrapper of a block holding an MoEMLP under full AC; runs eagerly under torch.compile)",
         "apply_float8(model, enable_fsdp_float8_all_gather=None, *, tp=1) (runs before TP; keeps a Linear in high precision unless both dims of its shard on each rank divide by 16; the FSDP2 float8 all-gather is on by default without TP and off with it)",
+        "float8_linear_counts(model, tp=1) -> (converted, total, kept) (apply_float8's filter on each Linear without converting, so it runs on a meta model; JobConfig.validate runs it on each pipeline stage)",
         "_keep_tied_head(model, filter_fn) -> filter (keeps an output head tied to the token embedding out of Float8 conversion)",
         "apply_fsdp2(model, device_mesh, mp_policy, reshard_after_forward) (text-only path; shares _fsdp_wrap_transformer_blocks with VLM)",
         "_apply_fsdp_vlm(wrapper, device_mesh, mp_policy, reshard_after_forward) (VLM-aware FSDP: inner Transformer per-block + adapter + encoder wrap unless no step of the run trains it)",
@@ -1575,7 +1576,7 @@
         "any_rank(flag, group) -> bool",
         "any_rank_each(flags, group) -> list[bool] (each flag reduced over the group, all in one MAX all-reduce)",
         "run_keeping_own_error(collective, error, what) (runs a collective every rank enters with the outcome of its part of what; if the collective itself fails, an interrupt included, a rank with an error still raises its own, with that failure in a note, and a rank without one raises the failure with a note naming what; agree_across_ranks and the checkpoint manager's own agreements run their collectives through it)",
-        "agree_across_ranks(error, what, *, group=None) (one all-reduce on group: a rank with an error re-raises it, the others raise naming the failed ranks; if the all-reduce itself fails, an interrupt included, a rank with an error still raises its own, with that failure in a note)"
+        "agree_across_ranks(error, what, *, group=None, device=\"cpu\") (one all-reduce on group, of flags on device: a rank with an error re-raises it, the others raise naming the failed ranks; if the all-reduce itself fails, an interrupt included, a rank with an error still raises its own, with that failure in a note; build_model agrees on each pipeline stage's build)"
       ],
       "tested_by": [
         "tests/unit/test_distributed.py::TestClipGradNorm",
@@ -2583,7 +2584,7 @@
       },
       "tests/unit/test_fp8.py": {
         "classes": [
-          "TestFP8Config(12)",
+          "TestFP8Config(14)",
           "TestApplyFloat8(5)",
           "TestFloat8Alignment(4)",
           "TestFloat8TensorParallelPlan(4)",
@@ -2591,10 +2592,10 @@
           "TestFloat8LocalShapes(4)",
           "TestFloat8AllGatherUnderTensorParallelism(2)",
           "TestFloat8TensorParallelTraining(1)",
-          "TestFloat8TensorParallelPipeline(1)",
+          "TestFloat8TensorParallelPipeline(2)",
           "TestFloat8TensorParallelVLM(1)"
         ],
-        "count": 39
+        "count": 42
       },
       "tests/unit/test_packing.py": {
         "classes": [

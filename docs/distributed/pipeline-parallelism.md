@@ -92,6 +92,14 @@ the TP degree, so the plan gives its projections torchao's float8 styles
 and the FSDP2 float8 all-gather stays off; a stage without TP converts
 once it is on the device, with that all-gather on (see
 [FP8 § Under tensor parallelism](fp8.md#under-tensor-parallelism)).
+Every stage must convert some `Linear`, which config validation checks
+(see
+[Validation rules § FP8 pipeline stages](../configuration/validation-rules.md#fp8-pipeline-stages)).
+
+Every rank agrees on its stage's build before any goes on
+(`agree_across_ranks`): a stage whose build raises, on its own ranks,
+makes every other rank raise a `RuntimeError` naming them, instead of
+leaving them to wait for it in the schedule.
 
 With `train.compile_model` (the default), `build_model` then compiles
 the stage in place with `model.compile()`, so it stays the FSDP2 module

@@ -784,6 +784,29 @@ batch's text tokens, a count that changes from batch to batch. With
 `data.hf_streaming`, the last batch of each pass over the stream can be
 short, so keep `train.seq_len` itself a multiple of 16 there.
 
+### FP8 pipeline stages
+
+```
+training && train.is_fp8 && distributed.pp > 1 && some stage converts no Linear  →  ValueError
+```
+
+`apply_float8` refuses a model none of whose `Linear`s converts, and under
+pipeline parallelism it runs on each stage alone: a stage that holds only
+blocks whose projections all stay in bf16 would raise on its own ranks at
+build, while the last stage, whose output head converts, built and
+waited for it. So `validate` builds each stage on the meta device, as
+`build_model` builds it, and runs `apply_float8`'s filter on it with the
+TP degree (`float8_linear_counts`). A stage runs tensor parallelism
+without sequence parallelism, so its attention and MLP projections split
+across the TP ranks, and the output head stays whole on the last stage.
+For example the debug model with `dim = 48`, 6 heads, 6 KV heads and
+`ffn_hidden_dim = 40` at `tp = 2, pp = 2` is refused: every projection's
+shard on a rank has a dimension of 20 or 24. At `pp = 1` the same model
+trains, since its output head converts. The error names the stage, its
+blocks and each `Linear` it would keep, with its shape on a rank.
+`validate(training=False)` skips the check: `scripts/eval.py` builds the
+whole model.
+
 ### MoE + PP
 
 ```

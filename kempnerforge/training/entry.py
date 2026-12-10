@@ -33,7 +33,7 @@ from kempnerforge.distributed.parallel import (
 )
 from kempnerforge.distributed.setup import destroy_distributed
 from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
-from kempnerforge.distributed.utils import get_dp_info
+from kempnerforge.distributed.utils import agree_across_ranks, get_dp_info
 from kempnerforge.metrics.logger import get_logger
 from kempnerforge.metrics.tracker import MetricsTracker
 from kempnerforge.model.masking import use_dynamic_flex_shapes
@@ -91,6 +91,12 @@ def build_model(
     reshards the stage once per step, after the last microbatch's backward, and
     reduce-scatters its gradients then, or after every microbatch's backward
     with ``train.grad_reduce_dtype = "bf16"``.
+
+    Every rank agrees on its stage's build before any goes on (``agree_across_ranks``).
+    A stage whose build raises, such as one ``apply_float8`` refuses because it would
+    convert no Linear, raises its error on its own ranks and a ``RuntimeError`` naming
+    them on every other rank, which would otherwise wait for it in the schedule.
+    ``JobConfig.validate`` refuses that FP8 geometry before any process group exists.
     """
     tc = config.train
     device = runtime.device
@@ -135,28 +141,35 @@ def build_model(
     pp_size = get_pp_size(device_mesh)
 
     tp_enabled_pp = "tp" in device_mesh.mesh_dim_names  # type: ignore[reportOperatorIssue]
-    if tp_enabled_pp:
-        with torch.device("meta"):
-            stage_mod = cast("Transformer", build_stage_module(config.model, pp_rank, pp_size))
-        if tc.is_fp8:
-            apply_float8(stage_mod, tp=device_mesh["tp"].size())
-        apply_tensor_parallel(stage_mod, device_mesh)
-        apply_ac(stage_mod, tc.activation_checkpointing)
-        apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
-        stage_mod.to_empty(device=device)
-        stage_mod.init_weights_and_freqs()
-        stage_mod.to(dtype=tc.master_dtype)
-    else:
-        stage_mod = cast(
-            "Transformer",
-            build_stage_module(config.model, pp_rank, pp_size).to(
-                device=device, dtype=tc.master_dtype
-            ),
-        )
-        if tc.is_fp8:
-            apply_float8(stage_mod)
-        apply_ac(stage_mod, tc.activation_checkpointing)
-        apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
+    stage_mod: Transformer | None = None
+    error: Exception | None = None
+    try:
+        if tp_enabled_pp:
+            with torch.device("meta"):
+                stage_mod = cast("Transformer", build_stage_module(config.model, pp_rank, pp_size))
+            if tc.is_fp8:
+                apply_float8(stage_mod, tp=device_mesh["tp"].size())
+            apply_tensor_parallel(stage_mod, device_mesh)
+            apply_ac(stage_mod, tc.activation_checkpointing)
+            apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
+            stage_mod.to_empty(device=device)
+            stage_mod.init_weights_and_freqs()
+            stage_mod.to(dtype=tc.master_dtype)
+        else:
+            stage_mod = cast(
+                "Transformer",
+                build_stage_module(config.model, pp_rank, pp_size).to(
+                    device=device, dtype=tc.master_dtype
+                ),
+            )
+            if tc.is_fp8:
+                apply_float8(stage_mod)
+            apply_ac(stage_mod, tc.activation_checkpointing)
+            apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
+    except Exception as exc:
+        error = exc
+    agree_across_ranks(error, "Pipeline stage build", device=device)
+    assert stage_mod is not None
 
     model: torch.nn.Module = stage_mod
     if tc.compile_model:

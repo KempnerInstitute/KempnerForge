@@ -170,7 +170,11 @@ TP degree, before `apply_tensor_parallel` (see
 [Pipeline parallelism § Application order with PP](pipeline-parallelism.md#application-order-with-pp)).
 A stage runs TP without SequenceParallel, so its activations stay
 replicated between blocks, and its output head stays whole on every TP
-rank, in float8 when both of its dimensions are multiples of 16.
+rank, in float8 when both of its dimensions are multiples of 16. Each
+stage must convert some `Linear`: config validation builds the stages on
+the meta device and refuses a geometry in which one would keep all of
+its projections in bf16 (see
+[Validation rules § FP8 pipeline stages](../configuration/validation-rules.md#fp8-pipeline-stages)).
 
 On gloo CPU ranks, computing in fp32 with oneDNN off, a pipeline of two
 such stages (`pp = 2, tp = 2`, and `pp = 2, dp_shard = 2, tp = 2` with
