@@ -40,7 +40,7 @@ internet access (~1 Gbps vs. ~100 Gbps on login nodes), so it’s best to pre-ca
 python -c "from transformers import AutoTokenizer; AutoTokenizer.from_pretrained('gpt2')"
 ```
 
-Cached under `~/.cache/huggingface/`. See
+Cached under `~/.cache/huggingface/`, or under `HF_HOME` when it is set. See
 [Prepare tokenized data § Cache the tokenizer first](prepare-tokenized-data.md#cache-the-tokenizer-first).
 
 ## 3. Single-GPU sanity check

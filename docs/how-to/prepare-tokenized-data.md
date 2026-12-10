@@ -146,6 +146,12 @@ run picks it up transparently. See
 [`configs/train/hf_wikitext.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/hf_wikitext.toml)
 for the full HF-streaming reference config.
 
+To keep the cache somewhere else, for example when the home directory
+is small, export `HF_HOME` pointing at a directory the compute nodes
+can also read, both where you cache the tokenizer and in the run's
+environment. The Hugging Face libraries read it in every process, and
+datasets and vision encoders are cached there too.
+
 ### Non-streaming (eager) HF loading
 
 `hf_streaming = false` switches to `HuggingFaceDataset`, which

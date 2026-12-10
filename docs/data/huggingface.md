@@ -162,7 +162,8 @@ until the process-group timeout.
 ## Limitations
 
 - Eager mode re-tokenizes on every process start; no tokenized cache
-  beyond the HF `~/.cache/huggingface/` layer.
+  beyond the HF cache layer (`~/.cache/huggingface/`, or `HF_HOME`
+  when it is set).
 - Streaming resumes by replaying: it reads and tokenizes the consumed
   part of the pass again, and needs the saved data-parallel size, batch
   size, `num_workers` and stream settings.
