@@ -135,3 +135,6 @@ overrides if you want per-array-task config variants.
 - [`scripts/slurm/7b_requeue.sh`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/slurm/7b_requeue.sh)
   — the reference launch script that sets the SLURM env these helpers
   read.
+- [Resubmitting a preempted run](supervisor.md): the supervisor that
+  submits a preempted job again, possibly on fewer nodes, and resumes it
+  through `resolve_resume_path`.

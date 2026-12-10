@@ -15,12 +15,15 @@ from kempnerforge.resilience.health import (
     check_nccl_health,
 )
 from kempnerforge.resilience.signal_handler import ShutdownHandler, resolve_shutdown_timeouts
+from kempnerforge.resilience.supervisor import Supervisor, SupervisorResult
 
 __all__ = [
     "NaNDetector",
     "NaNState",
     "SLURMInfo",
     "ShutdownHandler",
+    "Supervisor",
+    "SupervisorResult",
     "check_gpu_health",
     "check_nccl_health",
     "get_slurm_info",
