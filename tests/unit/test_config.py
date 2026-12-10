@@ -1383,6 +1383,18 @@ class TestJobConfig:
             train=TrainConfig(nan_rollback_depth=3), checkpoint=CheckpointConfig(keep_last_n=2)
         )
 
+    def test_validate_refuses_a_keep_last_n_lowered_after_the_build(self):
+        """``validate`` checks the rollback settings again, so a config changed after it was
+        built is refused too."""
+        config = JobConfig(
+            train=TrainConfig(nan_max_rollbacks=1, nan_rollback_depth=3),
+            checkpoint=CheckpointConfig(keep_last_n=3),
+        )
+        config.validate(world_size=1)
+        config.checkpoint.keep_last_n = 2
+        with pytest.raises(ValueError, match="checkpoint.keep_last_n = 2 keeps only the newest 2"):
+            config.validate(world_size=1)
+
     def test_rollbacks_with_a_vlm_freeze_schedule_are_refused(self):
         from kempnerforge.config.vlm import FreezeSpec, FreezeStage
 

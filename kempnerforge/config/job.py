@@ -227,6 +227,8 @@ class JobConfig:
         With ``train.nan_max_rollbacks`` set, ``train.nan_rollback_depth`` may not exceed a
         positive ``checkpoint.keep_last_n``, which would prune the checkpoint it names, and a VLM
         run may have no ``vlm.freeze_schedule``, whose stages a rollback does not undo.
+        ``__post_init__`` runs this, and ``validate`` again for a config changed after it was
+        built.
         """
         tc = self.train
         if not tc.nan_max_rollbacks:
@@ -425,6 +427,7 @@ class JobConfig:
         self.distributed.validate_world_size(world_size)
         self._check_model_type()
         self._check_sliding_window()
+        self._check_nan_rollbacks()
 
         if self.train.seq_len > self.model.max_seq_len:
             raise ValueError(
