@@ -15,7 +15,7 @@ config.validate(world_size=1)
 
 `validate(world_size)` enforces cross-section rules that a single
 dataclass can't check on its own (e.g. parallelism factors × world size,
-`tie_embeddings` vs PP, FP8 vs TP with PP, MoE vs PP). `JobConfig.__post_init__`
+`tie_embeddings` vs PP, FP8 geometry, MoE vs PP). `JobConfig.__post_init__`
 checks others when the config loads (e.g. `[video]` needs `[vlm]`, and the
 limits of VLM packing).
 

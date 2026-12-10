@@ -171,10 +171,10 @@ TP degree, before `apply_tensor_parallel` (see
 A stage runs TP without SequenceParallel, so its activations stay
 replicated between blocks, and its output head stays whole on every TP
 rank, in float8 when both of its dimensions are multiples of 16. On gloo
-CPU ranks, a pipeline of two such stages (`pp = 2, tp = 2`, and
-`pp = 2, dp_shard = 2, tp = 2` with full activation checkpointing) trains
-as the unsharded float8 model does: the same loss at each of three steps,
-to within 1e-4.
+CPU ranks, computing in fp32 with oneDNN off, a pipeline of two such
+stages (`pp = 2, tp = 2`, and `pp = 2, dp_shard = 2, tp = 2` with full
+activation checkpointing) trains as the unsharded float8 model does: the
+same loss at each of three steps, to within 1e-4.
 
 ## Application order
 
