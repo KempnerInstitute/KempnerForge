@@ -357,6 +357,43 @@ class TestTrainConfig:
         with pytest.raises(ValueError, match="not in allowed Literal"):
             load_config(str(toml), cli_args=[])
 
+    def test_nan_rollback_defaults_never_roll_back(self) -> None:
+        """A config that sets none of the rollback fields, as every config before them, stops
+        at nan_max_consecutive as it did."""
+        for t in (TrainConfig(), load_config("configs/train/debug.toml", cli_args=[]).train):
+            settings = (t.nan_max_rollbacks, t.nan_rollback_depth, t.nan_rollback_lr_factor)
+            assert settings == (0, 1, 0.5)
+
+    def test_nan_rollbacks_from_toml(self, tmp_path: Path) -> None:
+        toml = tmp_path / "rollback.toml"
+        toml.write_text(
+            "[train]\nnan_max_rollbacks = 3\nnan_rollback_depth = 2\n"
+            "nan_rollback_lr_factor = 0.25\n"
+        )
+        t = load_config(str(toml), cli_args=[]).train
+        assert (t.nan_max_rollbacks, t.nan_rollback_depth, t.nan_rollback_lr_factor) == (3, 2, 0.25)
+
+    @pytest.mark.parametrize(
+        ("setting", "message"),
+        [
+            ({"nan_max_rollbacks": -1}, "nan_max_rollbacks must be >= 0"),
+            ({"nan_rollback_depth": 0}, "nan_rollback_depth must be positive"),
+            ({"nan_rollback_lr_factor": 0.0}, r"nan_rollback_lr_factor must be in \(0, 1\]"),
+            ({"nan_rollback_lr_factor": 1.5}, r"nan_rollback_lr_factor must be in \(0, 1\]"),
+            ({"nan_rollback_lr_factor": math.nan}, r"nan_rollback_lr_factor must be in \(0, 1\]"),
+        ],
+        ids=["negative-rollbacks", "zero-depth", "zero-factor", "factor-above-1", "nan-factor"],
+    )
+    def test_rejects_an_invalid_rollback_setting(self, setting: dict, message: str) -> None:
+        with pytest.raises(ValueError, match=message):
+            TrainConfig(**setting)
+
+    def test_rollbacks_with_nan_action_raise_are_refused(self) -> None:
+        """``"raise"`` raises at the first NaN step, before any rollback could run."""
+        with pytest.raises(ValueError, match="has no effect with nan_action='raise'"):
+            TrainConfig(nan_action="raise", nan_max_rollbacks=1)
+        assert TrainConfig(nan_action="raise").nan_max_rollbacks == 0
+
 
 class TestOptimizerConfig:
     def test_defaults(self):
@@ -1333,6 +1370,30 @@ class TestJobConfig:
             train=TrainConfig(seq_len=600),
         )
         config.validate(world_size=1)
+
+    def test_a_rollback_depth_past_keep_last_n_is_refused(self):
+        """Retention would remove the checkpoint the depth names; keeping every checkpoint, or
+        never rolling back, leaves nothing to refuse."""
+        rollbacks = TrainConfig(nan_max_rollbacks=1, nan_rollback_depth=3)
+        with pytest.raises(ValueError, match="checkpoint.keep_last_n = 2 keeps only the newest 2"):
+            JobConfig(train=rollbacks, checkpoint=CheckpointConfig(keep_last_n=2))
+        JobConfig(train=rollbacks, checkpoint=CheckpointConfig(keep_last_n=3))
+        JobConfig(train=rollbacks, checkpoint=CheckpointConfig(keep_last_n=0))
+        JobConfig(
+            train=TrainConfig(nan_rollback_depth=3), checkpoint=CheckpointConfig(keep_last_n=2)
+        )
+
+    def test_rollbacks_with_a_vlm_freeze_schedule_are_refused(self):
+        from kempnerforge.config.vlm import FreezeSpec, FreezeStage
+
+        stage = FreezeStage(start_step=10, specs=(FreezeSpec("adapter"),))
+        sections = {
+            "vision_encoder": VisionEncoderConfig(type="random", num_tokens=16),
+            "vlm": VLMConfig(max_text_len=64, freeze_schedule=[stage]),
+        }
+        with pytest.raises(ValueError, match="not supported with vlm.freeze_schedule"):
+            JobConfig(train=TrainConfig(nan_max_rollbacks=1), **sections)
+        JobConfig(train=TrainConfig(), **sections)
 
 
 def _vlm_job(

@@ -217,8 +217,35 @@ class JobConfig:
                 f"got {self.train.seq_len}. Use attention_backend='sdpa' for shorter sequences."
             )
 
+        self._check_nan_rollbacks()
         self._check_model_type()
         self._check_sliding_window()
+
+    def _check_nan_rollbacks(self) -> None:
+        """Refuse automatic NaN rollbacks that retention or a freeze schedule would break.
+
+        With ``train.nan_max_rollbacks`` set, ``train.nan_rollback_depth`` may not exceed a
+        positive ``checkpoint.keep_last_n``, which would prune the checkpoint it names, and a VLM
+        run may have no ``vlm.freeze_schedule``, whose stages a rollback does not undo.
+        """
+        tc = self.train
+        if not tc.nan_max_rollbacks:
+            return
+        keep = self.checkpoint.keep_last_n
+        if 0 < keep < tc.nan_rollback_depth:
+            raise ValueError(
+                f"train.nan_rollback_depth = {tc.nan_rollback_depth} rolls back to the "
+                f"checkpoint {tc.nan_rollback_depth - 1} before the newest, but "
+                f"checkpoint.keep_last_n = {keep} keeps only the newest {keep}. Raise "
+                f"keep_last_n to at least {tc.nan_rollback_depth}, or set it to 0 to keep every "
+                "checkpoint."
+            )
+        if self.vlm is not None and self.vlm.freeze_schedule:
+            raise ValueError(
+                "train.nan_max_rollbacks is not supported with vlm.freeze_schedule: a rollback "
+                "to a checkpoint saved before a freeze stage would not undo the stage. Set "
+                "nan_max_rollbacks to 0."
+            )
 
     def _check_sliding_window(self) -> None:
         """Refuse ``model.sliding_window`` on a VLM run.

@@ -11,9 +11,11 @@ than another branch inside the loop.
 from __future__ import annotations
 
 import contextlib
+import json
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -45,7 +47,12 @@ from kempnerforge.model.vlm import inner_transformer
 from kempnerforge.profiling.profiler import print_profiler_summary
 from kempnerforge.resilience.health import NaNDetector, check_nccl_health, params_are_finite
 from kempnerforge.resilience.signal_handler import ShutdownHandler
-from kempnerforge.training.data_pipeline import DataPipeline, PhaseState, advance_phases
+from kempnerforge.training.data_pipeline import (
+    DataPipeline,
+    PhaseState,
+    advance_phases,
+    build_phase_state,
+)
 from kempnerforge.training.eval import run_eval
 from kempnerforge.training.freeze import apply_freeze_specs, freeze_meta_at_step
 from kempnerforge.training.grad import maybe_no_sync
@@ -192,6 +199,8 @@ class TrainingSession:
 
     ``documents_seen`` counts the documents a VLM run trained on over the data-parallel
     ranks, from the checkpoint it resumed; it stays None while the step body reports none.
+    ``nan_rollbacks`` counts the rollbacks ``train.nan_max_rollbacks`` allows that the run
+    has made, from the checkpoint it resumed (see ``run_training_loop``).
     """
 
     config: JobConfig
@@ -214,6 +223,7 @@ class TrainingSession:
     autocast_dtype: torch.dtype | None = None
     control_group: Any | None = field(default=None, repr=False)
     documents_seen: int | None = None
+    nan_rollbacks: int = 0
     _batch_stream: BatchStream | None = field(default=None, init=False, repr=False)
     _dp_groups: tuple | None = field(default=None, init=False, repr=False)
     _vote_seconds: float = field(default=0.0, init=False, repr=False)
@@ -715,6 +725,7 @@ def checkpoint_extra(
     phases: PhaseState,
     documents_seen: int | None = None,
     consecutive_nans: int = 0,
+    nan_rollbacks: int = 0,
 ) -> dict:
     """Metadata saved alongside every checkpoint so a resume is exact.
 
@@ -725,6 +736,8 @@ def checkpoint_extra(
     ``consecutive_nans``, the NaN detector's count of NaN steps in a row, is saved
     when it is not zero, for the resumed run to count on from, so it stops at the
     step the uninterrupted run stops at; a checkpoint without it resumes at zero.
+    ``nan_rollbacks``, the rollbacks the run has made, is saved the same way, so a
+    resumed run makes no more than ``train.nan_max_rollbacks`` in all.
     """
     extra: dict = {"phase_idx": phases.next_idx} if phases.phases else {}
     extra["plugins"] = list(config.plugins)
@@ -732,6 +745,8 @@ def checkpoint_extra(
         extra["documents_seen"] = documents_seen
     if consecutive_nans:
         extra["consecutive_nans"] = consecutive_nans
+    if nan_rollbacks:
+        extra["nan_rollbacks"] = nan_rollbacks
     if config.metrics.wandb_run_id:
         extra["wandb_run_id"] = config.metrics.wandb_run_id
     if config.metrics.mlflow_run_id:
@@ -1033,9 +1048,135 @@ def _shutdown_if_requested(
                     session.phases,
                     session.documents_seen,
                     consecutive_nans=session.nan_detector.state.consecutive_nans,
+                    nan_rollbacks=session.nan_rollbacks,
                 ),
             )
     return True
+
+
+def _reset_phases(session: TrainingSession, step: int) -> None:
+    """Make the data phase active at ``step`` the session's, as a resume at ``step`` starts it.
+
+    ``build_phase_state`` applies each phase that starts at or before ``step``. When none
+    does, the mixture sampler first gets back the weights it was built with, so a rollback
+    to before the first phase does not keep that phase's weights.
+    """
+    config, data = session.config, session.data
+    mixture, sampler = data.mixture_dataset, data.mixture_sampler
+    phases = session.phases.phases
+    before_every_phase = all(phase.start_step > step for phase in phases)
+    if phases and before_every_phase and mixture is not None and sampler is not None:
+        sampler.update_weights(
+            [data.mixture_weights[name] for name in mixture.dataset_names],
+            temperature=config.data.mix_temperature,
+        )
+    session.phases = build_phase_state(config, data, step)
+
+
+def _cut_learning_rates(session: TrainingSession, factor: float) -> None:
+    """Multiply the scheduler's base rates, and each param group's ``lr``, by ``factor``.
+
+    Each group's ``initial_lr`` is set to its new base rate, as a resume sets it, so Muon's
+    AdamW fallback reads the same rates before and after a resume. The schedule multiplies
+    the base rates by its factor at every step, so the cut lowers every later rate by
+    ``factor`` too, and the next checkpoint saves the cut base rates with the scheduler.
+    """
+    if factor == 1.0:
+        return
+    scheduler = session.scheduler
+    scheduler.base_lrs = [rate * factor for rate in scheduler.base_lrs]
+    for group, base in zip(session.optimizer.param_groups, scheduler.base_lrs, strict=True):
+        group["initial_lr"] = base
+        group["lr"] *= factor
+
+
+def _roll_back(session: TrainingSession, step: int) -> tuple[int, int] | None:
+    """Roll the run back to an earlier checkpoint, on ``rollback_recommended`` at ``step``.
+
+    Every rank calls this at the same step, as the loop agrees beforehand. With a rollback of
+    ``train.nan_max_rollbacks`` left, the pending async save is drained, and
+    ``CheckpointManager.rewind`` picks the ``train.nan_rollback_depth``-th newest complete
+    checkpoint at or before ``step``, points `latest` at it and moves the newer ones aside.
+    The checkpoint is then loaded as an auto-resume loads it: model, optimizer, scheduler,
+    each rank's RNG streams and the data position. The data phase of its step and the rate a
+    resume starts at follow, and the base rates are then multiplied by
+    ``train.nan_rollback_lr_factor`` once for each rollback made since that checkpoint was
+    saved, so the ``k``-th rollback runs at the factor to the power ``k`` times the run's
+    first schedule. The NaN count and the documents seen are the checkpoint's; the rollback
+    count is not, so it only grows. One ``Recovery event`` line of JSON on rank 0 records the
+    rollback.
+
+    Returns:
+        The checkpoint's step and token count, to go on from; None when the loop must stop,
+        with an error logged: no rollback is left, no checkpoint is there to roll back to, or
+        the restored parameters are not finite.
+    """
+    config = session.config
+    tc = config.train
+    consecutive = session.nan_detector.state.consecutive_nans
+    if session.nan_rollbacks >= tc.nan_max_rollbacks:
+        logger.error(
+            f"Too many consecutive NaNs at step {step} after {session.nan_rollbacks} "
+            f"rollbacks (train.nan_max_rollbacks = {tc.nan_max_rollbacks}): stopping without "
+            "a checkpoint"
+        )
+        return None
+    ckpt_mgr = session.checkpointer
+    if ckpt_mgr.has_pending_save:
+        with _logged_time(session.tracker, "checkpoint/wait_sec", step):
+            ckpt_mgr.wait()
+    else:
+        ckpt_mgr.wait()
+    target, moved = ckpt_mgr.rewind(step, tc.nan_rollback_depth)
+    if target is None:
+        logger.error(
+            f"Too many consecutive NaNs at step {step}, and {config.checkpoint.dir} holds no "
+            "complete checkpoint at or before it to roll back to: stopping without a checkpoint"
+        )
+        return None
+    session.batches.close()
+    vlm_freeze = None
+    if config.is_vlm:
+        assert config.vlm is not None
+        vlm_freeze = partial(freeze_meta_at_step, config=config.vlm)
+    resumed, tokens_seen, extra = ckpt_mgr.load(
+        path=str(target),
+        scheduler=session.scheduler,
+        exact_resume=True,
+        plugins_expected=list(config.plugins),
+        vlm_freeze_expected=vlm_freeze,
+    )
+    ckpt_mgr.apply_dataloader_state(session.data.dataloader)
+    _reset_phases(session, resumed)
+    _start_lr_schedule(session)
+    session.nan_rollbacks += 1
+    factor = tc.nan_rollback_lr_factor ** max(
+        0, session.nan_rollbacks - extra.get("nan_rollbacks", 0)
+    )
+    _cut_learning_rates(session, factor)
+    session.nan_detector.state.consecutive_nans = extra.get("consecutive_nans", 0)
+    session.documents_seen = extra.get("documents_seen")
+    event = {
+        "event": "nan_rollback",
+        "step": step,
+        "consecutive_nans": consecutive,
+        "rollback": session.nan_rollbacks,
+        "max_rollbacks": tc.nan_max_rollbacks,
+        "to_step": resumed,
+        "checkpoint": str(target),
+        "lr_factor": factor,
+        "lr": [group["lr"] for group in session.optimizer.param_groups],
+        "moved": [str(path) for path in moved],
+    }
+    logger.warning(f"Recovery event: {json.dumps(event)}")
+    if not params_are_finite(session.model, session.runtime.device):
+        logger.error(
+            f"Rolled back to {target}, but its parameters are not finite, as after an update "
+            "that wrote NaN/Inf into the weights on the step it saved: stopping without a "
+            "checkpoint"
+        )
+        return None
+    return resumed, tokens_seen
 
 
 def run_training_loop(
@@ -1060,10 +1201,14 @@ def run_training_loop(
     save and raises ``RuntimeError`` on every rank, so the job fails rather
     than ending as if it completed. The NaN stop, once
     ``nan_detector.rollback_recommended``, saves nothing either and returns:
-    nothing rolls back, and the rollback to an earlier checkpoint is manual.
+    with ``train.nan_max_rollbacks`` at 0, the default, nothing rolls back, and
+    the rollback to an earlier checkpoint is manual. With rollbacks allowed, the
+    ranks first agree on the recommendation over ``session.control_group``,
+    and while one is left the loop rolls back to an earlier checkpoint instead
+    and goes on from its step (see ``_roll_back``); once none is left it stops.
     Every step skipped for a NaN/Inf loss or gradient norm runs the
     ``on_nan_step`` hooks once its gradients are cleared, the step that trips
-    that stop included.
+    that stop or rollback included.
 
     Before anything else it raises ``RuntimeError`` when ``session.data`` has
     a loader and ``session.checkpointer`` still holds a data position that
@@ -1139,6 +1284,7 @@ def run_training_loop(
                         phases,
                         session.documents_seen,
                         consecutive_nans=session.nan_detector.state.consecutive_nans,
+                        nan_rollbacks=session.nan_rollbacks,
                     ),
                 )
             hooks.on_checkpoint_save(0, config.checkpoint.dir)
@@ -1168,6 +1314,8 @@ def run_training_loop(
                 _route_balance(session, step_ran=False)
                 optimizer.zero_grad()
                 stop = session.nan_detector.rollback_recommended
+                if tc.nan_max_rollbacks:
+                    stop = any_rank(stop, session.control_group)
                 hooks.on_nan_step(
                     NaNStepContext(
                         step=step + 1,
@@ -1181,13 +1329,21 @@ def run_training_loop(
                     )
                 )
                 if stop:
-                    logger.error(
-                        f"Too many consecutive NaNs at step {step}: stopping without a "
-                        "checkpoint. Nothing rolls back on its own; to roll back, resubmit "
-                        "with a new, empty checkpoint.dir and checkpoint.load_path set to "
-                        "an earlier step_N"
-                    )
-                    break
+                    rolled_back = None
+                    if tc.nan_max_rollbacks:
+                        rolled_back = _roll_back(session, step)
+                    else:
+                        logger.error(
+                            f"Too many consecutive NaNs at step {step}: stopping without a "
+                            "checkpoint. Nothing rolls back on its own; to roll back, resubmit "
+                            "with a new, empty checkpoint.dir and checkpoint.load_path set to "
+                            "an earlier step_N"
+                        )
+                    if rolled_back is None:
+                        break
+                    step, tokens_seen = rolled_back
+                    phases = session.phases
+                    continue
                 step += 1
                 _apply_step_transitions(session, step)
                 _advance_lr_schedule(session)
@@ -1280,6 +1436,7 @@ def run_training_loop(
                 phases,
                 session.documents_seen,
                 consecutive_nans=session.nan_detector.state.consecutive_nans,
+                nan_rollbacks=session.nan_rollbacks,
             )
             saved_this_step = config.checkpoint.should_save(step)
             if saved_this_step:

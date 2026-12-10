@@ -41,6 +41,10 @@ class TrainConfig:
 
     ``nan_action`` and ``nan_max_consecutive`` set the training loop's ``NaNDetector``:
     its response to a NaN/Inf step, and how many in a row stop the loop.
+    ``nan_max_rollbacks`` lets the loop roll back that many times instead of stopping:
+    to the ``nan_rollback_depth``-th newest checkpoint in ``checkpoint.dir``, with the
+    base learning rates multiplied by ``nan_rollback_lr_factor`` at each rollback. The
+    default of 0 never rolls back.
 
     ``grad_reduce_dtype`` is the dtype FSDP2 reduces gradients in (reduce-scatter and, with
     replicas, all-reduce) for every unit the training build wraps with the language model's
@@ -81,6 +85,9 @@ class TrainConfig:
     nccl_health_check_interval: int = 0
     nan_action: NaNAction = "warn"
     nan_max_consecutive: int = 10
+    nan_max_rollbacks: int = 0
+    nan_rollback_depth: int = 1
+    nan_rollback_lr_factor: float = 0.5
 
     def __post_init__(self) -> None:
         if self.batch_size <= 0:
@@ -117,6 +124,27 @@ class TrainConfig:
             )
         if self.nan_max_consecutive <= 0:
             raise ValueError("nan_max_consecutive must be positive")
+        if self.nan_max_rollbacks < 0:
+            raise ValueError(
+                "nan_max_rollbacks must be >= 0, where 0 stops at nan_max_consecutive "
+                f"without rolling back (got {self.nan_max_rollbacks!r})"
+            )
+        if self.nan_rollback_depth <= 0:
+            raise ValueError(
+                "nan_rollback_depth must be positive: 1 rolls back to the newest checkpoint, "
+                f"2 to the one before it (got {self.nan_rollback_depth!r})"
+            )
+        if not 0 < self.nan_rollback_lr_factor <= 1:
+            raise ValueError(
+                "nan_rollback_lr_factor must be in (0, 1], where 1 rolls back without lowering "
+                f"the learning rate (got {self.nan_rollback_lr_factor!r})"
+            )
+        if self.nan_max_rollbacks and self.nan_action == "raise":
+            raise ValueError(
+                "train.nan_max_rollbacks has no effect with nan_action='raise': the first "
+                "NaN/Inf step raises before any rollback. Use 'warn' or 'skip', or set "
+                "nan_max_rollbacks to 0."
+            )
         if self.shutdown_timeout_sec is not None and not 0 <= self.shutdown_timeout_sec < math.inf:
             raise ValueError(
                 "shutdown_timeout_sec must be a finite number of seconds >= 0, where 0 disables "

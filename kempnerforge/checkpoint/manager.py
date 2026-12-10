@@ -1452,6 +1452,9 @@ def _sync_checkpoint_dirs(ckpt_dir: Path) -> None:
 
 _STEP_DIR_NAME = re.compile(r"step_([0-9]+)")
 
+ROLLED_BACK_DIR = "rolled_back"
+"""Where ``CheckpointManager.rewind`` moves the checkpoints newer than the one it rolls back to."""
+
 
 def _step_dirs(base: Path) -> list[tuple[int, Path]]:
     """The checkpoint directories in ``base``, as ``(step, path)`` pairs sorted by step.
@@ -1748,8 +1751,22 @@ class CheckpointManager:
         what DCP and ``_write_train_state`` put there survives a crash once `latest` names
         it, and the base directory after it, so the rename does (see ``_sync_dir``).
         """
-        latest = self._latest_link()
         _sync_checkpoint_dirs(ckpt_dir)
+        self._point_latest(ckpt_dir)
+        logger.info(f"Checkpoint committed: {ckpt_dir} (step={step})")
+        self._register_committed(step, ckpt_dir)
+        try:
+            self._cleanup()
+        except Exception as e:
+            logger.warning(f"Could not prune old checkpoints after committing {ckpt_dir} ({e})")
+
+    def _point_latest(self, ckpt_dir: Path) -> None:
+        """Point `latest` at ``ckpt_dir`` in one rename, then sync the base directory.
+
+        The new link is made under a temporary name of this host, process and call, so no other
+        writer shares it, and is removed if the rename fails.
+        """
+        latest = self._latest_link()
         tag = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex}"
         tmp_link = latest.with_name(f"{latest.name}.{tag}.tmp")
         tmp_link.symlink_to(ckpt_dir.name)
@@ -1759,12 +1776,95 @@ class CheckpointManager:
             tmp_link.unlink(missing_ok=True)
             raise
         _sync_dir(latest.parent)
-        logger.info(f"Checkpoint committed: {ckpt_dir} (step={step})")
-        self._register_committed(step, ckpt_dir)
-        try:
-            self._cleanup()
-        except Exception as e:
-            logger.warning(f"Could not prune old checkpoints after committing {ckpt_dir} ({e})")
+
+    def rewind(self, step: int, depth: int) -> tuple[Path | None, list[Path]]:
+        """Make an earlier checkpoint the run's newest, for a rollback to it; collective.
+
+        Rank 0 picks, among the complete ``step_N`` directories of ``checkpoint.dir`` (see
+        ``is_complete_checkpoint``) with ``N <= step``, the ``depth``-th newest, or the oldest
+        when there are fewer. It points `latest` at it, as a commit does, then moves every
+        ``step_N`` newer than it, complete or not, into ``rolled_back/<k>/`` of the directory,
+        ``<k>`` the first number not taken there, and syncs both directories. So a requeued run
+        resumes the checkpoint picked, retention counts none of the moved ones, and no later
+        save writes into one of them. `latest` moves first, so a failure partway leaves it naming
+        a complete checkpoint. Nothing is removed. Rank 0 broadcasts what it did, or why it
+        failed, over the manager's gloo group.
+
+        Every rank must call this once no save is in flight, after ``wait()``.
+
+        Returns:
+            On every rank, the checkpoint picked and the directories moved, as their new paths;
+            ``(None, [])`` when no complete checkpoint has a step at or below ``step``, in which
+            case nothing changes.
+
+        Raises:
+            Exception: On rank 0, what listing the checkpoints, pointing `latest` or a move
+                raised, such as an ``OSError``.
+            RuntimeError: On every other rank, naming rank 0's error.
+        """
+        outcome: list[dict[str, Any]] = [{"target": None, "moved": [], "error": None}]
+        error: Exception | None = None
+        if self._rank == 0:
+            try:
+                target, moved = self._rewind_on_rank_zero(step, depth)
+                outcome[0] = {
+                    "target": None if target is None else str(target),
+                    "moved": [str(path) for path in moved],
+                    "error": None,
+                }
+            except Exception as e:
+                error = e
+                outcome[0] = {
+                    "target": None,
+                    "moved": [],
+                    "error": f"{type(e).__name__}: {_error_text(e)}",
+                }
+        if dist.is_initialized():
+            run_keeping_own_error(
+                lambda: dist.broadcast_object_list(outcome, src=0, group=self._sync_group),
+                error,
+                "Checkpoint rewind",
+            )
+        if error is not None:
+            raise error
+        if outcome[0]["error"] is not None:
+            raise RuntimeError(f"Rank 0 could not rewind the checkpoints: {outcome[0]['error']}")
+        target_path = outcome[0]["target"]
+        moved_paths = [Path(path) for path in outcome[0]["moved"]]
+        return (None if target_path is None else Path(target_path)), moved_paths
+
+    def _rewind_on_rank_zero(self, step: int, depth: int) -> tuple[Path | None, list[Path]]:
+        """Rank 0's part of ``rewind``: pick the checkpoint, point `latest` at it, move the rest."""
+        found = _step_dirs(self.base_dir)
+        complete = [
+            (number, path)
+            for number, path in found
+            if number <= step and is_complete_checkpoint(path, self._pp_size)
+        ]
+        if not complete:
+            return None, []
+        target_step, target = complete[-min(depth, len(complete))]
+        latest = self._latest_link()
+        if not latest.exists() or latest.resolve() != target.resolve():
+            self._point_latest(target)
+        newer = [path for number, path in found if number > target_step]
+        if not newer:
+            return target, []
+        aside_root = self.base_dir / ROLLED_BACK_DIR
+        index = 1
+        while (aside_root / str(index)).exists():
+            index += 1
+        aside = aside_root / str(index)
+        aside.mkdir(parents=True)
+        moved: list[Path] = []
+        for path in newer:
+            with self._sidecar_lock:
+                path.rename(aside / path.name)
+            moved.append(aside / path.name)
+            logger.info(f"Moved {path} to {aside / path.name}, after the rollback to {target}")
+        _sync_dir(aside)
+        _sync_dir(self.base_dir)
+        return target, moved
 
     def claim_dir(self) -> None:
         """Make this run the owner of the checkpoint directory before it resumes or saves.

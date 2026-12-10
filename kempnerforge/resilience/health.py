@@ -49,8 +49,9 @@ class NaNDetector:
     ``train.nan_max_consecutive``.
 
     Once the consecutive NaN count reaches ``max_consecutive``,
-    :attr:`rollback_recommended` turns True. Nothing rolls back on its own: the
-    training loop stops on it, and a rollback to an earlier checkpoint is manual.
+    :attr:`rollback_recommended` turns True. The detector rolls nothing back: the
+    training loop rolls back to an earlier checkpoint on it while
+    ``train.nan_max_rollbacks`` allows, and otherwise stops, for a manual rollback.
 
     When running distributed, each check all-reduces a flag. With CUDA the flag
     is on the current device, and NCCL reduces it over the default process group.
@@ -224,8 +225,9 @@ class NaNDetector:
     def rollback_recommended(self) -> bool:
         """Whether the consecutive NaN count has reached ``max_consecutive``.
 
-        It recommends a rollback and does none: the training loop stops on it
-        without a checkpoint, and the rollback to an earlier one is manual.
+        It recommends a rollback and does none: the training loop rolls back on it
+        while ``train.nan_max_rollbacks`` allows, and otherwise stops without a
+        checkpoint, for a manual rollback to an earlier one.
         """
         return self.state.consecutive_nans >= self.max_consecutive
 
