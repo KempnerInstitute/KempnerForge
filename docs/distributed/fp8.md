@@ -170,11 +170,21 @@ TP degree, before `apply_tensor_parallel` (see
 [Pipeline parallelism § Application order with PP](pipeline-parallelism.md#application-order-with-pp)).
 A stage runs TP without SequenceParallel, so its activations stay
 replicated between blocks, and its output head stays whole on every TP
-rank, in float8 when both of its dimensions are multiples of 16. On gloo
-CPU ranks, computing in fp32 with oneDNN off, a pipeline of two such
-stages (`pp = 2, tp = 2`, and `pp = 2, dp_shard = 2, tp = 2` with full
-activation checkpointing) trains as the unsharded float8 model does: the
-same loss at each of three steps, to within 1e-4.
+rank, in float8 when both of its dimensions are multiples of 16.
+
+On gloo CPU ranks, computing in fp32 with oneDNN off, a pipeline of two
+such stages (`pp = 2, tp = 2`, and `pp = 2, dp_shard = 2, tp = 2` with
+full activation checkpointing) trains exactly as the same model does at
+`pp = 1` with TP and SequenceParallel off: the same loss at every step,
+for each of seeds 0 to 9 on AMD EPYC 9374F, Intel Xeon 8480CL and Intel
+Xeon 8268 CPUs. Against the unsharded float8 model, the first losses
+agreed to within 3.6e-5. Later steps drift apart, up to 2.6e-3 within
+three steps, depending on the seed and the CPU: TP sums a row-parallel
+projection's partial products in another order than one GEMM, which can
+round a later float8 cast to its neighboring value, and each AdamW step
+and cast grows that. The CPU test checks both: the pipeline against the
+`pp = 1` model at every step, and against the unsharded model at the
+first step, to within 1e-4.
 
 ## Application order
 

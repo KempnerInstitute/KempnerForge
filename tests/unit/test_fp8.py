@@ -444,14 +444,17 @@ def _cross_entropy(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     return F.cross_entropy(logits.flatten(0, 1).float(), labels.flatten())
 
 
-def _train(model: torch.nn.Module, steps: int = 3, micro_batches: int = 1) -> list[float]:
+def _train(
+    model: torch.nn.Module, steps: int = 3, micro_batches: int = 1, data_seed: int = 1
+) -> list[float]:
     """The cross-entropy loss of each of ``steps`` AdamW steps, on the same batches each call.
 
     With ``micro_batches``, each batch runs as that many micro-batches whose gradients are
-    averaged, as a pipeline schedule runs it, and the step's loss is their mean.
+    averaged, as a pipeline schedule runs it, and the step's loss is their mean. The batches
+    are drawn from a generator seeded with ``data_seed``.
     """
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
-    generator = torch.Generator().manual_seed(1)
+    generator = torch.Generator().manual_seed(data_seed)
     losses = []
     for _ in range(steps):
         tokens = torch.randint(0, 256, (2, 32), generator=generator)
@@ -837,16 +840,16 @@ them out: without data parallelism it still adds a ``dp_shard`` of size 1."""
 
 
 def _train_pipeline(
-    model: torch.nn.Module, pipeline: PipelineBundle, steps: int = 3
+    model: torch.nn.Module, pipeline: PipelineBundle, steps: int = 3, data_seed: int = 1
 ) -> list[float]:
-    """``_train(..., micro_batches=2)`` through ``pipeline``'s schedule, on the same batches.
+    """``_train(..., micro_batches=2, data_seed=data_seed)`` through ``pipeline``'s schedule.
 
     The schedule splits each batch into the stage's two micro-batches and averages their
     gradients. The last stage returns the mean micro-batch loss of each step, the others an
     empty list.
     """
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
-    generator = torch.Generator().manual_seed(1)
+    generator = torch.Generator().manual_seed(data_seed)
     losses = []
     for _ in range(steps):
         tokens = torch.randint(0, 256, (2, 32), generator=generator)
@@ -862,16 +865,22 @@ def _train_pipeline(
     return losses
 
 
-def _check_tp_pipeline_matches_unsharded(
-    rank: int, world: int, port: int, layout: str, ac: str
-) -> None:
+FIRST_STEP_ATOL = 1e-4
+"""How far the pipeline's first loss may be from the unsharded float8 model's, before any update."""
+
+
+def _check_tp_pipeline(rank: int, world: int, port: int, layout: str, ac: str, seed: int) -> None:
     from unittest import mock
 
     from torchao.float8.float8_linear import Float8Linear
     from torchao.float8.fsdp_utils import WeightWithDynamicFloat8CastTensor
 
     from kempnerforge.config.schema import DistributedConfig, JobConfig
-    from kempnerforge.distributed.parallel import apply_float8
+    from kempnerforge.distributed.parallel import (
+        apply_float8,
+        build_parallel_model,
+        default_mp_policy,
+    )
     from kempnerforge.distributed.pipeline_parallel import build_stage_module
     from kempnerforge.distributed.tensor_parallel import tp_shard_dims
     from kempnerforge.training.entry import build_model
@@ -893,6 +902,9 @@ def _check_tp_pipeline_matches_unsharded(
     fp32 = mock.patch.object(
         TrainConfig, "param_dtype", new_callable=mock.PropertyMock, return_value=torch.float32
     )
+    sequence_parallel_off = mock.patch.object(
+        ModelConfig, "tp_sequence_parallel", new_callable=mock.PropertyMock, return_value=False
+    )
     with gloo_group(rank, world, port), fp32:
         mesh = init_device_mesh("cpu", (pp, dp_shard, tp), mesh_dim_names=("pp", "dp_shard", "tp"))
         runtime = RuntimeContext(
@@ -902,11 +914,22 @@ def _check_tp_pipeline_matches_unsharded(
             device=torch.device("cpu"),
             device_mesh=mesh,
         )
-        torch.manual_seed(0)
+        torch.manual_seed(seed)
         reference = Transformer(config.model)
         model, pipeline = build_model(config, runtime, _cross_entropy)
         assert pipeline is not None
         _load_full(model, reference)
+        with sequence_parallel_off:
+            twin = build_parallel_model(
+                config.model,
+                torch.device("cpu"),
+                mesh["dp_shard", "tp"],
+                ac_mode=ac,
+                mp_policy=default_mp_policy(torch.float32),
+                param_dtype=torch.float32,
+                fp8=True,
+            )
+        _load_full(twin, reference)
         apply_float8(reference, enable_fsdp_float8_all_gather=False)
 
         linears = {
@@ -930,35 +953,51 @@ def _check_tp_pipeline_matches_unsharded(
         onednn = torch.backends.mkldnn.enabled
         torch.backends.mkldnn.enabled = False
         try:
-            losses = _train_pipeline(model, pipeline)
-            expected_losses = _train(reference, micro_batches=2)
+            losses = _train_pipeline(model, pipeline, data_seed=seed + 1)
+            twin_losses = _train(twin, micro_batches=2, data_seed=seed + 1)
+            first = _train(reference, steps=1, micro_batches=2, data_seed=seed + 1)[0]
         finally:
             torch.backends.mkldnn.enabled = onednn
         if pipeline.rank == pipeline.size - 1:
-            torch.testing.assert_close(losses, expected_losses, rtol=0, atol=1e-4)
+            torch.testing.assert_close(losses, twin_losses, rtol=0, atol=0)
+            assert abs(losses[0] - first) <= FIRST_STEP_ATOL, (losses[0], first)
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(180)
 class TestFloat8TensorParallelPipeline:
     """On gloo CPU ranks, ``build_model`` builds float8 pipeline stages under tensor
     parallelism, alone and under FSDP2 with full activation checkpointing as the ``tp = 4``,
-    ``pp > 1`` presets run: the config validates, each stage converts the Linears an unsharded
+    ``pp > 1`` presets run. The config validates; each stage converts the Linears an unsharded
     float8 copy converts, splits each as ``tp_shard_dims`` says for a stage (no
-    SequenceParallel, the head whole), keeps the float8 all-gather off, and the pipeline
-    trains as that copy does: the same loss at each of three AdamW steps of two 1F1B
-    micro-batches, with oneDNN off as in ``TestFloat8TensorParallelTraining``. The stages
-    compute in fp32 (``TrainConfig.param_dtype`` is patched), so the check sees the parallel
-    math, not bf16 rounding."""
+    SequenceParallel, the head whole), and keeps the float8 all-gather off.
+
+    The pipeline trains exactly as the same model built at ``pp = 1`` with tensor parallelism
+    and SequenceParallel off: the same loss at each of three AdamW steps of two 1F1B
+    micro-batches. Each stage block runs that model's TP math, on the same shards with the
+    same partial sums and float8 casts, so the two agree to the bit; in a measurement over
+    seeds 0 to 9 on AMD EPYC 9374F, Intel Xeon 8480CL and Intel Xeon 8268 CPUs, both layouts
+    agreed at every one of six steps. The unsharded float8 model is checked at the first step
+    only, before any update, to within ``FIRST_STEP_ATOL``: TP sums each row-parallel
+    projection's partial products in another order than one GEMM, which can round a later
+    float8 cast to its neighboring value, and AdamW and later casts grow that. In the same
+    measurement the first losses were at most 3.6e-5 apart, and within three steps up to
+    2.6e-3 apart, depending on the seed and on the CPU's GEMM kernels (2.4e-4 at the third
+    step for seed 0 on the Intel CPUs, 0 on the AMD one). All three models train with oneDNN
+    off, as in ``TestFloat8TensorParallelTraining``, and compute in fp32
+    (``TrainConfig.param_dtype`` is patched), so the check sees the parallel math, not bf16
+    rounding. Each case trains the pipeline and the ``pp = 1`` model, about twice a
+    ``TestFloat8TensorParallelTraining`` case's work, hence the 180 s timeout."""
 
     @pytest.mark.parametrize(
-        ("layout", "ac"),
+        ("layout", "ac", "seed"),
         [
-            pytest.param("pp2_tp2", "none", id="pp2_tp2"),
-            pytest.param("pp2_dp_shard2_tp2", "full", id="pp2_dp_shard2_tp2-full_ac"),
+            pytest.param("pp2_tp2", "none", 0, id="pp2_tp2-seed0"),
+            pytest.param("pp2_tp2", "none", 1, id="pp2_tp2-seed1"),
+            pytest.param("pp2_dp_shard2_tp2", "full", 0, id="pp2_dp_shard2_tp2-full_ac-seed0"),
         ],
     )
-    def test_matches_the_unsharded_float8_model(self, layout, ac):
-        spawn(_check_tp_pipeline_matches_unsharded, math.prod(PP_TP_LAYOUTS[layout]), layout, ac)
+    def test_trains_as_the_same_model_without_pipeline_stages(self, layout, ac, seed):
+        spawn(_check_tp_pipeline, math.prod(PP_TP_LAYOUTS[layout]), layout, ac, seed)
 
 
 def _check_vlm_build(rank: int, world: int, port: int, arch: str) -> None:
