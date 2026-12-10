@@ -100,9 +100,10 @@ initializes the collaborators:
   a `[[data.datasets]]` mixture and scales the LR, on any run, from
   `phase.start_step`. The phases
   active at the step the run starts at, step 0 included, apply here, as
-  does the freeze of that step. An optimizer whose state no checkpoint
-  restored then starts at its scheduler's last LR times the active
-  phase's `lr_scale`.
+  does the freeze of that step. Every param group then starts at the LR
+  the run's own schedule sets for that step times the active phase's
+  `lr_scale`, whether a checkpoint restored the optimizer or not, so a
+  resume that changes the schedule runs its first step on the new one.
 
 ## Inside the loop: one step
 

@@ -6,11 +6,13 @@ included. An optimizer whose state no checkpoint restored, as after a checkpoint
 the first update or a ``load_path`` warm start that leaves the optimizer out, steps at the
 restored schedule's rate. A resumed run steps with the rate, weights and frozen parameters of
 the uninterrupted one. A run without a mixture, on one source or a VLM run, runs at each phase's
-``lr_scale`` the same way.
+``lr_scale`` the same way. A resume whose config changes the schedule runs every step, the first
+included, at the rate its own schedule gives it, with the optimizer restored or left out.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +28,7 @@ from kempnerforge.config.checkpoint import CheckpointConfig
 from kempnerforge.config.data import DataConfig, TrainingPhase
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.model import ModelConfig
-from kempnerforge.config.schema import OptimizerConfig, SchedulerConfig
+from kempnerforge.config.schema import OptimizerConfig, SchedulerConfig, SchedulerType
 from kempnerforge.config.training import TrainConfig
 from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import FreezeSpec, FreezeStage, VLMConfig
@@ -62,11 +64,33 @@ def _frozen(model: nn.Module) -> list[str]:
     return sorted(name for name, p in model.named_parameters() if not p.requires_grad)
 
 
+def _capturing(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> Any:
+    """Capture the warnings ``kempnerforge`` logs, which reach ``caplog`` only when propagated."""
+    monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+    return caplog.at_level(logging.WARNING, logger="kempnerforge")
+
+
+class _HalvedLambdaLR(torch.optim.lr_scheduler.LambdaLR):
+    """A ``LambdaLR`` with a ``get_lr`` of its own: half the rate ``LambdaLR`` sets."""
+
+    def get_lr(self) -> list[Any]:
+        return [rate * 0.5 for rate in super().get_lr()]
+
+
+def _rate_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The warnings that the first step runs at another rate than the checkpoint's."""
+    return [
+        r.getMessage() for r in caplog.records if "this run's schedule gives it" in r.getMessage()
+    ]
+
+
 class TestPhaseTiming:
-    def test_the_step_at_a_phase_start_runs_with_its_weights_and_lr_scale(self):
+    def test_the_step_at_a_phase_start_runs_with_its_weights_and_lr_scale(
+        self, monkeypatch, caplog
+    ):
         """Phases at steps 0 (``a`` weighted 9, ``lr_scale`` 0.5) and 3 (``lr_scale`` 0.25) over
         a constant LR of 0.05: steps 0 to 2 run at 0.025 on ``[9, 3]``, steps 3 to 5 at 0.0125
-        on the declared ``[1, 3]``."""
+        on the declared ``[1, 3]``, and the fresh run warns of no changed rate."""
         config = make_config(max_steps=6)
         config.data = DataConfig(
             phases=[
@@ -85,9 +109,11 @@ class TestPhaseTiming:
 
         torch.manual_seed(0)
         phases = build_phase_state(config, data, step=0)
-        run_training_loop(make_session(config, data=data, phases=phases, step_fn=step_fn))
+        with _capturing(monkeypatch, caplog):
+            run_training_loop(make_session(config, data=data, phases=phases, step_fn=step_fn))
         early, late = (pytest.approx(0.025), [9.0, 3.0]), (pytest.approx(0.0125), [1.0, 3.0])
         assert seen == [(step, *(early if step < 3 else late)) for step in range(6)]
+        assert _rate_warnings(caplog) == []
 
 
 class TestFreezeStageAtStepZero:
@@ -239,9 +265,10 @@ class TestRestoreWithoutOptimizerState:
         assert built_at != pytest.approx(scheduled)
         assert applied == [scheduled]
 
-    def test_a_restored_optimizer_keeps_the_rate_it_was_saved_at(self, tmp_path):
-        """Its checkpoint holds the optimizer at a rate other than the schedule's, 0.123 for
-        0.05: the loop steps at the restored rate."""
+    def test_a_restored_optimizer_steps_at_the_schedules_rate(self, tmp_path, monkeypatch, caplog):
+        """Its checkpoint holds the optimizer at a rate set outside the schedule, 0.123 where the
+        schedule gives 0.05: the loop steps at 0.05 with the restored momentum, and warns with
+        both rates."""
         config = make_config(max_steps=2)
         first = make_session(config)
         first.optimizer.param_groups[0]["momentum"] = 0.9
@@ -261,6 +288,69 @@ class TestRestoreWithoutOptimizerState:
         )
         step, tokens, _ = manager.load(path=str(tmp_path / "step_1"), scheduler=second.scheduler)
         assert manager.restored_optimizer
+        assert second.optimizer.param_groups[0]["lr"] == 0.123
+        applied: list[tuple[float, float]] = []
+
+        def step_fn(session: TrainingSession, step: int) -> StepResult:
+            group = session.optimizer.param_groups[0]
+            applied.append((group["lr"], group["momentum"]))
+            return text_step(session, step)
+
+        second.step_fn = step_fn
+        second.checkpointer = manager
+        with _capturing(monkeypatch, caplog):
+            run_training_loop(second, step=step, tokens_seen=tokens)
+        assert applied == [(0.05, 0.9)]
+        assert _rate_warnings(caplog) == [
+            "Step 2 trains at lr [5.000e-02], the rate this run's schedule gives it, not at the "
+            "checkpoint's [1.230e-01], as when train.max_steps, a scheduler setting or a data "
+            "phase's lr_scale changed since the save"
+        ]
+
+    @pytest.mark.parametrize("exclude", [None, ["optimizer"]], ids=["restored", "left_out"])
+    @pytest.mark.parametrize(
+        ("kind", "last_rate"),
+        [("step_lr", 0.025), ("own_get_lr", 0.0125)],
+        ids=["step_lr", "own_get_lr"],
+    )
+    def test_a_scheduler_that_sets_rates_its_own_way_keeps_the_earlier_rule(
+        self, tmp_path, kind, last_rate, exclude
+    ):
+        """A ``StepLR`` sets each rate from the one before, and a ``LambdaLR`` subclass with a
+        ``get_lr`` of its own sets other rates than ``LambdaLR``, so the loop cannot compute
+        either one's rate for a step. A restored optimizer keeps the rate it was saved at,
+        0.123, and one the load left out starts at the scheduler's last rate, 0.025 for the
+        ``StepLR`` and 0.0125 for the subclass, not the 0.05 or 0.025 it was built at."""
+
+        def build() -> TrainingSession:
+            model = TinyTextModel()
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.05, momentum=0.9)
+            if kind == "step_lr":
+                scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
+            else:
+                scheduler = _HalvedLambdaLR(optimizer, lambda s: 0.5**s)
+            return make_session(
+                make_config(max_steps=2), model=model, optimizer=optimizer, scheduler=scheduler
+            )
+
+        first = build()
+        first.model(torch.zeros(1, 1, dtype=torch.long)).sum().backward()
+        first.optimizer.step()
+        first.optimizer.zero_grad()
+        first.scheduler.step()
+        first.optimizer.param_groups[0]["lr"] = 0.123
+        CheckpointManager(CheckpointConfig(dir=str(tmp_path)), first.model, first.optimizer).save(
+            1, scheduler=first.scheduler
+        )
+
+        second = build()
+        manager = CheckpointManager(
+            CheckpointConfig(dir=str(tmp_path)), second.model, second.optimizer
+        )
+        step, tokens, _ = manager.load(
+            path=str(tmp_path / "step_1"), scheduler=second.scheduler, exclude_keys=exclude
+        )
+        assert manager.restored_optimizer is (exclude is None)
         applied: list[float] = []
 
         def step_fn(session: TrainingSession, step: int) -> StepResult:
@@ -270,7 +360,7 @@ class TestRestoreWithoutOptimizerState:
         second.step_fn = step_fn
         second.checkpointer = manager
         run_training_loop(second, step=step, tokens_seen=tokens)
-        assert applied == [0.123]
+        assert applied == [0.123 if exclude is None else last_rate]
 
     def test_an_optimizer_that_holds_state_when_built_starts_on_the_schedule(self, tmp_path):
         """``torch.optim.Adagrad`` holds state from construction. A fresh run with a phase at
@@ -647,3 +737,258 @@ class TestPhaseWithoutAMixture:
         )
         assert sorted(warm) == list(range(3, self.MAX_STEPS))
         assert {step: full[step] for step in warm} == warm
+
+
+_Steps = dict[int, tuple[list[float], float]]
+
+_CHANGES = {
+    "cosine-longer-run": ({"max_steps": 10}, {"max_steps": 16}, 8),
+    "cosine-warmup-past-the-step": ({}, {"warmup_steps": 10}, 8),
+    "cosine-warmup-before-the-step": ({}, {"warmup_steps": 2}, 3),
+    "cosine-higher-floor": ({}, {"min_lr_ratio": 0.5}, 8),
+    "linear-longer-decay": ({"name": "linear"}, {"name": "linear", "decay_steps": 20}, 8),
+    "linear-warmup-start": ({"name": "linear"}, {"name": "linear", "warmup_start_factor": 0.5}, 3),
+    "wsd-longer-stable": ({"name": "wsd"}, {"name": "wsd", "stable_steps": 6}, 8),
+    "wsd-linear-cooldown": ({"name": "wsd"}, {"name": "wsd", "wsd_decay_type": "linear"}, 8),
+    "wsd-warmup-before-the-step": ({"name": "wsd"}, {"name": "wsd", "warmup_steps": 2}, 3),
+    "constant-warmup-in-it": ({"name": "constant"}, {"name": "constant", "warmup_steps": 10}, 3),
+    "constant-warmup-past-the-step": (
+        {"name": "constant"},
+        {"name": "constant", "warmup_steps": 10},
+        8,
+    ),
+    "rex-steeper": ({"name": "rex"}, {"name": "rex", "rex_alpha": 2.0}, 8),
+    "rex-warmup-before-the-step": ({"name": "rex"}, {"name": "rex", "warmup_steps": 2}, 3),
+    "none-to-cosine": ({"name": "none"}, {}, 8),
+    "cosine-to-none": ({}, {"name": "none"}, 3),
+}
+
+
+class TestResumeWithAChangedSchedule:
+    """``run_training`` on a text config with the LR schedule of ``configs/train/debug.toml``:
+    cosine from 3e-4 down to 0.1 of it after 5 warmup steps, over 12 steps unless a test sets
+    others, saving the last step and the step a shutdown stops at. A resume whose config
+    changes the schedule runs every step, the first included, at the rate its own schedule
+    gives it, and warns once with the checkpoint's rate and the new one; a resume that changes
+    nothing runs as the uninterrupted run, bit for bit. Each record is the rate of every param
+    group as the step starts, and the step's loss."""
+
+    MAX_STEPS = 12
+
+    @staticmethod
+    def _schedule(**settings: Any) -> SchedulerConfig:
+        """The debug schedule with ``settings`` changed; ``stable_steps`` applies to wsd alone."""
+        if "name" in settings:
+            settings["name"] = SchedulerType(settings["name"])
+        return SchedulerConfig(
+            **{"warmup_steps": 5, "min_lr_ratio": 0.1, "stable_steps": 2, **settings}
+        )
+
+    @staticmethod
+    def _rates(schedule: SchedulerConfig, max_steps: int, steps: int | None = None) -> list[float]:
+        """The rate ``schedule`` gives each of the first ``steps`` steps, all ``max_steps`` by
+        default, of a ``max_steps`` run, from ``optimizer.lr``."""
+        probe = torch.optim.SGD([nn.Parameter(torch.zeros(1))], lr=OptimizerConfig().lr)
+        scheduler = build_scheduler(probe, schedule, max_steps)
+        rates = []
+        for _ in range(max_steps if steps is None else steps):
+            rates.append(scheduler.get_last_lr()[0])
+            probe.step()
+            scheduler.step()
+        return rates
+
+    @staticmethod
+    def _train(
+        monkeypatch: pytest.MonkeyPatch,
+        ckpt_dir: Path,
+        max_steps: int,
+        schedule: SchedulerConfig,
+        *,
+        load_path: Path | None = None,
+        exclude: tuple[str, ...] = (),
+        shutdown_after: int | None = None,
+        lr_scale: float | None = None,
+        interval: int = 100,
+    ) -> tuple[_Steps, dict[str, torch.Tensor]]:
+        """Run ``run_training`` and return each step's record and the weights it ended with.
+
+        ``lr_scale`` adds a data phase at step 0 with that scale, and ``interval`` is
+        ``checkpoint.interval``.
+        """
+        import kempnerforge.training.entry as entry
+
+        config = make_config(max_steps=max_steps)
+        config.optimizer.fused = False
+        config.scheduler = schedule
+        if lr_scale is not None:
+            config.data = DataConfig(phases=[TrainingPhase(start_step=0, lr_scale=lr_scale)])
+        config.checkpoint = CheckpointConfig(
+            dir=str(ckpt_dir),
+            interval=interval,
+            load_path=str(load_path) if load_path else None,
+            exclude_from_loading=list(exclude),
+        )
+        torch.manual_seed(0)
+        model = _Model()
+        monkeypatch.setattr(entry, "setup_distributed", lambda _config: _runtime())
+        monkeypatch.setattr(
+            entry, "ShutdownHandler", lambda **_kw: FakeShutdownHandler(after_steps=shutdown_after)
+        )
+        monkeypatch.setattr(entry, "build_model", lambda *_a, **_k: (model, None))
+        monkeypatch.setattr(entry, "build_profiler", lambda *_a, **_k: None)
+        monkeypatch.setattr(entry, "build_data_pipeline", lambda *_a, **_k: DataPipeline())
+        monkeypatch.setattr(entry, "build_eval_dataloader", lambda *_a, **_k: None)
+        monkeypatch.setattr(entry, "destroy_distributed", lambda: None)
+        records: _Steps = {}
+
+        def step_fn(session: TrainingSession, step: int) -> StepResult:
+            loss = model.transformer(model.adapter(model.vision_encoder(torch.ones(2, DIM))))
+            loss = loss.square().mean()
+            loss.backward()
+            rates = [group["lr"] for group in session.optimizer.param_groups]
+            records[step] = (rates, loss.item())
+            return StepResult(loss=loss.item(), grad_norm=0.0, text_tokens=1)
+
+        entry.run_training(config, step_fn=step_fn)
+        return records, {name: p.detach().clone() for name, p in model.named_parameters()}
+
+    @staticmethod
+    def _warning(step: int, rate: float, saved: float, groups: int) -> str:
+        """The warning for a run whose ``groups`` param groups all start at ``rate``."""
+        given, held = (", ".join([f"{value:.3e}"] * groups) for value in (rate, saved))
+        return (
+            f"Step {step} trains at lr [{given}], the rate this run's schedule gives it, not at "
+            f"the checkpoint's [{held}], as when train.max_steps, a scheduler setting or a data "
+            f"phase's lr_scale changed since the save"
+        )
+
+    def test_a_resume_with_a_larger_max_steps_starts_on_the_longer_schedule(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """An 8-step run saves step 8, and a resume from it with ``train.max_steps = 12`` trains
+        steps 9 to 12 at 1.95e-4, 1.35e-4, 8.08e-5 and 4.34e-5, the rates of an uninterrupted
+        12-step run, not step 9 at 3.0e-5, the floor of the 8-step schedule."""
+        schedule = self._schedule()
+        self._train(monkeypatch, tmp_path / "split", 8, schedule)
+        with _capturing(monkeypatch, caplog):
+            resumed, _ = self._train(monkeypatch, tmp_path / "split", self.MAX_STEPS, schedule)
+        full, _ = self._train(monkeypatch, tmp_path / "full", self.MAX_STEPS, schedule)
+        assert sorted(resumed) == [8, 9, 10, 11]
+        assert [rates for rates, _ in resumed.values()] == [full[step][0] for step in resumed]
+        assert [rates[0] for rates, _ in resumed.values()] == pytest.approx(
+            [1.95e-4, 1.35e-4, 8.08e-5, 4.34e-5], rel=1e-3
+        )
+        floor = self._rates(schedule, 8, steps=9)[8]
+        assert floor == pytest.approx(3.0e-5)
+        groups = len(resumed[8][0])
+        assert _rate_warnings(caplog) == [self._warning(9, full[8][0][0], floor, groups)]
+        assert not any(
+            getattr(record, "every_rank", False)
+            for record in caplog.records
+            if "this run's schedule gives it" in record.getMessage()
+        )
+
+    @pytest.mark.parametrize("exclude", [(), ("optimizer",)], ids=["optimizer", "no_optimizer"])
+    def test_a_load_path_restore_with_a_longer_warmup_starts_on_it(
+        self, tmp_path, monkeypatch, caplog, exclude
+    ):
+        """A ``load_path`` restore of step 8 of an uninterrupted 12-step run, with
+        ``scheduler.warmup_steps`` raised from 5 to 10, trains steps 9 to 12 at 2.4e-4, 2.7e-4,
+        3.0e-4 and 1.65e-4, its own schedule's rates, with the optimizer restored or left out,
+        not step 9 at 1.95e-4, the saved schedule's, and warns once with both rates."""
+        self._train(monkeypatch, tmp_path / "full", self.MAX_STEPS, self._schedule(), interval=8)
+        rewarm = self._schedule(warmup_steps=10)
+        with _capturing(monkeypatch, caplog):
+            warm, _ = self._train(
+                monkeypatch,
+                tmp_path / "rewarm",
+                self.MAX_STEPS,
+                rewarm,
+                load_path=tmp_path / "full" / "step_8",
+                exclude=exclude,
+            )
+        expected = self._rates(rewarm, self.MAX_STEPS)[8:]
+        saved = self._rates(self._schedule(), self.MAX_STEPS)[8]
+        assert sorted(warm) == [8, 9, 10, 11]
+        assert [set(rates) for rates, _ in warm.values()] == [{rate} for rate in expected]
+        assert expected == pytest.approx([2.4e-4, 2.7e-4, 3.0e-4, 1.65e-4], rel=1e-3)
+        groups = len(warm[8][0])
+        assert _rate_warnings(caplog) == [self._warning(9, expected[0], saved, groups)]
+
+    @pytest.mark.parametrize(("saved", "resumed", "stop"), _CHANGES.values(), ids=_CHANGES)
+    def test_a_resume_runs_every_step_on_its_own_schedule(
+        self, tmp_path, monkeypatch, caplog, saved, resumed, stop
+    ):
+        """Each registered scheduler, stopped inside its 5-step warmup (step 3) or after it
+        (step 8) and resumed with a schedule that gives the resumed step another rate, a warmup
+        that now ends before or after that step included: every resumed step, the first
+        included, runs at the resumed schedule's rate, and one warning gives the step and the
+        checkpoint's rate and the new one."""
+        saved, resumed = dict(saved), dict(resumed)
+        saved_steps = saved.pop("max_steps", self.MAX_STEPS)
+        resumed_steps = resumed.pop("max_steps", self.MAX_STEPS)
+        saved_schedule, resumed_schedule = self._schedule(**saved), self._schedule(**resumed)
+        self._train(monkeypatch, tmp_path / "run", saved_steps, saved_schedule, shutdown_after=stop)
+        with _capturing(monkeypatch, caplog):
+            records, _ = self._train(monkeypatch, tmp_path / "run", resumed_steps, resumed_schedule)
+        expected = self._rates(resumed_schedule, resumed_steps)[stop:]
+        before = self._rates(saved_schedule, saved_steps)[stop]
+        assert expected[0] != pytest.approx(before)
+        assert sorted(records) == list(range(stop, resumed_steps))
+        assert [set(rates) for rates, _ in records.values()] == [{rate} for rate in expected]
+        groups = len(records[stop][0])
+        assert _rate_warnings(caplog) == [self._warning(stop + 1, expected[0], before, groups)]
+
+    def test_a_changed_phase_lr_scale_applies_from_the_first_resumed_step(
+        self, tmp_path, monkeypatch
+    ):
+        """A data phase at step 0 scales the LR by 0.5 in the saved run and by 0.25 in the
+        resumed one: from step 9, the first resumed step, every step runs at the schedule's rate
+        times 0.25."""
+        schedule = self._schedule()
+        self._train(
+            monkeypatch, tmp_path / "run", self.MAX_STEPS, schedule, shutdown_after=8, lr_scale=0.5
+        )
+        records, _ = self._train(
+            monkeypatch, tmp_path / "run", self.MAX_STEPS, schedule, lr_scale=0.25
+        )
+        expected = [rate * 0.25 for rate in self._rates(schedule, self.MAX_STEPS)[8:]]
+        assert sorted(records) == [8, 9, 10, 11]
+        assert [set(rates) for rates, _ in records.values()] == [{rate} for rate in expected]
+
+    @pytest.mark.parametrize("max_steps", [12, 10], ids=["at_max_steps", "past_max_steps"])
+    def test_a_resume_with_no_step_left_warns_of_no_rate(
+        self, tmp_path, monkeypatch, caplog, max_steps
+    ):
+        """A 12-step run that saved step 12, resumed with ``scheduler.warmup_steps`` raised from 5
+        to 20 and ``train.max_steps`` 12 or 10: no step trains, so no warning names a rate for a
+        step 13 that never runs."""
+        self._train(monkeypatch, tmp_path / "run", self.MAX_STEPS, self._schedule())
+        with _capturing(monkeypatch, caplog):
+            records, _ = self._train(
+                monkeypatch, tmp_path / "run", max_steps, self._schedule(warmup_steps=20)
+            )
+        assert records == {}
+        assert _rate_warnings(caplog) == []
+
+    @pytest.mark.parametrize("name", list(SchedulerType), ids=str)
+    @pytest.mark.parametrize("stop", [3, 8], ids=["in_warmup", "after_warmup"])
+    def test_an_unchanged_schedule_resumes_as_the_uninterrupted_run(
+        self, tmp_path, monkeypatch, caplog, name, stop
+    ):
+        """Each registered scheduler, stopped inside its 5-step warmup (step 3) or after it
+        (step 8) and resumed with its optimizer and an unchanged config: every resumed step
+        runs at the uninterrupted run's rates with its loss, bit for bit, the weights end equal,
+        and nothing warns of a changed rate."""
+        schedule = self._schedule(name=name)
+        full, full_params = self._train(monkeypatch, tmp_path / "full", self.MAX_STEPS, schedule)
+        self._train(monkeypatch, tmp_path / "split", self.MAX_STEPS, schedule, shutdown_after=stop)
+        with _capturing(monkeypatch, caplog):
+            resumed, resumed_params = self._train(
+                monkeypatch, tmp_path / "split", self.MAX_STEPS, schedule
+            )
+        assert sorted(resumed) == list(range(stop, self.MAX_STEPS))
+        assert resumed == {step: full[step] for step in resumed}
+        for param_name, param in full_params.items():
+            assert torch.equal(resumed_params[param_name], param), param_name
+        assert _rate_warnings(caplog) == []
