@@ -882,6 +882,25 @@ class TestJobConfig:
         assert not config.model.tp_sequence_parallel
         config.validate(world_size=4)
 
+    @pytest.mark.parametrize("pp", [1, 2])
+    def test_validation_for_evaluation_checks_the_seq_len_split_at_any_pp(self, pp):
+        config = JobConfig(
+            train=TrainConfig(seq_len=511),
+            distributed=DistributedConfig(pp=pp, tp=2, dp_shard=1),
+        )
+        assert config.model.tp_sequence_parallel
+        message = r"train.seq_len \(511\) must be divisible by tp \(2\)"
+        with pytest.raises(ValueError, match=message):
+            config.validate(world_size=2 * pp, training=False)
+
+    def test_training_takes_a_seq_len_tp_does_not_divide_on_pipeline_stages(self):
+        config = JobConfig(
+            train=TrainConfig(seq_len=511),
+            distributed=DistributedConfig(pp=2, tp=2, dp_shard=1),
+        )
+        assert config.model.tp_sequence_parallel
+        config.validate(world_size=4)
+
     def test_validate_passes_for_valid_config(self):
         config = JobConfig()
         config.validate(world_size=1)
@@ -978,6 +997,16 @@ class TestJobConfig:
         job(2, 4).validate(world_size=2)
         job(1, 3).validate(world_size=1)
         job(2, 3, enabled=False).validate(world_size=2)
+
+    def test_validation_for_evaluation_takes_eval_steps_the_schedule_could_not_split(self):
+        config = JobConfig(
+            distributed=DistributedConfig(pp=2, dp_shard=1),
+            train=TrainConfig(grad_accum_steps=4),
+            eval=EvalConfig(enabled=True, steps=50, dataset_path="/data"),
+        )
+        config.validate(world_size=2, training=False)
+        with pytest.raises(ValueError, match=r"eval.steps \(50\) must be a multiple"):
+            config.validate(world_size=2)
 
     def test_flex_rejects_seq_len_below_block_size_at_construction(self):
         """Decidable from the config alone, so it fires in __post_init__."""
@@ -1295,17 +1324,25 @@ class TestJobConfig:
         )
         assert config.views_per_sample == 1
 
-    def test_validate_vlm_pp_rejected(self):
+    @pytest.mark.parametrize("arch", ["joint_decoder", "moma", "mot", "cross_attention"])
+    def test_validate_vlm_pp_rejected(self, arch):
+        """Every arch is refused, since no pipeline stage holds the vision encoder or the
+        adapter, and the error names the setting to change."""
         config = JobConfig(
             model=ModelConfig(max_seq_len=1024),
             vision_encoder=VisionEncoderConfig(type="random", num_tokens=64),
             adapter=AdapterConfig(),
-            vlm=VLMConfig(max_text_len=512),
+            vlm=VLMConfig.for_arch(arch, max_text_len=512),
             train=TrainConfig(seq_len=600),
             distributed=DistributedConfig(pp=2, dp_shard=1),
         )
-        with pytest.raises(ValueError, match="VLM.*Pipeline Parallelism"):
+        with pytest.raises(ValueError) as excinfo:
             config.validate(world_size=2)
+        assert str(excinfo.value) == (
+            "A VLM run does not support pipeline parallelism (distributed.pp=2): each pipeline "
+            "stage is built from [model] alone, so no stage holds the vision encoder or the "
+            "adapter. Set distributed.pp = 1."
+        )
 
     def test_validate_vlm_num_tokens_zero_defers(self):
         config = JobConfig(
@@ -1449,7 +1486,7 @@ class TestVLMParallelismSupport:
     def test_a_pipeline_parallel_vlm_gets_the_pipeline_error_under_tensor_parallelism(self):
         """Pipeline stages run tensor parallelism without sequence parallelism, so a dense VLM
         with pp > 1 reaches the VLM + pipeline-parallel error, not the sequence-parallel one."""
-        with pytest.raises(ValueError, match=r"VLM \+ Pipeline Parallelism is not supported"):
+        with pytest.raises(ValueError, match=r"A VLM run does not support pipeline parallelism"):
             _vlm_job("joint_decoder", tp=2, pp=2).validate(world_size=4)
 
     def test_errors_name_the_arch_of_the_config_class(self):
