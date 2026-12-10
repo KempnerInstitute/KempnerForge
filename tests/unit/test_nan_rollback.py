@@ -36,7 +36,11 @@ from torch.distributed.checkpoint.state_dict import get_model_state_dict
 import kempnerforge.training.entry as entry
 import kempnerforge.training.loop as loop
 from kempnerforge.checkpoint.manager import ROLLED_BACK_DIR, CheckpointManager
-from kempnerforge.config.checkpoint import AsyncCheckpointMode, CheckpointConfig
+from kempnerforge.config.checkpoint import (
+    AsyncCheckpointMode,
+    CheckpointConfig,
+    DynamicCheckpointWindow,
+)
 from kempnerforge.config.data import DataConfig, TrainingPhase
 from kempnerforge.config.vlm import DEFAULT_MODULE_PATTERNS, FreezeSpec
 from kempnerforge.data.dataloader import StatefulDataLoader
@@ -170,21 +174,26 @@ def _train(
     interval: int = 2,
     keep_last_n: int = 3,
     async_mode: AsyncCheckpointMode = AsyncCheckpointMode.disabled,
+    dyn_ckpt_window: DynamicCheckpointWindow | None = None,
     phases: Iterable[TrainingPhase] = (),
     **train: Any,
 ) -> _Run:
     """``run_training`` of a seeded ``DropoutModel`` under AdamW on a decaying schedule.
 
-    The real checkpoint manager saves in ``root`` every ``interval`` steps, in ``async_mode``.
-    The data comes from a shuffled ``StatefulDataLoader`` over ``Tokens``, unless ``data`` is
-    given. The iteration that starts at step ``s`` reports a NaN loss on its first
-    ``nan_visits[s]`` visits, two NaN steps in a row stop or roll back, and ``train`` sets the
-    rest of ``[train]``.
+    The real checkpoint manager saves in ``root`` every ``interval`` steps, in ``async_mode``,
+    and at the milestones of ``dyn_ckpt_window``. The data comes from a shuffled
+    ``StatefulDataLoader`` over ``Tokens``, unless ``data`` is given. The iteration that starts
+    at step ``s`` reports a NaN loss on its first ``nan_visits[s]`` visits, two NaN steps in a
+    row stop or roll back, and ``train`` sets the rest of ``[train]``.
     """
     train.setdefault("nan_max_consecutive", 2)
     config = make_config(max_steps=max_steps, **train)
     config.checkpoint = CheckpointConfig(
-        dir=str(root), interval=interval, keep_last_n=keep_last_n, async_mode=async_mode
+        dir=str(root),
+        interval=interval,
+        keep_last_n=keep_last_n,
+        async_mode=async_mode,
+        dyn_ckpt_window=dyn_ckpt_window,
     )
     if phases:
         config.data = DataConfig(phases=list(phases))
@@ -700,6 +709,60 @@ class TestRollBack:
             entry.run_training(config, step_fn=step_fn, hooks=HookRunner([TrainableHeadOnRecord()]))
         assert visits == {0: 1, 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1}
 
+    def test_a_run_started_from_an_import_never_rolls_back_to_it(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The run resumes ``step_0``, an import of the model's weights alone, as ``hf-to-dcp``
+        writes it, and steps 1 and 2 are NaN before the first save. A rollback to the import
+        would load the weights alone and rerun step 1 at the schedule's later rate on later
+        batches, so the run stops instead, with no checkpoint to roll back to, and leaves the
+        import as it was."""
+        torch.manual_seed(0)
+        weights = get_model_state_dict(DropoutModel())
+        dcp.save({"model": weights}, checkpoint_id=str(tmp_path / "step_0"))
+        run = _train(
+            monkeypatch,
+            caplog,
+            tmp_path,
+            nan_visits={0: 1, 1: 1},
+            nan_max_rollbacks=1,
+            nan_rollback_lr_factor=1.0,
+        )
+        messages = [record.getMessage() for record in run.log]
+        assert any("step_0 has no train_state.pt; the step counter" in m for m in messages)
+        assert run.events() == []
+        assert run.steps == []
+        assert len(run.errors()) == 1
+        error = run.errors()[0]
+        assert "holds no complete checkpoint at or before it with a train_state.pt" in error
+        assert _names(tmp_path) == ["step_0"]
+
+    def test_a_rollback_to_the_step_0_the_run_saved_reruns_bit_for_bit(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The run saves step 0 before its first step, as a ``dyn_ckpt_window`` from 0 makes it
+        do, with a ``train_state.pt`` but before any optimizer step. Steps 1 and 2 are skipped,
+        so the run rolls back to it and runs steps 1 to 8 bit for bit as a run that never saw
+        the NaNs: each step's loss, rate and weights, and the samples its body fetched."""
+        window = DynamicCheckpointWindow(start=0, stop=0)
+        plain = _train(monkeypatch, caplog, tmp_path / "plain", dyn_ckpt_window=window)
+        rolled = _train(
+            monkeypatch,
+            caplog,
+            tmp_path / "rolled",
+            dyn_ckpt_window=window,
+            nan_visits={0: 1, 1: 1},
+            nan_max_rollbacks=1,
+            nan_rollback_lr_factor=1.0,
+        )
+        assert [event["to_step"] for event in rolled.events()] == [0]
+        assert rolled.steps == plain.steps == list(range(1, 9))
+        assert rolled.end == plain.end
+        for want, got in zip(plain.rows, rolled.rows, strict=True):
+            assert (got.loss, got.lr) == (want.loss, want.lr), f"step {got.step}"
+            assert torch.equal(got.weights, want.weights), f"step {got.step}"
+        assert rolled.batches[2:] == plain.batches
+
 
 def _manager(root: Path) -> CheckpointManager:
     model = nn.Linear(2, 2)
@@ -833,16 +896,18 @@ class TestRewind:
         assert _names(tmp_path) == ["latest", "step_4"]
         assert (tmp_path / "latest").resolve().name == "step_4"
 
-    def test_an_import_without_a_train_state_can_be_picked(self, tmp_path):
+    def test_an_import_without_a_train_state_is_never_picked(self, tmp_path):
         """``step_0`` holds the model's shards alone, as an ``hf-to-dcp`` import a run starts
-        from does: with no optimizer state it is complete without ``train_state.pt``, and it
-        records no NaN count, so a depth of 2 picks it after ``step_2``."""
+        from does. It is complete, but its load would restore the weights alone, so a depth of
+        2 stays at ``step_2``, the one checkpoint a rollback can use, and with the import alone
+        at or before the step there is nothing to roll back to. The import stays put."""
         manager = _saves(tmp_path, 2)
         weights = get_model_state_dict(nn.Linear(2, 2))
         dcp.save({"model": weights}, checkpoint_id=str(tmp_path / "step_0"))
-        aside = tmp_path / ROLLED_BACK_DIR / "1"
-        assert manager.rewind(2, 2) == (tmp_path / "step_0", [aside / "step_2"])
-        assert (tmp_path / "latest").resolve().name == "step_0"
+        assert manager.rewind(2, 2) == (tmp_path / "step_2", [])
+        assert manager.rewind(1, 1) == (None, [])
+        assert _names(tmp_path) == ["latest", "step_0", "step_2"]
+        assert (tmp_path / "latest").resolve().name == "step_2"
 
     def test_a_failed_move_raises_with_latest_naming_the_checkpoint_picked(
         self, tmp_path, monkeypatch

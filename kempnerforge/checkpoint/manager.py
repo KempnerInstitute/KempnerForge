@@ -1457,15 +1457,13 @@ ROLLED_BACK_DIR = "rolled_back"
 
 
 def _saved_nan_count(ckpt_dir: Path) -> int:
-    """The NaN count ``ckpt_dir``'s ``train_state.pt`` records; 0 without the file or the count.
+    """The NaN count ``ckpt_dir``'s ``train_state.pt`` records; 0 when it records none.
 
     Only an emergency checkpoint that a shutdown writes inside a run of NaN steps records one
-    (see ``checkpoint_extra``). The file is read as a load reads it (see ``_load_train_state``).
+    (see ``checkpoint_extra``). The file must exist, and is read as a load reads it (see
+    ``_load_train_state``).
     """
-    path = ckpt_dir / _TRAIN_STATE_FILE
-    if not path.exists():
-        return 0
-    return int(_load_train_state(path).get("consecutive_nans", 0))
+    return int(_load_train_state(ckpt_dir / _TRAIN_STATE_FILE).get("consecutive_nans", 0))
 
 
 def _step_dirs(base: Path) -> list[tuple[int, Path]]:
@@ -1794,12 +1792,14 @@ class CheckpointManager:
 
         Rank 0 picks, among the complete ``step_N`` directories of ``checkpoint.dir`` (see
         ``is_complete_checkpoint``) with ``N <= step``, the ``depth``-th newest, or the oldest
-        when there are fewer. It never picks one whose ``train_state.pt`` records a NaN count, as
-        the emergency checkpoint a shutdown writes inside a run of NaN steps does: that holds the
-        weights from before the run under a later step, so a rollback to it would replay the
-        rest of the run with no update before it trips again. ``depth`` counts the others alone;
-        one without ``train_state.pt``, or without the count, can be picked. It points `latest`
-        at the checkpoint picked, as a commit does, then moves every ``step_N`` newer than it,
+        when there are fewer. It never picks one without ``train_state.pt``, such as an
+        ``hf-to-dcp`` import: its load restores the weights alone, so the run would go on from
+        its step with the schedule, data position and RNG streams of the step that tripped. Nor
+        does it pick one whose ``train_state.pt`` records a NaN count, as the emergency checkpoint
+        a shutdown writes inside a run of NaN steps does: that holds the weights from before the
+        run under a later step, so a rollback to it would replay the rest of the run with no
+        update before it trips again. ``depth`` counts the others alone. It points `latest` at
+        the checkpoint picked, as a commit does, then moves every ``step_N`` newer than it,
         complete or not, skipped or not, into ``rolled_back/<k>/`` of the directory, ``<k>`` the
         first number not taken there, and syncs both directories. So a requeued run resumes the
         checkpoint picked, retention counts none of the moved ones, and no later save writes into
@@ -1811,8 +1811,8 @@ class CheckpointManager:
 
         Returns:
             On every rank, the checkpoint picked and the directories moved, as their new paths;
-            ``(None, [])`` when no complete checkpoint that records no NaN count has a step at or
-            below ``step``, in which case nothing changes.
+            ``(None, [])`` when no complete checkpoint with a ``train_state.pt`` that records no
+            NaN count has a step at or below ``step``, in which case nothing changes.
 
         Raises:
             Exception: On rank 0, what listing the checkpoints, reading a train state, pointing
@@ -1860,6 +1860,12 @@ class CheckpointManager:
         ]
         eligible: list[tuple[int, Path]] = []
         for number, path in reversed(complete):
+            if not (path / _TRAIN_STATE_FILE).exists():
+                logger.info(
+                    f"Not rolling back to {path}: it has no {_TRAIN_STATE_FILE}, as an "
+                    "hf-to-dcp import does, so its load would restore the weights alone"
+                )
+                continue
             nans = _saved_nan_count(path)
             if nans:
                 logger.info(

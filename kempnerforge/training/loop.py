@@ -1141,8 +1141,9 @@ def _roll_back(session: TrainingSession, step: int) -> tuple[int, int] | None:
     Every rank calls this at the same step, as the loop agrees beforehand. With a rollback of
     ``train.nan_max_rollbacks`` left, the pending async save is drained, and
     ``CheckpointManager.rewind`` picks the ``train.nan_rollback_depth``-th newest complete
-    checkpoint at or before ``step``, skipping any that a shutdown saved inside a run of NaN
-    steps, points `latest` at it and moves the newer ones aside.
+    checkpoint at or before ``step``, skipping any without a ``train_state.pt``, such as an
+    ``hf-to-dcp`` import, and any that a shutdown saved inside a run of NaN steps, points
+    `latest` at it and moves the newer ones aside.
     The checkpoint is then loaded as an auto-resume loads it: model, optimizer, scheduler,
     each rank's RNG streams and the data position. The data phase of its step and the rate a
     resume starts at follow, and the base rates are then multiplied by
@@ -1154,8 +1155,9 @@ def _roll_back(session: TrainingSession, step: int) -> tuple[int, int] | None:
 
     Returns:
         The checkpoint's step and token count, to go on from; None when the loop must stop,
-        with an error logged: no rollback is left, no checkpoint saved outside a run of NaN
-        steps is there to roll back to, or the restored parameters are not finite.
+        with an error logged: no rollback is left, no checkpoint with a ``train_state.pt``,
+        saved outside a run of NaN steps, is there to roll back to, or the restored parameters
+        are not finite.
     """
     config = session.config
     tc = config.train
@@ -1177,8 +1179,8 @@ def _roll_back(session: TrainingSession, step: int) -> tuple[int, int] | None:
     if target is None:
         logger.error(
             f"Too many consecutive NaNs at step {step}, and {config.checkpoint.dir} holds no "
-            "complete checkpoint at or before it, saved outside a run of NaN steps, to roll back "
-            "to: stopping without a checkpoint"
+            "complete checkpoint at or before it with a train_state.pt, saved outside a run of "
+            "NaN steps, to roll back to: stopping without a checkpoint"
         )
         return None
     session.batches.close()

@@ -374,13 +374,18 @@ On a NaN-skipped step with rollbacks allowed:
    rank 0 picks, among the complete `step_N` directories of
    `checkpoint.dir` at or before the current step, the
    `nan_rollback_depth`-th newest, or the oldest when there are fewer
-   (`CheckpointManager.rewind`). It never picks one whose
-   `train_state.pt` records a NaN count, as the emergency checkpoint of a
-   shutdown inside a run of NaN steps does: that holds the weights from
-   before the run under a later step, so a rollback to it would replay
-   the rest of the run with no update before it trips again.
-   `nan_rollback_depth` counts the other checkpoints alone, and one
-   without the count is picked as any other. Rank 0 points `latest` at
+   (`CheckpointManager.rewind`). It never picks one without a
+   `train_state.pt`, such as an `hf-to-dcp` import kept as `step_0`: its
+   load restores the weights alone, so the run would go on with the
+   schedule, data position and RNG streams of the step that tripped. A
+   `step_0` that the loop saved has a `train_state.pt`, so a rollback can
+   go back to it. Nor does it pick one whose `train_state.pt` records a
+   NaN count, as the emergency checkpoint of a shutdown inside a run of
+   NaN steps does: that holds the weights from before the run under a
+   later step, so a rollback to it would replay the rest of the run with
+   no update before it trips again. `nan_rollback_depth` counts the other
+   checkpoints alone, and one whose `train_state.pt` lacks the count is
+   picked as any other. Rank 0 points `latest` at
    the checkpoint picked, then moves every `step_N` newer than it, a
    skipped one included, into `<checkpoint.dir>/rolled_back/<k>/`, `<k>`
    the first number not taken there, as the
