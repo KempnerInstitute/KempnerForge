@@ -175,10 +175,12 @@ def _train(
     keep_last_n: int = 3,
     async_mode: AsyncCheckpointMode = AsyncCheckpointMode.disabled,
     dyn_ckpt_window: DynamicCheckpointWindow | None = None,
+    scheduler: Any = None,
     phases: Iterable[TrainingPhase] = (),
     **train: Any,
 ) -> _Run:
-    """``run_training`` of a seeded ``DropoutModel`` under AdamW on a decaying schedule.
+    """``run_training`` of a seeded ``DropoutModel`` under AdamW on a decaying schedule, or on
+    the one ``scheduler`` builds, given as ``build_scheduler`` is called.
 
     The real checkpoint manager saves in ``root`` every ``interval`` steps, in ``async_mode``,
     and at the milestones of ``dyn_ckpt_window``. The data comes from a shuffled
@@ -206,7 +208,8 @@ def _train(
     monkeypatch.setattr(
         entry,
         "build_scheduler",
-        lambda o, _c, max_steps: torch.optim.lr_scheduler.LambdaLR(o, lambda s: 1.0 / (1 + s)),
+        scheduler
+        or (lambda o, _c, max_steps: torch.optim.lr_scheduler.LambdaLR(o, lambda s: 1.0 / (1 + s))),
     )
     monkeypatch.setattr(entry, "ShutdownHandler", lambda **_kw: FakeShutdownHandler(shutdown_after))
     dataset = Tokens()
@@ -762,6 +765,42 @@ class TestRollBack:
             assert (got.loss, got.lr) == (want.loss, want.lr), f"step {got.step}"
             assert torch.equal(got.weights, want.weights), f"step {got.step}"
         assert rolled.batches[2:] == plain.batches
+
+    def test_a_scheduler_without_base_lrs_is_refused_before_the_first_step(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """A plugin's scheduler can lack the ``base_lrs`` the cut multiplies, as a
+        ``SequentialLR`` does. A run that may cut is refused before its first step, naming the
+        class, rather than at its first rollback, after ``rewind`` moved checkpoints aside. With
+        a factor of 1, which cuts nothing, the same run rolls back."""
+
+        def sequential(optimizer, _config, max_steps):
+            parts = [
+                torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: 1.0),
+                torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: 0.5),
+            ]
+            return torch.optim.lr_scheduler.SequentialLR(optimizer, parts, milestones=[4])
+
+        with pytest.raises(ValueError, match="SequentialLR has no base_lrs"):
+            _train(
+                monkeypatch,
+                caplog,
+                tmp_path / "cut",
+                scheduler=sequential,
+                nan_visits={5: 1, 6: 1},
+                nan_max_rollbacks=1,
+            )
+        assert not list((tmp_path / "cut").glob("step_*"))
+        flat = _train(
+            monkeypatch,
+            caplog,
+            tmp_path / "flat",
+            scheduler=sequential,
+            nan_visits={5: 1, 6: 1},
+            nan_max_rollbacks=1,
+            nan_rollback_lr_factor=1.0,
+        )
+        assert [event["to_step"] for event in flat.events()] == [4]
 
 
 def _manager(root: Path) -> CheckpointManager:

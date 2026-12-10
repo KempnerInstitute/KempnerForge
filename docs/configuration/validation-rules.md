@@ -987,6 +987,21 @@ does not depend on it (see
 Otherwise the implementation is activated once per process; with
 `None` nothing is checked or activated.
 
+### A rollback cut without scheduler base rates
+
+```
+train.nan_max_rollbacks > 0 && train.nan_rollback_lr_factor < 1
+&& the built scheduler has no base_lrs  →  ValueError
+```
+
+Checked by `run_training_loop` before the first step, since only the
+built scheduler tells: every built-in scheduler is a `LambdaLR`, which
+has `base_lrs`, but one a plugin registers may have none, as a
+`SequentialLR` does not. The cut multiplies the base rates, so without
+this check the first rollback would fail after it had moved the newer
+checkpoints aside (see
+[NaN detection § How the cut composes with the schedule](../resilience/nan-detection.md#how-the-cut-composes-with-the-schedule)).
+
 ## Example: a failing config and its error
 
 ```toml

@@ -437,7 +437,7 @@ it.
 
 ### How the cut composes with the schedule
 
-The cut multiplies the scheduler's base rates, and every registered
+The cut multiplies the scheduler's base rates, and every built-in
 scheduler is a `LambdaLR`, which sets each rate as the base rate times
 its schedule factor at the step. So warmup, decay and a data phase's
 `lr_scale` keep their shape, scaled by the cut: after two rollbacks with
@@ -462,6 +462,13 @@ shows, and it has the same edges:
   average less.
 - The load restores the scheduler state the checkpoint saved, so a cut
   an `on_nan_step` hook made after that checkpoint is undone.
+
+The cut needs the scheduler's base rates. A scheduler a plugin registers
+may have none, as a `SequentialLR` does not. With a
+`nan_rollback_lr_factor` below 1 the loop refuses such a scheduler
+before the first step, naming its class, since its first rollback would
+otherwise fail after the newer checkpoints were moved aside. A factor of
+1 cuts nothing and needs none.
 
 ### What a rollback leaves as it was
 
@@ -490,7 +497,9 @@ the last two):
   rollback past a freeze stage would not undo it.
 
 `nan_rollback_depth` must be at least 1, and `nan_rollback_lr_factor`
-in `(0, 1]`.
+in `(0, 1]`. Before its first step, the loop also refuses a
+`nan_rollback_lr_factor` below 1 with a scheduler that has no base rates
+(see [How the cut composes with the schedule](#how-the-cut-composes-with-the-schedule)).
 
 ## Manual use
 

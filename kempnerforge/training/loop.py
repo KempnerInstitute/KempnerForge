@@ -1135,6 +1135,33 @@ def _cut_learning_rates(session: TrainingSession, factor: float) -> None:
         group["lr"] *= factor
 
 
+def _check_the_cut_applies(session: TrainingSession) -> None:
+    """Refuse, before the first step, a rollback cut that the run's scheduler cannot take.
+
+    ``_cut_learning_rates`` multiplies the scheduler's ``base_lrs``. Every built-in scheduler
+    is a ``LambdaLR``, which has them, but a scheduler a plugin registers may have none, as a
+    ``SequentialLR`` does not, and its first rollback would then raise after
+    ``CheckpointManager.rewind`` had moved the newer checkpoints aside. A factor of 1 cuts
+    nothing, so it needs none.
+
+    Raises:
+        ValueError: ``train.nan_max_rollbacks`` is above 0, ``train.nan_rollback_lr_factor``
+            is below 1, and the scheduler has no ``base_lrs``.
+    """
+    tc = session.config.train
+    scheduler = session.scheduler
+    if not tc.nan_max_rollbacks or tc.nan_rollback_lr_factor == 1.0:
+        return
+    if hasattr(scheduler, "base_lrs"):
+        return
+    raise ValueError(
+        f"train.nan_rollback_lr_factor = {tc.nan_rollback_lr_factor} cuts the learning rate at "
+        f"each rollback through the scheduler's base_lrs, and {type(scheduler).__name__} has "
+        "no base_lrs. Build the scheduler on LambdaLR, as every built-in one is, or set "
+        "train.nan_rollback_lr_factor = 1 to roll back without a cut."
+    )
+
+
 def _roll_back(session: TrainingSession, step: int) -> tuple[int, int] | None:
     """Roll the run back to an earlier checkpoint, on ``rollback_recommended`` at ``step``.
 
@@ -1271,7 +1298,9 @@ def run_training_loop(
     which every saving rank's entry holds a position or none does, and a
     loader built from the config, as ``build_data_pipeline`` builds it,
     exists on every rank or on none, pipeline stages included, so every rank
-    raises together.
+    raises together. Next it raises ``ValueError`` when a rollback could cut
+    the learning rate through a scheduler without ``base_lrs`` (see
+    ``_check_the_cut_applies``), which every rank builds alike.
 
     A run that starts at step 0 inside a ``dyn_ckpt_window`` that starts at 0
     saves step 0 before its first step, unless ``session.checkpointer``
@@ -1301,6 +1330,7 @@ def run_training_loop(
             "the saved run already read. Call apply_dataloader_state(loader) on the checkpoint "
             "manager after load() and before the loader's first batch, as run_training does."
         )
+    _check_the_cut_applies(session)
 
     logger.info(
         f"Starting training: step={step}, max_steps={tc.max_steps}, "

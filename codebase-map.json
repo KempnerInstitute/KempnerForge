@@ -1165,7 +1165,7 @@
         }
       },
       "functions": [
-        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended; with train.nan_max_rollbacks the ranks first agree on rollback_recommended over the control group, and while a rollback is left the loop rolls back instead of stopping)",
+        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended; with train.nan_max_rollbacks the ranks first agree on rollback_recommended over the control group, and while a rollback is left the loop rolls back instead of stopping; before the first step it raises ValueError when a rollback could cut the rate through a scheduler without base_lrs)",
         "select_step_fn(config) -> StepFn",
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",
@@ -1180,7 +1180,8 @@
         "_record_vote(session, seconds, step, log) (adds a vote's time and, with log, logs the mean in ms as distributed/shutdown_vote_ms; nothing without a control group)",
         "_roll_back(session, step) -> (step, tokens_seen) | None (the automatic NaN rollback: with a rollback left, drains the pending save, CheckpointManager.rewind to the nan_rollback_depth-th newest checkpoint that has a train_state.pt and that no shutdown saved inside a run of NaN steps, loads it as an exact resume with the data position and phase of its step, cuts the base rates by nan_rollback_lr_factor once per rollback since that checkpoint, logs one Recovery event line of JSON; None, with an error logged, when no rollback is left, no checkpoint qualifies or the loaded parameters are not finite, after the event is logged)",
         "_reset_phases(session, step) (the data phase active at step, as a resume starts it: the mixture's built weights back when no phase starts at or before step, then build_phase_state)",
-        "_cut_learning_rates(session, factor) (multiplies the scheduler's base_lrs and each param group's lr by factor and sets initial_lr to the new base rate)"
+        "_cut_learning_rates(session, factor) (multiplies the scheduler's base_lrs and each param group's lr by factor and sets initial_lr to the new base rate)",
+        "_check_the_cut_applies(session) (raises ValueError when train.nan_max_rollbacks is above 0, nan_rollback_lr_factor is below 1 and the scheduler has no base_lrs, as a plugin's SequentialLR has none; run_training_loop calls it before the first step, so the first rollback cannot fail after rewind moved checkpoints aside)"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py::TestLoopPeriodicWork",
@@ -2994,10 +2995,10 @@
       "tests/unit/test_nan_rollback.py": {
         "classes": [
           "TestRollbacksOffByDefault(1)",
-          "TestRollBack(18)",
+          "TestRollBack(19)",
           "TestRewind(12)"
         ],
-        "count": 31
+        "count": 32
       }
     },
     "integration": {
