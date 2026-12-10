@@ -34,7 +34,7 @@ from torch.distributed.tensor import DTensor
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.checkpoint import CheckpointConfig
 from kempnerforge.config.job import JobConfig
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.training import TrainConfig
 from kempnerforge.distributed.parallel import build_parallel_model
@@ -241,7 +241,12 @@ class TestLoadOnAnotherLayout:
 
 
 MOE = ModelConfig(
-    dim=16, n_layers=2, n_heads=2, vocab_size=32, max_seq_len=16, num_experts=4, moe_top_k=2
+    dim=16,
+    n_layers=2,
+    n_heads=2,
+    vocab_size=32,
+    max_seq_len=16,
+    moe=MoEConfig(num_experts=4, top_k=2),
 )
 
 
@@ -249,7 +254,7 @@ def _moe_run(
     ckpt_dir: Path, packed: bool, seed: int
 ) -> tuple[torch.nn.Module, torch.optim.Optimizer, CheckpointManager]:
     torch.manual_seed(seed)
-    model = Transformer(replace(MOE, moe_packed_experts=packed))
+    model = Transformer(replace(MOE, moe=replace(MOE.moe, packed_experts=packed)))
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
     manager = CheckpointManager(CheckpointConfig(dir=str(ckpt_dir)), model, optimizer)
     return model, optimizer, manager
@@ -267,7 +272,7 @@ class TestExpertLayouts:
 
         other, _, other_manager = _moe_run(tmp_path, not packed, seed=1)
         before = {name: value.clone() for name, value in other.state_dict().items()}
-        expected = rf"saved with model\.moe_packed_experts = {str(packed).lower()}"
+        expected = rf"saved with model\.moe.packed_experts = {str(packed).lower()}"
         with pytest.raises(ValueError, match=expected):
             other_manager.load()
         for name, value in other.state_dict().items():

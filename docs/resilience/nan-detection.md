@@ -303,7 +303,9 @@ Rolling back is manual: resubmit with a new, empty `checkpoint.dir` and
 `train_state.pt` restores the scheduler's base LR whatever
 `exclude_from_loading` says, so a lower `optimizer.lr` in the resubmitted
 config does not take effect; schedule settings such as
-`scheduler.warmup_steps` do, from the restored step on. Keep the old
+`scheduler.warmup_steps` do, from the first resumed step on, whether the
+optimizer is restored or left out, and rank 0 warns with that step's LR
+under the saved schedule and under the new one. Keep the old
 `checkpoint.dir` and the run does not roll back: a checkpoint there takes
 precedence over `load_path`, so it resumes from the newest one, and rank 0
 warns that `load_path` is not used. The reason it's not automatic is that

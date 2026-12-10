@@ -38,7 +38,13 @@ from PIL import Image
 
 from kempnerforge.config.data import DataConfig
 from kempnerforge.config.registry import registry
-from kempnerforge.config.schema import AdapterConfig, JobConfig, ModelConfig, VisionEncoderConfig
+from kempnerforge.config.schema import (
+    AdapterConfig,
+    JobConfig,
+    ModelConfig,
+    MoEConfig,
+    VisionEncoderConfig,
+)
 from kempnerforge.config.video import VideoConfig
 from kempnerforge.config.vlm import VLMConfig
 from kempnerforge.data.vlm_dataset import (
@@ -788,7 +794,7 @@ class TestLoadWeights:
         """The masters a checkpoint saved before them predates start from the loaded EMA and
         bias, instead of failing on their missing keys."""
         mc, vc, ac, lc = tiny_vlm_configs
-        moe = dataclasses.replace(mc, num_experts=4, moe_top_k=2, moe_router="sigmoid_topk")
+        moe = dataclasses.replace(mc, moe=MoEConfig(num_experts=4, top_k=2, router="sigmoid_topk"))
         job = JobConfig(
             model=moe, vision_encoder=vc, adapter=ac, vlm=lc, data=DataConfig(tokenizer_path="mock")
         )

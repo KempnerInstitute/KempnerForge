@@ -58,8 +58,15 @@ jobs:
               - "README.md"
               - "CONTRIBUTING.md"
               - "docs/**/*.md"
+              - "docs/**/*.py"
+              - "docs/**/*.sh"
               - "examples/**/*.md"
+              - "examples/**/*.py"
+              - "examples/**/*.sh"
+              - "examples/**/*.toml"
               - "plugins/**/*.md"
+              - "plugins/**/*.py"
+              - "plugins/**/*.sh"
 
   lint:
     runs-on: ubuntu-latest
@@ -145,7 +152,7 @@ jobs:
       - run: >-
           uv run pytest -v --timeout=60
           "tests/unit/test_config.py::TestCliParsing::test_documented_commands_write_each_override_with_an_equals_sign"
-          "tests/unit/test_compute_precision.py::TestShippedFilesUseTheNewName::test_no_documented_command_line_or_toml_block_uses_the_old_name"
+          "tests/unit/test_compute_precision.py::TestShippedFilesUseTheNewName"
 
   unit-tests:
     runs-on: ubuntu-latest

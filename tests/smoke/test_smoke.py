@@ -258,7 +258,7 @@ class TestCPU:
             "-c",
             "from kempnerforge.config.loader import load_config; "
             "c = load_config('configs/train/debug_moe.toml', cli_args=[]); "
-            "print(f'OK: {c.model.num_experts} experts')",
+            "print(f'OK: {c.model.moe.num_experts} experts')",
         ]
         result = subprocess.run(cmd, capture_output=True, text=True, cwd=str(PROJECT_ROOT))
         assert result.returncode == 0, result.stderr
@@ -458,11 +458,11 @@ class TestTrainFeatures:
                 DEBUG_MOE_CONFIG,
                 "feat_moe_sigmoid",
                 [
-                    "--model.moe_router=sigmoid_topk",
-                    "--model.moe_sequence_aux_loss_weight=0.01",
-                    "--model.moe_gradient_scale=true",
-                    "--model.moe_bias_schedule=cosine_decay",
-                    "--model.moe_aux_loss_weight=0.01",
+                    "--model.moe.router=sigmoid_topk",
+                    "--model.moe.sequence_aux_loss_weight=0.01",
+                    "--model.moe.gradient_scale=true",
+                    "--model.moe.bias_schedule=cosine_decay",
+                    "--model.moe.aux_loss_weight=0.01",
                 ],
             ),
         )

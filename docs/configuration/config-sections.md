@@ -70,7 +70,7 @@ Architecture hyperparameters and MoE knobs.
 | `ffn_hidden_dim` | `int \| None` | `None` | hard-override the computed FFN width |
 | `norm_type` | `"rmsnorm" \| "layernorm"` or a registered `norm` name | `"rmsnorm"` | registry key for norm builder |
 | `norm_eps` | `float` | `1e-5` | norm epsilon |
-| `activation` | `"silu" \| "gelu" \| "relu"` or a plugin's registered `mlp` name | `"silu"` | MLP activation (`silu` → SwiGLU); a plugin's `mlp` name selects that builder, but not with `num_experts > 0`; core's `swiglu`, `standard_gelu` and `standard_relu` are rejected in favor of `silu`, `gelu` and `relu` |
+| `activation` | `"silu" \| "gelu" \| "relu"` or a plugin's registered `mlp` name | `"silu"` | MLP activation (`silu` → SwiGLU); a plugin's `mlp` name selects that builder, but not with `moe.num_experts > 0`; core's `swiglu`, `standard_gelu` and `standard_relu` are rejected in favor of `silu`, `gelu` and `relu` |
 | `max_seq_len` | `int` | `2048` | RoPE table length; `train.seq_len` must be ≤ this |
 | `rope_theta` | `float` | `10000.0` | RoPE frequency base |
 | `tie_embeddings` | `bool` | `False` | share embedding and output-head weight |
@@ -79,28 +79,44 @@ Architecture hyperparameters and MoE knobs.
 | `model_type` | `str` | `"transformer"` | `model` registry key: core's `Transformer` or a model a plugin registered; a name nothing registers fails to load. Only a text run without pipeline parallelism builds the model it names, so a VLM or pipeline-parallel run refuses any other name (see [Validation rules](validation-rules.md#model-type)) |
 | `sdpa_backend` | `str` | `"auto"` | one of `"auto"`, `"flash"`, `"efficient"`, `"cudnn"`, `"math"`; `"flash"` takes no attention mask on CUDA, so training runs that build one are refused (see [Validation rules](validation-rules.md#flash-attention-and-masked-runs)) |
 | `attention_backend` | `str` | `"sdpa"` | `"sdpa"` or `"flex"`; `"flex"` routes packed batches (`data.pack_sequences`) and a sliding window over at least 128 tokens through FlexAttention's block-sparse mask. Requires `train.seq_len ≥ 128` and `head_dim ≥ 16` |
-| `sliding_window` | `int \| None` | `None` | every layer attends to the last `sliding_window` positions, the query's own included; `None` attends to every earlier position. A window that covers every key builds no mask, so one of at least `max_seq_len` never binds. Under `attention_backend = "sdpa"` a shorter window is a dense `seq_len x seq_len` mask and the config logs a warning; `"flex"` skips the blocks outside it, though a forward of fewer than 128 tokens takes the dense mask there too. Refused with `[vlm]` and by the MoT model (see [Model § Sliding window](../architecture/model.md#sliding-window)) |
+| `sliding_window` | `int \| None` | `None` | every layer attends to the last `sliding_window` positions, the query's own included; `None` attends to every earlier position. A window that covers every key builds no mask, so one of at least `max_seq_len` never binds. Under `attention_backend = "sdpa"` a shorter window is a dense `seq_len x seq_len` mask and the config logs a warning; `"flex"` skips the blocks outside it, though a forward of fewer than 128 tokens takes the dense mask there too. Refused with `[vlm]` and by the MoT model (see [Model § Sliding window](../architecture/model.md#sliding-window)). Decoding can keep a KV cache of `sliding_window` slots per layer (see [Generation § Sliding-window KV cache](../training/generation.md#sliding-window-kv-cache)) |
 
-### MoE (all defaults produce a dense model)
+### `[model.moe]`: `MoEConfig` (all defaults produce a dense model)
+
+The MoE fields are a table of their own, `ModelConfig.moe`: `[model.moe]` in TOML and
+`--model.moe.top_k=4` on the command line.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
 | `num_experts` | `int` | `0` | `0` → dense; `>0` → MoE |
-| `moe_top_k` | `int` | `2` | experts selected per token |
-| `moe_frequency` | `int` | `1` | MoE every N layers (1=all, 2=alternating) |
-| `moe_router` | `str` | `"softmax_topk"` | `router` registry key |
-| `moe_shared_experts` | `int` | `0` | shared experts that always process every token |
-| `moe_aux_loss_weight` | `float` | `0.01` | coefficient in training loss |
-| `moe_capacity_factor` | `float` | `0.0` | `0` → no drop; `>0` → cap the routes per expert across its top-`k` slots (typical `1.25`) |
-| `moe_sequence_aux_loss_weight` | `float` | `0.0` | sequence-level balance loss (0 = off) |
-| `moe_gradient_scale` | `bool` | `False` | per-expert gradient normalization |
-| `moe_bias_schedule` | `str` | `"constant"` | `"constant"`, `"cosine_decay"`, `"linear_warmup"` |
-| `moe_packed_experts` | `bool` | `False` | pack expert weights into one tensor per projection; initialized as unpacked experts are, so from one seed both layouts start with the same weights outside tensor-parallel builds (see [Model § Weight initialization](../architecture/model.md#weight-initialization)) |
-| `moe_expert_ffn_multiplier` | `float` | `1.0` | expert FFN hidden width relative to dense (`0.5` → fine-grained) |
-| `moe_router_z_loss_weight` | `float` | `0.0` | router-logit z-loss coefficient (`0` = off) |
+| `top_k` | `int` | `2` | experts selected per token |
+| `frequency` | `int` | `1` | MoE every N layers (1=all, 2=alternating) |
+| `router` | `str` | `"softmax_topk"` | `router` registry key |
+| `shared_experts` | `int` | `0` | shared experts that always process every token |
+| `aux_loss_weight` | `float` | `0.01` | coefficient in training loss |
+| `capacity_factor` | `float` | `0.0` | `0` → no drop; `>0` → cap the routes per expert across its top-`k` slots (typical `1.25`) |
+| `sequence_aux_loss_weight` | `float` | `0.0` | sequence-level balance loss (0 = off) |
+| `gradient_scale` | `bool` | `False` | per-expert gradient normalization |
+| `bias_schedule` | `str` | `"constant"` | `"constant"`, `"cosine_decay"`, `"linear_warmup"` |
+| `packed_experts` | `bool` | `False` | pack expert weights into one tensor per projection; initialized as unpacked experts are, so from one seed both layouts start with the same weights outside tensor-parallel builds (see [Model § Weight initialization](../architecture/model.md#weight-initialization)) |
+| `expert_ffn_multiplier` | `float` | `1.0` | expert FFN hidden width relative to dense (`0.5` → fine-grained) |
+| `router_z_loss_weight` | `float` | `0.0` | router-logit z-loss coefficient (`0` = off) |
 
-Computed properties: `is_moe`, `head_dim`, `computed_ffn_hidden_dim`,
-`computed_expert_ffn_hidden_dim`, `mlp_matrices`, `num_params_estimate`.
+`ModelConfig`'s computed properties: `is_moe` (`moe.num_experts > 0`),
+`head_dim`, `computed_ffn_hidden_dim`, `computed_expert_ffn_hidden_dim`,
+`mlp_matrices`, `num_params_estimate`.
+
+The flat keys these fields had under `[model]` before, `num_experts` and
+`moe_<field>` such as `moe_top_k`, still load from a TOML, the command line or a
+saved config, with one `FutureWarning` that names each key's new name. In Python,
+`ModelConfig(num_experts=8, moe_top_k=2)` and reads such as `config.moe_top_k` keep
+working with a `DeprecationWarning`; assigning to an old name raises
+`AttributeError`. A TOML, a command line or a keyword call that sets a field both
+ways, to different values, is refused. That includes
+`dataclasses.replace(config, num_experts=8)` whenever `config.moe.num_experts`
+differs, since `replace` passes the current `moe` along with the old keyword; write
+`dataclasses.replace(config, moe=dataclasses.replace(config.moe, num_experts=8))`
+instead. These names will be removed in a later release.
 
 ## `[train]`: `TrainConfig`
 
@@ -159,7 +175,7 @@ are shared (AdamW/Lion) or optimizer-specific.
 | `muon_orthogonalize` | `"local" \| "exact"` | `"local"` | Newton–Schulz on each rank's shard, or on the full matrix |
 | `muon_ns_dtype` | `"fp32" \| "bf16"` | `"fp32"` | dtype Newton–Schulz iterates in; the momentum and the applied update keep the parameter dtype, so with bf16 parameters (the default without `train.fp32_master_weights`) `"bf16"` changes only that precision, and with fp32 parameters it also halves the `"exact"` all-to-alls; see [Optimizers § Muon](../training/optimizers.md#muon) |
 | `muon_router` | `bool` | `False` | Orthogonalize MoE router gates with Muon instead of its AdamW fallback |
-| `muon_packed_experts` | `bool` | `True` | Orthogonalize packed expert weights (`model.moe_packed_experts`) with Muon, one expert at a time as unpacked experts are, instead of its AdamW fallback. A resume across a change is refused, so a packed-MoE Muon checkpoint saved before the option existed resumes with `False`; see [Optimizers § Packed experts](../training/optimizers.md#packed-experts) |
+| `muon_packed_experts` | `bool` | `True` | Orthogonalize packed expert weights (`model.moe.packed_experts`) with Muon, one expert at a time as unpacked experts are, instead of its AdamW fallback. A resume across a change is refused, so a packed-MoE Muon checkpoint saved before the option existed resumes with `False`; see [Optimizers § Packed experts](../training/optimizers.md#packed-experts) |
 | `schedule_free_warmup_steps` | `int` | `0` | internal warmup for schedule-free |
 | `weight_decay_scope` | `"exclude_norms_and_biases" \| "all"` | `"exclude_norms_and_biases"` | which parameters are decayed; `"all"` decays every parameter, as `torch.optim.AdamW` does by default. A resume that restores optimizer state saved under the other scope is refused |
 | `lr_multipliers` | `dict[str, float]` | `{}` | per-module learning rates: each `vlm.module_patterns` module listed trains at `lr` times its multiplier, in its own param groups (see [Optimizers § Per-module learning rates](../training/optimizers.md#per-module-learning-rates)). A resume that restores optimizer or scheduler state saved with other multipliers, or other patterns for their modules, is refused |
@@ -552,7 +568,7 @@ every block an FFN that sends each token to its modality's group of experts,
 where each expert picks the tokens it processes by sigmoid score
 (expert-choice routing). Adds the `moma` alias, which covers the blocks.
 Each expert's choice depends on the whole batch, so MoMa trains but does not
-generate (`is_generative` is `False`). MoMa needs `model.num_experts = 0` and
+generate (`is_generative` is `False`). MoMa needs `model.moe.num_experts = 0` and
 `distributed.ep = 1` (`JobConfig.validate`), and logs a warning with
 `train.compile_model`.
 
@@ -789,7 +805,7 @@ max_frames = 8
 - [Validation rules](validation-rules.md): what `__post_init__` and
   `validate(world_size)` enforce.
 - [Registry](registry.md): how the string keys above
-  (`moe_router`, `norm_type`, `optimizer.name`, `scheduler.name`,
+  (`moe.router`, `norm_type`, `optimizer.name`, `scheduler.name`,
   `loss_fn`, `model_type`, `dyn_ckpt_window.strategy`, `vlm.arch`,
   `vision_encoder.type`, `adapter.type`, `video.dataset_type`,
   `video.sampling_policy`) resolve to builders.

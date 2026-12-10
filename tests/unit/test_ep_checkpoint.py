@@ -37,7 +37,7 @@ from generate import _load_model
 import kempnerforge.checkpoint.expert_layout as expert_layout_module
 import kempnerforge.checkpoint.manager as manager_module
 from kempnerforge.checkpoint.manager import CheckpointManager
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.schema import AsyncCheckpointMode, CheckpointConfig, JobConfig
 from kempnerforge.distributed.parallel import build_parallel_model
@@ -53,7 +53,7 @@ MOMENTS = ("exp_avg", "exp_avg_sq")
 EXPERT_LR = 1e-3
 LR_PATTERNS = {"layer0": ["layers.0.*"], "layer1": ["layers.1.*"]}
 LR_MULTIPLIERS = {"layer0": 2.0, "layer1": 0.5}
-PACKED = {"moe_packed_experts": True}
+PACKED = {"moe": {"packed_experts": True}}
 DP_SHARD2_EP2 = (("dp_shard", "ep"), (2, 2))
 EP4 = (("dp_shard", "ep"), (1, 4))
 HSDP_EP2 = (("dp_replicate", "dp_shard", "ep"), (2, 1, 2))
@@ -63,8 +63,8 @@ LAYOUTS = {
     "ep2_packed": (("dp_shard", "ep"), (1, 2), PACKED),
     "dp_shard2_ep2": (*DP_SHARD2_EP2, {}),
     "dp_shard2_ep2_packed": (*DP_SHARD2_EP2, PACKED),
-    "dp_shard2_ep2_packed_uneven": (*DP_SHARD2_EP2, {**PACKED, "num_experts": 6}),
-    "dp_shard2_ep2_packed_one_row": (*DP_SHARD2_EP2, {**PACKED, "num_experts": 2}),
+    "dp_shard2_ep2_packed_uneven": (*DP_SHARD2_EP2, {"moe": {**PACKED["moe"], "num_experts": 6}}),
+    "dp_shard2_ep2_packed_one_row": (*DP_SHARD2_EP2, {"moe": {**PACKED["moe"], "num_experts": 2}}),
     "dp_replicate2_ep2": (*HSDP_EP2, {}),
     "dp_replicate2_ep2_packed": (*HSDP_EP2, PACKED),
     "ep2_tp2": (("dp_shard", "ep", "tp"), (1, 2, 2), {}),
@@ -94,18 +94,18 @@ def _spawn(fn, names: tuple[str, ...], sizes: tuple[int, ...], *args) -> None:
 
 
 def _config(overrides: dict) -> ModelConfig:
-    """A two-layer model whose layers are both MoE, with four experts unless overridden."""
+    """A two-layer model whose layers are both MoE, with four experts unless overridden; the
+    ``moe`` table of ``overrides`` sets ``MoEConfig`` fields."""
     fields = {
         "dim": 32,
         "n_layers": 2,
         "n_heads": 2,
         "vocab_size": 64,
         "max_seq_len": SEQ,
-        "num_experts": 4,
-        "moe_top_k": 2,
-        **overrides,
+        **{key: value for key, value in overrides.items() if key != "moe"},
     }
-    return ModelConfig(**fields)
+    moe = {"num_experts": 4, "top_k": 2, **overrides.get("moe", {})}
+    return ModelConfig(**fields, moe=MoEConfig(**moe))
 
 
 def _is_expert(name: str) -> bool:
@@ -198,7 +198,7 @@ def _gathered(
     DTensors are gathered over their mesh and the routed experts over ``ep`` too, so
     every rank must call this, and every rank gets the whole model.
     """
-    num_experts = model.config.num_experts
+    num_experts = model.config.moe.num_experts
     result: dict[str, torch.Tensor] = {}
     for name, p in model.named_parameters():
         state = optimizer.state.get(p, {})
@@ -547,7 +547,7 @@ def _held_experts(step_dir: Path, config: ModelConfig) -> dict[str, list[int]]:
     held = {}
     for layer in range(config.n_layers):
         prefix = f"model.layers.{layer}.mlp"
-        if config.moe_packed_experts:
+        if config.moe.packed_experts:
             held[prefix] = list(range(index[f"{prefix}.up_w"].size[0]))
         else:
             pattern = re.compile(rf"{re.escape(prefix)}\.experts\.(\d+)\..*")
@@ -586,7 +586,7 @@ class TestCheckpointHoldsEveryExpert:
         """
         root = saved_layout(layout)
         config = _config(LAYOUTS[layout][2])
-        experts = list(range(config.num_experts))
+        experts = list(range(config.moe.num_experts))
         assert _held_experts(_step_dir(root), config) == {
             f"model.layers.{layer}.mlp": experts for layer in range(config.n_layers)
         }
@@ -608,7 +608,7 @@ class TestSecondMeshOfOneLayout:
         names, sizes, overrides = LAYOUTS["dp_shard2_ep2_packed"]
         _spawn(_save_on_two_meshes, names, sizes, overrides, str(tmp_path))
         config = _config(overrides)
-        experts = list(range(config.num_experts))
+        experts = list(range(config.moe.num_experts))
         for run in range(2):
             step_dir = tmp_path / f"ckpt{run}" / f"step_{STEP}"
             reference, loaded = torch.load(tmp_path / f"run{run}.pt")
@@ -786,7 +786,7 @@ class TestUnfixedCheckpoint:
         """The error names the experts the checkpoint holds and the ``ep`` that saved them."""
         root = saved_layout(layout, unfixed=True)
         config = _config(LAYOUTS[layout][2])
-        holds = "layers.0.mlp.up_w has 2 rows" if config.moe_packed_experts else "experts 0-1"
+        holds = "layers.0.mlp.up_w has 2 rows" if config.moe.packed_experts else "experts 0-1"
         with pytest.raises(
             ValueError, match=rf"holds 2 of the 4 experts of 2 MoE layers .*{holds}.*ep=2"
         ):
@@ -832,11 +832,11 @@ class TestExportFromAnEPCheckpoint:
         experts = {k: v for k, v in reference.items() if _is_expert(k) and not k.endswith(MOMENTS)}
         assert len(experts) == config.n_layers * (
             len(PACKED_EXPERT) - (config.activation == "gelu")
-            if config.moe_packed_experts
-            else config.num_experts * 3
+            if config.moe.packed_experts
+            else config.moe.num_experts * 3
         )
         expected = _as_exported(experts)
-        assert len(expected) == config.n_layers * config.num_experts * (
+        assert len(expected) == config.n_layers * config.moe.num_experts * (
             2 if config.activation == "gelu" else 3
         )
         assert {k for k in exported if ".block_sparse_moe.experts." in k} == expected.keys()

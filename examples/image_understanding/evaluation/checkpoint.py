@@ -45,11 +45,11 @@ def check_supported(config: JobConfig) -> None:
         raise ValueError(
             "a [video] config is not supported: the evaluator renders one image per document"
         )
-    if config.model.is_moe and config.model.moe_capacity_factor > 0:
+    if config.model.is_moe and config.model.moe.capacity_factor > 0:
         raise ValueError(
-            f"model.moe_capacity_factor={config.model.moe_capacity_factor} is not supported: a "
+            f"model.moe.capacity_factor={config.model.moe.capacity_factor} is not supported: a "
             "capped expert drops tokens by what else is in the batch, so an answer would depend "
-            "on its batch; evaluate with --model.moe_capacity_factor=0"
+            "on its batch; evaluate with --model.moe.capacity_factor=0"
         )
     if config.distributed.pp > 1:
         raise ValueError(

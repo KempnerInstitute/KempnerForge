@@ -4,7 +4,7 @@ Single-GPU forward + backward on a tiny synthetic MoT config. Exercises
 ``build_parallel_model`` MoT branch, freeze targeting at the ``mot``
 alias, dtype propagation, ``torch.compile`` parity, the FreezeStage
 hook semantics, save/load round-trip, and an early MoT+MoE smoke
-(num_experts=4, moe_frequency=2).
+(moe.num_experts=4, moe.frequency=2).
 
 Runs on CUDA only; skipped when ``torch.cuda.is_available()`` is False.
 """
@@ -15,7 +15,7 @@ import pytest
 import torch
 
 from kempnerforge.config.adapter import AdapterConfig
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import (
     FreezeSpec,
@@ -50,9 +50,9 @@ def _tiny_mot_configs(
             vocab_size=256,
             max_seq_len=128,
             ffn_hidden_dim=128,
-            num_experts=4 if moe else 0,
-            moe_top_k=2 if moe else 2,
-            moe_frequency=2 if moe else 1,
+            moe=MoEConfig(
+                num_experts=4 if moe else 0, top_k=2 if moe else 2, frequency=2 if moe else 1
+            ),
         ),
         VisionEncoderConfig(type="random", feature_dim=feature_dim, num_tokens=num_image_tokens),
         AdapterConfig(),
@@ -195,7 +195,7 @@ class TestBuildAndForward:
 
 
 class TestMoTPlusMoESmoke:
-    """MoT + MoE smoke (num_experts=4, moe_frequency=2) on a single GPU,
+    """MoT + MoE smoke (moe.num_experts=4, moe.frequency=2) on a single GPU,
     without expert parallelism. The MoE loss and metric accessors that
     reach each modality's router are covered on CPU by
     ``tests/unit/test_mot.py::TestMoTMoEAccessors``."""

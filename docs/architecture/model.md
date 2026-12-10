@@ -112,7 +112,9 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    window shorter than the keys): no mask, so the query attends to all
    cached positions.
    `is_causal=True` here would incorrectly restrict attention to only the
-   first key. A prefill into an
+   first key. A single token appended to a `SlidingWindowKVCache` without
+   `valid_keys` gets back exactly the keys its window sees, at most `W`, so
+   it takes this path at any length. A prefill into an
    empty cache accepts attention groups (as an argument or on the
    `ModalityContext`) and `valid_keys`, and builds its mask as path 1 does,
    except that a prefill given both `valid_keys` and a sliding window builds
@@ -127,7 +129,8 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    dense mask from
    `kempnerforge.model.masking.build_cached_attention_mask` instead: the same
    end-aligned causal triangle, narrowed to each row's valid keys and then to
-   the last `W` of those.
+   the last `W` of those. With a `SlidingWindowKVCache` the cached keys are
+   the ones it holds and returns, not every earlier position.
 
 A further, slower path fires only when `capture_attention_weights=True`:
 `_attention_with_weights` computes `softmax(Q·Kᵀ / √d)` manually so
@@ -175,8 +178,12 @@ model does:
   or cache slots, from the prefill into empty caches on. So a row of a batch
   padded on the right decodes as it would alone, as one padded on the left
   does, and a prompt whose `valid_keys` skip keys inside it gives the same
-  logits prefilled in one forward or in chunks. The cache still holds every
-  position up to its `max_seq_len`; a cache of `W` slots is not implemented.
+  logits prefilled in one forward or in chunks. A `KVCache` still holds
+  every position up to its `max_seq_len`; a `SlidingWindowKVCache` holds
+  only the last `W` keys, `W` slots per layer, and gives the same logits to
+  float tolerance (`generate(..., window_cache=True)`, `scripts/generate.py
+  --window_cache`; see
+  [Generation § Sliding-window KV cache](../training/generation.md#sliding-window-kv-cache)).
 - A window that covers every key, at least `seq_len` in a forward or at
   least the cached and appended keys in a decoding step, narrows nothing and
   builds no mask, so attention takes path 2, 3 or 4 as it does without a
@@ -307,9 +314,9 @@ in the `"mlp"` registry.
 ### MoE variant
 
 When `ModelConfig.is_moe` is True, layers where
-`(layer_idx + 1) % moe_frequency == 0` swap `SwiGLUMLP` for `MoEMLP` (see
+`(layer_idx + 1) % moe.frequency == 0` swap `SwiGLUMLP` for `MoEMLP` (see
 [`kempnerforge/model/moe.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py)).
-`moe_frequency=1` makes every layer MoE; `moe_frequency=2` interleaves
+`moe.frequency=1` makes every layer MoE; `moe.frequency=2` interleaves
 dense and MoE layers, with layer 0 staying dense. See
 [`docs/moe/`](../moe/index.md) for the full MoE stack.
 
@@ -413,7 +420,7 @@ applies the GPT-2 / Llama convention:
 - Parameters whose name ends in `o_proj.weight` or `down_proj.weight` get
   scaled by `1 / sqrt(2 * n_layers)`. Without this, the residual stream's
   variance grows linearly with depth.
-- Packed experts (`moe_packed_experts = true`) are drawn as the unpacked
+- Packed experts (`moe.packed_experts = true`) are drawn as the unpacked
   experts they stack: after the layer's router and shared expert, one
   expert at a time, each projection drawn in a linear layer's `(out, in)`
   layout and stored transposed, with `down_w` at the same
@@ -473,7 +480,7 @@ builder under the right category:
 | `"model"` | `"transformer"` | `model.model_type` | `@registry.register_model(...)` | `build_parallel_model` |
 | `"mlp"` | `"swiglu"`, `"standard_gelu"`, `"standard_relu"` | `model.activation` (mapped) | `registry.register("mlp", ...)` | `build_mlp` |
 | `"norm"` | `"rmsnorm"`, `"layernorm"` | `model.norm_type`, `adapter.pre_norm` | `registry.register("norm", ...)` | `build_norm` |
-| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `model.moe_router` | `registry.register("router", ...)` | `build_moe` |
+| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `model.moe.router` | `registry.register("router", ...)` | `build_moe` |
 | `"optimizer"` | `"adamw"`, `"lion"`, `"muon"`, `"schedule_free_adamw"` | `optimizer.name` | `@registry.register_optimizer(...)` | `build_optimizer` |
 | `"scheduler"` | `"cosine"`, `"linear"`, `"wsd"`, `"constant"`, `"rex"`, `"none"` | `scheduler.name` | `@registry.register_scheduler(...)` | `build_scheduler` |
 | `"loss"` | `"cross_entropy"`, `"chunked_cross_entropy"` | `train.loss_fn` | `@registry.register_loss(...)` | `build_loss_fn` |

@@ -13,7 +13,7 @@ import torch.distributed as dist
 from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.device_mesh import init_device_mesh
 
-from kempnerforge.config.schema import ModelConfig
+from kempnerforge.config.schema import ModelConfig, MoEConfig
 from kempnerforge.distributed.parallel import apply_fsdp2
 from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
 from kempnerforge.model.moe import MoEMLP
@@ -25,18 +25,20 @@ pytestmark = pytest.mark.skipif(
 )
 
 _BASE = dict(dim=256, n_layers=4, n_heads=8, n_kv_heads=4, vocab_size=1000, max_seq_len=64)
-MOE_CONFIG = ModelConfig(**_BASE, num_experts=4, moe_top_k=2)
-MOE_PACKED_CONFIG = ModelConfig(**_BASE, num_experts=4, moe_top_k=2, moe_packed_experts=True)
-MOE_FREQ_CONFIG = ModelConfig(**_BASE, num_experts=4, moe_top_k=2, moe_frequency=2)
+MOE_CONFIG = ModelConfig(**_BASE, moe=MoEConfig(num_experts=4, top_k=2))
+MOE_PACKED_CONFIG = ModelConfig(**_BASE, moe=MoEConfig(num_experts=4, top_k=2, packed_experts=True))
+MOE_FREQ_CONFIG = ModelConfig(**_BASE, moe=MoEConfig(num_experts=4, top_k=2, frequency=2))
 MOE_SIGMOID_CONFIG = ModelConfig(
     **_BASE,
-    num_experts=4,
-    moe_top_k=2,
-    moe_router="sigmoid_topk",
-    moe_sequence_aux_loss_weight=0.01,
-    moe_gradient_scale=True,
-    moe_bias_schedule="cosine_decay",
-    moe_aux_loss_weight=0.01,
+    moe=MoEConfig(
+        num_experts=4,
+        top_k=2,
+        router="sigmoid_topk",
+        sequence_aux_loss_weight=0.01,
+        gradient_scale=True,
+        bias_schedule="cosine_decay",
+        aux_loss_weight=0.01,
+    ),
 )
 DENSE_CONFIG = ModelConfig(**_BASE)
 

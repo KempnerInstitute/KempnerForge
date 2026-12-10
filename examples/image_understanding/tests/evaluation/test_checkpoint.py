@@ -76,11 +76,11 @@ class TestCheckSupported:
 
     def test_capped_expert_capacity_is_refused(self, load: Callable[..., JobConfig]) -> None:
         """A capped expert drops tokens by batch content, so a row would depend on its batch."""
-        experts = ("--model.num_experts=4", "--model.moe_top_k=2")
+        experts = ("--model.moe.num_experts=4", "--model.moe.top_k=2")
         check_supported(load(*experts))
         _refused(
-            load(*experts, "--model.moe_capacity_factor=1.5"),
-            "model.moe_capacity_factor=1.5 is not supported",
+            load(*experts, "--model.moe.capacity_factor=1.5"),
+            "model.moe.capacity_factor=1.5 is not supported",
         )
 
     def test_pipeline_parallelism_is_refused(self, load: Callable[..., JobConfig]) -> None:
@@ -257,7 +257,7 @@ class TestLoadModel:
     ) -> None:
         """A checkpoint saved before the sigmoid router's FP32 masters loads, with the masters
         derived from the loaded EMA and bias instead of failing on the keys it lacks."""
-        config = load("--model.num_experts=4", "--model.moe_router=sigmoid_topk")
+        config = load("--model.moe.num_experts=4", "--model.moe.router=sigmoid_topk")
         torch.manual_seed(5)
         saved = _fresh_model(config)
         before = [m for m in saved.modules() if isinstance(m, SigmoidTopKRouter)]

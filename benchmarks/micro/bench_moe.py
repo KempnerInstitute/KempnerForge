@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from benchmarks.micro.runner import BenchmarkResult, print_results, run_benchmark
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.model.transformer import Transformer
 
 BATCH = 4
@@ -21,9 +21,7 @@ def _moe_config(num_experts: int = 8, top_k: int = 2, router: str = "softmax_top
         n_heads=12,
         vocab_size=32000,
         max_seq_len=2048,
-        num_experts=num_experts,
-        moe_top_k=top_k,
-        moe_router=router,
+        moe=MoEConfig(num_experts=num_experts, top_k=top_k, router=router),
     )
 
 
@@ -78,10 +76,10 @@ def run_moe_benchmarks() -> list[BenchmarkResult]:
         build_moe(
             dim=config.dim,
             hidden_dim=config.computed_ffn_hidden_dim,
-            num_experts=config.num_experts,
-            top_k=config.moe_top_k,
+            num_experts=config.moe.num_experts,
+            top_k=config.moe.top_k,
             activation=config.activation.value,
-            router_type=config.moe_router,
+            router_type=config.moe.router,
         )
         .to(device=DEVICE, dtype=DTYPE)
         .eval()

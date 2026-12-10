@@ -21,7 +21,7 @@ from torch.distributed.tensor import DTensor
 from kempnerforge.checkpoint import manager as manager_module
 from kempnerforge.config.checkpoint import AsyncCheckpointMode, CheckpointConfig
 from kempnerforge.config.job import JobConfig
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.training import TrainConfig
 from kempnerforge.distributed.parallel import apply_fsdp2
 from kempnerforge.distributed.pipeline_parallel import build_stage_module
@@ -625,9 +625,7 @@ SIGMOID_MOE = ModelConfig(
     n_heads=4,
     vocab_size=64,
     max_seq_len=16,
-    num_experts=4,
-    moe_top_k=2,
-    moe_router="sigmoid_topk",
+    moe=MoEConfig(num_experts=4, top_k=2, router="sigmoid_topk"),
 )
 
 
