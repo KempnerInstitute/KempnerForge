@@ -76,6 +76,13 @@ loss or gradient norm fires `on_nan_step`, not `on_step_end`, and
 clears its gradients before it does, so the next `on_step_end` sees
 only the next step's gradients.
 
+The schedule has already advanced when `on_step_end` runs, so a rate a
+hook writes to `ctx.optimizer.param_groups[i]["lr"]` sets the next
+update's rate, and the `scheduler.step()` after that update replaces it.
+A resume does not keep such a rate: the first resumed step runs at the
+rate the schedule gives it, and rank 0 warns with both rates (see
+[Training loop § Optimizer and scheduler step](training-loop.md#optimizer-and-scheduler-step)).
+
 ### Gradients under FSDP2, TP, PP and EP
 
 Under FSDP2 or tensor parallelism, `p.grad`, like `p`, is a DTensor

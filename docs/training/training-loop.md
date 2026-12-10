@@ -186,12 +186,16 @@ factor comes from this run's config, so a resume that changes the
 schedule, such as `train.max_steps` or `scheduler.warmup_steps`, or a
 phase's `lr_scale`, runs its first step at the new LR. With nothing
 changed, that is the LR the checkpoint holds, bit for bit. When the two
-differ, rank 0 logs a warning with the step and both LRs; that includes
-an LR written to `param_groups[i]["lr"]` outside the schedule before the
-save, which a resume does not keep. A scheduler that is not a
-`LambdaLR`, unlike every registered one, keeps the earlier rule: an
-optimizer restored with its state keeps the LR it was saved at, and any
-other gets the scheduler's last LR times the `lr_scale`.
+differ, rank 0 logs a warning with the step and both LRs, unless the run
+starts at or past `train.max_steps` and trains no step. That includes an
+LR that code outside the schedule, such as an `on_step_end` hook (see
+[Hooks § `StepContext`](hooks.md#stepcontext)), wrote to
+`param_groups[i]["lr"]` before the save: a resume does not keep it. A
+scheduler that does not set its rates as `LambdaLR` does, unlike
+every registered one, such as a `StepLR` or a `LambdaLR` subclass with a
+`get_lr` of its own, keeps the earlier rule: an optimizer restored with
+its state keeps the LR it was saved at, and any other gets the
+scheduler's last LR times the `lr_scale`.
 
 ## Phase transitions
 
