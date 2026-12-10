@@ -194,6 +194,26 @@ class TestDecodingMatchesTheFullCache:
         torch.testing.assert_close(windowed, full, rtol=1e-5, atol=1e-5)
         assert _held(slots) == [list(range(117, 133))] * 2
 
+    def test_a_long_chunk_at_a_window_of_one_runs_flex_attention_on_a_filled_cache(
+        self, monkeypatch
+    ):
+        """At W = 1 no earlier key is held, so a 130-token chunk on a filled cache runs flex."""
+        flex_calls: list[bool] = []
+        real_flex = attention_module.flex_attention_fn
+
+        def record_flex(compiled: bool):
+            flex_calls.append(compiled)
+            return real_flex(compiled)
+
+        model = _model(1, "flex", max_seq_len=300)
+        tokens = _tokens(1, 261, seed=8)
+        chunks = (130, 130, 1)
+        full = _decode(model, tokens, chunks, _full(model, 1))
+        monkeypatch.setattr(attention_module, "flex_attention_fn", record_flex)
+        windowed = _decode(model, tokens, chunks, _slots(model, 1))
+        assert flex_calls == [False] * 4
+        torch.testing.assert_close(windowed, full, rtol=1e-5, atol=1e-5)
+
 
 class TestSlots:
     """Each layer holds ``W`` slots: the last ``W`` keys kept, oldest first."""

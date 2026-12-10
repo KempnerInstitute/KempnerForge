@@ -305,15 +305,18 @@ class TestWindowCache:
         monkeypatch.setattr(generate_module, name, build)
         return built
 
-    def test_window_cache_generates_the_full_caches_tokens_in_w_slots(self, monkeypatch):
-        model = _windowed_model(4)
+    @pytest.mark.parametrize(
+        "window", [4, 8], ids=["prompt_past_the_window", "prompt_in_the_window"]
+    )
+    def test_window_cache_generates_the_full_caches_tokens_in_w_slots(self, monkeypatch, window):
+        model = _windowed_model(window)
         prompt = torch.randint(0, 128, (2, 6), generator=torch.Generator().manual_seed(0))
         full = generate(model, prompt, max_new_tokens=12, temperature=0)
         slots = self._built(monkeypatch, "SlidingWindowKVCache")
         windowed = generate(model, prompt, max_new_tokens=12, temperature=0, window_cache=True)
         assert torch.equal(windowed, full)
         assert len(slots) == 2
-        assert all(cache.k.shape == cache.v.shape == (2, 2, 4, 16) for cache in slots)
+        assert all(cache.k.shape == cache.v.shape == (2, 2, window, 16) for cache in slots)
         assert all(cache.seq_len == 18 for cache in slots)
 
     def test_window_cache_needs_a_window(self):
@@ -325,7 +328,7 @@ class TestWindowCache:
         assert model.training
 
     @pytest.mark.parametrize(
-        ("window", "window_cache"), [(32, True), (4, False)], ids=["covers_every_key", "default"]
+        ("window", "window_cache"), [(16, True), (4, False)], ids=["covers_every_key", "default"]
     )
     def test_the_full_cache_where_the_window_saves_nothing_or_is_not_asked_for(
         self, monkeypatch, window, window_cache
