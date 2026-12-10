@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import torch
 
-from kempnerforge.model.attention import KVCache
+from kempnerforge.model.attention import KVCache, SlidingWindowKVCache
 from kempnerforge.model.transformer import Transformer
 
 
@@ -64,6 +64,7 @@ def generate(
     top_k: int = 0,
     top_p: float = 1.0,
     eos_token_id: int | None = None,
+    window_cache: bool = False,
 ) -> torch.Tensor:
     """Generate tokens autoregressively with KV-cache.
 
@@ -76,9 +77,19 @@ def generate(
         top_k: Top-k filtering. 0 = disabled.
         top_p: Nucleus sampling threshold. 1.0 = disabled.
         eos_token_id: Stop when all sequences produce this token.
+        window_cache: Decode a model with ``model.sliding_window`` against a
+            ``SlidingWindowKVCache`` of ``sliding_window`` slots per layer
+            instead of a ``KVCache`` of ``prompt_len + max_new_tokens``
+            positions, whenever that is the smaller one. Gives the same logits
+            to float tolerance. ``False`` (default) keeps the full cache.
 
     Returns:
         Full sequence (prompt + generated), shape (batch, total_len).
+
+    Raises:
+        ValueError: If the model lacks its token embedding or output head,
+            ``window_cache`` is set without ``model.sliding_window``, or the
+            prompt and ``max_new_tokens`` exceed ``model.max_seq_len``.
     """
     omitted = [
         name
@@ -93,6 +104,12 @@ def generate(
         raise ValueError(
             "generate() needs both the token embedding and the output head, but the model "
             f"was built without: {', '.join(omitted)}; rebuild it with {knobs}"
+        )
+    window = model.config.sliding_window
+    if window_cache and window is None:
+        raise ValueError(
+            "window_cache=True keeps only the keys a sliding window sees, but "
+            "model.sliding_window is not set; leave window_cache off for this model"
         )
 
     was_training = model.training
@@ -110,11 +127,19 @@ def generate(
         )
 
     dtype = next(model.parameters()).dtype
+    n_kv_heads = config.n_kv_heads or config.n_heads
 
-    kv_caches = [
-        KVCache(batch_size, total_len, config.n_kv_heads, config.head_dim, dtype, device)  # type: ignore[reportArgumentType]
-        for _ in range(config.n_layers)
-    ]
+    kv_caches: list[KVCache] | list[SlidingWindowKVCache]
+    if window_cache and window is not None and window < total_len:
+        kv_caches = [
+            SlidingWindowKVCache(batch_size, window, n_kv_heads, config.head_dim, dtype, device)
+            for _ in range(config.n_layers)
+        ]
+    else:
+        kv_caches = [
+            KVCache(batch_size, total_len, n_kv_heads, config.head_dim, dtype, device)
+            for _ in range(config.n_layers)
+        ]
 
     logits = model(prompt_tokens, kv_caches=kv_caches)
     next_logits = logits[:, -1, :]

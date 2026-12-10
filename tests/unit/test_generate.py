@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import types
 from pathlib import Path
 
 import pytest
 import torch
 
+import kempnerforge.model.generate as generate_module
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.model.attention import KVCache
 from kempnerforge.model.generate import generate, sample
@@ -26,6 +28,21 @@ def _tiny_model() -> Transformer:
     model = Transformer(config)
     model.eval()
     return model
+
+
+def _windowed_model(window: int) -> Transformer:
+    """A small model with ``model.sliding_window``; the same weights at every call."""
+    torch.manual_seed(0)
+    config = ModelConfig(
+        dim=64,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        vocab_size=128,
+        max_seq_len=64,
+        sliding_window=window,
+    )
+    return Transformer(config).eval()
 
 
 class TestKVCache:
@@ -272,6 +289,57 @@ class TestGenerate:
         assert model.training
 
 
+class TestWindowCache:
+    """``window_cache=True`` decodes a windowed model against ``sliding_window`` slots."""
+
+    @staticmethod
+    def _built(monkeypatch, name: str) -> list:
+        """Every cache of the class ``name`` that ``generate`` builds, in order."""
+        cls = getattr(generate_module, name)
+        built = []
+
+        def build(*args, **kwargs):
+            built.append(cls(*args, **kwargs))
+            return built[-1]
+
+        monkeypatch.setattr(generate_module, name, build)
+        return built
+
+    def test_window_cache_generates_the_full_caches_tokens_in_w_slots(self, monkeypatch):
+        model = _windowed_model(4)
+        prompt = torch.randint(0, 128, (2, 6), generator=torch.Generator().manual_seed(0))
+        full = generate(model, prompt, max_new_tokens=12, temperature=0)
+        slots = self._built(monkeypatch, "SlidingWindowKVCache")
+        windowed = generate(model, prompt, max_new_tokens=12, temperature=0, window_cache=True)
+        assert torch.equal(windowed, full)
+        assert len(slots) == 2
+        assert all(cache.k.shape == cache.v.shape == (2, 2, 4, 16) for cache in slots)
+        assert all(cache.seq_len == 18 for cache in slots)
+
+    def test_window_cache_needs_a_window(self):
+        """Refused before the mode switch, as a model without its head is."""
+        model = _tiny_model().train()
+        prompt = torch.randint(0, 128, (1, 4))
+        with pytest.raises(ValueError, match="model.sliding_window is not set"):
+            generate(model, prompt, max_new_tokens=3, temperature=0, window_cache=True)
+        assert model.training
+
+    @pytest.mark.parametrize(
+        ("window", "window_cache"), [(32, True), (4, False)], ids=["covers_every_key", "default"]
+    )
+    def test_the_full_cache_where_the_window_saves_nothing_or_is_not_asked_for(
+        self, monkeypatch, window, window_cache
+    ):
+        """A window of at least prompt + max_new_tokens needs every slot of the full cache,
+        and without ``window_cache`` a windowed model decodes against it as before."""
+        full = self._built(monkeypatch, "KVCache")
+        model = _windowed_model(window)
+        prompt = torch.randint(0, 128, (1, 6), generator=torch.Generator().manual_seed(1))
+        asked = {"window_cache": True} if window_cache else {}
+        generate(model, prompt, max_new_tokens=10, temperature=0, **asked)
+        assert [tuple(cache.k.shape) for cache in full] == [(1, 2, 16, 16)] * 2
+
+
 def _generate_script():
     """``scripts/generate.py`` as a module, so ``main`` can run with the model load replaced."""
     spec = importlib.util.spec_from_file_location(
@@ -315,3 +383,49 @@ class TestGenerateScriptOverrides:
         monkeypatch.setattr(sys, "argv", argv)
         with pytest.raises(ValueError, match="write --checkpoint.load_path=/ckpt$"):
             script.main()
+
+
+class _Tokenizer:
+    """Stands in for a Hugging Face tokenizer: three prompt ids, an empty decode."""
+
+    eos_token_id = 0
+
+    def encode(self, text, return_tensors=None):
+        return torch.tensor([[1, 2, 3]])
+
+    def decode(self, ids, skip_special_tokens=False):
+        return ""
+
+
+class TestGenerateScriptWindowCache:
+    @pytest.mark.parametrize("flag", [True, False], ids=["window_cache", "full_cache"])
+    def test_the_flag_reaches_generate(self, monkeypatch, flag):
+        script = _generate_script()
+        seen = {}
+
+        def _generate(model, input_ids, **kwargs):
+            seen.update(kwargs)
+            return input_ids
+
+        monkeypatch.setattr(script, "_load_model", lambda config, *args: _windowed_model(8))
+        monkeypatch.setattr(script, "generate", _generate)
+        auto = types.SimpleNamespace(from_pretrained=lambda *args, **kwargs: _Tokenizer())
+        monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(AutoTokenizer=auto))
+        config = str(ROOT / "configs" / "train" / "debug.toml")
+        argv = ["generate.py", config, "--model.sliding_window=8", "--data.tokenizer_path=t"]
+        argv += ["--prompt", "Hi", "--device", "cpu"] + (["--window_cache"] if flag else [])
+        monkeypatch.setattr(sys, "argv", argv)
+        script.main()
+        assert seen["window_cache"] is flag
+
+    def test_window_cache_needs_a_window_before_the_model_loads(self, monkeypatch, capsys):
+        script = _generate_script()
+        monkeypatch.setattr(script, "_load_model", lambda *args: pytest.fail("model loaded"))
+        config = str(ROOT / "configs" / "train" / "debug.toml")
+        monkeypatch.setattr(
+            sys, "argv", ["generate.py", config, "--prompt", "Hi", "--window_cache"]
+        )
+        with pytest.raises(SystemExit) as stopped:
+            script.main()
+        assert stopped.value.code == 1
+        assert "--window_cache needs model.sliding_window" in capsys.readouterr().err
