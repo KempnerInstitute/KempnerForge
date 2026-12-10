@@ -241,8 +241,8 @@ class SlidingWindowKVCache:
         rank = order[:, -1:] - window + 1 + torch.arange(window, device=device)
         source = torch.searchsorted(order, rank.clamp(min=1)).clamp(max=order.shape[1] - 1)
         index = source[:, None, :, None].expand(-1, self.k.shape[1], -1, self.k.shape[3])
-        torch.gather(keys, 2, index, out=self.k)
-        torch.gather(values, 2, index, out=self.v)
+        self.k = keys.gather(2, index)
+        self.v = values.gather(2, index)
         self.positions = torch.where(rank >= 1, positions.gather(1, source), -1)
         self.seq_len += new_len
         return keys, values

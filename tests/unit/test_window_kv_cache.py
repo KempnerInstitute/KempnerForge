@@ -230,6 +230,19 @@ class TestSlots:
         _decode(model, _tokens(1, 4, seed=3), (4,), slots)
         assert _held(slots) == [[-1, -1, 0, 1, 2, 3]]
 
+    def test_a_forward_with_autograd_gives_the_full_caches_gradients(self):
+        """Without ``torch.no_grad`` the slots stay in the graph, as a ``KVCache``'s keys do."""
+        model = _model(4)
+        tokens = _tokens(1, 9, seed=7)
+        grads = []
+        for caches in (_full(model, 1), _slots(model, 1)):
+            model.zero_grad()
+            logits = [model(tokens[:, a:b], kv_caches=caches) for a, b in ((0, 6), (6, 7), (7, 9))]
+            torch.cat(logits, dim=1).sum().backward()
+            grads.append([param.grad.clone() for param in model.parameters()])
+        for windowed, full in zip(grads[1], grads[0], strict=True):
+            torch.testing.assert_close(windowed, full, rtol=1e-5, atol=1e-5)
+
     def test_decoding_past_the_window_passes_sdpa_no_mask(self, monkeypatch):
         """One appended token sees exactly the ``W`` keys the slots return, so no step builds a
         mask, where every step of the full cache past the window does."""
