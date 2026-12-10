@@ -123,7 +123,7 @@ class JobConfig:
                 )
             if self.train.is_fp8:
                 raise ValueError(
-                    "data.hf_max_images != 1 is not supported with train.mixed_precision='fp8'"
+                    "data.hf_max_images != 1 is not supported with train.compute_precision='fp8'"
                 )
             if self.model.sdpa_backend == "flash" and self.model.attention_backend == "sdpa":
                 raise ValueError(
@@ -193,7 +193,7 @@ class JobConfig:
             if self.train.is_fp8:
                 raise ValueError(
                     "data.pack_sequences on a VLM run does not support "
-                    "train.mixed_precision='fp8': the packed head runs over the batch's text "
+                    "train.compute_precision='fp8': the packed head runs over the batch's text "
                     "tokens, whose count is the inner dimension of the head's FP8 "
                     f"weight-gradient GEMM and must be a multiple of {FP8_DIM_MULTIPLE}"
                 )
@@ -716,7 +716,7 @@ class JobConfig:
 
         if self.train.is_fp8 and self.distributed.tp > 1 and self.distributed.pp > 1:
             raise ValueError(
-                "train.mixed_precision='fp8' with tensor parallelism is not supported with "
+                "train.compute_precision='fp8' with tensor parallelism is not supported with "
                 f"pipeline parallelism yet (distributed.tp={self.distributed.tp}, "
                 f"distributed.pp={self.distributed.pp}): torchao's float8 tensor-parallel "
                 "styles have not been tested on pipeline stages. Set distributed.pp = 1 or "
@@ -724,7 +724,7 @@ class JobConfig:
             )
         if self.train.is_fp8 and self.model.dim % FP8_DIM_MULTIPLE:
             raise ValueError(
-                f"train.mixed_precision='fp8' needs model.dim divisible by {FP8_DIM_MULTIPLE} "
+                f"train.compute_precision='fp8' needs model.dim divisible by {FP8_DIM_MULTIPLE} "
                 f"(got {self.model.dim}): torch._scaled_mm needs both dimensions of an FP8 "
                 f"weight divisible by {FP8_DIM_MULTIPLE}, and every attention and MLP "
                 "projection and the output head has model.dim on one side, so no layer would "
@@ -733,7 +733,7 @@ class JobConfig:
         tokens = self.train.batch_size * self.train.seq_len
         if self.train.is_fp8 and self.vlm is None and tokens % FP8_DIM_MULTIPLE:
             raise ValueError(
-                "train.mixed_precision='fp8' needs train.batch_size * train.seq_len divisible "
+                "train.compute_precision='fp8' needs train.batch_size * train.seq_len divisible "
                 f"by {FP8_DIM_MULTIPLE} (got {self.train.batch_size} * {self.train.seq_len} = "
                 f"{tokens}): the FP8 weight gradient multiplies over the micro-batch's tokens, "
                 f"and torch._scaled_mm needs that dimension divisible by {FP8_DIM_MULTIPLE}, so "

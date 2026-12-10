@@ -36,7 +36,7 @@ grad_accum_steps = 4
 grad_clip_norm = 1.0
 seed = 42
 compile_model = true
-mixed_precision = "bf16"
+compute_precision = "bf16"
 activation_checkpointing = "full"
 
 [optimizer]

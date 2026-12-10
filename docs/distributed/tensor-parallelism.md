@@ -150,7 +150,7 @@ The sequence is in [FSDP2 § Application order](fsdp2.md#application-order-insid
 
 ## FP8
 
-With `train.mixed_precision = "fp8"`, `apply_float8(model, tp=tp)`
+With `train.compute_precision = "fp8"`, `apply_float8(model, tp=tp)`
 converts the meta-device model's `Linear` layers to torchao's
 `Float8Linear` **before** `apply_tensor_parallel` runs. The plan builders
 then give each converted projection `Float8ColwiseParallel` in place of

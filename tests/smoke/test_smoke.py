@@ -404,7 +404,7 @@ class TestTrainFeatures:
             _train_args(
                 DEBUG_CONFIG,
                 "feat_fp8",
-                ["--train.mixed_precision=fp8"],
+                ["--train.compute_precision=fp8"],
             ),
         )
         _assert_train_ok(result)
@@ -443,7 +443,7 @@ class TestTrainFeatures:
             _train_args(
                 DEBUG_MOE_CONFIG,
                 "feat_moe_fp8",
-                ["--train.mixed_precision=fp8"],
+                ["--train.compute_precision=fp8"],
             ),
         )
         _assert_train_ok(result)

@@ -876,7 +876,7 @@ class TestInitGuards:
             adapter=ac,
             vlm=lc,
             data=DataConfig(tokenizer_path="mock"),
-            train=TrainConfig(mixed_precision="fp32"),
+            train=TrainConfig(compute_precision="fp32"),
         )
         _patch_loaders(monkeypatch, job, tiny_vlm_wrapper)
         vlm = KempnerForgeVLM(config="x", checkpoint="y", device="cpu")

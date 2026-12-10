@@ -135,7 +135,7 @@ the dataclass type hint and coerces:
 | `X \| None` (Optional) | `None` → `None`; else coerce to `X` |
 
 `Literal` fields reject unknown strings at coercion time — a typo like
-`--train.mixed_precision=bfloat16` (should be `"bf16"`) fails before
+`--train.compute_precision=bfloat16` (should be `"bf16"`) fails before
 training starts. Every coercion refusal starts with the class and
 field it concerns, such as
 `TrainConfig.batch_size: expected an int, got 2.7`, and a refused

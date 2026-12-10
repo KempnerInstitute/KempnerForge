@@ -47,8 +47,9 @@ once you want a real run:
   auto-resume, resharding, HuggingFace conversion.
 - **{doc}`metrics-and-profiling/index`** — metrics tracker, MFU,
   memory monitor, profiler, WandB / TensorBoard backends.
-- **{doc}`resilience/index`** — SLURM preemption, NaN detection,
-  NCCL liveness, GPU health, SLURM job info and auto-resume.
+- **{doc}`resilience/index`** — SLURM preemption, a supervisor that
+  resubmits a preempted run, NaN detection, NCCL liveness, GPU health,
+  SLURM job info and auto-resume.
 
 ### Reference Tables and API Documentation
 

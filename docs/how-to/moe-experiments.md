@@ -312,7 +312,7 @@ ep       = 2
 dp_shard = 4
 
 [train]
-mixed_precision = "bf16"    # fp8 has limited lift on MoE; stay bf16 for this recipe
+compute_precision = "bf16"  # fp8 has limited lift on MoE; stay bf16 for this recipe
 ```
 
 Copy from [`configs/train/moe_ep_32gpu.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/moe_ep_32gpu.toml)

@@ -65,7 +65,7 @@ max_seq_len = 48
 init_std = 0.2
 
 [train]
-mixed_precision = "fp32"
+compute_precision = "fp32"
 compile_model = false
 
 [data]

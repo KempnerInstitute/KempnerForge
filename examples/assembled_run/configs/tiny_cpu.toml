@@ -15,7 +15,7 @@ seq_len = 32
 max_steps = 2000
 seed = 42
 compile_model = false
-mixed_precision = "fp32"
+compute_precision = "fp32"
 
 [optimizer]
 name = "adamw"
