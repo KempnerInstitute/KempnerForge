@@ -202,7 +202,7 @@ Driver:
 [`benchmarks/moe_expert_parallel/moe_ep_bench.sh`](https://github.com/KempnerInstitute/KempnerForge/blob/main/benchmarks/moe_expert_parallel/moe_ep_bench.sh).
 
 32-GPU MoE: 8 nodes × 4 H200. Mesh `(dp_shard=4, ep=2, tp=4)`.
-Architecture: `dim=2048`, 24 layers, 8 experts top-2, `moe_frequency=1`.
+Architecture: `dim=2048`, 24 layers, 8 experts top-2, `moe.frequency=1`.
 ~9.2B total params, ~2.9B active per token.
 
 ### Per-sub-module FSDP wrapping fix

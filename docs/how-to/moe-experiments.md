@@ -22,17 +22,17 @@ uv run python scripts/train.py configs/train/debug_moe.toml
 sbatch --nodes=8 scripts/slurm/multinode.sh configs/train/moe_ep_32gpu.toml
 ```
 
-`debug_moe.toml` uses `dim=256, n_layers=4, num_experts=4` — small
+`debug_moe.toml` uses `dim=256, n_layers=4, moe.num_experts=4` — small
 enough to run on a laptop-scale GPU in under a minute. Use it to
 validate config changes before launching a real run.
 
 ## Pick a router
 
 ```toml
-[model]
-num_experts    = 8
-moe_top_k      = 2
-moe_router     = "softmax_topk"   # or "sigmoid_topk"
+[model.moe]
+num_experts = 8
+top_k       = 2
+router      = "softmax_topk"   # or "sigmoid_topk"
 ```
 
 The two routers have different balance strategies — start with
@@ -41,7 +41,7 @@ The two routers have different balance strategies — start with
 | Goal | Router | Why |
 |------|--------|-----|
 | Mixtral reproduction | `softmax_topk` | Matches original recipe, aux-loss coefficient well-studied (0.01) |
-| First MoE run, any target | `softmax_topk` | Simpler: one knob (`moe_aux_loss_weight`) and balance is visible in the loss |
+| First MoE run, any target | `softmax_topk` | Simpler: one knob (`moe.aux_loss_weight`) and balance is visible in the loss |
 | DeepSeek-V3-style routing | `sigmoid_topk` | Bias-based balancer as in the paper, with the update rule and gate weights noted in [Aux loss and balancing](../moe/aux-loss-and-balancing.md#sigmoid-router--bias-based-balancing) |
 | Long runs where aux-loss coefficient is brittle | `sigmoid_topk` | Balance signal doesn't perturb the main loss gradient |
 
@@ -49,12 +49,12 @@ See [Routers](../moe/routers.md) for the mechanics.
 
 ## Tune the aux loss
 
-For `softmax_topk`, the coefficient `moe_aux_loss_weight` controls how
+For `softmax_topk`, the coefficient `moe.aux_loss_weight` controls how
 hard the router is pushed toward uniform:
 
 ```toml
-[model]
-moe_aux_loss_weight = 0.01    # Switch/Mixtral default — keep unless you see imbalance
+[model.moe]
+aux_loss_weight = 0.01    # Switch/Mixtral default — keep unless you see imbalance
 ```
 
 - **0.01 (default)**: the Switch / Mixtral value. Start here.
@@ -66,7 +66,7 @@ moe_aux_loss_weight = 0.01    # Switch/Mixtral default — keep unless you see i
 
 For `sigmoid_topk`, the coefficient has no effect by default
 (`aux_loss` is 0). It only matters if you've enabled
-`moe_sequence_aux_loss_weight > 0`; see
+`moe.sequence_aux_loss_weight > 0`; see
 [Aux loss § Sequence-level](../moe/aux-loss-and-balancing.md#sequence-level-aux-loss-sigmoid-only).
 
 On a MoT VLM each modality's router gets the same pressure per unit of
@@ -78,7 +78,7 @@ same MoE layers reads; see
 
 ## Diagnose hot/cold experts
 
-The training loop logs these MoE-specific metrics when `num_experts > 0`:
+The training loop logs these MoE-specific metrics when `moe.num_experts > 0`:
 
 ```
 moe/aux_loss                   # aux loss summed over routers (dispatches to WandB/TB)
@@ -125,12 +125,12 @@ prints something like `[45%, 30%, 10%, 5%, 5%, 3%, 2%, 0%]`.
 
 Recovery options, in order of what to try first:
 
-1. **Raise `moe_aux_loss_weight`** from 0.01 → 0.02 (softmax) or turn
-   on `moe_sequence_aux_loss_weight = 0.001` (sigmoid).
-2. **Set `moe_capacity_factor = 1.25`**: routes past an expert's
+1. **Raise `moe.aux_loss_weight`** from 0.01 → 0.02 (softmax) or turn
+   on `moe.sequence_aux_loss_weight = 0.001` (sigmoid).
+2. **Set `moe.capacity_factor = 1.25`**: routes past an expert's
    capacity, 25% above the average per expert rounded up, go to the
    residual.
-3. **Enable `moe_gradient_scale = true`** — normalizes per-expert
+3. **Enable `moe.gradient_scale = true`** — normalizes per-expert
    gradient magnitudes so cold experts aren't starved of learning
    signal.
 4. **Restart from a checkpoint** before the collapse with a different
@@ -146,7 +146,7 @@ to go faster.
 Rule of thumb — turn on EP when:
 
 1. **Expert weights > 50% of total model memory.** In the 9.2B-total
-   MoE presets (8 experts, `moe_frequency=1`), the experts hold 8.46B
+   MoE presets (8 experts, `moe.frequency=1`), the experts hold 8.46B
    of the 9.23B parameters, about 92%. EP=2 cuts that in half per rank.
 2. **You're OOMing with FSDP alone.** FSDP shards by tensor, but
    experts live as `(E, dim, hidden)` parameters (packed) or as
@@ -161,9 +161,9 @@ Rule of thumb — turn on EP when:
 
 Constraints:
 
-- `num_experts` must be divisible by `ep` (validated in
+- `moe.num_experts` must be divisible by `ep` (validated in
   `JobConfig.validate`).
-- `ep > 1` with `num_experts == 0` is rejected — EP requires MoE.
+- `ep > 1` with `moe.num_experts == 0` is rejected — EP requires MoE.
 - Typical combinations: `ep=2` for 8 experts, `ep=4` for 8-16 experts,
   `ep=8` for 32+ experts.
 
@@ -181,7 +181,7 @@ all-to-all mechanics and throughput measurements.
 
 ## Capacity factor
 
-`moe_capacity_factor` caps the routes each expert keeps: a route past
+`moe.capacity_factor` caps the routes each expert keeps: a route past
 the cap gets routing weight 0, so its expert's output no longer counts
 for that token, while the token's other routes, any shared experts and
 the residual still do. It changes the model, and it saves no memory,
@@ -199,8 +199,8 @@ Leave it at `0.0` unless you want the drops themselves, e.g. to match
 a baseline trained with capacity:
 
 ```toml
-[model]
-moe_capacity_factor = 1.25
+[model.moe]
+capacity_factor = 1.25
 ```
 
 See
@@ -209,8 +209,8 @@ See
 ## Packed experts: on if `num_experts ≥ 16`
 
 ```toml
-[model]
-moe_packed_experts = true
+[model.moe]
+packed_experts = true
 ```
 
 Replaces the `ModuleList` of experts with three packed
@@ -274,7 +274,7 @@ data-dependent routing that is incompatible with pipeline stage
 splitting. Use FSDP, TP, or EP instead.
 ```
 
-Raised in `JobConfig.validate` when `num_experts > 0` and
+Raised in `JobConfig.validate` when `moe.num_experts > 0` and
 `pp > 1`; with `vlm.arch = "mot"` it offers FSDP alone, since MoT
 runs neither TP nor EP. For very large MoE runs that need PP, you'd need a
 schedule that interleaves all-to-all with pipeline microbatches —
@@ -295,14 +295,16 @@ vocab_size              = 128256
 ffn_dim_multiplier      = 1.3
 max_seq_len             = 4096
 rope_theta              = 500000.0
-num_experts             = 8
-moe_top_k               = 2
-moe_router              = "softmax_topk"    # or "sigmoid_topk" for DeepSeek-V3
-moe_frequency           = 1
-moe_aux_loss_weight     = 0.01
-moe_capacity_factor     = 0.0               # no cap, as benchmarked
-moe_packed_experts      = false             # 8 experts: not worth it
-moe_gradient_scale      = false             # baseline only
+
+[model.moe]
+num_experts     = 8
+top_k           = 2
+router          = "softmax_topk"    # or "sigmoid_topk" for DeepSeek-V3
+frequency       = 1
+aux_loss_weight = 0.01
+capacity_factor = 0.0               # no cap, as benchmarked
+packed_experts  = false             # 8 experts: not worth it
+gradient_scale  = false             # baseline only
 
 [distributed]
 tp       = 4

@@ -39,7 +39,7 @@ File:
 - `activation` is not one of core's `mlp` keys (`swiglu`,
   `standard_gelu`, `standard_relu`); the error names the activation
   that selects it (`silu`, `gelu`, `relu`).
-- With `num_experts > 0`, `activation` is `silu`, `gelu` or `relu`: a
+- With `moe.num_experts > 0`, `activation` is `silu`, `gelu` or `relu`: a
   plugin's registered MLP is rejected, since the MoE expert kernels
   (grouped GEMM, packed experts) compute core's SwiGLU or standard MLP
   from the expert weights.
@@ -84,13 +84,16 @@ File:
   A window of at least `max_seq_len` never binds and builds no mask, so it
   logs nothing. `JobConfig` refuses it with `[vlm]` (see
   [Sliding window](#sliding-window)).
-- When `num_experts > 0` (MoE):
-  - `moe_top_k > 0`
-  - `moe_top_k ≤ num_experts`
-  - `moe_frequency > 0`
-  - `moe_sequence_aux_loss_weight ≥ 0`
-  - `moe_bias_schedule ∈ {"constant", "cosine_decay", "linear_warmup"}`
-  - `moe_shared_experts ≥ 0`
+- When `moe.num_experts > 0` (MoE), `MoEConfig.__post_init__` checks its
+  `[model.moe]` table:
+  - `moe.top_k > 0`
+  - `moe.top_k ≤ moe.num_experts`
+  - `moe.frequency > 0`
+  - `moe.sequence_aux_loss_weight ≥ 0`
+  - `moe.bias_schedule ∈ {"constant", "cosine_decay", "linear_warmup"}`
+  - `moe.expert_ffn_multiplier > 0`
+  - `moe.shared_experts ≥ 0`
+  - `moe.router_z_loss_weight ≥ 0`
 
 ### `TrainConfig`
 
@@ -691,7 +694,7 @@ is written for `TransformerBlock`, `MoMaBlock` and `CrossAttentionBlock`.
   sequence-parallel plan, so `apply_tensor_parallel` refuses them.
 
 With sequence parallelism off, which an MoE model or tied embeddings give
-(for `moma` only tied embeddings, since MoMa keeps `model.num_experts = 0`),
+(for `moma` only tied embeddings, since MoMa keeps `model.moe.num_experts = 0`),
 `joint_decoder`, `cross_attention` and `moma` train under tensor parallelism
 and match an unsharded model with the same weights. The plan shards the
 transformer blocks, the cross-attention blocks and every MoMa expert, while
@@ -729,7 +732,7 @@ moma && model.computed_expert_ffn_hidden_dim % distributed.tp != 0  →  ValueEr
 ```
 
 The expert width is `model.ffn_hidden_dim`, or the width derived from
-`model.dim` when that is unset, times `model.moe_expert_ffn_multiplier`,
+`model.dim` when that is unset, times `model.moe.expert_ffn_multiplier`,
 rounded to a multiple of 16. A `tp` of 2, 4, 8 or 16 therefore always
 divides it, and one such as 3 or 6 may not. The error names the width and
 `tp`, such as `model.computed_expert_ffn_hidden_dim (256) must be divisible
@@ -828,18 +831,18 @@ When `distributed.ep > 1`:
   author has checked it under expert parallelism. `joint_decoder` and
   `cross_attention` turn it on, and `mot` and `moma` keep it off; a subclass
   of one of these classes inherits its answer. Checked first, so these jobs get their own reason
-  (the class's `expert_parallel_refusal`) whatever `model.num_experts` is:
+  (the class's `expert_parallel_refusal`) whatever `model.moe.num_experts` is:
   - `mot`: the FSDP2 wrap for expert-parallel blocks expects
     `layer.attention` and `layer.mlp`, and `MoTBlock` names its attention
     `attn` and keeps its experts per modality, so the model build fails. MoT
     with MoE trains with `ep = 1`.
   - `moma`: `apply_expert_parallel` partitions `MoEMLP` experts only, and
     MoMa's per-modality expert groups need an EP-aware dispatch that is not
-    wired yet. MoMa also requires `model.num_experts = 0`, which the next
+    wired yet. MoMa also requires `model.moe.num_experts = 0`, which the next
     check rejects, so this one has to come first to be seen at all.
 - `model.is_moe` must be `True` (the error reads
-  `"ep > 1 requires an MoE model (num_experts > 0)"`).
-- `model.num_experts % distributed.ep == 0`.
+  `"ep > 1 requires an MoE model (moe.num_experts > 0)"`).
+- `model.moe.num_experts % distributed.ep == 0`.
 
 ### bf16 gradient reduce without a data-parallel mesh
 

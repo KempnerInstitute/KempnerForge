@@ -15,7 +15,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, distribute_tensor
 
 from kempnerforge.checkpoint.manager import CheckpointManager
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.schema import CheckpointConfig
 from kempnerforge.distributed.parallel import build_parallel_model
 from kempnerforge.model.router import SigmoidTopKRouter
@@ -44,9 +44,7 @@ def _config(num_experts: int) -> ModelConfig:
         n_heads=4,
         vocab_size=128,
         max_seq_len=32,
-        num_experts=num_experts,
-        moe_top_k=2,
-        moe_router="sigmoid_topk",
+        moe=MoEConfig(num_experts=num_experts, top_k=2, router="sigmoid_topk"),
     )
 
 

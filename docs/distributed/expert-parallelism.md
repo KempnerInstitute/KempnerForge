@@ -107,7 +107,7 @@ for module in model.modules():
 The router (`moe.router`) is **not** sharded — every rank keeps the
 full router weights so it can make the routing decision locally
 before dispatch. The shared experts (`moe.shared_expert`, one MLP
-`moe_shared_experts` times the expert width) are also kept whole on
+`moe.shared_experts` times the expert width) are also kept whole on
 every EP rank.
 
 ## Initialization
@@ -237,15 +237,15 @@ EP runs after TP and before FSDP2 — see
 [distributed]
 ep = 2                           # expert parallelism degree
 
-[model]
+[model.moe]
 num_experts = 8                  # global expert count
-moe_top_k   = 2                  # experts per token
-moe_shared_experts = 1           # optional always-on expert
-moe_packed_experts = false       # grouped GEMM with packed weights (opt-in)
-moe_gradient_scale = false       # per-expert gradient normalization (opt-in)
+top_k = 2                        # experts per token
+shared_experts = 1               # optional always-on expert
+packed_experts = false           # grouped GEMM with packed weights (opt-in)
+gradient_scale = false           # per-expert gradient normalization (opt-in)
 ```
 
-`num_experts % ep == 0` is checked at apply time. The parallelism
+`moe.num_experts % ep == 0` is checked at apply time. The parallelism
 arithmetic (see [DistributedConfig](../configuration/config-sections.md))
 requires `dp_replicate · dp_shard · tp · pp · cp · ep == world_size`.
 
@@ -253,7 +253,7 @@ requires `dp_replicate · dp_shard · tp · pp · cp · ep == world_size`.
 
 ```
 dp_shard=4, tp=4, ep=2, pp=1
-num_experts=8, moe_top_k=2
+moe.num_experts=8, moe.top_k=2
 
 mesh: ("dp_shard", "ep", "tp") → (4, 2, 4)
 ```
@@ -308,7 +308,7 @@ communicates nothing.
 
 ## Gradient scaling (optional)
 
-When `moe_gradient_scale = true`, the output of each local expert is
+When `moe.gradient_scale = true`, the output of each local expert is
 multiplied by `avg_tokens / tokens_for_this_expert` so high-traffic
 experts don't dominate the gradient. The scaling happens on
 `local_output` before the combine all-to-all, so the adjusted
@@ -336,6 +336,6 @@ with it the forward pass, unchanged.
 - [Parallelism order](../architecture/parallelism-order.md) —
   EP's place in the apply sequence.
 - [Validation rules § Expert parallel](../configuration/validation-rules.md#expert-parallel) —
-  the `num_experts % ep == 0` check.
+  the `moe.num_experts % ep == 0` check.
 - [Benchmarks § MoE Expert Parallelism](../reference/benchmarks.md#moe-expert-parallelism) —
   measured EP speedup.

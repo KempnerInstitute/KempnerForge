@@ -970,7 +970,7 @@ def test_moe_ep_resume_matches_uninterrupted(tmp_path, packed):
         tmp_path,
         "--distributed.ep=2",
         "--distributed.dp_shard=2",
-        f"--model.moe_packed_experts={packed}",
+        f"--model.moe.packed_experts={packed}",
         "--train.max_steps=40",
     )
     straight = _run_training(
@@ -1040,11 +1040,11 @@ def test_moe_ep_checkpoint_resumes_at_another_ep(tmp_path, ep, nproc):
 
 
 _SIGMOID_MOE_OVERRIDES = [
-    "--model.moe_router=sigmoid_topk",
-    "--model.moe_sequence_aux_loss_weight=0.01",
-    "--model.moe_gradient_scale=true",
-    "--model.moe_bias_schedule=cosine_decay",
-    "--model.moe_aux_loss_weight=0.01",
+    "--model.moe.router=sigmoid_topk",
+    "--model.moe.sequence_aux_loss_weight=0.01",
+    "--model.moe.gradient_scale=true",
+    "--model.moe.bias_schedule=cosine_decay",
+    "--model.moe.aux_loss_weight=0.01",
 ]
 
 

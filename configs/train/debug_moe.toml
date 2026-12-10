@@ -8,11 +8,13 @@ n_heads = 4
 n_kv_heads = 2
 vocab_size = 32000
 max_seq_len = 512
+
+[model.moe]
 num_experts = 4
-moe_top_k = 2
-moe_frequency = 2
-moe_router = "softmax_topk"
-moe_aux_loss_weight = 0.01
+top_k = 2
+frequency = 2
+router = "softmax_topk"
+aux_loss_weight = 0.01
 
 [train]
 batch_size = 4

@@ -11,6 +11,7 @@ than another branch inside the loop.
 from __future__ import annotations
 
 import contextlib
+import math
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -262,10 +263,10 @@ def add_moe_losses(loss: torch.Tensor, model: torch.nn.Module, mc: Any) -> torch
     The routers' losses are then detached (see ``Transformer.detach_router_losses``).
     """
     aux_loss = inner_transformer(model).get_moe_aux_loss()  # type: ignore[attr-defined]
-    loss = loss + mc.moe_aux_loss_weight * aux_loss
-    if mc.moe_router_z_loss_weight > 0:
+    loss = loss + mc.moe.aux_loss_weight * aux_loss
+    if mc.moe.router_z_loss_weight > 0:
         z = inner_transformer(model).get_moe_router_z_loss()  # type: ignore[attr-defined]
-        loss = loss + mc.moe_router_z_loss_weight * z
+        loss = loss + mc.moe.router_z_loss_weight * z
     transformer = inner_transformer(model)
     if isinstance(transformer, Transformer):
         transformer.detach_router_losses()
@@ -827,20 +828,64 @@ def _log_dataset_metrics(
         session.tracker.log_eval(ds_metrics, step)
 
 
-def _start_lr_schedule(session: TrainingSession) -> None:
-    """Give an optimizer no checkpoint restored the LR its schedule sets for the first step.
+def _schedule_rates(scheduler: Any) -> list[float | torch.Tensor] | None:
+    """Return the rate a ``LambdaLR`` gives each param group at its step, or None for another.
 
-    Such an optimizer has the rate its scheduler wrote when it was built: in a fresh run,
-    after a checkpoint saved before the first update, and after a ``load_path`` warm start
-    that leaves the optimizer out. Each param group then gets the scheduler's last rate for
-    it, restored with the checkpoint's schedule, times the active phase's ``lr_scale``. An
-    optimizer whose state ``session.checkpointer`` restored keeps the rate it was saved at.
+    The rate is the group's base rate times its lambda at ``last_epoch``, as
+    ``scheduler.step()`` sets it. After a load, the base rate and the step are the
+    checkpoint's, and the lambda is the one this run built from its own config. A subclass
+    with a ``get_lr`` of its own sets other rates, so it gets None too.
     """
-    if session.checkpointer.restored_optimizer:
+    lambda_lr = torch.optim.lr_scheduler.LambdaLR
+    if not isinstance(scheduler, lambda_lr) or type(scheduler).get_lr is not lambda_lr.get_lr:
+        return None
+    step = scheduler.last_epoch
+    return [
+        base * fn(step) for base, fn in zip(scheduler.base_lrs, scheduler.lr_lambdas, strict=True)
+    ]
+
+
+def _start_lr_schedule(session: TrainingSession, step: int) -> None:
+    """Give every param group the LR this run's schedule sets for the step the loop starts at.
+
+    With a ``LambdaLR``, which every registered scheduler builds, each group gets its base
+    rate times its lambda at the scheduler's step, times the active phase's ``lr_scale``, the
+    rate ``_advance_lr_schedule`` sets. A load restores the base rate and the step, and the
+    lambda is this run's, so a schedule the resumed config changes, such as a new
+    ``train.max_steps`` or ``scheduler.warmup_steps``, and a changed ``lr_scale`` apply from
+    the first step, whether the load restored the optimizer or left it out. With nothing
+    changed, this is the rate the checkpoint holds, bit for bit. When a group's rate differs
+    beyond rounding from the checkpoint's, the restored optimizer's rate or else the
+    scheduler's last rate times the ``lr_scale``, a warning gives both and the step, unless
+    the loop starts at or past ``train.max_steps`` and trains no step.
+
+    A scheduler whose rate ``_schedule_rates`` cannot give, one that is not a ``LambdaLR`` or a
+    subclass with a ``get_lr`` of its own, keeps the earlier rule: an optimizer whose state
+    ``session.checkpointer`` restored keeps the rate it was saved at, and any other gets the
+    scheduler's last rate times the ``lr_scale``.
+    """
+    restored = session.checkpointer.restored_optimizer
+    scheduled = _schedule_rates(session.scheduler)
+    if scheduled is None and restored:
         return
-    rates = session.scheduler.get_last_lr()
-    for group, rate in zip(session.optimizer.param_groups, rates, strict=True):
-        group["lr"] = rate * session.phases.lr_scale
+    scale = session.phases.lr_scale
+    groups = session.optimizer.param_groups
+    if restored:
+        held = [group["lr"] for group in groups]
+    else:
+        held = [rate * scale for rate in session.scheduler.get_last_lr()]
+    rates = held if scheduled is None else [rate * scale for rate in scheduled]
+    if step < session.config.train.max_steps and any(
+        not math.isclose(a, b, rel_tol=1e-9) for a, b in zip(rates, held, strict=True)
+    ):
+        given, saved = (", ".join(f"{rate:.3e}" for rate in values) for values in (rates, held))
+        logger.warning(
+            f"Step {step + 1} trains at lr [{given}], the rate this run's schedule gives it, "
+            f"not at the checkpoint's [{saved}], as when train.max_steps, a scheduler setting "
+            f"or a data phase's lr_scale changed since the save"
+        )
+    for group, rate in zip(groups, rates, strict=True):
+        group["lr"] = rate
 
 
 def _advance_lr_schedule(session: TrainingSession) -> None:
@@ -1047,10 +1092,13 @@ def run_training_loop(
     the first step boundary at which no rank is still writing it, and any
     still pending before returning, so the caller can tear down the process
     group safely. ``session.data`` is read once and must stay fixed for the
-    duration; only its ``dataloader`` may be swapped mid-run. An optimizer
-    whose state ``session.checkpointer`` did not restore starts at the rate
-    its scheduler last set, times the active phase's ``lr_scale``; a restored
-    one keeps its rate.
+    duration; only its ``dataloader`` may be swapped mid-run. Each param
+    group starts at the rate this run's schedule gives the scheduler's step,
+    times the active phase's ``lr_scale``, whether ``session.checkpointer``
+    restored the optimizer or not, so a resume with a changed schedule runs
+    its first step on it; with a scheduler that does not set its rates as
+    ``LambdaLR`` does, a restored optimizer keeps its rate (see
+    ``_start_lr_schedule``).
 
     Every rank must call it: the shutdown and NCCL-health stops are agreed
     over ``session.control_group``. When that is ``None`` the loop makes the
@@ -1113,7 +1161,7 @@ def run_training_loop(
     if phases.phases:
         logger.info(f"Phase scheduling: {len(phases.phases)} phase(s) configured")
 
-    _start_lr_schedule(session)
+    _start_lr_schedule(session, step)
     model.train()
     hooks.on_train_begin(config)
 

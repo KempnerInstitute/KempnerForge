@@ -169,7 +169,7 @@ base loss in the training loop:
 ```python
 loss = loss_fn(logits, labels)
 if mc.is_moe:
-    loss = loss + mc.moe_aux_loss_weight * model.get_moe_aux_loss()
+    loss = loss + mc.moe.aux_loss_weight * model.get_moe_aux_loss()
 ```
 
 See [MoE](../moe/index.md) for how `get_moe_aux_loss()` sums the

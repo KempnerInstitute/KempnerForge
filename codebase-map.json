@@ -63,8 +63,11 @@
         "Activation"
       ],
       "classes": {
+        "MoEConfig": {
+          "purpose": "MoE settings, ModelConfig.moe and the [model.moe] table: num_experts (0 = dense), top_k, frequency, router, shared_experts, aux_loss_weight, capacity_factor, sequence_aux_loss_weight, gradient_scale, bias_schedule, packed_experts, expert_ffn_multiplier, router_z_loss_weight; __post_init__ runs the MoE checks when num_experts > 0"
+        },
         "ModelConfig": {
-          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, MoE, QK-norm, sliding_window: one causal window for every layer, None for full causal attention)",
+          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, QK-norm, sliding_window: one causal window for every layer, None for full causal attention) and moe: MoEConfig (a dict given for it is built into one, so ModelConfig(**asdict(config)) rebuilds config, and any other value is refused); the deprecated flat MoE names (num_experts, moe_*) move into moe as keywords and read it as read-only properties, each with a DeprecationWarning",
           "properties": [
             "is_moe",
             "tp_sequence_parallel",
@@ -74,7 +77,16 @@
             "num_params_estimate"
           ]
         }
-      }
+      },
+      "functions": [
+        "nest_flat_moe_keys(table, prefix) -> (dict, list) (moves the deprecated flat MoE keys, FLAT_MOE_KEYS, into moe; refuses a flat key and moe that set one field to different values)",
+        "flat_moe_keys_renamed(keys, prefix) -> str (each flat key with its new name, for the deprecation warnings)"
+      ],
+      "tested_by": [
+        "tests/unit/test_moe_config.py::TestNestedMoEConfig",
+        "tests/unit/test_moe_config.py::TestFlatMoEKeys",
+        "tests/unit/test_moe_config.py::TestFlatAndNestedTrainAlike"
+      ]
     },
     "kempnerforge/config/training.py": {
       "enums": [
@@ -318,9 +330,11 @@
         "load_toml(path) -> dict",
         "load_config(config_path, cli_args) -> JobConfig",
         "_parse_cli_overrides(args) -> dict (dotted paths build _DottedKeys)",
-        "_instantiate_from_dict(dc_type, data) (the one build of the config from the field defaults and the merged table, so a default __post_init__ derives reads the configured fields; a key the section renamed is read under its old name too)",
+        "_instantiate_from_dict(dc_type, data) (the one build of the config from the field defaults and the merged table, so a default __post_init__ derives reads the configured fields; a key the section renamed is read under its old name too, and a ModelConfig table's flat MoE keys, as a config saved before ModelConfig.moe holds them, move into moe with one FutureWarning)",
         "_overlay(dc_type, base, top) -> dict (the CLI overrides laid over the TOML table before the one build, so every check reads both layers; each layer's old key names take their new names first, so the CLI overrides the TOML under either name)",
         "_with_new_names(dc_type, *tables) -> list[dict] (the _RENAMED_KEYS of a section, such as train.mixed_precision, under their new names in each layer, with one FutureWarning per old key that points at the first caller outside kempnerforge/config; refuses a table that sets an old key and its new name to different values)",
+        "_nest_model_moe_keys(layer) -> (dict, list) (the flat MoE keys of a TOML or command-line layer's [model] moved into [model.moe] before the overlay, so an override of either form replaces the TOML's value of either form)",
+        "_warn_flat_moe_keys(keys, stacklevel) (one FutureWarning per load naming each flat MoE key and its new name)",
         "_with_dotted_keys(table, keys) -> dict (a dotted override's keys set on a dict-valued field's table, the rest kept)",
         "_dict_field_value(raw, current) -> dict (a dotted override merges into current, a literal replaces it)",
         "_coerce_value(field_type, value) (refuses a value that cannot stand for the type; a dict's values take its value type)",
@@ -338,7 +352,8 @@
         "tests/unit/test_config.py::TestScalarCoercion",
         "tests/unit/test_compute_precision.py::TestTheOldNameInAConfig",
         "tests/unit/test_mixing.py::TestMixingTomlLoading",
-        "tests/unit/test_annealing.py::TestAnnealingTomlLoading"
+        "tests/unit/test_annealing.py::TestAnnealingTomlLoading",
+        "tests/unit/test_moe_config.py::TestFlatMoEKeys"
       ]
     },
     "kempnerforge/model/transformer.py": {
@@ -352,7 +367,8 @@
         "Transformer": {
           "purpose": "Full decoder-only transformer (embed -> blocks -> norm -> head). Branches on isinstance(config.vlm, MoTConfig) to build MoTBlocks + per-modality mot_norms + per-modality forward path; on isinstance(config.vlm, CrossAttentionConfig) to interleave CrossAttentionBlocks at cadence; otherwise the JD / text-only path. Forward accepts a `modality: ModalityContext` kwarg with cross-arg invariants vs kv_caches. Refuses model.sliding_window with a MoT config",
           "methods": [
-            "forward(tokens, *, modality, kv_caches, doc_ids, position_ids, attention_group_ids) (builds one attention mask per forward, model.sliding_window included; decoding against kv_caches keeps to the window)",
+            "forward(tokens, *, modality, kv_caches, doc_ids, position_ids, attention_group_ids, valid_keys) (builds one attention mask per forward, model.sliding_window included; decoding against kv_caches keeps to the window; kv_caches may be one SlidingWindowKVCache of model.sliding_window slots per layer, whose returned keys the mask covers)",
+            "_check_window_caches(caches, n_caches) (refuses SlidingWindowKVCache without model.sliding_window, mixed with KVCache, of another window, or at different fill levels)",
             "init_weights_and_freqs() (ties a tied output head to the embedding again after to_empty, then initializes)",
             "get_moe_aux_loss()",
             "get_moe_router_z_loss()",
@@ -383,7 +399,8 @@
         "tests/unit/test_model.py::TestMoT",
         "tests/unit/test_mot.py::TestMoTMoEAccessors",
         "tests/unit/test_sliding_window.py::TestWindowedAttention",
-        "tests/unit/test_sliding_window.py::TestKVCacheDecode"
+        "tests/unit/test_sliding_window.py::TestKVCacheDecode",
+        "tests/unit/test_window_kv_cache.py::TestRefusals"
       ]
     },
     "kempnerforge/model/modality.py": {
@@ -432,7 +449,7 @@
           ]
         },
         "MoTBlock": {
-          "purpose": "Pre-norm block: per-modality attn_norm + MoTAttention + per-modality mlp_norm + per-modality FFN. Dense FFN branches' down_proj zero-init for warm-start identity. MoE FFN branches (when (i+1) % moe_frequency == 0) skip zero-init",
+          "purpose": "Pre-norm block: per-modality attn_norm + MoTAttention + per-modality mlp_norm + per-modality FFN. Dense FFN branches' down_proj zero-init for warm-start identity. MoE FFN branches (when (i+1) % moe.frequency == 0) skip zero-init",
           "methods": [
             "forward(streams, rope)"
           ]
@@ -591,13 +608,30 @@
         "KVCache": {
           "purpose": "Pre-allocated KV cache for autoregressive generation",
           "methods": [
-            "update(k_new, v_new)"
+            "update(k_new, v_new)",
+            "keys_for(new_len) (every cached key plus the appended ones)",
+            "keep_rows(rows)"
+          ]
+        },
+        "SlidingWindowKVCache": {
+          "purpose": "KV cache of model.sliding_window slots for windowed decoding: per row the last W keys valid_keys kept, oldest first, after empty slots; each update returns the held keys the appended tokens can see, then theirs, and keeps the last W kept ones. Same logits as KVCache to float tolerance at every query that sees a key",
+          "methods": [
+            "update(k_new, v_new)",
+            "keys_for(new_len) (the held keys the append sees, at most W - 1 when every appended key is kept and at most W otherwise, plus the appended ones)",
+            "plan_update(keep) (which keys the next update keeps, from valid_keys; returns the validity over the keys it returns)",
+            "check_valid_keys(valid_keys) (refuses valid_keys that keep other earlier keys than the cache holds)",
+            "keep_rows(rows)"
+          ],
+          "properties": [
+            "sliding_window",
+            "positions",
+            "seq_len"
           ]
         },
         "Attention": {
           "purpose": "Grouped-Query Attention with RoPE, SDPA or FlexAttention over the one attn_mask built per forward, optional QK-norm, lower-right causal bias for tokens appended to a KV cache, attention weight capture",
           "methods": [
-            "forward(x, rope_cos, rope_sin, *, kv_cache, attn_mask) (refuses a dense attn_mask under sdpa_backend=flash on CUDA)",
+            "forward(x, rope_cos, rope_sin, *, kv_cache, attn_mask) (refuses a dense attn_mask under sdpa_backend=flash on CUDA, and a SlidingWindowKVCache append whose keys outnumber its window without attn_mask)",
             "_sdpa_context()",
             "_attention_with_weights(q, k, v, seq_len, attn_mask, kv_cache)",
             "_every_head(weights) (gathers the captured weights' heads over the tp mesh dimension under tensor parallelism)"
@@ -613,7 +647,10 @@
         "tests/unit/test_generate.py::TestKVCache",
         "tests/unit/test_packing.py::TestPackedAttentionMask",
         "tests/unit/test_hooks.py::TestAttentionWeightCapture",
-        "tests/unit/test_hooks.py::TestAttentionWeightCaptureParallel"
+        "tests/unit/test_hooks.py::TestAttentionWeightCaptureParallel",
+        "tests/unit/test_window_kv_cache.py::TestDecodingMatchesTheFullCache",
+        "tests/unit/test_window_kv_cache.py::TestSlots",
+        "tests/unit/test_window_kv_cache.py::TestRefusals"
       ]
     },
     "kempnerforge/model/masking.py": {
@@ -820,11 +857,12 @@
     "kempnerforge/model/generate.py": {
       "functions": [
         "sample(logits, temperature, top_k, top_p) -> Tensor",
-        "generate(model, prompt_tokens, max_new_tokens, *, temperature, top_k, top_p, eos_token_id) -> Tensor"
+        "generate(model, prompt_tokens, max_new_tokens, *, temperature, top_k, top_p, eos_token_id, window_cache) -> Tensor (window_cache=True decodes a windowed model against SlidingWindowKVCache when the window is shorter than prompt + max_new_tokens)"
       ],
       "tested_by": [
         "tests/unit/test_generate.py::TestSampling",
-        "tests/unit/test_generate.py::TestGenerate"
+        "tests/unit/test_generate.py::TestGenerate",
+        "tests/unit/test_generate.py::TestWindowCache"
       ]
     },
     "kempnerforge/model/hooks.py": {
@@ -1132,7 +1170,8 @@
         "pipeline_step(session, step) -> StepResult",
         "checkpoint_extra(config, step, phases, documents_seen, consecutive_nans) -> dict",
         "_apply_stage_specs(model, specs, pattern_map) -> dict (one FreezeStage: refreshes the FSDP2 dtypes of what it unfreezes and resets a compiled model when it unfreezes parameters)",
-        "_start_lr_schedule(session) (an optimizer the checkpointer did not restore starts at the scheduler's last rate times the active lr_scale)",
+        "_schedule_rates(scheduler) -> list[float | Tensor] | None (a LambdaLR's rate for each param group at its step, base rate times lambda at last_epoch; None for another scheduler, a LambdaLR subclass with its own get_lr included)",
+        "_start_lr_schedule(session, step) (every param group starts at the rate this run's schedule gives the scheduler's step times the active lr_scale, restored optimizer or not, so a resume that changes train.max_steps, a scheduler setting or a phase lr_scale runs its first step on it; warns with the step and both rates when that differs from the checkpoint's, unless it starts at or past max_steps; with a scheduler _schedule_rates gives no rate for, a restored optimizer keeps its rate and any other starts at the scheduler's last rate times lr_scale)",
         "_batch_counts(batch, image_positions) -> (documents, image_tokens, text_tokens, encoder_images)",
         "_step_counts(session, result) -> (tokens, documents, encoder_images) over the DP ranks",
         "_shutdown_if_requested(session, step, tokens_seen, saved_this_step, nan_skipped, log_vote) -> bool (the per-step vote, one all-reduce of the shutdown flag and CheckpointManager.flushing: a shutdown on any rank writes or drains the emergency checkpoint; otherwise a pending async save that no rank is still writing is drained, which moves latest; the all-reduce is timed, and with log_vote, set on a logged step, the mean since the last logged vote is logged as distributed/shutdown_vote_ms)",
@@ -1652,7 +1691,7 @@
             "_position_refusals(dataloader, state, *, refusal_raises) -> (refusals, world) (each rank's check_state verdict, gathered on every rank on the gloo group; a check that fails another way raises on every rank; if the gather itself fails, a rank whose check failed, or refused where refusal_raises (a resume, not a warm start or a carried position), still raises that error, with that failure in a note; after a warm start or on a carried position, a rank whose check refused logs why as a warning in its own log (every_rank), then raises that failure)",
             "claim_dir() (rank 0 claims <dir>/.owner through claim_checkpoint_dir, then removes the temp files of saves killed mid-write (_remove_stale_temp_files); every rank agrees on the outcome)",
             "release_dir() (marks the <dir>/.owner record this rank's claim_dir wrote released, at a clean exit)",
-            "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts any other optimizer on its schedule)",
+            "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts every param group on its schedule and warns when a restored rate differs, and with a scheduler that does not set its rates as LambdaLR does keeps a restored optimizer's rate)",
             "restored_extra (property: the extra keys the last load restored)",
             "resumed_step (property: the step of the train state the last load restored on an exact resume, None before a load and after any other; every load first drops it; run_training_loop does not save step 0 again when it is 0)",
             "has_pending_dataloader_state (property: whether the last load kept a data position that apply_dataloader_state has not taken, since each load first drops one an earlier load kept; run_training_loop raises while it is and the session has a loader)",
@@ -1808,7 +1847,7 @@
         "state_dict_name(name) -> str (a module name without the AC and torch.compile wrappers, as get_model_state_dict names entries)",
         "moe_layers(model) -> Iterator[(state-dict name, MoEMLP)]",
         "expert_layout(model) -> ExpertLayout | None (None without expert parallelism)",
-        "check_saved_experts(model, saved, where) (refuses a checkpoint holding fewer experts than the model, as one saved with ep > 1 before #202 does, or holding them in the other layout, packed or one tensor per expert, naming the moe_packed_experts it was saved with and the dcp-to-hf, hf-to-dcp route)"
+        "check_saved_experts(model, saved, where) (refuses a checkpoint holding fewer experts than the model, as one saved with ep > 1 before #202 does, or holding them in the other layout, packed or one tensor per expert, naming the moe.packed_experts it was saved with and the dcp-to-hf, hf-to-dcp route)"
       ],
       "tested_by": [
         "tests/unit/test_expert_layout.py",
@@ -2077,7 +2116,7 @@
       ]
     },
     "scripts/generate.py": {
-      "purpose": "Text generation — load model, sample from prompts, interactive REPL",
+      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_ep_checkpoint.py::TestUnfixedCheckpoint",
@@ -2180,7 +2219,7 @@
           "TestDataConfig(2)",
           "TestMetricsConfig(2)",
           "TestProfilingConfig(1)",
-          "TestJobConfig(21)",
+          "TestJobConfig(22)",
           "TestCrossAttentionUnderTensorParallelism(4)",
           "TestMoMaUnderTensorParallelism(2)",
           "TestTomlLoading(12)",
@@ -2193,7 +2232,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 225
+        "count": 226
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [
@@ -2272,11 +2311,12 @@
         "classes": [
           "TestPhaseTiming(1)",
           "TestFreezeStageAtStepZero(1)",
-          "TestRestoreWithoutOptimizerState(7)",
+          "TestRestoreWithoutOptimizerState(11)",
           "TestResumeParity(9)",
-          "TestPhaseWithoutAMixture(8)"
+          "TestPhaseWithoutAMixture(8)",
+          "TestResumeWithAChangedSchedule(33)"
         ],
-        "count": 26
+        "count": 63
       },
       "tests/unit/test_checkpoint.py": {
         "classes": [
@@ -2424,6 +2464,14 @@
         ],
         "count": 42
       },
+      "tests/unit/test_window_kv_cache.py": {
+        "classes": [
+          "TestDecodingMatchesTheFullCache(4)",
+          "TestSlots(5)",
+          "TestRefusals(6)"
+        ],
+        "count": 15
+      },
       "tests/unit/test_loss.py": {
         "classes": [
           "TestCrossEntropy(2)",
@@ -2454,6 +2502,15 @@
           "TestIdleExperts(6)"
         ],
         "count": 119
+      },
+      "tests/unit/test_moe_config.py": {
+        "classes": [
+          "TestNestedMoEConfig(7)",
+          "TestFlatMoEKeys(17)",
+          "TestShippedConfigs(3)",
+          "TestFlatAndNestedTrainAlike(1)"
+        ],
+        "count": 28
       },
       "tests/unit/test_router.py": {
         "classes": [
@@ -2510,9 +2567,12 @@
         "classes": [
           "TestKVCache(3)",
           "TestSampling(6)",
-          "TestGenerate(12)"
+          "TestGenerate(13)",
+          "TestWindowCache(3)",
+          "TestGenerateScriptOverrides(2)",
+          "TestGenerateScriptWindowCache(2)"
         ],
-        "count": 21
+        "count": 29
       },
       "tests/unit/test_convert_checkpoint.py": {
         "classes": [
@@ -2726,7 +2786,7 @@
           "TestTransformerWithMoMaConfig(8)",
           "TestMoMaTensorParallel(3)"
         ],
-        "note": "Also module-level functions: the experts honor moe_expert_ffn_multiplier, padded positions stay out of expert-choice routing, a fully masked modality's experts get zero rather than missing gradients, and k_e follows the paper's formula (4)",
+        "note": "Also module-level functions: the experts honor moe.expert_ffn_multiplier, padded positions stay out of expert-choice routing, a fully masked modality's experts get zero rather than missing gradients, and k_e follows the paper's formula (4)",
         "count": 67
       },
       "tests/unit/test_vlm.py": {

@@ -7,10 +7,10 @@ on the router:
 
 | Mechanism | Router it applies to | On by default? | Config |
 |-----------|-----------------------|:--------------:|--------|
-| Switch-style auxiliary loss | `softmax_topk` | always | `moe_aux_loss_weight` |
-| Bias-based EMA balancing | `sigmoid_topk` | always | `bias_update_rate` (hardcoded 0.001) + `moe_bias_schedule` |
-| Sequence-level aux loss | `sigmoid_topk` | opt-in | `moe_sequence_aux_loss_weight` |
-| Per-expert gradient scaling | both | opt-in | `moe_gradient_scale` |
+| Switch-style auxiliary loss | `softmax_topk` | always | `moe.aux_loss_weight` |
+| Bias-based EMA balancing | `sigmoid_topk` | always | `bias_update_rate` (hardcoded 0.001) + `moe.bias_schedule` |
+| Sequence-level aux loss | `sigmoid_topk` | opt-in | `moe.sequence_aux_loss_weight` |
+| Per-expert gradient scaling | both | opt-in | `moe.gradient_scale` |
 
 ## Training-loop integration
 
@@ -20,13 +20,13 @@ Regardless of which router is active, the aux loss flows the same way:
 # training/loop.py step body
 main_loss = cross_entropy(logits, labels)
 aux_loss  = model.get_moe_aux_loss()
-total     = main_loss + mc.moe_aux_loss_weight * aux_loss
+total     = main_loss + mc.moe.aux_loss_weight * aux_loss
 ```
 
 `Transformer.get_moe_aux_loss()` sums `aux_loss` over every MoE
 router: one per MoE layer, and on a Mixture-of-Transformers (MoT) VLM
 one per modality on each MoE layer, since every modality's FFN holds
-its own `MoEMLP`. The coefficient `moe_aux_loss_weight`
+its own `MoEMLP`. The coefficient `moe.aux_loss_weight`
 (default 0.01) is the knob that scales the balance pressure.
 
 Every router gets the same pressure per unit of the coefficient, but
@@ -58,7 +58,7 @@ expert gets `1/num_experts` of the tokens. `f_i` is detached (hard
 assignment) so no gradient flows through it; gradient flows only
 through `p_i`, lowering the gate logits for over-utilized experts.
 
-**Typical coefficient**: `moe_aux_loss_weight = 0.01`. Higher values
+**Typical coefficient**: `moe.aux_loss_weight = 0.01`. Higher values
 (0.1) over-regularize — router gets uniform but can't specialize.
 Lower (0.001) under-regularizes — collapse risk on long runs.
 
@@ -154,7 +154,7 @@ if self.bias_schedule == "linear_warmup":
     return rate * min(1.0, progress * 10.0)   # ramp over first 10% of training
 ```
 
-| `moe_bias_schedule` | Effective-rate curve | Typical use |
+| `moe.bias_schedule` | Effective-rate curve | Typical use |
 |---------------------|----------------------|-------------|
 | `"constant"` (default) | flat at `rate` | standard DeepSeek-V3 |
 | `"cosine_decay"` | decays `rate → 0` over the run | late-training stability after balance is achieved |
@@ -176,7 +176,7 @@ for _, _, mlp in self._moe_mlps():
 
 ## Sequence-level aux loss (sigmoid only)
 
-Opt-in. When `moe_sequence_aux_loss_weight > 0`, the sigmoid router
+Opt-in. When `moe.sequence_aux_loss_weight > 0`, the sigmoid router
 adds a Switch-style penalty on top of the bias mechanism:
 
 ```python
@@ -194,17 +194,17 @@ flows through `p` only.
 
 **When to use**: long runs (100k+ steps) where bias balancing alone
 sometimes drifts into degenerate modes. Recommended weight is much
-smaller than the softmax router's `moe_aux_loss_weight` — typical
+smaller than the softmax router's `moe.aux_loss_weight` — typical
 `0.001` (one tenth of 0.01) or lower, because the bias mechanism is
 already doing most of the balancing work.
 
-Leave `moe_aux_loss_weight` at its default 0.01 — it's the
+Leave `moe.aux_loss_weight` at its default 0.01 — it's the
 multiplier on `aux_loss` downstream, so the effective weight on the
-balance loss is `moe_aux_loss_weight × sequence_aux_loss_weight`.
+balance loss is `moe.aux_loss_weight × sequence_aux_loss_weight`.
 
 ## Router z-loss (logit-growth stability)
 
-Opt-in via `moe_router_z_loss_weight > 0` (default `0.0` = off). The
+Opt-in via `moe.router_z_loss_weight > 0` (default `0.0` = off). The
 ST-MoE *z-loss* penalizes the router's pre-softmax logits so they don't
 grow without bound. It is orthogonal to the balancing losses above — it
 targets *logit-growth stability*, not load balance:
@@ -222,9 +222,9 @@ The training loop adds it only when the weight is positive:
 
 ```python
 # training/loop.py::_add_moe_losses
-if mc.moe_router_z_loss_weight > 0:
+if mc.moe.router_z_loss_weight > 0:
     z = inner_transformer(model).get_moe_router_z_loss()
-    loss = loss + mc.moe_router_z_loss_weight * z
+    loss = loss + mc.moe.router_z_loss_weight * z
 ```
 
 Logged as `moe/router_z_loss`. `z_loss` is a plain attribute (like
@@ -240,7 +240,7 @@ negligible cost. Distinct from the output-logit `z_loss_weight`
 
 ## Per-expert gradient scaling
 
-Opt-in via `moe_gradient_scale = true`. Normalizes each expert's
+Opt-in via `moe.gradient_scale = true`. Normalizes each expert's
 output by its utilization so high-traffic experts don't dominate
 training:
 

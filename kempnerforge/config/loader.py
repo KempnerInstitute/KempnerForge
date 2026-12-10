@@ -7,6 +7,9 @@ Loading pipeline:
   4. Build the config once from the field defaults and the merged layers, so each check,
      and each default that __post_init__ derives from other fields, reads them together
   5. Return JobConfig instance (call .validate(world_size) at distributed setup time)
+
+The deprecated flat MoE keys under ``[model]`` (``num_experts``, ``moe_top_k``, ...) move
+into ``[model.moe]`` in each layer before step 3 lays them together, with one warning.
 """
 
 from __future__ import annotations
@@ -24,7 +27,14 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
-from kempnerforge.config.model import CORE_MLP_KEY_ACTIVATIONS, Activation, NormType
+from kempnerforge.config.model import (
+    CORE_MLP_KEY_ACTIVATIONS,
+    Activation,
+    ModelConfig,
+    NormType,
+    flat_moe_keys_renamed,
+    nest_flat_moe_keys,
+)
 from kempnerforge.config.registry import registry
 from kempnerforge.config.scheduler import SchedulerType
 from kempnerforge.config.schema import JobConfig
@@ -302,6 +312,31 @@ def _dict_field_value(raw: dict[str, Any], current: Any) -> dict[str, Any]:
     return _with_dotted_keys(table, raw)
 
 
+def _warn_flat_moe_keys(keys: list[str], stacklevel: int) -> None:
+    """Warn that the flat MoE ``keys`` under ``[model]`` are deprecated, with their new names.
+
+    A ``FutureWarning``, which Python shows by default, since whoever wrote the config reads
+    it. ``stacklevel`` counts from the function that calls this one.
+    """
+    warnings.warn(
+        "Flat MoE keys under [model] are deprecated and will be removed: "
+        f"{flat_moe_keys_renamed(keys, 'model.')}. Set them in a [model.moe] table, or on "
+        "the command line as --model.moe.<field>=<value>.",
+        FutureWarning,
+        stacklevel=stacklevel + 1,
+    )
+
+
+def _nest_model_moe_keys(layer: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """``layer``, a TOML or command-line layer, with the flat MoE keys of its ``[model]``
+    moved into ``[model.moe]`` (``nest_flat_moe_keys``), and the keys it moved."""
+    model = layer.get("model")
+    if not isinstance(model, dict):
+        return layer, []
+    nested, flat = nest_flat_moe_keys(model, prefix="model.")
+    return ({**layer, "model": nested} if flat else layer), flat
+
+
 def _instantiate_from_dict(dc_type: type, data: dict[str, Any]) -> Any:
     """Construct a dataclass directly from a dict, without first building a
     default instance.
@@ -319,16 +354,23 @@ def _instantiate_from_dict(dc_type: type, data: dict[str, Any]) -> Any:
 
     A key ``dc_type`` renamed is read under its deprecated old name too, with a
     ``FutureWarning`` (see ``_with_new_names``), so a table an older release saved, such
-    as a ``[train]`` with ``mixed_precision``, still builds.
+    as a ``[train]`` with ``mixed_precision``, still builds. When ``dc_type`` is
+    ``ModelConfig``, the deprecated flat MoE keys in ``data``, as a config saved before
+    ``ModelConfig.moe`` existed holds them, move into ``moe`` with one warning.
 
     Raises:
         ValueError: ``data`` holds a key ``dc_type`` does not declare, which catches
             typos early, a value its field cannot take, settings a
-            ``__post_init__`` check refuses, or an old key and its new name set to
-            different values.
+            ``__post_init__`` check refuses, an old key and its new name set to
+            different values, or a flat MoE key and ``moe`` that set the same field
+            to different values.
     """
     if dc_type is VLMConfig:
         dc_type = _resolve_vlm_subclass(data)
+    if dc_type is ModelConfig:
+        data, flat = nest_flat_moe_keys(data, prefix="model.")
+        if flat:
+            _warn_flat_moe_keys(flat, stacklevel=2)
     (data,) = _with_new_names(dc_type, data)
     type_hints = _get_type_hints(dc_type)
     field_names = {f.name for f in fields(dc_type)}
@@ -555,18 +597,33 @@ def load_config(
     A renamed key, such as ``train.mixed_precision`` (now ``train.compute_precision``),
     is still read under its old name in either layer, with one ``FutureWarning``.
 
+    The deprecated flat MoE keys under ``[model]``, such as ``num_experts`` and
+    ``moe_top_k``, move into ``[model.moe]`` in the TOML and in the overrides before the
+    overlay, so an override of either form replaces the TOML's value of either form. One
+    ``FutureWarning`` names every flat key the two layers hold.
+
     Args:
         config_path: Path to a TOML config file (or None for defaults).
         cli_args: CLI arguments to parse (defaults to sys.argv[1:]).
 
     Returns:
         A JobConfig with layered defaults → TOML → CLI overrides.
+
+    Raises:
+        ValueError: One layer sets a field both as a flat MoE key and under
+            ``[model.moe]``, or both ``train.mixed_precision`` and
+            ``train.compute_precision``, to different values.
     """
     toml_data: dict[str, Any] = load_toml(config_path) if config_path is not None else {}
 
     if cli_args is None:
         cli_args = sys.argv[1:]
     overrides = _parse_cli_overrides(cli_args)
+
+    toml_data, toml_flat = _nest_model_moe_keys(toml_data)
+    overrides, cli_flat = _nest_model_moe_keys(overrides)
+    if toml_flat or cli_flat:
+        _warn_flat_moe_keys(list(dict.fromkeys(toml_flat + cli_flat)), stacklevel=2)
 
     plugins = overrides.get("plugins", toml_data.get("plugins"))
     if plugins is not None:

@@ -455,7 +455,7 @@ model and the adapter compute in the dtype of `train.compute_precision`, the ima
 encoder in `vision_encoder.mixed_precision` when that is set and otherwise in
 the dtype it loads in. The decode takes a `joint_decoder`, so another arch or a
 `[video]` config is refused before anything is built. So is
-`model.moe_capacity_factor > 0`, which drops tokens by what else is in the batch.
+`model.moe.capacity_factor > 0`, which drops tokens by what else is in the batch.
 A save from pipeline parallelism
 (`distributed.pp > 1`) is refused too: it holds one set of shards per stage, and
 every rank here loads the whole model from one set.

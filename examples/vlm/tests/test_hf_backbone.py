@@ -77,6 +77,8 @@ def _save_source(path: Path, *, tie: bool) -> Any:
 def _toml(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k} = {_toml(v)}" for k, v in value.items()) + "}"
     return json.dumps(value) if isinstance(value, (str, list)) else repr(value)
 
 
@@ -430,7 +432,7 @@ class TestConfigRefusals:
             ({"activation": "gelu"}, ["hidden_act='silu' but model.activation='gelu'"]),
             ({"qk_norm": False}, ["model.qk_norm must be true"]),
             ({"norm_type": "layernorm"}, ["model.norm_type='layernorm'"]),
-            ({"num_experts": 2}, ["model.num_experts > 0"]),
+            ({"moe": {"num_experts": 2}}, ["model.moe.num_experts > 0"]),
         ],
         ids=[
             "rope_theta",
