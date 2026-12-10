@@ -170,7 +170,7 @@ Memory: 2 optimizer-state tensors per parameter, exp_avg and
 exp_avg_sq, in the parameter's dtype, plus a scalar step count. That
 dtype is `train.master_dtype` for the language model and the adapter:
 bf16 by default, and fp32 with `train.fp32_master_weights = true` or
-`mixed_precision = "fp32"`. A VLM's vision encoder keeps the dtype it
+`compute_precision = "fp32"`. A VLM's vision encoder keeps the dtype it
 was loaded in.
 
 ## `lion`
@@ -400,7 +400,7 @@ the shards carry the momentum's dtype with `"fp32"` and bf16 with
 `train.fp32_master_weights`, the momentum is already bf16, so the
 all-to-alls carry bf16 either way and `"bf16"` changes only the
 Newton-Schulz precision; with fp32 parameters (`fp32_master_weights =
-true` or `mixed_precision = "fp32"`) `"bf16"` also halves that traffic.
+true` or `compute_precision = "fp32"`) `"bf16"` also halves that traffic.
 `train.tf32` does not touch a bf16 Newton-Schulz. A resume keeps the
 `muon_ns_dtype` the checkpoint was saved with, and a checkpoint saved
 before the option existed resumes with `"fp32"`.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, get_args
@@ -15,11 +16,14 @@ FP32_CROSS_ENTROPY_LOSSES = ("cross_entropy", "chunked_cross_entropy")
 NaNAction = Literal["warn", "skip", "raise"]
 """What ``NaNDetector`` does on a step whose loss or gradient norm is NaN/Inf."""
 
+ComputePrecision = Literal["bf16", "fp16", "fp32", "fp8"]
+"""The values of ``train.compute_precision``; ``"fp16"`` is listed only to be rejected."""
+
 FP8_DIM_MULTIPLE = 16
 """``torch._scaled_mm`` needs both dimensions of an FP8 weight to be multiples of this."""
 
 _FP16_UNSUPPORTED = (
-    "train.mixed_precision='fp16' is not supported: it would train in pure fp16 "
+    "train.compute_precision='fp16' is not supported: it would train in pure fp16 "
     "with no loss scaling, so small gradients underflow to zero. Use 'bf16', or "
     "'fp32' on GPUs without bf16."
 )
@@ -35,9 +39,18 @@ class ActivationCheckpointing(StrEnum):
 class TrainConfig:
     """Training hyperparameters.
 
-    ``"fp16"`` stays in the ``mixed_precision`` ``Literal`` only so the config loader
+    ``compute_precision`` is the precision training runs in, not a mixed-precision mode:
+    the parameters, their gradients and the optimizer state are kept in it too, unless
+    ``fp32_master_weights`` keeps them in fp32 (see :attr:`param_dtype` and
+    :attr:`master_dtype`). ``"fp16"`` stays in its ``Literal`` only so the config loader
     passes it on to ``__post_init__``, which rejects it with the reason; without it the
     loader would fail first with a generic Literal error.
+
+    ``mixed_precision`` is the deprecated old name of ``compute_precision``. A TOML, the
+    command line and any table the config loader builds a config from still take it, with
+    a ``FutureWarning``, and refuse a table that sets both names to different values. The
+    read-only :attr:`mixed_precision` property returns ``compute_precision``; the
+    constructor takes only the new name.
 
     ``nan_action`` and ``nan_max_consecutive`` set the training loop's ``NaNDetector``:
     its response to a NaN/Inf step, and how many in a row stop the loop.
@@ -72,7 +85,7 @@ class TrainConfig:
     seed: int = 42
     data_seed: int | None = None
     compile_model: bool = True
-    mixed_precision: Literal["bf16", "fp16", "fp32", "fp8"] = "bf16"
+    compute_precision: ComputePrecision = "bf16"
     fp32_master_weights: bool = False
     tf32: bool = False
     grad_reduce_dtype: Literal["fp32", "bf16"] = "fp32"
@@ -100,11 +113,11 @@ class TrainConfig:
             raise ValueError("grad_accum_steps must be positive")
         if self.grad_clip_norm <= 0:
             raise ValueError("grad_clip_norm must be positive")
-        if self.mixed_precision == "fp16":
+        if self.compute_precision == "fp16":
             raise ValueError(_FP16_UNSUPPORTED)
-        if self.fp32_master_weights and self.mixed_precision == "fp32":
+        if self.fp32_master_weights and self.compute_precision == "fp32":
             raise ValueError(
-                "train.fp32_master_weights has no effect with mixed_precision='fp32': the "
+                "train.fp32_master_weights has no effect with compute_precision='fp32': the "
                 "weights are already fp32. Use it with 'bf16' or 'fp8', or turn it off."
             )
         if self.grad_reduce_dtype not in ("fp32", "bf16"):
@@ -152,8 +165,21 @@ class TrainConfig:
             )
 
     @property
+    def mixed_precision(self) -> ComputePrecision:
+        """Deprecated, read-only alias of :attr:`compute_precision`.
+
+        Reading it emits a ``DeprecationWarning``.
+        """
+        warnings.warn(
+            "TrainConfig.mixed_precision is deprecated; use compute_precision",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.compute_precision
+
+    @property
     def param_dtype(self) -> torch.dtype:
-        """Resolve mixed_precision to the compute dtype, also the master weight dtype by default.
+        """Resolve compute_precision to the compute dtype, also the master weight dtype by default.
 
         FP8 resolves to bf16 -- FP8 is a compute mode, not a storage dtype. The storage
         dtype is :attr:`master_dtype`, which is fp32 with ``fp32_master_weights``.
@@ -162,14 +188,14 @@ class TrainConfig:
         """
         import torch
 
-        if self.mixed_precision == "fp16":
+        if self.compute_precision == "fp16":
             raise ValueError(_FP16_UNSUPPORTED)
         _DTYPE_MAP = {
             "bf16": torch.bfloat16,
             "fp32": torch.float32,
             "fp8": torch.bfloat16,
         }
-        return _DTYPE_MAP[self.mixed_precision]
+        return _DTYPE_MAP[self.compute_precision]
 
     @property
     def master_dtype(self) -> torch.dtype:
@@ -192,8 +218,8 @@ class TrainConfig:
 
     @property
     def is_fp8(self) -> bool:
-        """Whether FP8 mixed precision is enabled."""
-        return self.mixed_precision == "fp8"
+        """Whether training computes in FP8."""
+        return self.compute_precision == "fp8"
 
     @property
     def effective_data_seed(self) -> int:

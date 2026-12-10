@@ -86,7 +86,7 @@ class TestVisionEncoderMixedPrecision:
         config = load_config(str(toml), cli_args=[])
         assert config.vision_encoder is not None
         assert config.vision_encoder.mixed_precision == "fp32"
-        assert config.train.mixed_precision == "bf16"
+        assert config.train.compute_precision == "bf16"
 
         override = load_config(str(toml), cli_args=["--vision_encoder.mixed_precision=bf16"])
         assert override.vision_encoder is not None
