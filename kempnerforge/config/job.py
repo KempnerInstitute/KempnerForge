@@ -714,14 +714,6 @@ class JobConfig:
                         "model.moe_expert_ffn_multiplier, rounded to a multiple of 16."
                     )
 
-        if self.train.is_fp8 and self.distributed.tp > 1 and self.distributed.pp > 1:
-            raise ValueError(
-                "train.mixed_precision='fp8' with tensor parallelism is not supported with "
-                f"pipeline parallelism yet (distributed.tp={self.distributed.tp}, "
-                f"distributed.pp={self.distributed.pp}): torchao's float8 tensor-parallel "
-                "styles have not been tested on pipeline stages. Set distributed.pp = 1 or "
-                "distributed.tp = 1, or train in bf16."
-            )
         if self.train.is_fp8 and self.model.dim % FP8_DIM_MULTIPLE:
             raise ValueError(
                 f"train.mixed_precision='fp8' needs model.dim divisible by {FP8_DIM_MULTIPLE} "
