@@ -478,7 +478,10 @@ class Transformer(nn.Module):
             )
 
     def _check_window_caches(self, caches: list[SlidingWindowKVCache], n_caches: int) -> None:
-        """Refuse ``SlidingWindowKVCache``s that do not hold this model's window.
+        """Refuse ``SlidingWindowKVCache``s that do not hold this model's window, all at once.
+
+        The mask is built from the first cache, so every layer's cache must have
+        appended the same tokens; a forward that raised partway can leave them apart.
 
         Args:
             caches: The ``SlidingWindowKVCache``s among the ``kv_caches`` given.
@@ -486,8 +489,8 @@ class Transformer(nn.Module):
 
         Raises:
             ValueError: If the model has no ``sliding_window``, ``kv_caches`` mixes
-                kinds of cache, or a cache holds another number of slots than the
-                window.
+                kinds of cache, a cache holds another number of slots than the
+                window, or the caches hold different numbers of appended keys.
         """
         window = self.config.sliding_window
         if window is None:
@@ -502,6 +505,12 @@ class Transformer(nn.Module):
                 f"kv_caches needs one SlidingWindowKVCache of model.sliding_window = {window} "
                 f"slots per layer, or a KVCache for every layer; got {len(caches)} "
                 f"SlidingWindowKVCache of {sizes} slots among {n_caches} caches"
+            )
+        fills = sorted({cache.seq_len for cache in caches})
+        if len(fills) > 1:
+            raise ValueError(
+                f"kv_caches holds SlidingWindowKVCache at different fill levels {fills}: every "
+                "layer must have appended the same tokens, so start new caches"
             )
 
     def forward(

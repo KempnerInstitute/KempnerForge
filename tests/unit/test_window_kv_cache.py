@@ -284,6 +284,20 @@ class TestRefusals:
         with pytest.raises(ValueError, match="one SlidingWindowKVCache of model.sliding_window"):
             _decode(model, _tokens(1, 4), (4,), given)
 
+    def test_every_layer_must_have_appended_the_same_keys(self):
+        """A forward that raised partway can leave a layer a token ahead; the next is refused."""
+        model = _model(4)
+        slots = _slots(model, 1)
+        tokens = _tokens(1, 9)
+        with torch.no_grad():
+            model(tokens[:, :8], kv_caches=slots)
+            slots[0].update(torch.randn(1, 2, 1, 16), torch.randn(1, 2, 1, 16))
+            held = [cache.positions.tolist() for cache in slots]
+            with pytest.raises(ValueError, match=r"different fill levels \[8, 9\]"):
+                model(tokens[:, 8:9], kv_caches=slots)
+        assert [cache.seq_len for cache in slots] == [9, 8]
+        assert [cache.positions.tolist() for cache in slots] == held
+
     @pytest.mark.parametrize(
         ("prefill", "later", "refused"),
         [
