@@ -8,7 +8,9 @@ re-submit.
 Three failure modes the module addresses:
 
 - **Preemption / manual stop** — SLURM sends a termination signal,
-  KempnerForge catches it, writes an emergency checkpoint, and exits.
+  KempnerForge catches it, writes an emergency checkpoint, and exits. A
+  supervisor can then submit the job again, on fewer nodes while the
+  queue is full.
 - **Numerical blow-up** — NaN / Inf loss or gradient norm detected;
   with the default `nan_action`, optimizer step skipped and gradients
   zeroed. If it persists, stop so a human can roll back.
@@ -26,6 +28,7 @@ Three failure modes the module addresses:
 | `check_gpu_health` | `resilience/health.py` | no — manual utility |
 | `SLURMInfo` / `get_slurm_info` / `log_job_info` | `resilience/elastic.py` | `log_job_info()` at startup |
 | `resolve_resume_path` | `resilience/elastic.py` | at checkpoint load time |
+| `Supervisor` | `resilience/supervisor.py` | no: a process of its own, `scripts/supervise.py`, on a CPU allocation; see [Resubmitting a preempted run](supervisor.md) |
 
 Everything in the first column is importable from
 `kempnerforge.resilience`.
@@ -74,6 +77,7 @@ than that.
 :maxdepth: 1
 
 slurm-preemption
+supervisor
 nan-detection
 gpu-health
 nccl-liveness

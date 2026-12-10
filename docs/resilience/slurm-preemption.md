@@ -335,7 +335,9 @@ Two directives:
   from the last checkpoint saved. SLURM increments
   `SLURM_RESTART_COUNT`, which `log_job_info()` prints. A job that reaches
   its time limit is not requeued; resubmit it, and it resumes the same
-  way.
+  way. To have a preempted job submitted again on fewer nodes when its size
+  waits too long in the queue, run the
+  [supervisor](supervisor.md), which submits its jobs with `--no-requeue`.
 
 ## The full shutdown timeline
 
@@ -458,5 +460,7 @@ an ERROR. See
   they make preemption-handling fail.
 - [Auto-resume](../checkpointing/auto-resume.md) — what the *next* run
   does after requeue.
+- [Resubmitting a preempted run](supervisor.md): a supervisor that submits
+  a preempted job again, on fewer nodes while the queue is full.
 - [`scripts/slurm/7b_requeue.sh`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/slurm/7b_requeue.sh)
   — preemption-resilient launch script.
