@@ -101,19 +101,22 @@ class SlidingWindowKVCache:
     holds every position up to its ``max_seq_len``.
 
     ``update`` returns the held keys the appended tokens can see, then the appended
-    keys, and keeps the last ``W`` kept keys among them, so each append copies up to
-    ``W`` keys besides its own. ``Transformer.forward`` builds the mask over the keys
-    ``update`` returns and tells each cache which appended keys ``valid_keys`` keeps
-    (``plan_update``), so decoding gives a ``KVCache``'s logits to float tolerance.
-    Keys are stored after RoPE and before GQA expansion, as in ``KVCache``.
+    keys, and keeps the last ``W`` kept keys among them. So each append copies the held
+    keys it returns and then the ``W`` it keeps, up to ``2W`` keys and as many values.
+    ``Transformer.forward`` builds the mask over the keys ``update`` returns and tells
+    each cache which appended keys ``valid_keys`` keeps (``plan_update``), so decoding
+    gives a ``KVCache``'s logits to float tolerance. Keys are stored after RoPE and
+    before GQA expansion, as in ``KVCache``.
 
     Attributes:
         k: Keys, shape ``(batch, n_kv_heads, sliding_window, head_dim)``.
         v: Values, same shape as ``k``.
-        positions: Position of the key in each slot, shape ``(batch, sliding_window)``;
-            ``-1`` marks an empty slot.
-        seq_len: Positions appended so far, as in ``KVCache``: the next token's RoPE
-            position, and the number of earlier keys ``valid_keys`` covers.
+        positions: Index of each slot's key among the keys appended so far, shape
+            ``(batch, sliding_window)``; ``-1`` marks an empty slot. It is not the
+            key's RoPE position when ``position_ids`` are passed.
+        seq_len: Keys appended so far, as in ``KVCache``: the number of earlier keys
+            ``valid_keys`` covers, and the next token's RoPE position when no
+            ``position_ids`` are passed.
     """
 
     def __init__(

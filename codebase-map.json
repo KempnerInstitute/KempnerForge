@@ -344,7 +344,7 @@
           "purpose": "Full decoder-only transformer (embed -> blocks -> norm -> head). Branches on isinstance(config.vlm, MoTConfig) to build MoTBlocks + per-modality mot_norms + per-modality forward path; on isinstance(config.vlm, CrossAttentionConfig) to interleave CrossAttentionBlocks at cadence; otherwise the JD / text-only path. Forward accepts a `modality: ModalityContext` kwarg with cross-arg invariants vs kv_caches. Refuses model.sliding_window with a MoT config",
           "methods": [
             "forward(tokens, *, modality, kv_caches, doc_ids, position_ids, attention_group_ids, valid_keys) (builds one attention mask per forward, model.sliding_window included; decoding against kv_caches keeps to the window; kv_caches may be one SlidingWindowKVCache of model.sliding_window slots per layer, whose returned keys the mask covers)",
-            "_check_window_caches(caches, n_caches) (refuses SlidingWindowKVCache without model.sliding_window, mixed with KVCache, or of another window)",
+            "_check_window_caches(caches, n_caches) (refuses SlidingWindowKVCache without model.sliding_window, mixed with KVCache, of another window, or at different fill levels)",
             "init_weights_and_freqs() (ties a tied output head to the embedding again after to_empty, then initializes)",
             "get_moe_aux_loss()",
             "get_moe_router_z_loss()",
@@ -593,7 +593,7 @@
           "purpose": "KV cache of model.sliding_window slots for windowed decoding: per row the last W keys valid_keys kept, oldest first, after empty slots; each update returns the held keys the appended tokens can see, then theirs, and keeps the last W kept ones. Same logits as KVCache to float tolerance at every query that sees a key",
           "methods": [
             "update(k_new, v_new)",
-            "keys_for(new_len) (held keys the append sees, W - 1 when every appended key is kept, W otherwise, plus the appended ones)",
+            "keys_for(new_len) (the held keys the append sees, at most W - 1 when every appended key is kept and at most W otherwise, plus the appended ones)",
             "plan_update(keep) (which keys the next update keeps, from valid_keys; returns the validity over the keys it returns)",
             "check_valid_keys(valid_keys) (refuses valid_keys that keep other earlier keys than the cache holds)",
             "keep_rows(rows)"
@@ -2413,11 +2413,11 @@
       },
       "tests/unit/test_window_kv_cache.py": {
         "classes": [
-          "TestDecodingMatchesTheFullCache(3)",
-          "TestSlots(4)",
-          "TestRefusals(5)"
+          "TestDecodingMatchesTheFullCache(4)",
+          "TestSlots(5)",
+          "TestRefusals(6)"
         ],
-        "count": 12
+        "count": 15
       },
       "tests/unit/test_loss.py": {
         "classes": [

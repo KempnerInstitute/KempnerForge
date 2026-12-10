@@ -145,21 +145,27 @@ How it works and what it asks of the loop:
 
 - Each slot holds a key and value after RoPE and before GQA expansion, as in
   `KVCache`: per row, the last `W` keys kept so far, oldest first, after empty
-  slots until `W` are kept. `cache.positions` gives the position of each
-  slot's key, `-1` for an empty one, and `cache.seq_len` counts every position
-  appended, so RoPE positions and the shape of `valid_keys` are the same as
-  with a `KVCache`.
+  slots until `W` are kept. `cache.positions` gives the index of each slot's
+  key among the appended keys, `-1` for an empty one (not its RoPE position
+  when `position_ids` are passed), and `cache.seq_len` counts every key
+  appended, so the default RoPE positions and the shape of `valid_keys` are
+  the same as with a `KVCache`.
 - Each forward attends to the held keys its tokens can see and to its own
-  keys, then keeps the last `W` of them, so each append copies up to `W` keys.
-  The forward that appends a prompt longer than the window still holds all of
-  the prompt's keys while it runs, as with a `KVCache`; prefill it in chunks
-  to bound that.
-- A single token appended without `valid_keys` sees exactly the `W` keys the
-  cache returns, so no decoding step builds a mask, and under `sdpa_backend =
-  "flash"` on CUDA decoding continues past the window, where a `KVCache`
-  needs a dense mask. Several tokens appended at once still build a mask once
-  they and the held keys they see outnumber the window, as a prompt longer
-  than the window does, and so does every forward given `valid_keys`.
+  keys, then keeps the last `W` of them, so each append copies the held keys
+  it returns and then the `W` it keeps, up to `2W` keys and as many values.
+  Measured on CPU (fp32, 4 threads, a 4-layer model of dim 1024, `W` of 1024
+  and 4096, batch 1 and 8), that made a decoding step up to 1.5x slower than
+  with a `KVCache` until the sequence was about `2W` long, and 1.8x to 5.3x
+  faster at `4W`. The forward that appends a prompt longer than the window
+  still holds all of the prompt's keys while it runs, as with a `KVCache`;
+  prefill it in chunks to bound that.
+- A single token appended without `valid_keys` sees exactly the keys the
+  cache returns, at most `W`, so no decoding step builds a mask, and under
+  `sdpa_backend = "flash"` on CUDA decoding continues past the window, where
+  a `KVCache` needs a dense mask. Several tokens appended at once still build
+  a mask once they and the held keys they see outnumber the window, as a
+  prompt longer than the window does, and so does every forward given
+  `valid_keys`.
 - The cache keeps only the keys `valid_keys` marks valid when they are
   appended. So `valid_keys` must keep the same earlier keys at every forward:
   one that keeps another set among the last `W` it keeps of the earlier keys

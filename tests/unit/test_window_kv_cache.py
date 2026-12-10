@@ -264,8 +264,8 @@ class TestSlots:
             torch.testing.assert_close(windowed, full, rtol=1e-5, atol=1e-5)
 
     def test_decoding_past_the_window_passes_sdpa_no_mask(self, monkeypatch):
-        """One appended token sees exactly the ``W`` keys the slots return, so no step builds a
-        mask, where every step of the full cache past the window does."""
+        """One appended token sees exactly the keys the slots return, at most ``W``, so no step
+        builds a mask, where every step of the full cache past the window does."""
         calls: list[tuple[bool, int]] = []
         real = F.scaled_dot_product_attention
 
