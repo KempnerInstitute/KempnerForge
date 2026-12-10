@@ -24,7 +24,7 @@ Field summary:
   checked against ``model.max_seq_len`` at config time inside
   ``JobConfig.__post_init__``.
 - ``mixed_precision`` is the dtype the encoder computes in (``"bf16"`` or
-  ``"fp32"``), independent of ``train.mixed_precision``, for image and video
+  ``"fp32"``), independent of ``train.compute_precision``, for image and video
   runs alike, also under the ``torch.autocast`` that
   ``train.fp32_master_weights`` runs without an FSDP2 wrap. Its parameters,
   gradients and optimizer state keep the dtype the encoder was loaded in, on

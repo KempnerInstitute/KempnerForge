@@ -80,17 +80,24 @@
       "enums": [
         "ActivationCheckpointing"
       ],
+      "globals": [
+        "ComputePrecision: the Literal of train.compute_precision ('fp16' only to be rejected with its reason)"
+      ],
       "classes": {
         "TrainConfig": {
-          "purpose": "Training hyperparameters (steps, batch, seq_len, precision, loss, grad accum, NaN detector action and threshold, forced-exit timeout, unset to fit the launch script's signal lead)",
+          "purpose": "Training hyperparameters (steps, batch, seq_len, compute_precision, the precision training runs in, whose deprecated old name mixed_precision the loader still reads, loss, grad accum, NaN detector action and threshold, forced-exit timeout, unset to fit the launch script's signal lead)",
           "properties": [
             "param_dtype",
-            "is_fp8"
+            "is_fp8",
+            "mixed_precision (read-only deprecated alias of compute_precision; reading it emits a DeprecationWarning)"
           ]
         }
       },
       "tested_by": [
-        "tests/unit/test_shutdown_timeout.py::TestShutdownTimeoutConfig"
+        "tests/unit/test_shutdown_timeout.py::TestShutdownTimeoutConfig",
+        "tests/unit/test_compute_precision.py::TestComputePrecision",
+        "tests/unit/test_compute_precision.py::TestTheOldNameInPython",
+        "tests/unit/test_compute_precision.py::TestShippedFilesUseTheNewName"
       ]
     },
     "kempnerforge/config/optimizer.py": {
@@ -311,8 +318,9 @@
         "load_toml(path) -> dict",
         "load_config(config_path, cli_args) -> JobConfig",
         "_parse_cli_overrides(args) -> dict (dotted paths build _DottedKeys)",
-        "_instantiate_from_dict(dc_type, data) (the one build of the config from the field defaults and the merged table, so a default __post_init__ derives reads the configured fields)",
-        "_overlay(dc_type, base, top) -> dict (the CLI overrides laid over the TOML table before the one build, so every check reads both layers)",
+        "_instantiate_from_dict(dc_type, data) (the one build of the config from the field defaults and the merged table, so a default __post_init__ derives reads the configured fields; a key the section renamed is read under its old name too)",
+        "_overlay(dc_type, base, top) -> dict (the CLI overrides laid over the TOML table before the one build, so every check reads both layers; each layer's old key names take their new names first, so the CLI overrides the TOML under either name)",
+        "_with_new_names(dc_type, *tables) -> list[dict] (the _RENAMED_KEYS of a section, such as train.mixed_precision, under their new names in each layer, with one FutureWarning per old key that points at the first caller outside kempnerforge/config; refuses a table that sets an old key and its new name to different values)",
         "_with_dotted_keys(table, keys) -> dict (a dotted override's keys set on a dict-valued field's table, the rest kept)",
         "_dict_field_value(raw, current) -> dict (a dotted override merges into current, a literal replaces it)",
         "_coerce_value(field_type, value) (refuses a value that cannot stand for the type; a dict's values take its value type)",
@@ -328,6 +336,7 @@
         "tests/unit/test_config.py::TestDottedDictOverrides",
         "tests/unit/test_config.py::TestChecksReadTheMergedLayers",
         "tests/unit/test_config.py::TestScalarCoercion",
+        "tests/unit/test_compute_precision.py::TestTheOldNameInAConfig",
         "tests/unit/test_mixing.py::TestMixingTomlLoading",
         "tests/unit/test_annealing.py::TestAnnealingTomlLoading"
       ]
@@ -2004,6 +2013,48 @@
         "tests/unit/test_resilience.py::TestResumePathResolution",
         "tests/unit/test_checkpoint_layout.py::TestCoreAgrees"
       ]
+    },
+    "kempnerforge/resilience/supervisor.py": {
+      "purpose": "Supervisor for a preemptible partition: submits the training job, reads its state with sacct once per poll interval (600 s default, refuses under 60 s, FASRC's limit for a program that watches jobs), and resubmits it at the first node count after PREEMPTED, NODE_FAIL or BOOT_FAIL, or a COMPLETED within TIME_LIMIT_MARGIN_SEC (900 s) of its time limit (sacct's ElapsedRaw and TimelimitRaw, read in the same call), stepping down through the node counts while a job stays pending past the limit; reports the run finished when a job ends in any state with the newest checkpoint at train.max_steps; short of that it stops on a COMPLETED well before the limit or with a limit sacct gives no number for (a SIGUSR1 or NaN stop), on any other end state, or after max_restarts; every SLURM command goes through one runner",
+      "classes": {
+        "Supervisor": {
+          "purpose": "Supervisor(script, config_path, overrides, nodes, max_restarts=10, pending_limit_sec=3600, poll_interval_sec=600, sbatch_args=(), job_id=None, slurm=None, clock, sleep); loads the config as the worker does; refuses nodes empty or not decreasing, a poll interval under 60 s, and several node counts for a run that cannot change size (data that resumes only on the saved data-parallel size, or checkpoint.ignore_rank_state_mismatch unset); a job given as job_id is watched first and never stepped down",
+          "properties": [
+            "job_id"
+          ],
+          "methods": [
+            "run() -> SupervisorResult (submits nothing when the newest checkpoint already reached train.max_steps; a failed sbatch stops it, a failed sacct or scancel is tried again at the next check, a CANCELLED read after a step-down's failed scancel counts as that cancel, and no state for an hour and three checks in a row stops it)"
+          ]
+        },
+        "SupervisorResult": {
+          "purpose": "finished, reason, restarts"
+        },
+        "Slurm": {
+          "purpose": "The sbatch, sacct and scancel commands through one runner (run_slurm, or a test's fake scheduler); starts an sbatch at least MIN_SUBMIT_GAP_SEC (1 s) after the previous one returned",
+          "methods": [
+            "submit(script, script_args, nodes, sbatch_args=()) -> str (sbatch_args, then --parsable --no-requeue --nodes=N, then the script and its arguments; the job ID before any ';cluster')",
+            "state(job_id) -> JobState | None (sacct --allocations --parsable2 JobID,State,ExitCode,ElapsedRaw,TimelimitRaw; TimelimitRaw minutes as seconds; None without a record)",
+            "cancel(job_id)"
+          ]
+        },
+        "JobState": {
+          "purpose": "state (first word, such as CANCELLED of 'CANCELLED by 123'), exit_code, elapsed_sec and limit_sec (None when sacct gives no number, as for UNLIMITED)",
+          "methods": [
+            "at_time_limit() -> bool (ended within TIME_LIMIT_MARGIN_SEC of a known limit)"
+          ]
+        },
+        "SlurmError": {
+          "purpose": "A SLURM command failed or printed something unreadable"
+        }
+      },
+      "functions": [
+        "run_slurm(argv) -> str (runs the command without this process's SLURM_* variables except SLURM_CONF, so the supervisor job's request does not reach the worker's srun; SlurmError on a start failure, a 300 s timeout or a nonzero exit)",
+        "fixed_size_reason(config) -> str | None (why the data position resumes only on the data-parallel size that saved it, following build_data_pipeline: a data.hf_streaming stream; None for a single dataset, a [[data.datasets]] mixture (one global order since #802), a VLM run or no data)",
+        "newest_checkpoint_step(config) -> int | None (the step_N that resolve_resume_path picks in checkpoint.dir)"
+      ],
+      "tested_by": [
+        "tests/unit/test_supervisor.py"
+      ]
     }
   },
   "scripts": {
@@ -2069,6 +2120,13 @@
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_check_dependency_floors.py"
+      ]
+    },
+    "scripts/supervise.py": {
+      "purpose": "Supervisor CLI: SCRIPT CONFIG [overrides] with --nodes, --max-restarts, --pending-limit-sec, --poll-interval-sec, --sbatch-arg (repeated) and --job-id; unknown arguments are config overrides for every job; exits 0 when finished, 1 when it stops otherwise, 2 on a bad argument; on the first SIGTERM names the worker job it leaves behind and ignores later ones (SLURM signals uv run too, which passes its copy on)",
+      "entry": "main()",
+      "tested_by": [
+        "tests/unit/test_supervisor.py::TestSuperviseScript"
       ]
     }
   },
@@ -2136,6 +2194,15 @@
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
         "count": 225
+      },
+      "tests/unit/test_compute_precision.py": {
+        "classes": [
+          "TestComputePrecision(3)",
+          "TestTheOldNameInAConfig(10)",
+          "TestTheOldNameInPython(4)",
+          "TestShippedFilesUseTheNewName(2)"
+        ],
+        "count": 19
       },
       "tests/unit/test_training.py": {
         "classes": [
@@ -2267,6 +2334,22 @@
           "TestShutdownTimeoutConfig(3)"
         ],
         "count": 22
+      },
+      "tests/unit/test_supervisor.py": {
+        "classes": [
+          "TestResubmit(6)",
+          "TestStepDown(7)",
+          "TestMaxRestarts(3)",
+          "TestStops(20)",
+          "TestTimeLimit(9)",
+          "TestPollingPolicy(8)",
+          "TestFixedSize(12)",
+          "TestSettings(7)",
+          "TestAdoptedJob(4)",
+          "TestSlurmCommands(11)",
+          "TestSuperviseScript(6)"
+        ],
+        "count": 93
       },
       "tests/unit/test_slurm_scripts.py": {
         "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, an srun script unless it is already set, so a lead set at submit time reaches the srun ranks but not singlenode.sh's, which keep torchrun's 30, and under each the default forced-exit timer fires before the launcher can kill the ranks",

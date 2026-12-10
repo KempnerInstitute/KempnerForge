@@ -8,7 +8,7 @@ weights stay in bf16, or fp32 with `train.fp32_master_weights = true`.
 Entry point:
 [`apply_float8(model, enable_fsdp_float8_all_gather=None, *, tp=1)`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/distributed/parallel.py)
 from `kempnerforge/distributed/parallel.py`. Gated by
-`TrainConfig.mixed_precision = "fp8"`. FP8 trains with FSDP2, with
+`TrainConfig.compute_precision = "fp8"`. FP8 trains with FSDP2, with
 tensor parallelism, or with both; see
 [Under tensor parallelism](#under-tensor-parallelism).
 
@@ -195,7 +195,7 @@ dtype (FP8 for converted Linears, bf16 for the rest). See
 The confusing part of FP8 training is that parameters are still
 stored in bf16 — FP8 quantization happens at the matmul boundary:
 
-- Parameter storage: `bfloat16` (matches `mixed_precision: "bf16"`
+- Parameter storage: `bfloat16` (matches `compute_precision: "bf16"`
   master weights), or `float32` with `fp32_master_weights = true`
   (see [FSDP2 § fp32 master weights](fsdp2.md#fp32-master-weights)).
 - Forward matmul: quantize to `E4M3` → `torch._scaled_mm` →
@@ -224,7 +224,7 @@ _DTYPE_MAP = {
 
 ```toml
 [train]
-mixed_precision = "fp8"           # E4M3/E5M2 matmul, bf16 master weights
+compute_precision = "fp8"        # E4M3/E5M2 matmul, bf16 master weights
 fp32_master_weights = false      # true keeps the master weights in fp32
 ```
 
@@ -246,7 +246,7 @@ back to bf16. Train in bf16 on those GPUs.
 
 ```toml
 [train]
-mixed_precision = "fp8"
+compute_precision = "fp8"
 batch_size = 8
 compile_model = true
 
@@ -272,7 +272,7 @@ by step 1000. For production runs, the standard pattern is:
    loss matters.
 
 KempnerForge doesn't automate this switch — you'd restart with a
-different `mixed_precision` to transition phases.
+different `compute_precision` to transition phases.
 
 ## See also
 

@@ -26,7 +26,7 @@ require_qos = false                  # set true if your cluster requires --qos
 
 [network]
 ib_interface = "auto"             # "auto" or a specific interface like "ib0".
-                                  # Exported as NCCL_SOCKET_IFNAME for multi-node.
+                                  # Not read at launch: the scripts in scripts/slurm/ detect the interface themselves.
 shared_fs_root = "/n/holylfs06/LABS/kempner_dev"
 # Required only for multi-node runs. Must be a distributed filesystem
 # (NFS / Lustre / GPFS) that all ranks can read and write.

@@ -290,26 +290,26 @@ class TestTrainConfig:
         with pytest.raises(ValueError, match="grad_accum_steps must be positive"):
             TrainConfig(grad_accum_steps=0)
 
-    def test_rejects_fp16_mixed_precision(self) -> None:
+    def test_rejects_fp16_compute_precision(self) -> None:
         """fp16 has no loss scaling, so it is rejected with bf16 or fp32 suggested."""
         match = r"'fp16' is not supported: .*pure fp16 with no loss scaling.*'bf16', or 'fp32'"
         with pytest.raises(ValueError, match=match):
-            TrainConfig(mixed_precision="fp16")
+            TrainConfig(compute_precision="fp16")
 
-    def test_fp16_mixed_precision_is_rejected_from_toml(self, tmp_path: Path) -> None:
+    def test_fp16_compute_precision_is_rejected_from_toml(self, tmp_path: Path) -> None:
         toml = tmp_path / "fp16.toml"
-        toml.write_text('[train]\nmixed_precision = "fp16"\n')
+        toml.write_text('[train]\ncompute_precision = "fp16"\n')
         with pytest.raises(ValueError, match="'fp16' is not supported"):
             load_config(str(toml), cli_args=[])
 
-    def test_fp16_mixed_precision_is_rejected_from_cli(self) -> None:
+    def test_fp16_compute_precision_is_rejected_from_cli(self) -> None:
         with pytest.raises(ValueError, match="'fp16' is not supported"):
-            load_config(cli_args=["--train.mixed_precision=fp16"])
+            load_config(cli_args=["--train.compute_precision=fp16"])
 
     def test_fp16_set_after_construction_fails_in_param_dtype(self) -> None:
         """Setting fp16 later skips __post_init__, so param_dtype raises the same error."""
         config = TrainConfig()
-        config.mixed_precision = "fp16"
+        config.compute_precision = "fp16"
         with pytest.raises(ValueError, match="'fp16' is not supported: .*no loss scaling"):
             _ = config.param_dtype
 
@@ -319,19 +319,19 @@ class TestTrainConfig:
         assert t.master_dtype == t.param_dtype == torch.bfloat16
 
     @pytest.mark.parametrize(
-        ("mixed_precision", "compute"),
+        ("compute_precision", "compute"),
         [("bf16", torch.bfloat16), ("fp8", torch.bfloat16)],
     )
     def test_fp32_master_weights_keep_the_compute_dtype(
-        self, mixed_precision: str, compute: torch.dtype
+        self, compute_precision: str, compute: torch.dtype
     ) -> None:
-        t = TrainConfig(mixed_precision=mixed_precision, fp32_master_weights=True)
+        t = TrainConfig(compute_precision=compute_precision, fp32_master_weights=True)
         assert t.param_dtype == compute
         assert t.master_dtype == torch.float32
 
     def test_fp32_master_weights_rejected_with_fp32(self) -> None:
-        with pytest.raises(ValueError, match="no effect with mixed_precision='fp32'"):
-            TrainConfig(mixed_precision="fp32", fp32_master_weights=True)
+        with pytest.raises(ValueError, match="no effect with compute_precision='fp32'"):
+            TrainConfig(compute_precision="fp32", fp32_master_weights=True)
 
     def test_fp32_master_weights_from_cli(self) -> None:
         config = load_config(cli_args=["--train.fp32_master_weights=true"])
@@ -1117,10 +1117,10 @@ class TestJobConfig:
             )
 
     def test_vlm_packing_is_refused_with_fp8(self):
-        with pytest.raises(ValueError, match="does not support train.mixed_precision='fp8'"):
+        with pytest.raises(ValueError, match="does not support train.compute_precision='fp8'"):
             JobConfig(
                 model=ModelConfig(max_seq_len=1024),
-                train=TrainConfig(seq_len=512, mixed_precision="fp8"),
+                train=TrainConfig(seq_len=512, compute_precision="fp8"),
                 vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
                 adapter=AdapterConfig(),
                 vlm=VLMConfig(max_text_len=64),
@@ -1132,7 +1132,7 @@ class TestJobConfig:
         with pytest.raises(ValueError, match="hf_max_images != 1 is not supported with train"):
             JobConfig(
                 model=ModelConfig(max_seq_len=1024),
-                train=TrainConfig(seq_len=512, mixed_precision="fp8"),
+                train=TrainConfig(seq_len=512, compute_precision="fp8"),
                 vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
                 adapter=AdapterConfig(),
                 vlm=VLMConfig(max_text_len=64),
@@ -2732,8 +2732,8 @@ _SPLIT_RULES: dict[str, tuple[dict[str, typing.Any], ...]] = {
     },
     "train-fp32-master-weights": (
         {},
-        {"train.fp32_master_weights": True, "train.mixed_precision": "fp32"},
-        {"train.mixed_precision": "bf16"},
+        {"train.fp32_master_weights": True, "train.compute_precision": "fp32"},
+        {"train.compute_precision": "bf16"},
     ),
     "train-fp32-cross-entropy": (
         {},
@@ -2789,8 +2789,8 @@ _SPLIT_RULES: dict[str, tuple[dict[str, typing.Any], ...]] = {
     ),
     "job-max-images-without-fp8": (
         _VLM_SECTIONS,
-        {"data.hf_max_images": 2, "train.mixed_precision": "fp8"},
-        {"train.mixed_precision": "bf16"},
+        {"data.hf_max_images": 2, "train.compute_precision": "fp8"},
+        {"train.compute_precision": "bf16"},
     ),
     "job-max-images-without-flash": (
         _VLM_SECTIONS,
@@ -2825,8 +2825,8 @@ _SPLIT_RULES: dict[str, tuple[dict[str, typing.Any], ...]] = {
     ),
     "job-vlm-packing-without-fp8": (
         _VLM_SECTIONS,
-        {"data.pack_sequences": True, "train.mixed_precision": "fp8"},
-        {"train.mixed_precision": "bf16"},
+        {"data.pack_sequences": True, "train.compute_precision": "fp8"},
+        {"train.compute_precision": "bf16"},
     ),
     "job-lr-multipliers-on-a-vlm": (
         {},
@@ -2936,9 +2936,9 @@ class TestChecksReadTheMergedLayers:
                 id="moe",
             ),
             pytest.param(
-                '[train]\nmixed_precision = "fp32"\n',
+                '[train]\ncompute_precision = "fp32"\n',
                 ["--train.fp32_master_weights=true"],
-                "train.fp32_master_weights has no effect with mixed_precision='fp32': the "
+                "train.fp32_master_weights has no effect with compute_precision='fp32': the "
                 "weights are already fp32. Use it with 'bf16' or 'fp8', or turn it off.",
                 id="train",
             ),
@@ -3320,8 +3320,8 @@ class TestScalarCoercion:
             load_config(cli_args=[override])
 
     def test_a_literal_refusal_names_the_field(self):
-        with pytest.raises(ValueError, match=r"TrainConfig\.mixed_precision: Value 'bf61'"):
-            load_config(cli_args=["--train.mixed_precision=bf61"])
+        with pytest.raises(ValueError, match=r"TrainConfig\.compute_precision: Value 'bf61'"):
+            load_config(cli_args=["--train.compute_precision=bf61"])
 
     def test_a_nested_value_names_its_own_field(self, tmp_path):
         path = tmp_path / "c.toml"

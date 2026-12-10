@@ -227,7 +227,7 @@ and the LM head runs on the text positions only, so the loss and the head's
 memory match the unpacked path too. The z-loss averages over those positions,
 where the unpacked path's also averages over each row's text padding, so the
 two differ slightly when `train.z_loss_weight > 0`. Packing does not run with
-`train.mixed_precision = "fp8"`.
+`train.compute_precision = "fp8"`.
 The number of rows follows the documents' lengths, so it varies between
 micro-batches.
 
@@ -302,7 +302,7 @@ such documents pack like any other; without it the same packer lays each
 document out in its own row of `train.seq_len`, so the token tensors keep one
 shape across micro-batches and ranks (the image tensor still holds the batch's
 image count). Both need `vlm.arch = "joint_decoder"` and not
-`train.mixed_precision = "fp8"`, nor `model.sdpa_backend = "flash"` under
+`train.compute_precision = "fp8"`, nor `model.sdpa_backend = "flash"` under
 `attention_backend = "sdpa"`; and `n` images' tokens (every view of each) plus `vlm.max_text_len` have to fit `train.seq_len` and
 `model.max_seq_len`. The config checks that when `vision_encoder.num_tokens` is
 set; the data pipeline checks it again against the built model's token count
@@ -451,7 +451,7 @@ uv run torchrun --nproc_per_node=4 examples/image_understanding/evaluate_checkpo
 
 The model is built from the config and loads the checkpoint's weights; every
 rank holds all of it, whatever parallelism the run trained with. The language
-model and the adapter compute in the dtype of `train.mixed_precision`, the image
+model and the adapter compute in the dtype of `train.compute_precision`, the image
 encoder in `vision_encoder.mixed_precision` when that is set and otherwise in
 the dtype it loads in. The decode takes a `joint_decoder`, so another arch or a
 `[video]` config is refused before anything is built. So is
