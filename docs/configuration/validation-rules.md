@@ -93,6 +93,9 @@ File:
 - `grad_clip_norm > 0`.
 - `nan_action ∈ {"warn", "skip", "raise"}`; the TOML and CLI loader rejects any other value
   first, through the field's `Literal`.
+- `nan_max_rollbacks ≥ 0`, `nan_rollback_depth ≥ 1` and `0 < nan_rollback_lr_factor ≤ 1`.
+  `nan_max_rollbacks > 0` is refused with `nan_action = "raise"`, which raises at the first
+  NaN / Inf step, before any rollback could run.
 - `mixed_precision = "fp16"` is rejected, since there is no loss scaling; use `"bf16"`,
   or `"fp32"` on GPUs without bf16. A TOML that sets it fails to load everywhere,
   including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, unless an
@@ -360,6 +363,12 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   on a VLM or pipeline-parallel run (see [Model type](#model-type)).
 - `model.sliding_window` is refused with `[vlm]` (see
   [Sliding window](#sliding-window)).
+- With `train.nan_max_rollbacks > 0`, `train.nan_rollback_depth` may not
+  exceed a positive `checkpoint.keep_last_n`, which would remove the
+  checkpoint the depth names, and a VLM run may have no
+  `vlm.freeze_schedule`, since a rollback past a freeze stage would not
+  undo it (see
+  [NaN detection § Automatic rollback](../resilience/nan-detection.md#automatic-rollback)).
 
 ### Model type
 

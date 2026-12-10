@@ -82,7 +82,7 @@
       ],
       "classes": {
         "TrainConfig": {
-          "purpose": "Training hyperparameters (steps, batch, seq_len, precision, loss, grad accum, NaN detector action and threshold, forced-exit timeout, unset to fit the launch script's signal lead)",
+          "purpose": "Training hyperparameters (steps, batch, seq_len, precision, loss, grad accum, NaN detector action and threshold, automatic NaN rollbacks (nan_max_rollbacks, nan_rollback_depth, nan_rollback_lr_factor; 0 rollbacks by default, refused with nan_action='raise'), forced-exit timeout, unset to fit the launch script's signal lead)",
           "properties": [
             "param_dtype",
             "is_fp8"
@@ -90,7 +90,8 @@
         }
       },
       "tested_by": [
-        "tests/unit/test_shutdown_timeout.py::TestShutdownTimeoutConfig"
+        "tests/unit/test_shutdown_timeout.py::TestShutdownTimeoutConfig",
+        "tests/unit/test_config.py::TestTrainConfig"
       ]
     },
     "kempnerforge/config/optimizer.py": {
@@ -188,7 +189,8 @@
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
-            "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window shorter than model.max_seq_len under attention_backend='sdpa' included; the training setup calls it on CUDA)"
+            "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window shorter than model.max_seq_len under attention_backend='sdpa' included; the training setup calls it on CUDA)",
+            "_check_nan_rollbacks() (with train.nan_max_rollbacks, refuses a nan_rollback_depth above a positive checkpoint.keep_last_n and a vlm.freeze_schedule; runs in __post_init__)"
           ]
         }
       },
@@ -1023,7 +1025,7 @@
           "purpose": "Context dataclass passed to on_nan_step on each step skipped for a NaN/Inf loss or gradient norm (step as StepContext would number it, consecutive_nans, rollback_recommended, this rank's loss and grad_norm, model, optimizer, scheduler)"
         },
         "TrainingHook": {
-          "purpose": "Base class for training loop hooks: override only the methods you need; on_step_end fires before the loop clears the step's gradients, so the model's parameters still hold them, clipped; on_nan_step fires on every rank on each NaN-skipped step, after its gradients are cleared and before the stop on rollback_recommended, and may change the optimizer, the weights or the scheduler's base rates",
+          "purpose": "Base class for training loop hooks: override only the methods you need; on_step_end fires before the loop clears the step's gradients, so the model's parameters still hold them, clipped; on_nan_step fires on every rank on each NaN-skipped step, after its gradients are cleared and before the stop or rollback on rollback_recommended, and may change the optimizer, the weights or the scheduler's base rates",
           "methods": [
             "on_train_begin(config)",
             "on_step_end(ctx)",
@@ -1107,22 +1109,25 @@
           "purpose": "Loss, grad norm, positions run, text-token count, per-source token and loss tensors, and a VLM step's documents, image and text tokens and encoder images from one step"
         },
         "TrainingSession": {
-          "purpose": "Collaborators the step loop needs after the build phase, and a VLM run's documents_seen"
+          "purpose": "Collaborators the step loop needs after the build phase, a VLM run's documents_seen, and nan_rollbacks, the automatic NaN rollbacks the run has made, from the checkpoint it resumed"
         }
       },
       "functions": [
-        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended)",
+        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended; with train.nan_max_rollbacks the ranks first agree on rollback_recommended over the control group, and while a rollback is left the loop rolls back instead of stopping)",
         "select_step_fn(config) -> StepFn",
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",
         "pipeline_step(session, step) -> StepResult",
-        "checkpoint_extra(config, step, phases, documents_seen, consecutive_nans) -> dict",
+        "checkpoint_extra(config, step, phases, documents_seen, consecutive_nans, nan_rollbacks) -> dict",
         "_apply_stage_specs(model, specs, pattern_map) -> dict (one FreezeStage: refreshes the FSDP2 dtypes of what it unfreezes and resets a compiled model when it unfreezes parameters)",
         "_start_lr_schedule(session) (an optimizer the checkpointer did not restore starts at the scheduler's last rate times the active lr_scale)",
         "_batch_counts(batch, image_positions) -> (documents, image_tokens, text_tokens, encoder_images)",
         "_step_counts(session, result) -> (tokens, documents, encoder_images) over the DP ranks",
         "_shutdown_if_requested(session, step, tokens_seen, saved_this_step, nan_skipped, log_vote) -> bool (the per-step vote, one all-reduce of the shutdown flag and CheckpointManager.flushing: a shutdown on any rank writes or drains the emergency checkpoint; otherwise a pending async save that no rank is still writing is drained, which moves latest; the all-reduce is timed, and with log_vote, set on a logged step, the mean since the last logged vote is logged as distributed/shutdown_vote_ms)",
-        "_record_vote(session, seconds, step, log) (adds a vote's time and, with log, logs the mean in ms as distributed/shutdown_vote_ms; nothing without a control group)"
+        "_record_vote(session, seconds, step, log) (adds a vote's time and, with log, logs the mean in ms as distributed/shutdown_vote_ms; nothing without a control group)",
+        "_roll_back(session, step) -> (step, tokens_seen) | None (the automatic NaN rollback: with a rollback left, drains the pending save, CheckpointManager.rewind to the nan_rollback_depth-th newest checkpoint, loads it as an exact resume with the data position and phase of its step, cuts the base rates by nan_rollback_lr_factor once per rollback since that checkpoint, logs one Recovery event line of JSON; None, with an error logged, when no rollback is left, no checkpoint qualifies or the loaded parameters are not finite)",
+        "_reset_phases(session, step) (the data phase active at step, as a resume starts it: the mixture's built weights back when no phase starts at or before step, then build_phase_state)",
+        "_cut_learning_rates(session, factor) (multiplies the scheduler's base_lrs and each param group's lr by factor and sets initial_lr to the new base rate)"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py::TestLoopPeriodicWork",
@@ -1152,7 +1157,10 @@
         "tests/unit/test_train_entry.py::TestDrainAFinishedSave",
         "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished",
         "tests/unit/test_data_position.py",
-        "tests/unit/test_train_entry.py::TestResumeFromStepZero"
+        "tests/unit/test_train_entry.py::TestResumeFromStepZero",
+        "tests/unit/test_nan_rollback.py::TestRollbacksOffByDefault",
+        "tests/unit/test_nan_rollback.py::TestRollBack",
+        "tests/unit/test_shutdown_agreement.py::TestRollbackOnEveryRank"
       ]
     },
     "kempnerforge/training/entry.py": {
@@ -1180,7 +1188,8 @@
         "tests/smoke/test_smoke.py",
         "tests/unit/test_slurm_scripts.py",
         "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts",
-        "tests/unit/test_train_entry.py::TestADataPipelineErrorFailsEveryRank"
+        "tests/unit/test_train_entry.py::TestADataPipelineErrorFailsEveryRank",
+        "tests/unit/test_nan_rollback.py::TestRollBack"
       ]
     },
     "kempnerforge/data/dataset.py": {
@@ -1646,7 +1655,9 @@
             "_agreed_load_dir(path, fall_back) -> (Path | None, SavedLayout | None, rank 0's metadata read | None) (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest complete step_N beside it when that one is not complete, reads its metadata.json once for the whole load and its saved layout, and broadcasts the directory and the layout or its error)",
             "_newest_saved_beside(resolved, num_stages) -> Path (resolved, or the newest step_N beside it that is_complete_checkpoint accepts with num_stages and the train state when resolved is not, the rule resolve_resume_path applies)",
             "_shard_dir(ckpt_dir, layout) -> Path (where this rank reads the shards: the top of a flat checkpoint, also for a pipeline stage, or this rank's pp{k}/; refuses a stage checkpoint without PP or at another pp_size, naming both layouts and the dcp-to-hf, hf-to-dcp, load_path route)",
-            "_cleanup() (prunes beyond keep_last_n among the step_N directories _step_dirs lists, never latest's target, the directory in flight or pending, or a dyn_ckpt_window milestone; any other step_* entry is neither counted nor removed)"
+            "_cleanup() (prunes beyond keep_last_n among the step_N directories _step_dirs lists, never latest's target, the directory in flight or pending, or a dyn_ckpt_window milestone; any other step_* entry is neither counted nor removed)",
+            "rewind(step, depth) -> (Path | None, list[Path]) (collective: rank 0 picks the depth-th newest complete step_N at or below step, or the oldest when there are fewer, points latest at it, then moves every newer step_N into rolled_back/<k>/, and broadcasts what it did or its error over the gloo group; (None, []) when no complete checkpoint qualifies; the automatic NaN rollback's rewind, called after wait())",
+            "_point_latest(ckpt_dir) (latest swapped to ckpt_dir in one rename of a temp link, then the base directory synced; _commit_latest and rewind)"
           ]
         }
       },
@@ -1719,7 +1730,8 @@
         "tests/unit/test_pipeline_checkpoint.py::TestAFailedReadFailsEveryRank",
         "tests/unit/test_checkpoint_resharding.py",
         "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished",
-        "tests/unit/test_checkpoint.py::TestResumedStep"
+        "tests/unit/test_checkpoint.py::TestResumedStep",
+        "tests/unit/test_nan_rollback.py::TestRewind"
       ]
     },
     "kempnerforge/checkpoint/layout.py": {
@@ -1927,7 +1939,7 @@
           "methods": [
             "check_loss(loss, step, grad_norm=None) -> bool (collective: one all-reduce of a flag, on CUDA over the default group or, without CUDA, on the CPU over the detector's own gloo group)",
             "check_gradients(model, step) -> bool (collective: each rank checks the gradients it holds, one all-reduce gives every rank the verdict)",
-            "rollback_recommended (property; should_rollback is its deprecated alias)",
+            "rollback_recommended (property; should_rollback is its deprecated alias; the training loop stops on it, or rolls back while train.nan_max_rollbacks allows)",
             "reset()"
           ]
         }
@@ -2145,7 +2157,7 @@
       "tests/unit/test_config.py": {
         "classes": [
           "TestModelConfig(23)",
-          "TestTrainConfig(24)",
+          "TestTrainConfig(28)",
           "TestOptimizerConfig(7)",
           "TestDistributedConfig(6)",
           "TestCheckpointConfig(40)",
@@ -2153,7 +2165,7 @@
           "TestDataConfig(2)",
           "TestMetricsConfig(2)",
           "TestProfilingConfig(1)",
-          "TestJobConfig(21)",
+          "TestJobConfig(23)",
           "TestCrossAttentionUnderTensorParallelism(4)",
           "TestMoMaUnderTensorParallelism(2)",
           "TestTomlLoading(12)",
@@ -2166,7 +2178,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 219
+        "count": 225
       },
       "tests/unit/test_training.py": {
         "classes": [
@@ -2228,9 +2240,10 @@
         "classes": [
           "TestAnyRank(6)",
           "TestLoopStopsOnEveryRank(8)",
+          "TestRollbackOnEveryRank(3)",
           "TestShutdownVoteTime(1)"
         ],
-        "count": 15
+        "count": 18
       },
       "tests/unit/test_schedule_state.py": {
         "classes": [
@@ -2880,6 +2893,14 @@
       "tests/unit/test_dataloader_iter.py": {
         "note": "Module-level pytest functions (no Test* classes): list(iter(loader)), for batch in iter(loader) and zip(iter(loader), ...) each start one pass of a StatefulDataLoader and a StreamingDataLoader (0 and 2 workers), drawing the CPU RNG as list(loader) does, keeping the workers their iter() started, starting one torch iterator and leaving the same state; zip(range(3), iter(loader)) saving what 3 next() calls save; next(loader) and every iterator a loader returned going on with its one pass; the iterator's len() and iter(); a resume through the idioms; a process that holds only the iterator exiting",
         "count": 6
+      },
+      "tests/unit/test_nan_rollback.py": {
+        "classes": [
+          "TestRollbacksOffByDefault(1)",
+          "TestRollBack(9)",
+          "TestRewind(8)"
+        ],
+        "count": 18
       }
     },
     "integration": {

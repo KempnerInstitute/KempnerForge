@@ -619,6 +619,10 @@ started twice at once. Across runs one can be, since output directories are name
 by step: after a rollback, an evaluation the old run queued can still be running in
 `step_<N>` when the new run's evaluation of that step starts there, and the one that
 starts later removes the other's files. So give a rollback a fresh `--eval-output`.
+An automatic rollback (`train.nan_max_rollbacks`) stays in the same `checkpoint.dir`, so
+the steps it saves again after the checkpoint it returns to land in the same `step_<N>`
+directories, whose records from before the rollback still count: those steps are not
+evaluated again. Between runs, remove their output directories to evaluate them again.
 
 A command that cannot be started, or that exits non-zero, is a warning (naming
 `launch.log` for an exit status) and leaves no record. Its step is tried again at

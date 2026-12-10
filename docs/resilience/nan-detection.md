@@ -8,10 +8,12 @@ run instead (see [Three actions](#three-actions)). The skipped step still
 counts as a step (see
 [What a skipped step still does](#what-a-skipped-step-still-does)). If
 too many consecutive NaNs pile up, the loop stops so a human can roll
-back to an earlier checkpoint. Every skipped step first runs the
-`on_nan_step` training hooks, the step that trips that stop included,
-so a hook can alert or try a recovery policy of its own (see
-[Hooks § `NaNStepContext`](../training/hooks.md#nanstepcontext)).
+back to an earlier checkpoint, or, with `train.nan_max_rollbacks` set,
+rolls back on its own and lowers the learning rate (see
+[Automatic rollback](#automatic-rollback)). Every skipped step first
+runs the `on_nan_step` training hooks, the step that trips that stop or
+rollback included, so a hook can alert or try a recovery policy of its
+own (see [Hooks § `NaNStepContext`](../training/hooks.md#nanstepcontext)).
 
 ## Wiring
 
@@ -27,10 +29,15 @@ nan_detector.state.consecutive_nans = ckpt_mgr.restored_extra.get("consecutive_n
 if not nan_detector.check_loss(result.loss, step, grad_norm=result.grad_norm):
     optimizer.zero_grad()
     stop = nan_detector.rollback_recommended
+    if train.nan_max_rollbacks:              # every rank agrees on it first
+        stop = any_rank(stop, control_group)
     hook_runner.on_nan_step(NaNStepContext(step=step + 1, ...))   # on every skipped step
-    if stop:                                 # stops without a checkpoint; no rollback
-        logger.error(f"Too many consecutive NaNs at step {step}: stopping ...")
-        break
+    if stop:
+        rolled_back = _roll_back(session, step) if train.nan_max_rollbacks else None
+        if rolled_back is None:              # stops without a checkpoint
+            break
+        step, tokens_seen = rolled_back      # goes on from the checkpoint's step
+        continue
     step += 1
     _apply_step_transitions(session, step)   # FreezeStages and data phases due at step
     _advance_lr_schedule(session)            # scheduler.step(), then the phase lr_scale
@@ -54,6 +61,10 @@ Three things to note:
   # or keep "warn" and tolerate a longer run of them:
   # nan_max_consecutive = 20
   ```
+
+  The automatic rollback's settings, `nan_max_rollbacks`,
+  `nan_rollback_depth` and `nan_rollback_lr_factor`, are there too (see
+  [Automatic rollback](#automatic-rollback)).
 - **The gradient norm is checked with the loss.** A finite loss can come with
   non-finite gradients: a micro-batch whose labels are all `-100` has an exact
   zero cross-entropy loss whatever its activations, and without the norm check
@@ -100,6 +111,8 @@ Two edge cases:
   `rollback_recommended` True, and then the step ends the run before
   anything else, so it writes no checkpoint, even with a shutdown
   pending (see [Rollback recommendation](#rollback-recommendation)).
+  With a rollback left, it rolls back instead, and the loop goes on
+  from the checkpoint's step (see [Automatic rollback](#automatic-rollback)).
 - **A fresh run whose first step is skipped.** PyTorch warns
   "Detected call of `lr_scheduler.step()` before `optimizer.step()`".
   That is expected: the skipped step uses up its LR value like any
@@ -240,8 +253,11 @@ Every rank counts the same steps, since the NaN flag is reduced over the
 ranks (see [Cross-rank sync](#cross-rank-sync)), and every rank restores
 the count rank 0 saved, so the ranks still stop together. A checkpoint
 without the count, such as one saved before it was recorded, resumes it
-at zero. The other fields are diagnostics that no stop reads, and they
-start over in each process.
+at zero. An [automatic rollback](#automatic-rollback) sets the count to
+the one its checkpoint saved, as a resume does. The other fields are
+diagnostics that no stop reads, and they start over in each process; a
+rollback keeps them, so `total_nans` and `nan_steps` also count the
+steps it skips again.
 
 `nan_steps` is a diagnostic — a post-hoc "which steps actually failed"
 list. Capped at 100 entries to bound memory on pathological runs.
@@ -259,8 +275,9 @@ The property recommends a rollback and does none. It used to be named
 `should_rollback` still works as a deprecated alias that emits a
 `DeprecationWarning`.
 
-When this trips, the training loop *stops* — it doesn't roll back
-automatically:
+When this trips with `train.nan_max_rollbacks` at its default of 0, the
+training loop *stops*; it doesn't roll back (with rollbacks allowed, see
+[Automatic rollback](#automatic-rollback)):
 
 ```python
 # training/loop.py::run_training_loop
@@ -320,6 +337,133 @@ pre-storm weights under a later step. A storm that a bad update started
 leaves no such checkpoint (see
 [A shutdown after a bad update](#a-shutdown-after-a-bad-update)).
 
+## Automatic rollback
+
+With `train.nan_max_rollbacks` above 0, the loop rolls back on
+`rollback_recommended` instead of stopping, up to that many times, and
+lowers the learning rate at each rollback:
+
+```toml
+[train]
+nan_max_consecutive = 10
+nan_max_rollbacks = 3          # roll back at most 3 times; 0, the default, stops instead
+nan_rollback_depth = 1         # 1: the newest checkpoint; 2: the one before it
+nan_rollback_lr_factor = 0.5   # each rollback multiplies the base learning rates by 0.5
+```
+
+The step that trips `rollback_recommended` runs its `on_nan_step` hooks
+first, as without rollbacks. Then:
+
+1. **The ranks agree.** With rollbacks allowed, every NaN-skipped step
+   reduces the recommendation over the loop's control group (one
+   all-reduce of a flag), so every rank rolls back when any rank's count
+   calls for it, and no rank rolls back alone. The counts are equal on
+   every rank anyway, since the NaN flag is reduced over the ranks; the
+   vote keeps the ranks together should the counts ever differ.
+2. **A rollback is left?** The run counts its rollbacks, and each
+   checkpoint saves the count when it is not zero, so a resumed run
+   carries it on and makes no more than `nan_max_rollbacks` in all. With
+   none left, the loop stops as without rollbacks, logging `Too many
+   consecutive NaNs at step N after K rollbacks`.
+3. **The checkpoint.** Any async save still in flight is drained. Then
+   rank 0 picks, among the complete `step_N` directories of
+   `checkpoint.dir` at or before the current step, the
+   `nan_rollback_depth`-th newest, or the oldest when there are fewer
+   (`CheckpointManager.rewind`). It points `latest` at it, then moves
+   every `step_N` newer than it into `<checkpoint.dir>/rolled_back/<k>/`,
+   `<k>` the first number not taken there, as the
+   [manual rewind](../checkpointing/auto-resume.md#loading-a-specific-step)
+   asks you to. Every rank gets what rank 0 did, or its error. With no
+   complete checkpoint at or before the step, the loop stops.
+4. **The load.** Each rank loads the checkpoint as an auto-resume does
+   (`CheckpointManager.load` with `exact_resume`): the model, or under
+   FSDP2 this rank's shards, the optimizer state, the scheduler, this
+   rank's RNG streams and the data position, then the data phase of its
+   step. The NaN count and the documents seen are the checkpoint's; the
+   rollback count is not, so it only grows. If the loaded parameters are
+   not finite, as when an update wrote NaN into the weights on the very
+   step a scheduled save kept, the loop stops.
+5. **The learning rate.** Each param group starts at the rate a resume
+   from that checkpoint starts at, and the scheduler's base rates, each
+   group's `initial_lr` and its `lr` are then multiplied by
+   `nan_rollback_lr_factor` to the power of the rollbacks made since that
+   checkpoint was saved. The `k`-th rollback therefore runs at
+   `nan_rollback_lr_factor ** k` times the run's first schedule,
+   whichever checkpoint it goes back to.
+6. **The event.** Rank 0 logs one `Recovery event` line of JSON at
+   WARNING, then the loop goes on from the checkpoint's step:
+
+   ```text
+   Recovery event: {"event": "nan_rollback", "step": 8, "consecutive_nans": 2, "rollback": 1, "max_rollbacks": 3, "to_step": 4, "checkpoint": "checkpoints/step_4", "lr_factor": 0.5, "lr": [0.00015], "moved": ["checkpoints/rolled_back/1/step_6"]}
+   ```
+
+   `step` is the step that tripped, in the numbering of the stop message
+   and the NaN warnings, `consecutive_nans` the count that tripped,
+   `to_step` the checkpoint's step, `lr_factor` the factor applied to its
+   rates, `lr` the rate of each param group for the next update, and
+   `moved` the directories moved aside.
+
+The state after a rollback is the state a requeued run would resume:
+`latest` names the checkpoint, so a job preempted right after the
+rollback resumes it too. That job resumes it without the cut and with
+the checkpoint's own rollback count, since both reach a checkpoint only
+with the next save. With `nan_rollback_lr_factor = 1` nothing is cut:
+the steps after the checkpoint run again on the same weights, data and
+random streams, so a NaN that those produce is likely to come back. The
+cut is what changes the run.
+
+### How the cut composes with the schedule
+
+The cut multiplies the scheduler's base rates, and every registered
+scheduler is a `LambdaLR`, which sets each rate as the base rate times
+its schedule factor at the step. So warmup, decay and a data phase's
+`lr_scale` keep their shape, scaled by the cut: after two rollbacks with
+the default factor, a cosine schedule runs at a quarter of its first
+curve from the step it went back to. A later checkpoint saves the cut
+base rates with the scheduler's state, and a resume restores them with
+each group's `initial_lr`, so the cut lasts across a resume. This is the
+cut [Hooks § What the hook may change](../training/hooks.md#what-the-hook-may-change)
+shows, and it has the same edges:
+
+- With `optimizer.muon_adam_lr` set, Muon's AdamW fallback takes its
+  schedule factor from `initial_lr`, so the cut lowers Muon's own groups
+  only; without `muon_adam_lr` the fallback takes the cut with them.
+- With `optimizer.lr_multipliers` set, a resume after a cut logs a
+  warning that the restored peak rates differ from those the optimizer
+  was built with. That is expected: the resumed run keeps the cut.
+- Under `schedule_free_adamw` the rate also weighs each step in the
+  average the optimizer keeps, so after a cut later steps move that
+  average less.
+- The load restores the scheduler state the checkpoint saved, so a cut
+  an `on_nan_step` hook made after that checkpoint is undone.
+
+### What a rollback leaves as it was
+
+- **The data.** The data position is the checkpoint's, so the run reads
+  the same batches again, now at the lower rate. Nothing skips the
+  batches that led to the NaN steps.
+- **The logged metrics.** The steps from the checkpoint to the trip are
+  logged again under their numbers. TensorBoard and MLflow keep both
+  values; WandB, whose steps must increase, drops them until the run
+  passes the last step it logged before the rollback.
+- **The moved checkpoints.** Nothing under `rolled_back/` is pruned or
+  read again, by retention, auto-resume or a later rollback; remove it
+  once you no longer need those checkpoints.
+
+### Settings a rollback refuses
+
+A config refuses, when it loads:
+
+- `nan_max_rollbacks` above 0 with `nan_action = "raise"`, which raises
+  at the first NaN step, before any rollback;
+- `nan_rollback_depth` above a positive `checkpoint.keep_last_n`, which
+  removes the checkpoint the depth names;
+- `nan_max_rollbacks` above 0 with a `vlm.freeze_schedule`, since a
+  rollback past a freeze stage would not undo it.
+
+`nan_rollback_depth` must be at least 1, and `nan_rollback_lr_factor`
+in `(0, 1]`.
+
 ## Manual use
 
 Call the detector outside the training loop for ad-hoc checks:
@@ -350,10 +494,14 @@ every rank must call it.
 
 ## Limitations
 
-- **No automatic recovery.** On `rollback_recommended` the loop stops;
-  it neither rolls back to a checkpoint nor lowers the LR on its own.
-  An `on_nan_step` hook can try a policy of its own, such as lowering
-  the LR or restoring weights it kept (see
+- **Recovery is a rollback with a cut, off by default.** On
+  `rollback_recommended` the loop stops unless `train.nan_max_rollbacks`
+  allows a rollback (see [Automatic rollback](#automatic-rollback)). A
+  rollback lowers the LR for the rest of the run, with no ramp back up;
+  it does not skip the batches that led to the NaN steps, and nothing
+  reacts to a finite loss or gradient spike or retries a step after an
+  out-of-memory error. An `on_nan_step` hook can try a policy of its
+  own, such as restoring weights it kept (see
   [Hooks § What the hook may change](../training/hooks.md#what-the-hook-may-change)).
 - **No gradient scan in the hot path.** `check_gradients` exists but
   isn't wired in. Add it if you're hunting a specific gradient

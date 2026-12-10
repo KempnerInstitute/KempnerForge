@@ -58,7 +58,8 @@ initializes the collaborators:
   — tracks consecutive NaN steps, with the action `train.nan_action`
   (`"warn"` by default). After `train.nan_max_consecutive` (default 10) in
   a row it sets `rollback_recommended` and the loop stops; rolling back is
-  manual.
+  manual, unless `train.nan_max_rollbacks` lets the loop roll back on its
+  own.
 - **Loss function** from the registry (`"cross_entropy"` or
   `"chunked_cross_entropy"`).
 - **Model** via `build_parallel_model` — applies the full parallelism
@@ -206,10 +207,14 @@ grad_norm = clip_grad_norm_(model, tc.grad_clip_norm)
 if not nan_detector.check_loss(avg_loss, step, grad_norm=grad_norm):
     _route_balance(session, step_ran=False)  # drops the sigmoid routers' counts
     optimizer.zero_grad()
-    stop = nan_detector.rollback_recommended
+    stop = nan_detector.rollback_recommended  # agreed over the ranks with rollbacks on
     hook_runner.on_nan_step(NaNStepContext(step=step + 1, ...))
     if stop:
-        break
+        rolled_back = _roll_back(session, step) if tc.nan_max_rollbacks else None
+        if rolled_back is None:
+            break
+        step, tokens_seen = rolled_back      # an earlier checkpoint, loaded as a resume
+        continue
     step += 1
     _apply_step_transitions(session, step)   # freeze stages, then phases (section 9)
     _advance_lr_schedule(session)            # scheduler.step() + phase LR scaling
@@ -245,7 +250,11 @@ run (section 10).
 After `max_consecutive` NaN steps in a row the detector sets
 `rollback_recommended` and the loop stops; rolling back to an earlier
 checkpoint is manual (see
-[NaN detection](../resilience/nan-detection.md#rollback-recommendation)).
+[NaN detection](../resilience/nan-detection.md#rollback-recommendation)),
+unless `train.nan_max_rollbacks` allows the loop to roll back itself:
+it then loads an earlier checkpoint as an auto-resume does, cuts the
+learning rate and goes on from that checkpoint's step (see
+[NaN detection § Automatic rollback](../resilience/nan-detection.md#automatic-rollback)).
 
 A skipped step still counts as a step (section 8): it applies the freeze
 stages and the phases (section 9) due at the new step, advances the LR

@@ -450,7 +450,9 @@ and removes the older ones, except three kinds it never removes:
 A `step_N` directory here is one whose whole name is `step_` followed
 by digits, as in the `step_N` scan of auto-resume. Any other entry, such
 as a `step_best` directory or link, or a `step_3_old` copy, is neither
-counted toward `keep_last_n` nor removed.
+counted toward `keep_last_n` nor removed. So is `rolled_back/`, where an
+[automatic rollback](../resilience/nan-detection.md#automatic-rollback)
+moves the checkpoints newer than the one it returns to.
 
 Default `keep_last_n = 3`. Set `keep_last_n = 0`, or any value `<= 0`,
 to keep every checkpoint: cleanup then removes nothing.
@@ -557,7 +559,11 @@ ln -s step_5000 latest
 
 Move the abandoned `step_*` directories newer than step 5000 out of
 `checkpoints/` as well. Retention counts them among the newest, so they
-take the `keep_last_n` places of the rerun's own checkpoints.
+take the `keep_last_n` places of the rerun's own checkpoints. An
+[automatic rollback](../resilience/nan-detection.md#automatic-rollback)
+makes this same rewind within the run: it points `latest` at the
+checkpoint it returns to and moves the newer `step_*` directories into
+`checkpoints/rolled_back/<k>/`.
 
 Or start a new checkpoint directory from it, which leaves the
 original run untouched:
