@@ -232,8 +232,8 @@ class TestLoadModel:
     def test_the_model_computes_in_the_training_dtype(
         self, load: Callable[..., JobConfig], save_checkpoint: Callable[..., Path]
     ) -> None:
-        """fp32 weights load into the dtype of ``train.mixed_precision``; the encoder keeps its."""
-        config = load("--train.mixed_precision=bf16")
+        """fp32 weights load in the dtype of ``train.compute_precision``; the encoder keeps its."""
+        config = load("--train.compute_precision=bf16")
         step_dir = save_checkpoint(config, seed=5)
         torch.manual_seed(5)
         saved = _fresh_model(config)
