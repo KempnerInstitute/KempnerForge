@@ -272,12 +272,11 @@ once per process, before the first forward
 (`kempnerforge.training.runtime.apply_flash_attention_impl`), and refuse a
 process that cannot run it (see
 [Validation rules](../configuration/validation-rules.md#flash-attention-implementations-at-setup)).
-Code that builds the model from the config without these setups, such as
-`examples/vlm/lmms_adapter.py` or a direct `build_parallel_model` call, does not
-activate it and runs FlashAttention-2 under `"flash"`; the image-understanding
-evaluation's decode drops the field. The kernels are registered process-wide,
-for every SDPA call that runs the flash backend on CUDA. Attention that does not
-run under `sdpa_backend`, such as MoT's, the cross-attention layers' or a vision
+Code that builds the model from the config without these setups, such as a
+direct `build_parallel_model` call, does not activate it and runs
+FlashAttention-2 under `"flash"`. The kernels are registered process-wide, for
+every SDPA call that runs the flash backend on CUDA. Attention that does not run
+under `sdpa_backend`, such as MoT's, the cross-attention layers' or a vision
 encoder's, runs them only where PyTorch picks the flash backend for it, which is
 rare on the GPUs where `"auto"` tries cuDNN attention first.
 
