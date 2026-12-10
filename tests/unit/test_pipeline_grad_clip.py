@@ -311,7 +311,7 @@ def _check_compiled_stage_sync(rank: int, world: int, port: int, grad_reduce: st
                     seq_len=seq,
                     grad_accum_steps=n_micro,
                     compile_model=compiled,
-                    mixed_precision="fp32",
+                    compute_precision="fp32",
                     grad_reduce_dtype=grad_reduce,
                 ),
                 distributed=DistributedConfig(pp=2, dp_shard=2),

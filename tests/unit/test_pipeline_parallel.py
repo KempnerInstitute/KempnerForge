@@ -406,7 +406,7 @@ def _pipeline_step_with_ids(rank: int, world: int, port: int, case: str, out_dir
                     seq_len=seq,
                     grad_accum_steps=2,
                     compile_model=False,
-                    mixed_precision="fp32",
+                    compute_precision="fp32",
                 ),
                 distributed=DistributedConfig(pp=2),
             )

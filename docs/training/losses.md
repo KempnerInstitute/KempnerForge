@@ -65,7 +65,7 @@ loss_fn = "cross_entropy"               # or chunked_cross_entropy
 fp32_cross_entropy = true               # default false
 ```
 
-Under `mixed_precision = "bf16"` the output head returns bf16 logits,
+Under `compute_precision = "bf16"` the output head returns bf16 logits,
 and both losses above compute the log-softmax, the loss and its
 gradient in bf16. Stacks that run the forward pass under
 `torch.autocast` compute cross-entropy in fp32 instead.

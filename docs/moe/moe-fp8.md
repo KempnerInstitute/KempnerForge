@@ -117,7 +117,7 @@ One switch:
 
 ```toml
 [train]
-mixed_precision = "fp8"   # flips the conversion on
+compute_precision = "fp8"  # flips the conversion on
 ```
 
 No separate MoE knob. The expert/router exclusions are hardcoded in

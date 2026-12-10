@@ -27,7 +27,7 @@ max_steps = 20
 grad_accum_steps = 1
 grad_clip_norm = 1.0
 compile_model = false
-mixed_precision = "bf16"
+compute_precision = "bf16"
 activation_checkpointing = "full"
 
 [optimizer]

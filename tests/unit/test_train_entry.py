@@ -3353,7 +3353,7 @@ class TestBuildModel:
             monkeypatch.setattr(entry, name, lambda *a, _n=name, **k: order.append((_n, k)))
         config = make_config()
         config.distributed.pp = 2
-        config.train.mixed_precision = "fp8"
+        config.train.compute_precision = "fp8"
         mesh = FakeMesh(("pp", "tp"), coords={"tp": (0, 2)})
         entry.build_model(config, _pp_runtime(mesh), "LOSS")
         assert order == [("apply_float8", {"tp": 2}), ("apply_tensor_parallel", {})]
@@ -6951,7 +6951,7 @@ class TestPpBuildFlags:
 
         config = make_config()
         config.distributed.pp = 2
-        config.train.mixed_precision = "fp8"
+        config.train.compute_precision = "fp8"
         config.train.compile_model = True
 
         model, _ = entry.build_model(config, _pp_runtime(), "LOSS")

@@ -35,7 +35,7 @@ grad_accum_steps = 2
 grad_clip_norm = 1.0
 seed = 42
 compile_model = true
-mixed_precision = "fp8"
+compute_precision = "fp8"
 activation_checkpointing = "full"
 
 [optimizer]
