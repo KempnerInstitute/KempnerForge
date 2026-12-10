@@ -195,6 +195,14 @@ class TestTheOldNameInAConfig:
         assert config.train == TrainConfig(compute_precision="fp8")
         assert len(_renames(record)) == 1
 
+    def test_a_saved_table_is_left_as_it_was(self):
+        """Building from a saved table reads the old key without renaming it in that table."""
+        saved = {"train": {"mixed_precision": "fp8", "batch_size": 4}}
+        with pytest.warns(FutureWarning, match=DEPRECATED):
+            config = loader._instantiate_from_dict(JobConfig, saved)
+        assert (config.train.compute_precision, config.train.batch_size) == ("fp8", 4)
+        assert saved == {"train": {"mixed_precision": "fp8", "batch_size": 4}}
+
 
 class TestTheOldNameInPython:
     def test_reading_it_returns_compute_precision_with_a_deprecation_warning(self):

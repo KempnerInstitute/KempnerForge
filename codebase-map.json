@@ -2113,11 +2113,11 @@
       "tests/unit/test_compute_precision.py": {
         "classes": [
           "TestComputePrecision(3)",
-          "TestTheOldNameInAConfig(9)",
+          "TestTheOldNameInAConfig(10)",
           "TestTheOldNameInPython(4)",
           "TestShippedFilesUseTheNewName(2)"
         ],
-        "count": 18
+        "count": 19
       },
       "tests/unit/test_training.py": {
         "classes": [

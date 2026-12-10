@@ -59,19 +59,19 @@ def _with_new_names(dc_type: type, *tables: dict[str, Any]) -> list[dict[str, An
     used: dict[str, str] = {}
     result = []
     for table in tables:
-        if renamed.keys() & table.keys():
+        old_keys = [old for old in renamed if old in table]
+        if old_keys:
             table = dict(table)
-            for old, new in renamed.items():
-                if old not in table:
-                    continue
-                value = table.pop(old)
-                if new in table and table[new] != value:
-                    raise ValueError(
-                        f"{section}.{old} is the deprecated name of {section}.{new}; set only "
-                        f"{section}.{new} (got {old}={value!r} and {new}={table[new]!r} together)"
-                    )
-                table[new] = value
-                used[old] = new
+        for old in old_keys:
+            new = renamed[old]
+            value = table.pop(old)
+            if new in table and table[new] != value:
+                raise ValueError(
+                    f"{section}.{old} is the deprecated name of {section}.{new}; set only "
+                    f"{section}.{new} (got {old}={value!r} and {new}={table[new]!r} together)"
+                )
+            table[new] = value
+            used[old] = new
         result.append(table)
     for old, new in used.items():
         warnings.warn(
