@@ -2576,9 +2576,10 @@
           "TestGenerate(13)",
           "TestWindowCache(3)",
           "TestGenerateScriptOverrides(2)",
-          "TestGenerateScriptWindowCache(2)"
+          "TestGenerateScriptWindowCache(2)",
+          "TestGenerateScriptGroupedGemmDims(2)"
         ],
-        "count": 29
+        "count": 31
       },
       "tests/unit/test_convert_checkpoint.py": {
         "classes": [
