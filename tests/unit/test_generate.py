@@ -466,9 +466,7 @@ class TestGenerateScriptGroupedGemmDims:
         assert seen == [torch.float32]
 
     @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
-    def test_a_latent_moe_model_loads_where_the_standard_type_is_refused(
-        self, monkeypatch, dtype
-    ):
+    def test_a_latent_moe_model_loads_where_the_standard_type_is_refused(self, monkeypatch, dtype):
         script = _generate_script()
         seen = []
 
