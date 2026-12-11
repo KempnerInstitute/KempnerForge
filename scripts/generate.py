@@ -146,6 +146,7 @@ def main() -> None:
     else:
         device = torch.device(args.device)
     dtype = getattr(torch, args.dtype)
+    config.model.check_grouped_mm_dims(dtype, f"--dtype {args.dtype}")
     apply_flash_attention_impl(config.model, device)
 
     model = _load_model(config, device, dtype)

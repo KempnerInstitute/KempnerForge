@@ -830,6 +830,79 @@ class TestGroupedPathBf16:
         torch.testing.assert_close(grouped, sequential, atol=2e-2, rtol=2e-2)
 
 
+class TestGroupedGemmDims:
+    @staticmethod
+    def _config(dim, packed=False, n_layers=1, frequency=1):
+        heads = {"n_heads": 2} if dim % 4 == 0 else {"n_heads": 4, "head_dim_override": 8}
+        moe = MoEConfig(num_experts=4, top_k=2, frequency=frequency, packed_experts=packed)
+        return ModelConfig(
+            dim=dim, n_layers=n_layers, vocab_size=64, max_seq_len=16, moe=moe, **heads
+        )
+
+    @staticmethod
+    def _refused(config, dtype):
+        try:
+            config.check_grouped_mm_dims(dtype, "test")
+        except ValueError:
+            return True
+        return False
+
+    @staticmethod
+    def _model_runs(config, dtype):
+        torch.manual_seed(0)
+        model = Transformer(config).to(dtype)
+        try:
+            model(torch.randint(0, 64, (2, 8))).float().sum().backward()
+        except RuntimeError as error:
+            assert "multiple of 16 bytes" in str(error)
+            return False
+        return True
+
+    @pytest.mark.parametrize("packed", [False, True], ids=["modules", "packed"])
+    @pytest.mark.parametrize(
+        "dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"]
+    )
+    @pytest.mark.parametrize("dim", [8, 12, 20, 36, 37, 40, 64, 100])
+    def test_refuses_exactly_the_dims_the_model_fails_at(self, dim, dtype, packed):
+        from kempnerforge.model.moe import _HAS_GROUPED_MM
+
+        if not _HAS_GROUPED_MM:
+            pytest.skip("torch._grouped_mm not available")
+
+        config = self._config(dim, packed)
+        assert self._refused(config, dtype) is not self._model_runs(config, dtype)
+
+    @pytest.mark.parametrize(
+        ("n_layers", "frequency"),
+        [(1, 2), (2, 2), (3, 4), (4, 2)],
+        ids=["1-2", "2-2", "3-4", "4-2"],
+    )
+    @pytest.mark.parametrize("dim", [36, 40])
+    def test_refuses_only_a_model_with_an_moe_layer(self, dim, n_layers, frequency):
+        from kempnerforge.model.moe import _HAS_GROUPED_MM
+
+        if not _HAS_GROUPED_MM:
+            pytest.skip("torch._grouped_mm not available")
+
+        config = self._config(dim, n_layers=n_layers, frequency=frequency)
+        refused = self._refused(config, torch.bfloat16)
+        assert refused is not self._model_runs(config, torch.bfloat16)
+        assert refused is (dim % 8 != 0 and n_layers >= frequency)
+
+    @pytest.mark.parametrize(
+        "dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"]
+    )
+    def test_a_dense_model_is_never_refused(self, dtype):
+        ModelConfig(dim=36, n_heads=2).check_grouped_mm_dims(dtype, "test")
+
+    def test_a_model_a_plugin_registers_is_never_refused(self):
+        config = ModelConfig(
+            dim=36, n_heads=2, model_type="plugin_model", moe=MoEConfig(num_experts=4, top_k=2)
+        )
+        assert not config.builds_core_moe_layers
+        config.check_grouped_mm_dims(torch.bfloat16, "test")
+
+
 class TestCapacityFactor:
     """Capacity factor token dropping."""
 

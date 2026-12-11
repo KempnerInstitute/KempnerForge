@@ -60,7 +60,7 @@ Architecture hyperparameters and MoE knobs.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
-| `dim` | `int` | `4096` | hidden size |
+| `dim` | `int` | `4096` | hidden size; a multiple of 8 when the model has MoE layers and computes in bf16 (see [Validation rules](validation-rules.md#moe-width-in-bf16)) |
 | `n_layers` | `int` | `32` | number of transformer blocks |
 | `n_heads` | `int` | `32` | attention heads |
 | `n_kv_heads` | `int \| None` | `None` | GQA: `None` → MHA (= `n_heads`), `1` → MQA, else GQA |

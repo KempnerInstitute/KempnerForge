@@ -113,6 +113,13 @@ File:
 - `grad_clip_norm > 0`.
 - `nan_action ∈ {"warn", "skip", "raise"}`; the TOML and CLI loader rejects any other value
   first, through the field's `Literal`.
+- `compute_precision ∈ {"bf16", "fp32", "fp8"}`, with `"fp16"` rejected for its own reason
+  (the `"fp16"` item below); the TOML and CLI loader rejects any value outside the
+  field's `Literal` first. A value set after construction gets the same error from
+  `JobConfig.validate`, which runs the check again, and from `TrainConfig.param_dtype`.
+- `activation_checkpointing ∈ {"none", "full", "selective"}`, as an `ActivationCheckpointing`
+  member or its string value; the TOML and CLI loader rejects any other value first,
+  through the field's enum.
 - `compute_precision = "fp16"` is rejected, since there is no loss scaling; use `"bf16"`,
   or `"fp32"` on GPUs without bf16. A TOML that sets it fails to load everywhere,
   including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, unless an
@@ -865,6 +872,41 @@ When `distributed.ep > 1`:
 - `model.is_moe` must be `True` (the error reads
   `"ep > 1 requires an MoE model (moe.num_experts > 0)"`).
 - `model.moe.num_experts % distributed.ep == 0`.
+
+### MoE width in bf16
+
+```
+model.builds_core_moe_layers && train.param_dtype == bfloat16 && model.dim % 8 != 0  →  ValueError
+```
+
+In bf16 and fp16 the routed experts of core's MoE layers multiply through
+`torch._grouped_mm`, which needs every row of a bf16 or fp16 operand to
+span a multiple of 16 bytes, so every width the experts multiply at must
+be a multiple of 8 (`GROUPED_MM_DIM_MULTIPLE` in
+`kempnerforge/config/model.py`). Tokens enter and leave the experts
+`model.dim` wide, and their hidden width, `computed_expert_ffn_hidden_dim`,
+is a multiple of 16, so `model.dim` is the one width a config can get
+wrong. With any other `dim` the run would fail at its first forward, with
+`RuntimeError: strides should be multiple of 16 bytes` (under
+`torch.compile`, a stride error while tracing), on any mesh: FSDP2,
+tensor and expert parallelism alike.
+
+`model.builds_core_moe_layers` holds when `model.model_type` is core's
+Transformer (which every VLM run builds) and `model.moe.num_experts > 0`
+gives it at least one MoE layer: every `model.moe.frequency`-th layer is
+one, so there is one when `model.n_layers >= model.moe.frequency`. A
+model a plugin registers under another `model_type` builds its own
+layers and is not checked, nor is a dense model or one whose
+`moe.frequency` exceeds `n_layers`. `train.param_dtype` is bf16 for
+`compute_precision = "bf16"` and `"fp8"`, whose `model.dim` the
+[FP8 geometry](#fp8-geometry) rule already holds to a multiple of 16;
+with `"fp32"` the experts run one at a time and any `dim` passes. The
+check runs last, so a config with another problem gets that reason, and
+`validate(world_size, training=False)`, which `scripts/eval.py` calls,
+runs it too, since evaluation builds the model in the same dtype.
+`scripts/generate.py` does not call `validate`: it runs the same check
+(`ModelConfig.check_grouped_mm_dims`) against its `--dtype` before it
+loads the model.
 
 ### bf16 gradient reduce without a data-parallel mesh
 

@@ -74,10 +74,12 @@
             "head_dim",
             "computed_ffn_hidden_dim",
             "mlp_matrices",
-            "num_params_estimate"
+            "num_params_estimate",
+            "builds_core_moe_layers (model_type is core's and n_layers >= moe.frequency gives the MoE model at least one MoE layer)"
           ],
           "methods": [
-            "check() (the checks __post_init__ runs once n_kv_heads is filled and a moe table built; sets nothing, so JobConfig.validate runs it again)"
+            "check() (the checks __post_init__ runs once n_kv_heads is filled and a moe table built; sets nothing, so JobConfig.validate runs it again)",
+            "check_grouped_mm_dims(dtype, setting) (refuses a dim that is not a multiple of GROUPED_MM_DIM_MULTIPLE when builds_core_moe_layers and the routed experts compute in bf16 or fp16, through torch._grouped_mm; JobConfig.validate checks train.param_dtype, scripts/generate.py its --dtype)"
           ]
         }
       },
@@ -88,7 +90,8 @@
       "tested_by": [
         "tests/unit/test_moe_config.py::TestNestedMoEConfig",
         "tests/unit/test_moe_config.py::TestFlatMoEKeys",
-        "tests/unit/test_moe_config.py::TestFlatAndNestedTrainAlike"
+        "tests/unit/test_moe_config.py::TestFlatAndNestedTrainAlike",
+        "tests/unit/test_moe.py::TestGroupedGemmDims"
       ]
     },
     "kempnerforge/config/training.py": {
@@ -2128,11 +2131,12 @@
       ]
     },
     "scripts/generate.py": {
-      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer",
+      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer; an MoE model.dim that --dtype cannot run (ModelConfig.check_grouped_mm_dims) is refused before the model loads",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_ep_checkpoint.py::TestUnfixedCheckpoint",
-        "tests/unit/test_flash_attention_impl.py::TestTheSetupsActivateIt"
+        "tests/unit/test_flash_attention_impl.py::TestTheSetupsActivateIt",
+        "tests/unit/test_generate.py::TestGenerateScriptGroupedGemmDims"
       ]
     },
     "scripts/convert_checkpoint.py": {
@@ -2223,7 +2227,7 @@
       "tests/unit/test_config.py": {
         "classes": [
           "TestModelConfig(32)",
-          "TestTrainConfig(24)",
+          "TestTrainConfig(28)",
           "TestOptimizerConfig(7)",
           "TestDistributedConfig(10)",
           "TestCheckpointConfig(44)",
@@ -2246,7 +2250,7 @@
           "TestValidateChecksEachSectionAgain(4)",
           "TestValidateChecksTheCrossSectionRulesAgain(5)"
         ],
-        "count": 248
+        "count": 252
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [
@@ -2584,9 +2588,10 @@
           "TestGenerate(13)",
           "TestWindowCache(3)",
           "TestGenerateScriptOverrides(2)",
-          "TestGenerateScriptWindowCache(2)"
+          "TestGenerateScriptWindowCache(2)",
+          "TestGenerateScriptGroupedGemmDims(2)"
         ],
-        "count": 29
+        "count": 31
       },
       "tests/unit/test_convert_checkpoint.py": {
         "classes": [
