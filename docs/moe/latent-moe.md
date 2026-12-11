@@ -120,3 +120,8 @@ fields mean what they mean for the `"standard"` layer.
 - **Estimates.** `num_params_estimate` and the MFU's FLOPs per token count
   the routed experts at `latent_dim` and add the two projections (see
   [MFU](../metrics-and-profiling/mfu.md#moe)).
+- **HF conversion.** `convert_checkpoint` writes and reads Mixtral's
+  experts, the `"standard"` layer's tensors, which have no place for the
+  projections or for experts at `latent_dim`, so it refuses a latent model
+  both ways, before anything is read (see
+  [HF conversion](../checkpointing/hf-conversion.md)).
