@@ -36,6 +36,8 @@ LATENT_MOE_TYPE = "latent"
 
 CORE_MOE_TYPES = (CORE_MOE_TYPE, LATENT_MOE_TYPE)
 
+LATENT_DIM_MULTIPLE = 8
+
 CORE_ROUTERS = ("softmax_topk", "sigmoid_topk")
 
 FLEX_BLOCK_SIZE = 128
@@ -61,8 +63,9 @@ class MoEConfig:
 
     ``latent_dim`` is the width the routed experts of a ``LATENT_MOE_TYPE`` layer run at:
     each routed token is projected from ``ModelConfig.dim`` down to it before dispatch, and
-    the weighted sum of its experts' outputs back up. That type needs ``latent_dim >= 1``
-    (``ModelConfig`` also caps it at ``dim``), and every other type leaves it at 0.
+    the weighted sum of its experts' outputs back up. That type needs a positive multiple of
+    ``LATENT_DIM_MULTIPLE``, at most ``ModelConfig.dim``, and every other type leaves it at
+    0 (see ``validate_latent_dim``).
     """
 
     num_experts: int = 0
@@ -108,18 +111,44 @@ class MoEConfig:
             )
         if self.router_z_loss_weight < 0:
             raise ValueError("moe.router_z_loss_weight must be non-negative")
-        if self.type == LATENT_MOE_TYPE and self.latent_dim < 1:
+        self.validate_latent_dim()
+
+    def validate_latent_dim(self, dim: int | None = None) -> None:
+        """Refuse a ``latent_dim`` that ``type`` cannot run with.
+
+        ``LATENT_MOE_TYPE`` needs a positive multiple of ``LATENT_DIM_MULTIPLE``, since its
+        routed experts run through grouped GEMMs whose bf16 and fp16 rows must span a
+        multiple of 16 bytes, and at most ``dim``, the model width, when it is given. Every
+        other type leaves ``latent_dim`` at 0. A dense config (``num_experts = 0``) checks
+        nothing. ``__post_init__`` runs this without ``dim``, ``ModelConfig`` with it, and
+        ``JobConfig.validate`` again for a config changed after it was built.
+
+        Raises:
+            ValueError: ``latent_dim`` does not fit ``type``, or exceeds ``dim``.
+        """
+        if self.num_experts <= 0:
+            return
+        if self.type != LATENT_MOE_TYPE:
+            if self.latent_dim != 0:
+                raise ValueError(
+                    f"moe.latent_dim = {self.latent_dim} is read only with moe.type = "
+                    f"{LATENT_MOE_TYPE!r}, and moe.type = {self.type!r}. Set moe.type = "
+                    f"{LATENT_MOE_TYPE!r} to run the routed experts at that width, or leave "
+                    "moe.latent_dim at 0."
+                )
+            return
+        if self.latent_dim < 1 or self.latent_dim % LATENT_DIM_MULTIPLE:
             raise ValueError(
-                f"moe.latent_dim must be >= 1 with moe.type = {LATENT_MOE_TYPE!r}, got "
-                f"{self.latent_dim}: it is the width the routed experts run at, at most "
-                "model.dim."
+                f"moe.latent_dim must be a positive multiple of {LATENT_DIM_MULTIPLE} with "
+                f"moe.type = {LATENT_MOE_TYPE!r}, got {self.latent_dim}: it is the width the "
+                "routed experts run at, at most model.dim, and their grouped GEMMs take rows "
+                "of a multiple of 16 bytes in bf16 and fp16."
             )
-        if self.type != LATENT_MOE_TYPE and self.latent_dim != 0:
+        if dim is not None and self.latent_dim > dim:
             raise ValueError(
-                f"moe.latent_dim = {self.latent_dim} is read only with moe.type = "
-                f"{LATENT_MOE_TYPE!r}, and moe.type = {self.type!r}. Set moe.type = "
-                f"{LATENT_MOE_TYPE!r} to run the routed experts at that width, or leave "
-                "moe.latent_dim at 0."
+                f"moe.latent_dim ({self.latent_dim}) must be <= dim ({dim}): the "
+                f"{LATENT_MOE_TYPE!r} MoE layer projects each routed token from dim down to "
+                "latent_dim"
             )
 
 
@@ -335,12 +364,7 @@ class ModelConfig:
                 "kernels compute core's SwiGLU or standard MLP from the expert weights. Use "
                 "'silu', 'gelu' or 'relu' with MoE, or set moe.num_experts = 0"
             )
-        if self.is_moe and self.moe.latent_dim > self.dim:
-            raise ValueError(
-                f"moe.latent_dim ({self.moe.latent_dim}) must be <= dim ({self.dim}): the "
-                f"{LATENT_MOE_TYPE!r} MoE layer projects each routed token from dim down to "
-                "latent_dim"
-            )
+        self.moe.validate_latent_dim(self.dim)
 
         if self.sdpa_backend not in ("auto", "flash", "efficient", "cudnn", "math"):
             raise ValueError(

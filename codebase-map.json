@@ -64,7 +64,10 @@
       ],
       "classes": {
         "MoEConfig": {
-          "purpose": "MoE settings, ModelConfig.moe and the [model.moe] table: num_experts (0 = dense), top_k, frequency, router, shared_experts, aux_loss_weight, capacity_factor, sequence_aux_loss_weight, gradient_scale, bias_schedule, packed_experts, expert_ffn_multiplier, router_z_loss_weight, type (the moe registry key of the MoE layer, CORE_MOE_TYPE by default; no flat name), latent_dim (the width the routed experts of a LATENT_MOE_TYPE layer run at: >= 1 with that type, 0 with any other; no flat name); __post_init__ runs the MoE checks when num_experts > 0, and JobConfig checks that type and router are registered"
+          "purpose": "MoE settings, ModelConfig.moe and the [model.moe] table: num_experts (0 = dense), top_k, frequency, router, shared_experts, aux_loss_weight, capacity_factor, sequence_aux_loss_weight, gradient_scale, bias_schedule, packed_experts, expert_ffn_multiplier, router_z_loss_weight, type (the moe registry key of the MoE layer, CORE_MOE_TYPE by default; no flat name), latent_dim (the width the routed experts of a LATENT_MOE_TYPE layer run at: a positive multiple of LATENT_DIM_MULTIPLE, at most ModelConfig.dim, with that type, 0 with any other; no flat name); __post_init__ runs the MoE checks when num_experts > 0, and JobConfig checks that type and router are registered",
+          "methods": [
+            "validate_latent_dim(dim=None) (refuses a latent_dim the type cannot run with; dim caps it when given; run by __post_init__, ModelConfig and JobConfig._check_moe_names)"
+          ]
         },
         "ModelConfig": {
           "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, QK-norm, sliding_window: one causal window for every layer, None for full causal attention) and moe: MoEConfig (a dict given for it is built into one, so ModelConfig(**asdict(config)) rebuilds config, and any other value is refused; on an MoE model moe.latent_dim is at most dim); the deprecated flat MoE names (num_experts, moe_*) move into moe as keywords and read it as read-only properties, each with a DeprecationWarning",
@@ -86,6 +89,7 @@
         "CORE_MOE_TYPE (the moe registry key core's MoE layer registers under)",
         "LATENT_MOE_TYPE (the moe registry key core's latent MoE layer registers under)",
         "CORE_MOE_TYPES (the moe registry keys core registers)",
+        "LATENT_DIM_MULTIPLE (moe.latent_dim of a latent MoE layer is a multiple of it, for the 16-byte rows of bf16 and fp16 grouped GEMMs)",
         "CORE_ROUTERS (the router registry keys core registers)"
       ],
       "tested_by": [
@@ -213,7 +217,7 @@
           "methods": [
             "validate(world_size)",
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
-            "_check_moe_names() (on an MoE model, refuses a model.moe.type or model.moe.router nothing registers under moe or router, core's CORE_MOE_TYPES and CORE_ROUTERS passing; refuses any model.moe.type but CORE_MOE_TYPE with MoMa; runs in __post_init__ and again in validate)",
+            "_check_moe_names() (on an MoE model, refuses a model.moe.type or model.moe.router nothing registers under moe or router, core's CORE_MOE_TYPES and CORE_ROUTERS passing; checks model.moe.latent_dim with MoEConfig.validate_latent_dim; refuses any model.moe.type but CORE_MOE_TYPE with MoMa; runs in __post_init__ and again in validate)",
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
             "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window shorter than model.max_seq_len under attention_backend='sdpa' included; the training setup calls it on CUDA)"
@@ -2521,7 +2525,7 @@
           "TestMoEMLP(9)",
           "TestMoETransformer(10)",
           "TestMoELayerRegistry(7)",
-          "TestLatentMoE(5)",
+          "TestLatentMoE(6)",
           "TestSigmoidTopKRouter(9)",
           "TestSigmoidMoEIntegration(5)",
           "TestSharedExperts(6)",
@@ -2536,18 +2540,18 @@
           "TestPackedExperts(17)",
           "TestIdleExperts(8)"
         ],
-        "count": 133
+        "count": 134
       },
       "tests/unit/test_moe_config.py": {
         "classes": [
           "TestNestedMoEConfig(7)",
           "TestMoENames(6)",
-          "TestLatentDim(5)",
+          "TestLatentDim(6)",
           "TestFlatMoEKeys(17)",
           "TestShippedConfigs(3)",
           "TestFlatAndNestedTrainAlike(1)"
         ],
-        "count": 39
+        "count": 40
       },
       "tests/unit/test_router.py": {
         "classes": [

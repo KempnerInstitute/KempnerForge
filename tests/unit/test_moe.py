@@ -476,6 +476,35 @@ def _as_latent(standard: torch.nn.Module, config: ModelConfig) -> torch.nn.Modul
     return latent
 
 
+def _full_width_runs(settings: dict, dtype: torch.dtype) -> list[torch.Tensor]:
+    """A standard layer and its full-width latent copy (``_as_latent``) on one input, with one
+    backward through the output and both router losses. Checks that everything but the input
+    gradient is bit for bit the same, and returns the two input gradients."""
+    torch.manual_seed(0)
+    standard = build_moe_layer(ModelConfig(**_SMALL, moe=MoEConfig(**settings)))
+    latent = _as_latent(standard, _latent_config(_SMALL["dim"], **settings))
+    x = torch.randn(2, 16, _SMALL["dim"], device=DEVICE)
+    outputs, input_grads = [], []
+    for layer in (standard.to(DEVICE, dtype), latent.to(DEVICE, dtype)):
+        inputs = x.to(dtype).clone().requires_grad_(True)
+        out = layer(inputs)
+        (out.float().pow(2).mean() + layer.aux_loss + layer.z_loss).backward()
+        outputs.append(out)
+        input_grads.append(inputs.grad)
+    assert torch.equal(outputs[1], outputs[0])
+    for name in ("aux_loss", "z_loss", "expert_counts"):
+        assert torch.equal(getattr(latent, name), getattr(standard, name)), name
+    latent_params = dict(latent.named_parameters())
+    for name, param in standard.named_parameters():
+        if param.grad is None:
+            assert latent_params[name].grad is None, name
+        else:
+            assert torch.equal(latent_params[name].grad, param.grad), name
+    assert latent.latent_down.weight.grad is not None
+    assert latent.latent_up.weight.grad is not None
+    return input_grads
+
+
 def _train_step(model: Transformer, tokens: torch.Tensor) -> torch.Tensor:
     """One AdamW step on ``tokens`` with the MoE loss terms the training loop adds."""
     from kempnerforge.training.loop import add_moe_losses
@@ -535,42 +564,25 @@ class TestLatentMoE:
             assert torch.count_nonzero(projection.weight.grad)
         assert any(torch.count_nonzero(p.grad) for p in layer._expert_params())
 
-    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
     @pytest.mark.parametrize("settings", _MOE_SETTINGS.values(), ids=_MOE_SETTINGS.keys())
-    def test_at_full_width_with_identity_projections_it_is_the_standard_layer(
-        self, settings, dtype
-    ):
+    def test_at_full_width_with_identity_projections_it_is_the_standard_layer(self, settings):
         """``latent_dim = dim``, identity projections and the standard layer's weights give
-        the standard layer's outputs, losses, expert counts and parameter gradients, bit for
-        bit. The input gradient is bit for bit in bf16, where the grouped kernels gather each
-        token's rows once, as training on GPU does. fp32 runs the per-expert loop, where the
-        latent layer sums the experts' input gradients before the router's and the shared
-        experts' join them, so that sum may round differently."""
-        torch.manual_seed(0)
-        standard = build_moe_layer(ModelConfig(**_SMALL, moe=MoEConfig(**settings)))
-        latent = _as_latent(standard, _latent_config(_SMALL["dim"], **settings))
-        x = torch.randn(2, 16, _SMALL["dim"], device=DEVICE)
-        runs = []
-        for layer in (standard.to(DEVICE, dtype), latent.to(DEVICE, dtype)):
-            inputs = x.to(dtype).clone().requires_grad_(True)
-            out = layer(inputs)
-            (out.float().pow(2).mean() + layer.aux_loss + layer.z_loss).backward()
-            runs.append((out, inputs.grad))
-        assert torch.equal(runs[1][0], runs[0][0])
-        if dtype == torch.bfloat16:
-            assert torch.equal(runs[1][1], runs[0][1])
-        else:
-            torch.testing.assert_close(runs[1][1], runs[0][1])
-        for name in ("aux_loss", "z_loss", "expert_counts"):
-            assert torch.equal(getattr(latent, name), getattr(standard, name)), name
-        latent_params = dict(latent.named_parameters())
-        for name, param in standard.named_parameters():
-            if param.grad is None:
-                assert latent_params[name].grad is None, name
-            else:
-                assert torch.equal(latent_params[name].grad, param.grad), name
-        assert latent.latent_down.weight.grad is not None
-        assert latent.latent_up.weight.grad is not None
+        the standard layer's outputs, losses, expert counts and gradients, the input's
+        included, bit for bit in bf16, where the grouped kernels run as training on GPU
+        does."""
+        input_grads = _full_width_runs(settings, torch.bfloat16)
+        assert torch.equal(input_grads[1], input_grads[0])
+
+    @pytest.mark.parametrize("settings", _MOE_SETTINGS.values(), ids=_MOE_SETTINGS.keys())
+    def test_in_fp32_only_the_input_gradient_may_round_differently(self, settings):
+        """fp32 runs the per-expert loop. Each expert's input gradient joins the router's and
+        the shared experts' in the standard layer's input, while the latent layer sums the
+        experts' first, in ``latent``, so the input gradient is the same sum taken in another
+        order: it may differ by rounding, a few ulps of its largest entry. Outputs, losses,
+        counts and every weight gradient are bit for bit."""
+        input_grads = _full_width_runs(settings, torch.float32)
+        bound = 4 * torch.finfo(torch.float32).eps * input_grads[0].abs().max().item()
+        torch.testing.assert_close(input_grads[1], input_grads[0], rtol=0, atol=bound)
 
     @pytest.mark.parametrize("settings", _MOE_SETTINGS.values(), ids=_MOE_SETTINGS.keys())
     def test_at_full_width_a_model_takes_the_standard_models_training_step(self, settings):

@@ -43,7 +43,7 @@ On the command line they are `--model.moe.<field>=<value>`, such as
 | `top_k` | `2` | Number of experts each token routes to |
 | `router` | `"softmax_topk"` | Router type (see [Routers](routers.md)) |
 | `type` | `"standard"` | MoE layer type, a builder registered under `moe` (see [MoE layer type](#moe-layer-type)) |
-| `latent_dim` | `0` | Width the routed experts of `type = "latent"` run at, `1` to `dim`; `0` with every other type (see [LatentMoE](latent-moe.md)) |
+| `latent_dim` | `0` | Width the routed experts of `type = "latent"` run at, a positive multiple of 8 up to `dim`; `0` with every other type (see [LatentMoE](latent-moe.md)) |
 | `frequency` | `1` | Every Nth layer is MoE; others are dense |
 | `shared_experts` | `0` | Number of experts applied to every token on top of routed, built as one MLP that many times the expert width (see [Routers § Shared experts](routers.md#shared-experts)) |
 | `capacity_factor` | `0.0` | `>0` caps the routes each expert keeps across its top-`k` slots (see [Capacity and dispatch](capacity-and-dispatch.md)) |

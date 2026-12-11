@@ -103,7 +103,7 @@ The MoE fields are a table of their own, `ModelConfig.moe`: `[model.moe]` in TOM
 | `expert_ffn_multiplier` | `float` | `1.0` | expert FFN hidden width relative to dense (`0.5` → fine-grained) |
 | `router_z_loss_weight` | `float` | `0.0` | router-logit z-loss coefficient (`0` = off) |
 | `type` | `str` | `"standard"` | `moe` registry key: core's `MoEMLP`, core's `"latent"` layer (see [LatentMoE](../moe/latent-moe.md)), or an MoE layer a plugin registered (see [Registry § An MoE layer](registry.md#an-moe-layer)); on an MoE model a name nothing registers fails to load, and a MoMa run refuses any other name (see [Validation rules](validation-rules.md#moe-type-and-router)) |
-| `latent_dim` | `int` | `0` | width the routed experts of `type = "latent"` run at, from `1` to `model.dim`; every other `type` leaves it at `0` (see [LatentMoE](../moe/latent-moe.md)) |
+| `latent_dim` | `int` | `0` | width the routed experts of `type = "latent"` run at, a positive multiple of 8 up to `model.dim`; every other `type` leaves it at `0` (see [LatentMoE](../moe/latent-moe.md)) |
 
 `ModelConfig`'s computed properties: `is_moe` (`moe.num_experts > 0`),
 `head_dim`, `computed_ffn_hidden_dim`, `computed_expert_ffn_hidden_dim`,

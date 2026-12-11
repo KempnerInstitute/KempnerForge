@@ -32,6 +32,7 @@ from kempnerforge.config.model import (
     ModelConfig,
 )
 from kempnerforge.config.registry import registry
+from kempnerforge.config.training import TrainConfig
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.loop import add_moe_losses
 
@@ -259,8 +260,8 @@ LATENT = {"num_experts": 4, "top_k": 2, "type": LATENT_MOE_TYPE}
 
 class TestLatentDim:
     """``model.moe.latent_dim`` is the width a latent MoE layer's routed experts run at: that
-    type needs it from 1 to ``model.dim``, and every other type leaves it at 0. A dense model
-    checks neither."""
+    type needs a positive multiple of 8 up to ``model.dim``, and every other type leaves it at
+    0. A dense model checks neither."""
 
     def test_a_latent_layer_loads_with_its_width(self, tmp_path):
         table = {**LATENT, "latent_dim": 16}
@@ -271,11 +272,12 @@ class TestLatentDim:
         assert (config.model.moe.type, config.model.moe.latent_dim) == (LATENT_MOE_TYPE, 32)
         assert flat == []
 
-    @pytest.mark.parametrize("latent_dim", [0, -8])
-    def test_the_latent_type_needs_a_width(self, tmp_path, latent_dim):
+    @pytest.mark.parametrize("latent_dim", [0, -8, 1, 7, 12, 31])
+    def test_the_latent_type_needs_a_positive_multiple_of_8(self, tmp_path, latent_dim):
         refusal = (
-            rf"^moe\.latent_dim must be >= 1 with moe\.type = 'latent', got {latent_dim}: it is "
-            r"the width the routed experts run at, at most model\.dim\.$"
+            rf"^moe\.latent_dim must be a positive multiple of 8 with moe\.type = 'latent', got "
+            rf"{latent_dim}: it is the width the routed experts run at, at most model\.dim, and "
+            r"their grouped GEMMs take rows of a multiple of 16 bytes in bf16 and fp16\.$"
         )
         with pytest.raises(ValueError, match=refusal):
             ModelConfig(**SMALL, moe={**LATENT, "latent_dim": latent_dim})
@@ -284,16 +286,37 @@ class TestLatentDim:
             load_config(path, cli_args=[f"--model.moe.latent_dim={latent_dim}"])
 
     def test_the_width_runs_up_to_the_model_width(self, tmp_path):
+        assert ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 8}).moe.latent_dim == 8
         assert ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 64}).moe.latent_dim == 64
         refusal = (
-            r"^moe\.latent_dim \(65\) must be <= dim \(64\): the 'latent' MoE layer projects "
+            r"^moe\.latent_dim \(72\) must be <= dim \(64\): the 'latent' MoE layer projects "
             r"each routed token from dim down to latent_dim$"
         )
         with pytest.raises(ValueError, match=refusal):
-            ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 65})
+            ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 72})
         path = _write(tmp_path, "latent.toml", {"model": SMALL, "model.moe": LATENT})
         with pytest.raises(ValueError, match=refusal):
-            load_config(path, cli_args=["--model.moe.latent_dim=65"])
+            load_config(path, cli_args=["--model.moe.latent_dim=72"])
+
+    @pytest.mark.parametrize(
+        "field,value,refusal",
+        [
+            ("latent_dim", 0, r"^moe\.latent_dim must be a positive multiple of 8 "),
+            ("latent_dim", 12, r"^moe\.latent_dim must be a positive multiple of 8 "),
+            ("latent_dim", 72, r"^moe\.latent_dim \(72\) must be <= dim \(64\)"),
+            ("type", CORE_MOE_TYPE, r"^moe\.latent_dim = 32 is read only with moe\.type = "),
+        ],
+        ids=["no_width", "unaligned", "wider_than_the_model", "standard_type"],
+    )
+    def test_validate_rechecks_a_config_changed_after_it_was_built(self, field, value, refusal):
+        config = JobConfig(
+            model=ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 32}),
+            train=TrainConfig(seq_len=32),
+        )
+        config.validate(world_size=1)
+        setattr(config.model.moe, field, value)
+        with pytest.raises(ValueError, match=refusal):
+            config.validate(world_size=1)
 
     @pytest.mark.parametrize("moe_type", [CORE_MOE_TYPE, "kf_other_moe"])
     def test_another_type_leaves_the_width_at_0(self, moe_type):
@@ -316,7 +339,7 @@ class TestLatentDim:
         [
             {"type": LATENT_MOE_TYPE},
             {"latent_dim": 16},
-            {"type": LATENT_MOE_TYPE, "latent_dim": 65},
+            {"type": LATENT_MOE_TYPE, "latent_dim": 72},
         ],
         ids=["latent_without_width", "width_without_latent", "wider_than_the_model"],
     )

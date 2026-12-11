@@ -86,9 +86,11 @@ shared_experts = 2
 | `type` | `"standard"` | `"latent"` builds this layer |
 | `latent_dim` | `0` | The width the routed experts run at |
 
-With `type = "latent"`, `latent_dim` must be at least 1 and at most
-`model.dim`. Every other `type` leaves it at 0, and a nonzero value there
-is refused with a message that names `type = "latent"` (see
+With `type = "latent"`, `latent_dim` must be a positive multiple of 8, at
+most `model.dim`: the routed experts run through grouped GEMMs, whose bf16
+and fp16 rows must span a multiple of 16 bytes. Every other `type` leaves
+it at 0, and a nonzero value there is refused with a message that names
+`type = "latent"` (see
 [Validation rules](../configuration/validation-rules.md#modelconfig)). A
 dense model (`num_experts = 0`) checks neither. All other `[model.moe]`
 fields mean what they mean for the `"standard"` layer.
