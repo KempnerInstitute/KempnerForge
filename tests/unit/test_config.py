@@ -558,6 +558,23 @@ class TestDistributedConfig:
         assert DistributedConfig(pp_schedule=schedule).pp_schedule == schedule
         assert DistributedConfig(pp_schedule=schedule.value).pp_schedule == schedule
 
+    @pytest.mark.parametrize("schedule", list(PipelineSchedule))
+    def test_a_schedule_name_becomes_its_member(self, schedule) -> None:
+        assert DistributedConfig(pp_schedule=schedule.value).pp_schedule is schedule
+
+    def test_validate_refuses_a_schedule_name_assigned_after_construction(self) -> None:
+        config = JobConfig()
+        config.distributed.pp_schedule = "1f1b"
+        message = (
+            "distributed.pp_schedule must be a PipelineSchedule member, one of "
+            "['1f1b', 'gpipe', 'interleaved_1f1b'] (got the string '1f1b'). Assign a "
+            "PipelineSchedule member, or build DistributedConfig again, which turns a "
+            "schedule's name into its member."
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            config.validate(world_size=1)
+        assert type(config.distributed.pp_schedule) is str
+
 
 class TestCheckpointConfig:
     def test_defaults(self):
@@ -3664,7 +3681,7 @@ class TestValidateChecksEachSectionAgain:
             "model.norm_type": "layernorm",
             "model.activation": "gelu",
             "scheduler.name": "linear",
-            "distributed.pp_schedule": "gpipe",
+            "distributed.pp_schedule": PipelineSchedule.gpipe,
             "checkpoint.async_mode": "async",
             "checkpoint.export_dtype": "float32",
             "data.datasets.0.weight": 2.0,

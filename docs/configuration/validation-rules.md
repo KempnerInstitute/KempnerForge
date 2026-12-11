@@ -239,7 +239,9 @@ File:
   or train as plain FSDP when `cp` equals the world size. Rejecting it
   here stops the run before `init_distributed`.
 - `pp_schedule ∈ {"1f1b", "gpipe", "interleaved_1f1b"}`; the TOML and CLI loader rejects
-  any other value first, through the field's enum.
+  any other value first, through the field's enum. `DistributedConfig` turns a schedule's
+  name into its `PipelineSchedule` member when it is built; a name assigned after
+  construction stays a string, which `JobConfig.validate` refuses.
 
 World-size validation happens in `validate_world_size` (called from
 `JobConfig.validate`).
