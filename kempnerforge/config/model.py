@@ -298,6 +298,12 @@ class ModelConfig:
         Raises:
             ValueError: A setting is out of range, or selects nothing this model can build.
         """
+        if isinstance(self.moe, dict):
+            raise ValueError(
+                f"model.moe must be a MoEConfig (got the table {self.moe!r}): a table becomes a "
+                "MoEConfig only when ModelConfig is built, so assign MoEConfig(...) with those "
+                "settings"
+            )
         if not isinstance(self.moe, MoEConfig):
             raise ValueError(
                 f"moe must be a MoEConfig or a table of its settings, got {self.moe!r}"
@@ -306,7 +312,12 @@ class ModelConfig:
             raise ValueError("dim, n_layers, and n_heads must be positive")
         if self.vocab_size <= 0:
             raise ValueError("vocab_size must be positive")
-        if self.n_kv_heads is None or self.n_kv_heads <= 0:
+        if self.n_kv_heads is None:
+            raise ValueError(
+                "model.n_kv_heads must be a positive number (got None): None is filled from "
+                "n_heads only when ModelConfig is built, so assign a number"
+            )
+        if self.n_kv_heads <= 0:
             raise ValueError("n_kv_heads must be positive")
         if self.head_dim_override < 0:
             raise ValueError(
@@ -339,6 +350,12 @@ class ModelConfig:
                 f"model.norm_type must be one of {[norm.value for norm in NormType]} or a name "
                 f"registered under 'norm' (got {self.norm_type!r})"
             )
+        known_activations = [*Activation, *CORE_MLP_KEY_ACTIVATIONS, *registry.list("mlp")]
+        if self.activation not in known_activations:
+            raise ValueError(
+                f"model.activation must be one of {[act.value for act in Activation]} or the "
+                f"name of an MLP registered under 'mlp' (got {self.activation!r})"
+            )
         if self.activation in CORE_MLP_KEY_ACTIVATIONS:
             selects = CORE_MLP_KEY_ACTIVATIONS[self.activation].value
             raise ValueError(
@@ -351,11 +368,6 @@ class ModelConfig:
                 f"experts do not support (moe.num_experts={self.moe.num_experts}): the expert "
                 "kernels compute core's SwiGLU or standard MLP from the expert weights. Use "
                 "'silu', 'gelu' or 'relu' with MoE, or set moe.num_experts = 0"
-            )
-        if self.activation not in Activation and self.activation not in registry.list("mlp"):
-            raise ValueError(
-                f"model.activation must be one of {[act.value for act in Activation]} or the "
-                f"name of an MLP registered under 'mlp' (got {self.activation!r})"
             )
 
         if self.sdpa_backend not in ("auto", "flash", "efficient", "cudnn", "math"):

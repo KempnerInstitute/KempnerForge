@@ -318,6 +318,19 @@ class TestModelConfig:
         with pytest.raises(ValueError, match=re.escape(message)):
             ModelConfig(activation=value)
 
+    @pytest.mark.parametrize(
+        ("value", "num_experts"), [([], 0), ([], 2), ("typo", 2)], ids=["list", "list-moe", "moe"]
+    )
+    def test_rejects_an_unknown_activation_before_its_other_checks(
+        self, value, num_experts
+    ) -> None:
+        message = (
+            "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
+            f"registered under 'mlp' (got {value!r})"
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            ModelConfig(activation=value, moe=MoEConfig(num_experts=num_experts, top_k=1))
+
     def test_takes_each_member_its_string_value_and_a_registered_name(
         self, isolated_registry
     ) -> None:
@@ -3696,7 +3709,8 @@ class TestValidateChecksEachSectionAgain:
             pytest.param(
                 _text_job,
                 {"model.n_kv_heads": None},
-                "n_kv_heads must be positive",
+                "model.n_kv_heads must be a positive number (got None): None is filled from "
+                "n_heads only when ModelConfig is built, so assign a number",
                 id="n_kv_heads-unset",
             ),
             pytest.param(
@@ -3715,8 +3729,24 @@ class TestValidateChecksEachSectionAgain:
             ),
             pytest.param(
                 _text_job,
+                {"model.activation": []},
+                "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
+                "registered under 'mlp' (got [])",
+                id="activation-list",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.moe.num_experts": 2, "model.activation": "typo"},
+                "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
+                "registered under 'mlp' (got 'typo')",
+                id="activation-moe",
+            ),
+            pytest.param(
+                _text_job,
                 {"model.moe": {"num_experts": 2}},
-                "moe must be a MoEConfig or a table of its settings, got {'num_experts': 2}",
+                "model.moe must be a MoEConfig (got the table {'num_experts': 2}): a table "
+                "becomes a MoEConfig only when ModelConfig is built, so assign MoEConfig(...) "
+                "with those settings",
                 id="moe-table",
             ),
             pytest.param(
@@ -3884,7 +3914,8 @@ class TestValidateChecksEachSectionAgain:
         assert type(multipliers["adapter"]) is int
         table = {"num_experts": 2}
         config.model.moe = table
-        with pytest.raises(ValueError, match="moe must be a MoEConfig"):
+        refusal = "model.moe must be a MoEConfig (got the table {'num_experts': 2}): a table"
+        with pytest.raises(ValueError, match=re.escape(refusal)):
             config.validate(world_size=1)
         assert config.model.moe is table
 

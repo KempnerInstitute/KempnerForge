@@ -178,10 +178,15 @@
           "purpose": "Parallelism dimensions (tp, pp, cp, ep, dp_replicate, dp_shard, fsdp)",
           "methods": [
             "validate_world_size(world_size)",
-            "resolve(world_size)"
+            "resolve(world_size)",
+            "check() (the checks __post_init__ runs once a pp_schedule name is its PipelineSchedule member; sets nothing, so JobConfig.validate runs it again and refuses a name assigned later)"
           ]
         }
-      }
+      },
+      "tested_by": [
+        "tests/unit/test_config.py::TestDistributedConfig",
+        "tests/unit/test_config.py::TestValidateChecksEachSectionAgain"
+      ]
     },
     "kempnerforge/config/checkpoint.py": {
       "enums": [
@@ -2226,7 +2231,7 @@
       },
       "tests/unit/test_config.py": {
         "classes": [
-          "TestModelConfig(32)",
+          "TestModelConfig(50)",
           "TestTrainConfig(28)",
           "TestOptimizerConfig(7)",
           "TestDistributedConfig(10)",
@@ -2250,7 +2255,7 @@
           "TestValidateChecksEachSectionAgain(4)",
           "TestValidateChecksTheCrossSectionRulesAgain(5)"
         ],
-        "count": 252
+        "count": 370
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [
