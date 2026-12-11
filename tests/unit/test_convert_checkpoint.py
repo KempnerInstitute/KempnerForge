@@ -1325,15 +1325,17 @@ def _scaled_moe(config: ModelConfig) -> ScaledMoE:
 
 _REGISTERED_MOE_REFUSAL = (
     "Cannot export this model as Mixtral: moe.type='scaled_moe': Mixtral's experts are the "
-    "standard MoE layer, so Mixtral has no place for weights only the MoE layer registered "
-    "under that name has."
+    "standard MoE layer, so the export reads the experts into the standard layer, without the "
+    "weights only the MoE layer registered under that name has, and hf-to-dcp reads the "
+    "export back with moe.type = 'standard'."
 )
 
 
 class TestRegisteredMoEExport:
-    """Mixtral's experts are the standard MoE layer, so an MoE model whose moe.type names
-    another registered MoE layer is refused by the export unless the architecture check is
-    off, and by the import; a dense model's moe.type is not looked at."""
+    """The export reads an MoE model's experts into the standard MoE layer, as Mixtral's
+    experts are, so a moe.type that names another registered MoE layer is refused unless the
+    architecture check is off, and the import refuses it; a dense model's moe.type is not
+    looked at."""
 
     def test_refused_from_its_config_before_anything_is_written(
         self, tmp_path, monkeypatch, isolated_registry
@@ -1350,10 +1352,14 @@ class TestRegisteredMoEExport:
             main()
         assert not (tmp_path / "hf").exists()
 
-    def test_without_the_check_it_exports_with_a_warning(self, tmp_path, isolated_registry, caplog):
+    def test_without_the_check_it_exports_the_standard_layers_weights_with_a_warning(
+        self, tmp_path, isolated_registry, caplog
+    ):
+        """The export holds the standard layer's tensors from the checkpoint, which
+        hf-to-dcp reads back with moe.type = "standard"."""
         isolated_registry.register("moe", "scaled_moe", _scaled_moe)
         config = _moe_config(moe={"type": "scaled_moe"})
-        _random_dcp(tmp_path / "dcp", config)
+        source = _random_dcp(tmp_path / "dcp", config)
 
         with caplog.at_level(logging.WARNING, logger="convert_checkpoint"):
             dcp_to_hf(
@@ -1365,8 +1371,13 @@ class TestRegisteredMoEExport:
             )
 
         assert "Exporting a model that Mixtral cannot hold" in caplog.text
-        assert "moe.type='scaled_moe': Mixtral's experts are the standard MoE layer" in caplog.text
-        assert (tmp_path / "hf" / "model.safetensors").exists()
+        assert "hf-to-dcp reads the export back with moe.type = 'standard'" in caplog.text
+        exported = load_file(tmp_path / "hf" / "model.safetensors")
+        assert not any("input_scale" in name for name in exported)
+        back = _read_back(tmp_path / "hf", tmp_path / "back", _moe_config())
+        saved = source.state_dict()
+        for name, tensor in back.items():
+            assert torch.equal(tensor, saved[name]), name
 
     def test_hf_to_dcp_refuses_it_before_anything_is_read(self, tmp_path):
         """The import reads Mixtral's experts into the standard MoE layer; the HF directory

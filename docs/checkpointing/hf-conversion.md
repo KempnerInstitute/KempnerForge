@@ -80,8 +80,10 @@ experts, so besides the settings above `dcp-to-hf` refuses an MoE model with
 `moe.shared_experts > 0`, `moe.frequency > 1` or a `moe.router` other than
 `"softmax_topk"` (see [What transformers can load](#what-transformers-can-load)).
 Its experts are the standard MoE layer, so `dcp-to-hf` refuses a `moe.type`
-other than `"standard"` too: Mixtral has no place for the weights only an MoE
-layer registered under another name has.
+other than `"standard"` too: the export reads the experts into the standard
+layer, so the weights only an MoE layer registered under another name has
+would not be exported. `hf-to-dcp` reads such an export back with
+`moe.type = "standard"`.
 
 transformers has no expert capacity: the export of a model with
 `moe.capacity_factor > 0` drops no tokens, where KempnerForge drops those
