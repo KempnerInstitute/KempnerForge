@@ -33,6 +33,8 @@ from kempnerforge.checkpoint.manager import derive_buffers, derived_buffer_owner
 from kempnerforge.config.loader import load_config
 from kempnerforge.config.schema import ModelConfig, MoEConfig
 from kempnerforge.distributed.pipeline_parallel import build_stage_module
+from kempnerforge.model.mlp import build_mlp
+from kempnerforge.model.moe import MoEMLP, build_router
 from kempnerforge.model.router import SigmoidTopKRouter
 from kempnerforge.model.transformer import Transformer
 
@@ -1093,6 +1095,10 @@ class TestMixtralExport:
                 {"moe": {"router": "sigmoid_topk"}},
                 "moe.router='sigmoid_topk': Mixtral routes with softmax top-k",
             ),
+            (
+                {"moe": {"type": "scaled_moe"}},
+                "moe.type='scaled_moe': Mixtral's experts are the standard MoE layer",
+            ),
             ({"activation": "gelu"}, "activation='gelu': Mixtral experts are SwiGLU"),
             ({"norm_type": "layernorm"}, "norm_type='layernorm': Mixtral norms are RMSNorm"),
             ({"qk_norm": True}, "qk_norm=True: Mixtral has no query or key norm"),
@@ -1296,6 +1302,99 @@ class TestRegisteredModelExport:
             "exactly the built-in Transformer's tensors."
         )
         assert not (tmp_path / "dcp").exists()
+
+
+class ScaledMoE(MoEMLP):
+    """A registered MoE layer: the standard layer plus a weight of its own."""
+
+    def __init__(self, router: torch.nn.Module, experts: torch.nn.ModuleList, dim: int) -> None:
+        super().__init__(router, experts)
+        self.input_scale = torch.nn.Parameter(torch.full((dim,), 2.0))
+
+
+def _scaled_moe(config: ModelConfig) -> ScaledMoE:
+    """A ``moe`` builder of ``ScaledMoE``, with the router ``build_router`` builds."""
+    moe = config.moe
+    router = build_router(config.dim, moe.num_experts, moe.top_k, router_type=moe.router)
+    experts = torch.nn.ModuleList(
+        build_mlp(config.dim, config.computed_expert_ffn_hidden_dim, config.activation)
+        for _ in range(moe.num_experts)
+    )
+    return ScaledMoE(router, experts, config.dim)
+
+
+_REGISTERED_MOE_REFUSAL = (
+    "Cannot export this model as Mixtral: moe.type='scaled_moe': Mixtral's experts are the "
+    "standard MoE layer, so Mixtral has no place for weights only the MoE layer registered "
+    "under that name has."
+)
+
+
+class TestRegisteredMoEExport:
+    """Mixtral's experts are the standard MoE layer, so an MoE model whose moe.type names
+    another registered MoE layer is refused by the export unless the architecture check is
+    off, and by the import; a dense model's moe.type is not looked at."""
+
+    def test_refused_from_its_config_before_anything_is_written(
+        self, tmp_path, monkeypatch, isolated_registry
+    ):
+        isolated_registry.register("moe", "scaled_moe", _scaled_moe)
+        toml = tmp_path / "job.toml"
+        toml.write_text(_TINY_TOML + '\n[model.moe]\nnum_experts = 2\ntype = "scaled_moe"\n')
+        _tiny_dcp(tmp_path / "dcp", load_config(toml, cli_args=[]).model)
+        argv = ["convert_checkpoint.py", "dcp-to-hf", "--config", str(toml)]
+        argv += ["--dcp-dir", str(tmp_path / "dcp"), "--hf-dir", str(tmp_path / "hf")]
+        monkeypatch.setattr(sys, "argv", argv)
+
+        with pytest.raises(ValueError, match=re.escape(_REGISTERED_MOE_REFUSAL)):
+            main()
+        assert not (tmp_path / "hf").exists()
+
+    def test_without_the_check_it_exports_with_a_warning(
+        self, tmp_path, isolated_registry, caplog
+    ):
+        isolated_registry.register("moe", "scaled_moe", _scaled_moe)
+        config = _moe_config(moe={"type": "scaled_moe"})
+        _random_dcp(tmp_path / "dcp", config)
+
+        with caplog.at_level(logging.WARNING, logger="convert_checkpoint"):
+            dcp_to_hf(
+                str(tmp_path / "dcp"),
+                str(tmp_path / "hf"),
+                config,
+                dtype=torch.float32,
+                check_architecture=False,
+            )
+
+        assert "Exporting a model that Mixtral cannot hold" in caplog.text
+        assert "moe.type='scaled_moe': Mixtral's experts are the standard MoE layer" in caplog.text
+        assert (tmp_path / "hf" / "model.safetensors").exists()
+
+    def test_hf_to_dcp_refuses_it_before_anything_is_read(self, tmp_path):
+        """The import reads Mixtral's experts into the standard MoE layer; the HF directory
+        here holds no weights at all, so a read would fail with another error."""
+        (tmp_path / "hf").mkdir()
+        config = _moe_config(moe={"type": "scaled_moe"})
+
+        with pytest.raises(ValueError) as excinfo:
+            hf_to_dcp(str(tmp_path / "hf"), str(tmp_path / "dcp"), config)
+
+        assert str(excinfo.value) == (
+            "moe.type='scaled_moe': hf-to-dcp reads Mixtral's experts, the standard MoE "
+            "layer's tensors, so a checkpoint for the MoE layer registered under that name "
+            "would miss the tensors only it has. Convert with moe.type = 'standard' when that "
+            "layer holds exactly the standard layer's tensors."
+        )
+        assert not (tmp_path / "dcp").exists()
+
+    def test_a_dense_model_converts_whatever_its_moe_type(self, tmp_path, tiny_model_config):
+        """A dense model builds no MoE layer, so neither direction looks at its moe.type."""
+        config = replace(tiny_model_config, moe=MoEConfig(type="scaled_moe"))
+        source = _random_dcp(tmp_path / "dcp", config)
+        dcp_to_hf(str(tmp_path / "dcp"), str(tmp_path / "hf"), config, dtype=torch.float32)
+        back = _read_back(tmp_path / "hf", tmp_path / "back", config)
+        for name, tensor in source.state_dict().items():
+            assert torch.equal(back[name], tensor), name
 
 
 class TestSigmoidRouterMasters:
