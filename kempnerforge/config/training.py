@@ -28,11 +28,16 @@ _FP16_UNSUPPORTED = (
     "'fp32' on GPUs without bf16."
 )
 
+_SUPPORTED_COMPUTE_PRECISIONS = tuple(p for p in get_args(ComputePrecision) if p != "fp16")
+
 
 class ActivationCheckpointing(StrEnum):
     none = "none"
     full = "full"
     selective = "selective"
+
+
+_ACTIVATION_CHECKPOINTING_MODES = tuple(mode.value for mode in ActivationCheckpointing)
 
 
 @dataclass
@@ -107,8 +112,12 @@ class TrainConfig:
             raise ValueError("grad_accum_steps must be positive")
         if self.grad_clip_norm <= 0:
             raise ValueError("grad_clip_norm must be positive")
-        if self.compute_precision == "fp16":
-            raise ValueError(_FP16_UNSUPPORTED)
+        self._check_compute_precision()
+        if self.activation_checkpointing not in _ACTIVATION_CHECKPOINTING_MODES:
+            raise ValueError(
+                "train.activation_checkpointing must be one of "
+                f"{list(_ACTIVATION_CHECKPOINTING_MODES)} (got {self.activation_checkpointing!r})"
+            )
         if self.fp32_master_weights and self.compute_precision == "fp32":
             raise ValueError(
                 "train.fp32_master_weights has no effect with compute_precision='fp32': the "
@@ -137,6 +146,21 @@ class TrainConfig:
                 f"the forced exit, or unset (got {self.shutdown_timeout_sec!r})"
             )
 
+    def _check_compute_precision(self) -> None:
+        """Refuse a ``compute_precision`` that training cannot run in.
+
+        Raises:
+            ValueError: It is ``"fp16"``, with the reason, or not one of ``"bf16"``,
+                ``"fp32"`` and ``"fp8"``, with those values.
+        """
+        if self.compute_precision == "fp16":
+            raise ValueError(_FP16_UNSUPPORTED)
+        if self.compute_precision not in _SUPPORTED_COMPUTE_PRECISIONS:
+            raise ValueError(
+                f"train.compute_precision must be one of {list(_SUPPORTED_COMPUTE_PRECISIONS)} "
+                f"(got {self.compute_precision!r})"
+            )
+
     @property
     def mixed_precision(self) -> ComputePrecision:
         """Deprecated, read-only alias of :attr:`compute_precision`.
@@ -156,13 +180,13 @@ class TrainConfig:
 
         FP8 resolves to bf16 -- FP8 is a compute mode, not a storage dtype. The storage
         dtype is :attr:`master_dtype`, which is fp32 with ``fp32_master_weights``.
-        A config switched to ``"fp16"`` after construction skips ``__post_init__``,
-        so ``"fp16"`` raises the same ``ValueError`` here.
+        A config switched after construction to ``"fp16"``, or to a value that is not
+        one of ``"bf16"``, ``"fp32"`` and ``"fp8"``, skips ``__post_init__``, so it
+        raises the same ``ValueError`` here.
         """
         import torch
 
-        if self.compute_precision == "fp16":
-            raise ValueError(_FP16_UNSUPPORTED)
+        self._check_compute_precision()
         _DTYPE_MAP = {
             "bf16": torch.bfloat16,
             "fp32": torch.float32,

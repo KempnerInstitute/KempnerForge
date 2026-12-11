@@ -128,6 +128,21 @@ class TestModelConfig:
         )
         assert m.moe.top_k * m.computed_expert_ffn_hidden_dim == m.computed_ffn_hidden_dim
 
+    @pytest.mark.parametrize("ffn_hidden_dim", [None, 36, 100, 1000])
+    @pytest.mark.parametrize("multiplier", [0.01, 0.33, 0.5, 1.0, 1.7])
+    def test_expert_ffn_hidden_dim_is_a_multiple_grouped_gemm_takes(
+        self, ffn_hidden_dim, multiplier
+    ):
+        from kempnerforge.config.model import GROUPED_MM_DIM_MULTIPLE
+
+        m = ModelConfig(
+            dim=36,
+            n_heads=2,
+            ffn_hidden_dim=ffn_hidden_dim,
+            moe=MoEConfig(num_experts=4, top_k=2, expert_ffn_multiplier=multiplier),
+        )
+        assert m.computed_expert_ffn_hidden_dim % GROUPED_MM_DIM_MULTIPLE == 0
+
     def test_expert_ffn_multiplier_rejects_nonpositive(self):
         with pytest.raises(ValueError, match=r"moe\.expert_ffn_multiplier must be positive"):
             ModelConfig(moe=MoEConfig(num_experts=4, top_k=2, expert_ffn_multiplier=0.0))
@@ -318,6 +333,36 @@ class TestTrainConfig:
         config.compute_precision = "fp16"
         with pytest.raises(ValueError, match="'fp16' is not supported: .*no loss scaling"):
             _ = config.param_dtype
+
+    @pytest.mark.parametrize("value", ["typo", "BF16", "fp64", "", None])
+    def test_rejects_an_unknown_compute_precision(self, value) -> None:
+        message = f"train.compute_precision must be one of ['bf16', 'fp32', 'fp8'] (got {value!r})"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            TrainConfig(compute_precision=value)
+
+    @pytest.mark.parametrize("value", ["typo", None])
+    def test_unknown_compute_precision_set_after_construction_fails_in_param_dtype(
+        self, value
+    ) -> None:
+        config = TrainConfig()
+        config.compute_precision = value
+        message = f"train.compute_precision must be one of ['bf16', 'fp32', 'fp8'] (got {value!r})"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            _ = config.param_dtype
+
+    @pytest.mark.parametrize("value", ["typo", "Full", "", None, True])
+    def test_rejects_an_unknown_activation_checkpointing(self, value) -> None:
+        message = (
+            "train.activation_checkpointing must be one of ['none', 'full', 'selective'] "
+            f"(got {value!r})"
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            TrainConfig(activation_checkpointing=value)
+
+    @pytest.mark.parametrize("mode", list(ActivationCheckpointing))
+    def test_takes_each_activation_checkpointing_mode_and_its_string_value(self, mode) -> None:
+        assert TrainConfig(activation_checkpointing=mode).activation_checkpointing == mode
+        assert TrainConfig(activation_checkpointing=mode.value).activation_checkpointing == mode
 
     def test_fp32_master_weights_default_off(self) -> None:
         t = TrainConfig()
@@ -939,6 +984,118 @@ class TestJobConfig:
             train=TrainConfig(fp32_master_weights=True),
         )
         config.validate(world_size=2)
+
+    @pytest.mark.parametrize(
+        ("dim", "heads"),
+        [(36, {"n_heads": 2}), (37, {"n_heads": 4, "head_dim_override": 8}), (100, {"n_heads": 2})],
+        ids=["36", "37", "100"],
+    )
+    @pytest.mark.parametrize("training", [True, False], ids=["training", "evaluation"])
+    def test_validate_moe_dim_grouped_gemm_cannot_take_in_bf16_rejected(
+        self, dim, heads, training
+    ) -> None:
+        config = JobConfig(
+            model=ModelConfig(dim=dim, moe=MoEConfig(num_experts=8, top_k=2), **heads)
+        )
+        message = (
+            rf"^model.dim \({dim}\) must be a multiple of 8 when an MoE model's experts compute "
+            r"in bf16 or fp16 \(train.compute_precision = 'bf16'\): they multiply through "
+            r"torch._grouped_mm"
+        )
+        with pytest.raises(ValueError, match=message):
+            config.validate(world_size=1, training=training)
+
+    @pytest.mark.parametrize(
+        ("distributed", "train"),
+        [
+            ({"dp_shard": -1}, {}),
+            ({"dp_shard": 1, "ep": 2}, {}),
+            ({"dp_shard": 1, "tp": 2}, {}),
+            ({"dp_shard": -1}, {"fp32_master_weights": True}),
+        ],
+        ids=["fsdp", "ep", "tp", "fp32_master_weights"],
+    )
+    def test_validate_moe_dim_grouped_gemm_cannot_take_rejected_on_every_mesh(
+        self, distributed, train
+    ) -> None:
+        config = JobConfig(
+            model=ModelConfig(dim=36, n_heads=2, moe=MoEConfig(num_experts=8, top_k=2)),
+            train=TrainConfig(**train),
+            distributed=DistributedConfig(**distributed),
+        )
+        with pytest.raises(ValueError, match=r"^model.dim \(36\) must be a multiple of 8 "):
+            config.validate(world_size=2)
+
+    @pytest.mark.parametrize(
+        ("dim", "num_experts", "precision"),
+        [(36, 8, "fp32"), (36, 0, "bf16"), (40, 8, "bf16"), (8, 8, "bf16")],
+        ids=["moe_fp32", "dense_bf16", "moe_bf16_dim_40", "moe_bf16_dim_8"],
+    )
+    def test_validate_moe_dims_and_dtypes_grouped_gemm_takes_pass(
+        self, dim, num_experts, precision
+    ) -> None:
+        config = JobConfig(
+            model=ModelConfig(dim=dim, n_heads=2, moe=MoEConfig(num_experts=num_experts, top_k=2)),
+            train=TrainConfig(compute_precision=precision),
+        )
+        config.validate(world_size=1)
+        config.validate(world_size=1, training=False)
+
+    @pytest.mark.parametrize(
+        ("train", "distributed", "world_size", "reason"),
+        [
+            ({"compute_precision": "fp8"}, {}, 1, "needs model.dim divisible by 16"),
+            ({"fp32_master_weights": True}, {}, 1, "fp32_master_weights with an MoE model"),
+            ({}, {"pp": 2, "dp_shard": 1}, 2, "MoE.*Pipeline Parallelism"),
+        ],
+        ids=["fp8", "fp32_master_weights_on_one_gpu", "pipeline"],
+    )
+    def test_validate_moe_dim_check_leaves_an_earlier_refusal_its_reason(
+        self, train, distributed, world_size, reason
+    ) -> None:
+        config = JobConfig(
+            model=ModelConfig(dim=36, n_heads=2, moe=MoEConfig(num_experts=8, top_k=2)),
+            train=TrainConfig(**train),
+            distributed=DistributedConfig(**distributed),
+        )
+        with pytest.raises(ValueError, match=reason):
+            config.validate(world_size=world_size)
+
+    def test_validate_mot_moe_dim_grouped_gemm_cannot_take_rejected(self) -> None:
+        config = _vlm_job("mot", n_heads=2, num_experts=2)
+        config.model.dim = 36
+        with pytest.raises(ValueError, match=r"^model.dim \(36\) must be a multiple of 8 "):
+            config.validate(world_size=1)
+
+    def test_validate_moma_with_experts_keeps_its_reason_at_any_dim(self) -> None:
+        config = _vlm_job("moma", n_heads=2, num_experts=2)
+        config.model.dim = 36
+        with pytest.raises(ValueError, match=r"MoMa \+ model.moe.num_experts > 0 is rejected"):
+            config.validate(world_size=1)
+
+    def test_validate_moma_at_a_dim_grouped_gemm_cannot_take_passes(self) -> None:
+        config = _vlm_job("moma", n_heads=2)
+        config.model.dim = 36
+        config.train.compile_model = False
+        config.validate(world_size=1)
+
+    @pytest.mark.parametrize(("n_layers", "frequency"), [(1, 2), (3, 4)], ids=["1-2", "3-4"])
+    def test_validate_moe_config_without_an_moe_layer_passes_at_any_dim(
+        self, n_layers, frequency
+    ) -> None:
+        moe = MoEConfig(num_experts=8, top_k=2, frequency=frequency)
+        config = JobConfig(model=ModelConfig(dim=36, n_heads=2, n_layers=n_layers, moe=moe))
+        config.validate(world_size=1)
+
+    def test_validate_a_plugin_model_with_experts_passes_at_any_dim(
+        self, isolated_registry
+    ) -> None:
+        isolated_registry.register("model", "plugin_experts_model", lambda model_config: None)
+        moe = MoEConfig(num_experts=8, top_k=2)
+        config = JobConfig(
+            model=ModelConfig(dim=36, n_heads=2, model_type="plugin_experts_model", moe=moe)
+        )
+        config.validate(world_size=1)
 
     @pytest.mark.parametrize("arch", [None, "joint_decoder", "cross_attention", "mot"])
     @pytest.mark.parametrize("router", ["sigmoid_topk", "softmax_topk"])
