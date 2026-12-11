@@ -319,7 +319,9 @@ class TestModelConfig:
             ModelConfig(activation=value)
 
     @pytest.mark.parametrize(
-        ("value", "num_experts"), [([], 0), ([], 2), ("typo", 2)], ids=["list", "list-moe", "moe"]
+        ("value", "num_experts"),
+        [([], 0), ([], 2), ("typo", 2), (np.array(["silu"]), 0), (np.array(["silu"]), 2)],
+        ids=["list", "list-moe", "moe", "array", "array-moe"],
     )
     def test_rejects_an_unknown_activation_before_its_other_checks(
         self, value, num_experts
@@ -3659,7 +3661,8 @@ def _assign(config: JobConfig, path: str, value: typing.Any) -> None:
 class TestValidateChecksEachSectionAgain:
     """``JobConfig.validate`` runs each section's own checks again, with those of the
     dataclasses it holds, so a value set after construction is refused before the process
-    group starts, with the error the section gives when it is built."""
+    group starts: with the error the section gives when it is built, or, for a value that
+    only construction fills or converts, an error that says so."""
 
     def setup_method(self):
         self._kf_logger = logging.getLogger("kempnerforge")
@@ -3740,6 +3743,13 @@ class TestValidateChecksEachSectionAgain:
                 "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
                 "registered under 'mlp' (got 'typo')",
                 id="activation-moe",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.activation": np.array(["silu"])},
+                "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
+                f"registered under 'mlp' (got {np.array(['silu'])!r})",
+                id="activation-array",
             ),
             pytest.param(
                 _text_job,

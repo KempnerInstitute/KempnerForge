@@ -351,7 +351,7 @@ class ModelConfig:
                 f"registered under 'norm' (got {self.norm_type!r})"
             )
         known_activations = [*Activation, *CORE_MLP_KEY_ACTIVATIONS, *registry.list("mlp")]
-        if self.activation not in known_activations:
+        if not isinstance(self.activation, str) or self.activation not in known_activations:
             raise ValueError(
                 f"model.activation must be one of {[act.value for act in Activation]} or the "
                 f"name of an MLP registered under 'mlp' (got {self.activation!r})"
