@@ -26,6 +26,7 @@ import json
 import logging
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,7 @@ from kempnerforge.checkpoint.expert_layout import check_saved_experts
 from kempnerforge.checkpoint.layout import DCP_INDEX_FILE, SavedLayout, saved_layout, stage_dirs
 from kempnerforge.checkpoint.manager import derived_buffer_owners, drop_derived_model_keys
 from kempnerforge.config.loader import load_config
-from kempnerforge.config.model import CORE_MODEL_TYPE
+from kempnerforge.config.model import CORE_MODEL_TYPE, CORE_MOE_TYPE
 from kempnerforge.config.schema import Activation, ModelConfig, NormType
 from kempnerforge.model.transformer import Transformer
 
@@ -256,7 +257,9 @@ def dcp_to_hf(
     A dense model is written as a Llama checkpoint and an MoE model as a Mixtral
     checkpoint, with packed experts split into one tensor per expert; a model that
     its architecture cannot hold is refused before anything is read or written,
-    unless ``check_architecture`` is False (see ``_build_hf_config``).
+    unless ``check_architecture`` is False (see ``_build_hf_config``). The checkpoint is
+    read into the built-in ``Transformer`` with the standard MoE layer, whatever
+    ``model_type`` and ``moe.type`` name.
     A tensor that still shares storage with one already written after the cast,
     such as a tied output head at float32, is written as a copy, since
     safetensors refuses tensors that share memory. A checkpoint saved with
@@ -280,7 +283,7 @@ def dcp_to_hf(
     dcp_path = Path(dcp_dir)
     logger.info(f"Loading DCP checkpoint from {dcp_dir}")
 
-    model = Transformer(model_config)
+    model = Transformer(replace(model_config, moe=replace(model_config.moe, type=CORE_MOE_TYPE)))
 
     layout = saved_layout(dcp_path)
     if layout is not None and not layout.flat:
@@ -339,7 +342,9 @@ def hf_to_dcp(
 
     Raises:
         ValueError: ``model_config.model_type`` names a model other than the built-in
-            ``Transformer``, whose tensors the import writes, before anything is read.
+            ``Transformer``, whose tensors the import writes, or, for an MoE model,
+            ``model_config.moe.type`` names an MoE layer other than the standard one, whose
+            tensors are Mixtral's experts, before anything is read.
     """
     if model_config.model_type != CORE_MODEL_TYPE:
         raise ValueError(
@@ -347,6 +352,14 @@ def hf_to_dcp(
             "Transformer's tensors, so a checkpoint for the model registered under that name "
             f"would miss the tensors only it has. Convert with model_type = {CORE_MODEL_TYPE!r} "
             "when that model holds exactly the built-in Transformer's tensors."
+        )
+    if model_config.is_moe and model_config.moe.type != CORE_MOE_TYPE:
+        raise ValueError(
+            f"moe.type={model_config.moe.type!r}: hf-to-dcp reads Mixtral's experts, the "
+            "standard MoE layer's tensors, so a checkpoint for the MoE layer registered under "
+            "that name would miss the tensors only it has. Convert with "
+            f"moe.type = {CORE_MOE_TYPE!r} when that layer holds exactly the standard layer's "
+            "tensors."
         )
     hf_path = Path(hf_dir)
 
@@ -489,8 +502,9 @@ def _architecture_problems(config: ModelConfig) -> list[str]:
     softmax top-k in every layer, with no shared experts. Weights of any other part
     would be dropped or left at their random init. Llama has no sliding window, so it
     would attend past a ``sliding_window``; Mixtral takes the window. The export reads
-    the checkpoint into the built-in ``Transformer``, so a ``model_type`` that names
-    another registered model is one such setting too.
+    the checkpoint into the built-in ``Transformer`` with standard MoE layers, as Mixtral's
+    experts are, so a ``model_type`` that names another registered model, or an MoE
+    model's ``moe.type`` that names another registered MoE layer, is one such setting too.
     """
     arch = "Mixtral" if config.is_moe else "Llama"
     problems = []
@@ -499,6 +513,13 @@ def _architecture_problems(config: ModelConfig) -> list[str]:
             f"model_type={config.model_type!r}: the export reads the checkpoint into the "
             "built-in Transformer, so weights only the model registered under that name has "
             "are not exported"
+        )
+    if config.is_moe and config.moe.type != CORE_MOE_TYPE:
+        problems.append(
+            f"moe.type={config.moe.type!r}: Mixtral's experts are the standard MoE layer, so "
+            "the export reads the experts into the standard layer, without the weights only "
+            "the MoE layer registered under that name has, and hf-to-dcp reads the export "
+            f"back with moe.type = {CORE_MOE_TYPE!r}"
         )
     if config.is_moe and config.moe.shared_experts > 0:
         problems.append(f"moe.shared_experts={config.moe.shared_experts}: Mixtral has none")
@@ -539,8 +560,9 @@ def _build_hf_config(
             ``check_architecture``, the model has what its architecture lacks: a
             ``model_type`` other than the built-in ``Transformer``'s, MLPs or experts
             that are not SwiGLU, LayerNorm, or a query and key norm, for a dense model a
-            sliding window, and for an MoE model shared experts, dense layers between its
-            MoE layers, or a router other than softmax top-k.
+            sliding window, and for an MoE model a ``moe.type`` other than the standard MoE
+            layer, shared experts, dense layers between its MoE layers, or a router other
+            than softmax top-k.
     """
     if config.dim % config.n_heads != 0:
         raise ValueError(

@@ -2164,7 +2164,7 @@
         "_kf_to_hf_key()",
         "_hf_to_kf_key()",
         "_build_hf_config() (a Mixtral export carries model.sliding_window)",
-        "_architecture_problems() (each setting the exported Llama or Mixtral cannot hold, a model_type other than the built-in Transformer's and a dense model's sliding window included; refused unless --no-architecture-check)",
+        "_architecture_problems() (each setting the exported Llama or Mixtral cannot hold, a model_type other than the built-in Transformer's, an MoE model's moe.type other than CORE_MOE_TYPE and a dense model's sliding window included; refused unless --no-architecture-check)",
         "_load_stages() (a pipeline-parallel checkpoint, each stage from its own DCP index, the indexes checked together; refuses a tied config)",
         "_stage_model_keys() (each stage's model entries; refuses a stage without an index or a tensor two stages hold)"
       ],
@@ -2625,10 +2625,11 @@
           "TestMoEHFtoKFKeyMapping(5)",
           "TestMoERoundTrip(1)",
           "TestMixtralExport(20)",
+          "TestRegisteredMoEExport(4)",
           "TestSigmoidRouterMasters(3)",
           "TestPipelineParallelExport(14)"
         ],
-        "count": 66
+        "count": 70
       },
       "tests/unit/test_checkpoint_layout.py": {
         "classes": [
