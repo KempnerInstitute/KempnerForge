@@ -78,7 +78,7 @@ activations OOM.
 | FP8 + TP | yes | Float8 runs before the TP plan, which gives converted projections torchao's float8 styles; the FSDP2 float8 all-gather stays off. See [FP8 § Under tensor parallelism](../distributed/fp8.md#under-tensor-parallelism). |
 | FP8 + EP | yes | Experts and the router are excluded from FP8 conversion; attention and dense blocks still use FP8. |
 | FP8 + `torch.compile` | yes | Recommended combination. |
-| FP8 + PP | yes | PP stages compose with FP8 the same way as bf16. |
+| FP8 + PP | yes | PP stages compose with FP8 the same way as bf16. Each stage must convert some `Linear`, which config validation checks; see [Validation rules § FP8 pipeline stages](../configuration/validation-rules.md#fp8-pipeline-stages). |
 | FP8 + TP + PP | yes | Each stage converts to float8 before its TP plan, as a whole model does. A stage runs TP without SequenceParallel, so its output head stays whole and converts if its dimensions are multiples of 16. See [FP8 § Under tensor parallelism](../distributed/fp8.md#under-tensor-parallelism). |
 
 The presets with `tp = 4` and `pp > 1` (`13b_32gpu_tp4_pp2`,

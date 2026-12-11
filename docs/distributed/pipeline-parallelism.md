@@ -99,7 +99,10 @@ Every stage must convert some `Linear`, which config validation checks
 Every rank agrees on its stage's build before any goes on
 (`agree_across_ranks`): a stage whose build raises, on its own ranks,
 makes every other rank raise a `RuntimeError` naming them, instead of
-leaving them to wait for it in the schedule.
+leaving them to wait for it in the schedule. The agreement is one
+all-reduce over the default process group, of a flag per rank on the
+rank's device, in every pipeline build, with or without FP8; a build
+without pipeline stages runs none.
 
 With `train.compile_model` (the default), `build_model` then compiles
 the stage in place with `model.compile()`, so it stays the FSDP2 module

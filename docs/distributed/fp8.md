@@ -104,7 +104,11 @@ because the FP8 weight gradient multiplies over the micro-batch's
 tokens. If a model passes both checks and still converts no `Linear`,
 for example `dim = 64` with `n_heads = 4`, `head_dim_override = 10`,
 `ffn_hidden_dim = 200` and `vocab_size = 50257`, `apply_float8` raises
-a `ValueError` rather than let an FP8 run train entirely in bf16. A
+a `ValueError` rather than let an FP8 run train entirely in bf16. Under
+pipeline parallelism `apply_float8` converts each stage alone, so each
+stage must convert some `Linear`, and config validation refuses a
+pipeline with a stage that would not (see
+[Validation rules § FP8 pipeline stages](../configuration/validation-rules.md#fp8-pipeline-stages)). A
 packed VLM run (`data.pack_sequences = true`) is refused with FP8 when
 `JobConfig` is built, because its head's token count changes from
 batch to batch.
