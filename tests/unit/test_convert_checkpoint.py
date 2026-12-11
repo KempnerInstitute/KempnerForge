@@ -1350,9 +1350,7 @@ class TestRegisteredMoEExport:
             main()
         assert not (tmp_path / "hf").exists()
 
-    def test_without_the_check_it_exports_with_a_warning(
-        self, tmp_path, isolated_registry, caplog
-    ):
+    def test_without_the_check_it_exports_with_a_warning(self, tmp_path, isolated_registry, caplog):
         isolated_registry.register("moe", "scaled_moe", _scaled_moe)
         config = _moe_config(moe={"type": "scaled_moe"})
         _random_dcp(tmp_path / "dcp", config)
