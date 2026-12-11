@@ -74,10 +74,11 @@
             "head_dim",
             "computed_ffn_hidden_dim",
             "mlp_matrices",
-            "num_params_estimate"
+            "num_params_estimate",
+            "builds_core_moe_layers (model_type is core's and n_layers >= moe.frequency gives the MoE model at least one MoE layer)"
           ],
           "methods": [
-            "check_grouped_mm_dims(dtype, setting) (refuses an MoE model whose dim is not a multiple of GROUPED_MM_DIM_MULTIPLE when its routed experts compute in bf16 or fp16, through torch._grouped_mm; JobConfig.validate checks train.param_dtype, scripts/generate.py its --dtype)"
+            "check_grouped_mm_dims(dtype, setting) (refuses a dim that is not a multiple of GROUPED_MM_DIM_MULTIPLE when builds_core_moe_layers and the routed experts compute in bf16 or fp16, through torch._grouped_mm; JobConfig.validate checks train.param_dtype, scripts/generate.py its --dtype)"
           ]
         }
       },

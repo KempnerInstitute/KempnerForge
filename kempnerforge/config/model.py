@@ -213,9 +213,9 @@ class ModelConfig:
     ``DeprecationWarning`` (see ``nest_flat_moe_keys``), and as attributes they are
     read-only properties that read ``moe`` with one.
 
-    An MoE model whose experts compute in bf16 or fp16 needs a ``dim`` that is a multiple
-    of ``GROUPED_MM_DIM_MULTIPLE`` (see ``check_grouped_mm_dims``); ``JobConfig.validate``
-    checks it against the run's compute dtype.
+    Core's MoE layers need a ``dim`` that is a multiple of ``GROUPED_MM_DIM_MULTIPLE`` when
+    their experts compute in bf16 or fp16 (see ``check_grouped_mm_dims``);
+    ``JobConfig.validate`` checks it against the run's compute dtype.
     """
 
     dim: int = 4096
@@ -483,27 +483,42 @@ class ModelConfig:
         final_norm = d
         return layer_params + embedding + output + final_norm
 
-    def check_grouped_mm_dims(self, dtype: torch.dtype, setting: str) -> None:
-        """Refuse a ``dim`` the routed experts of this MoE model cannot multiply at in ``dtype``.
+    @property
+    def builds_core_moe_layers(self) -> bool:
+        """Whether core's model, built from this config, has at least one MoE layer.
 
-        In bf16 and fp16 the experts run ``torch._grouped_mm``, which needs every width they
-        multiply at to be a multiple of ``GROUPED_MM_DIM_MULTIPLE``. Their hidden width,
+        Core's ``Transformer`` blocks and the MoT blocks make every ``moe.frequency``-th
+        layer an MoE layer when ``moe.num_experts > 0``, so there is one when ``n_layers``
+        is at least ``moe.frequency``. A model a plugin registers under another
+        ``model_type`` builds its own layers and is not counted.
+        """
+        return (
+            self.model_type == CORE_MODEL_TYPE
+            and self.is_moe
+            and self.n_layers >= self.moe.frequency
+        )
+
+    def check_grouped_mm_dims(self, dtype: torch.dtype, setting: str) -> None:
+        """Refuse a ``dim`` the routed experts of core's MoE layers cannot multiply at in ``dtype``.
+
+        In bf16 and fp16 those experts run ``torch._grouped_mm``, which needs every width
+        they multiply at to be a multiple of ``GROUPED_MM_DIM_MULTIPLE``. Their hidden width,
         ``computed_expert_ffn_hidden_dim``, is a multiple of 16, so ``dim`` is the one a
-        config can get wrong. A dense model, and fp32, where the experts run one at a time,
-        pass at any ``dim``.
+        config can get wrong. A config that builds no such layer (``builds_core_moe_layers``)
+        passes at any ``dim``, as does fp32, where the experts run one at a time.
 
         Args:
             dtype: The dtype the experts compute in.
             setting: The setting that chose ``dtype``, as the error names it.
 
         Raises:
-            ValueError: The model is MoE, ``dtype`` is bf16 or fp16, and ``dim`` is not a
-                multiple of ``GROUPED_MM_DIM_MULTIPLE``.
+            ValueError: The config builds core MoE layers, ``dtype`` is bf16 or fp16, and
+                ``dim`` is not a multiple of ``GROUPED_MM_DIM_MULTIPLE``.
         """
         import torch
 
         grouped = dtype in (torch.bfloat16, torch.float16)
-        if self.is_moe and grouped and self.dim % GROUPED_MM_DIM_MULTIPLE:
+        if self.builds_core_moe_layers and grouped and self.dim % GROUPED_MM_DIM_MULTIPLE:
             raise ValueError(
                 f"model.dim ({self.dim}) must be a multiple of {GROUPED_MM_DIM_MULTIPLE} when an "
                 f"MoE model's experts compute in bf16 or fp16 ({setting}): they multiply "

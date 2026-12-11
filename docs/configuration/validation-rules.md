@@ -847,10 +847,10 @@ When `distributed.ep > 1`:
 ### MoE width in bf16
 
 ```
-model.is_moe && train.param_dtype == bfloat16 && model.dim % 8 != 0  →  ValueError
+model.builds_core_moe_layers && train.param_dtype == bfloat16 && model.dim % 8 != 0  →  ValueError
 ```
 
-In bf16 and fp16 the routed experts of an MoE layer multiply through
+In bf16 and fp16 the routed experts of core's MoE layers multiply through
 `torch._grouped_mm`, which needs every row of a bf16 or fp16 operand to
 span a multiple of 16 bytes, so every width the experts multiply at must
 be a multiple of 8 (`GROUPED_MM_DIM_MULTIPLE` in
@@ -862,11 +862,17 @@ wrong. With any other `dim` the run would fail at its first forward, with
 `torch.compile`, a stride error while tracing), on any mesh: FSDP2,
 tensor and expert parallelism alike.
 
-`train.param_dtype` is bf16 for `compute_precision = "bf16"` and
-`"fp8"`, whose `model.dim` the [FP8 geometry](#fp8-geometry) rule
-already holds to a multiple of 16. With `"fp32"` the experts run one at
-a time and any `dim` passes, and a dense model is not checked. The check
-runs last, so a config with another problem gets that reason, and
+`model.builds_core_moe_layers` holds when `model.model_type` is core's
+Transformer (which every VLM run builds) and `model.moe.num_experts > 0`
+gives it at least one MoE layer: every `model.moe.frequency`-th layer is
+one, so there is one when `model.n_layers >= model.moe.frequency`. A
+model a plugin registers under another `model_type` builds its own
+layers and is not checked, nor is a dense model or one whose
+`moe.frequency` exceeds `n_layers`. `train.param_dtype` is bf16 for
+`compute_precision = "bf16"` and `"fp8"`, whose `model.dim` the
+[FP8 geometry](#fp8-geometry) rule already holds to a multiple of 16;
+with `"fp32"` the experts run one at a time and any `dim` passes. The
+check runs last, so a config with another problem gets that reason, and
 `validate(world_size, training=False)`, which `scripts/eval.py` calls,
 runs it too, since evaluation builds the model in the same dtype.
 `scripts/generate.py` does not call `validate`: it runs the same check

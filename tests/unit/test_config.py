@@ -1048,6 +1048,24 @@ class TestJobConfig:
         config.train.compile_model = False
         config.validate(world_size=1)
 
+    @pytest.mark.parametrize(("n_layers", "frequency"), [(1, 2), (3, 4)], ids=["1-2", "3-4"])
+    def test_validate_moe_config_without_an_moe_layer_passes_at_any_dim(
+        self, n_layers, frequency
+    ) -> None:
+        moe = MoEConfig(num_experts=8, top_k=2, frequency=frequency)
+        config = JobConfig(model=ModelConfig(dim=36, n_heads=2, n_layers=n_layers, moe=moe))
+        config.validate(world_size=1)
+
+    def test_validate_a_plugin_model_with_experts_passes_at_any_dim(
+        self, isolated_registry
+    ) -> None:
+        isolated_registry.register("model", "plugin_experts_model", lambda model_config: None)
+        moe = MoEConfig(num_experts=8, top_k=2)
+        config = JobConfig(
+            model=ModelConfig(dim=36, n_heads=2, model_type="plugin_experts_model", moe=moe)
+        )
+        config.validate(world_size=1)
+
     @pytest.mark.parametrize("arch", [None, "joint_decoder", "cross_attention", "mot"])
     @pytest.mark.parametrize("router", ["sigmoid_topk", "softmax_topk"])
     @pytest.mark.parametrize("mode", list(ActivationCheckpointing))
