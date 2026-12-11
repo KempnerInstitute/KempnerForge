@@ -54,6 +54,16 @@ with it).
 and the VLM build prepares the model's inputs with the
 `modality_strategy` registered under it. A new arch registers both.
 
+A `vlm_config` class is checked twice: when it is built, and again by
+`JobConfig.validate`, which runs the class's `check()` method when it
+defines one and otherwise runs its `__post_init__` again (see
+[Validation rules](validation-rules.md)). A class whose `__post_init__`
+fills or converts a value, logs, appends to a list or takes an `InitVar`
+therefore puts its checks, the inherited ones included, in a `check()`
+that sets nothing, and calls it from `__post_init__`. Otherwise
+`validate` does those things again, or raises a `TypeError` for the
+`InitVar`.
+
 The last two categories hold declarations, not components.
 `register_adapter` files an adapter's `accepts` and `output_num_tokens`
 arguments, when it passes them, under the adapter's name, and

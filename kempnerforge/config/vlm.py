@@ -107,6 +107,14 @@ class VLMConfig:
     programmatically; the TOML loader dispatches on ``arch``
     automatically.
 
+    ``JobConfig.validate`` checks the config again before the process group
+    starts: it runs the class's ``check()`` method when the class defines one,
+    and otherwise runs its ``__post_init__`` again. A subclass whose
+    ``__post_init__`` fills or converts a value, logs, appends to a list or
+    takes an ``InitVar`` therefore puts its checks, the inherited ones
+    included, in a ``check()`` that sets nothing, and calls it from
+    ``__post_init__``.
+
     Field summary (full per-field docs are picked up from autodoc):
 
     - ``arch`` VLM architecture discriminator. Subclasses set this via

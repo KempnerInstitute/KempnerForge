@@ -15,9 +15,14 @@ Validation runs in two passes:
    rules that cross section boundaries. It first runs each section's own
    checks again, with those of the dataclasses the section holds, then
    `JobConfig.check`, the cross-section rules `JobConfig.__post_init__`
-   runs, so a value assigned after construction is refused with the error
-   it gets at construction. This pass fills no default, converts no value
-   and logs no warning.
+   runs, so a value assigned after construction that these checks refuse
+   gets the error it gets at construction. Four values that only
+   construction fills or converts get an error of their own that says
+   so: `model.n_kv_heads = None`, a table as `model.moe`, a schedule's
+   name as `distributed.pp_schedule`, and `adapter = None` on a VLM run.
+   The checks it runs again fill no default, convert no value and log no
+   warning; `validate` still logs its own warnings for `torch.compile`
+   with an MoE or a MoMa model on every call.
 
 All invalid cases raise `ValueError` with a message naming the fields
 involved, unless noted otherwise.
