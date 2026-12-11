@@ -2626,10 +2626,11 @@
           "TestMoERoundTrip(1)",
           "TestMixtralExport(20)",
           "TestRegisteredMoEExport(4)",
+          "TestLatentMoEExport(2)",
           "TestSigmoidRouterMasters(3)",
           "TestPipelineParallelExport(14)"
         ],
-        "count": 70
+        "count": 72
       },
       "tests/unit/test_checkpoint_layout.py": {
         "classes": [

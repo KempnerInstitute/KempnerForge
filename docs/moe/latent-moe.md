@@ -123,5 +123,5 @@ fields mean what they mean for the `"standard"` layer.
 - **HF conversion.** `convert_checkpoint` writes and reads Mixtral's
   experts, the `"standard"` layer's tensors, which have no place for the
   projections or for experts at `latent_dim`, so it refuses a latent model
-  both ways, before anything is read (see
-  [HF conversion](../checkpointing/hf-conversion.md)).
+  both ways, before anything is read, even with `--no-architecture-check`
+  (see [HF conversion](../checkpointing/hf-conversion.md)).

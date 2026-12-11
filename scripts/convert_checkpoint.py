@@ -37,7 +37,7 @@ from kempnerforge.checkpoint.expert_layout import check_saved_experts
 from kempnerforge.checkpoint.layout import DCP_INDEX_FILE, SavedLayout, saved_layout, stage_dirs
 from kempnerforge.checkpoint.manager import derived_buffer_owners, drop_derived_model_keys
 from kempnerforge.config.loader import load_config
-from kempnerforge.config.model import CORE_MODEL_TYPE, CORE_MOE_TYPE
+from kempnerforge.config.model import CORE_MODEL_TYPE, CORE_MOE_TYPE, LATENT_MOE_TYPE
 from kempnerforge.config.schema import Activation, ModelConfig, NormType
 from kempnerforge.model.transformer import Transformer
 
@@ -259,7 +259,10 @@ def dcp_to_hf(
     its architecture cannot hold is refused before anything is read or written,
     unless ``check_architecture`` is False (see ``_build_hf_config``). The checkpoint is
     read into the built-in ``Transformer`` with the standard MoE layer, whatever
-    ``model_type`` and ``moe.type`` name.
+    ``model_type`` and ``moe.type`` name, so an MoE model whose ``moe.type`` is
+    ``LATENT_MOE_TYPE`` is refused before anything is read or written, whatever
+    ``check_architecture`` says: the standard layer cannot read its routed experts, which
+    run at ``moe.latent_dim``, or its two projections.
     A tensor that still shares storage with one already written after the cast,
     such as a tied output head at float32, is written as a copy, since
     safetensors refuses tensors that share memory. A checkpoint saved with
@@ -276,9 +279,20 @@ def dcp_to_hf(
         dtype: Export dtype (default: bfloat16), recorded as ``torch_dtype`` in
             the written ``config.json``.
         check_architecture: Refuse a model that Llama (dense) or Mixtral (MoE) cannot
-            hold. False exports it for ``hf_to_dcp`` to read back, with a warning, since
-            transformers would load it with those parts dropped or left random.
+            hold. False exports it, a latent MoE model aside, for ``hf_to_dcp`` to read
+            back, with a warning, since transformers would load it with those parts dropped
+            or left random.
     """
+    if model_config.is_moe and model_config.moe.type == LATENT_MOE_TYPE:
+        raise ValueError(
+            f"moe.type={LATENT_MOE_TYPE!r}: dcp-to-hf reads the experts into the standard MoE "
+            "layer, whose tensors are Mixtral's experts, and the standard layer cannot read a "
+            "latent layer's tensors: its routed experts run at "
+            f"moe.latent_dim = {model_config.moe.latent_dim}, and its latent_down and latent_up "
+            "projections have no place in Mixtral. --no-architecture-check "
+            "(check_architecture=False) reads the checkpoint into the standard layer too, so "
+            "it cannot export this model either."
+        )
     hf_config = _build_hf_config(model_config, dtype, check_architecture=check_architecture)
     dcp_path = Path(dcp_dir)
     logger.info(f"Loading DCP checkpoint from {dcp_dir}")

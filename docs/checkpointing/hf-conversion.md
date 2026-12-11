@@ -85,6 +85,11 @@ other than `"standard"` too: the export reads the experts into the standard
 layer, so the weights only an MoE layer registered under another name has
 would not be exported. `hf-to-dcp` reads such an export back with
 `moe.type = "standard"`.
+`dcp-to-hf` refuses a latent model (`moe.type = "latent"`) even with
+`--no-architecture-check`: the standard layer cannot read its routed
+experts, which run at `moe.latent_dim`, or its `latent_down` and
+`latent_up` projections, which Mixtral has no place for (see
+[LatentMoE](../moe/latent-moe.md)).
 
 transformers has no expert capacity: the export of a model with
 `moe.capacity_factor > 0` drops no tokens, where KempnerForge drops those
