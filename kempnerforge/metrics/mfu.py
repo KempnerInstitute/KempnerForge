@@ -88,6 +88,9 @@ def estimate_model_flops_per_token(config: ModelConfig, seq_len: int | None = No
     For MoE: uses active params, ``moe.top_k`` routed plus ``moe.shared_experts``
     shared experts per MoE layer (not all experts), each at the expert FFN width
     ``computed_expert_ffn_hidden_dim``; dense layers keep the dense FFN width.
+    With ``moe.latent_dim`` set, the routed experts take and return ``latent_dim``
+    wide rows, and each MoE layer adds its two ``dim x latent_dim`` projections,
+    which every token passes through once.
     Excludes embedding (table lookup, not matmul). Includes output projection.
     The 12*L*D*S attention term does not discount GQA — FlashAttention expands
     GQA internally, so the hardware performs full attention compute. Under
@@ -142,14 +145,17 @@ def _moe_flops_per_token(config: ModelConfig, seq_len: int) -> int:
     )
     mlp_params = config.mlp_matrices * config.dim * config.computed_ffn_hidden_dim
     expert_mlp_params = config.mlp_matrices * config.dim * config.computed_expert_ffn_hidden_dim
+    routed_dim = config.moe.latent_dim or config.dim
+    routed_expert_params = config.mlp_matrices * routed_dim * config.computed_expert_ffn_hidden_dim
+    latent_projections = 2 * config.dim * config.moe.latent_dim
 
     n_moe_layers = sum(1 for i in range(config.n_layers) if (i + 1) % config.moe.frequency == 0)
     n_dense_layers = config.n_layers - n_moe_layers
 
     dense_active = n_dense_layers * (attn_params + mlp_params)
-    routed_mlp = config.moe.top_k * expert_mlp_params
+    routed_mlp = config.moe.top_k * routed_expert_params
     shared_mlp = config.moe.shared_experts * expert_mlp_params
-    moe_active = n_moe_layers * (attn_params + routed_mlp + shared_mlp)
+    moe_active = n_moe_layers * (attn_params + routed_mlp + latent_projections + shared_mlp)
 
     output_params = config.vocab_size * config.dim
     active_params = dense_active + moe_active + output_params

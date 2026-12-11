@@ -10,7 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import kempnerforge.model.router  # noqa: F401
-from kempnerforge.config.model import CORE_MOE_TYPE
+from kempnerforge.config.model import CORE_MOE_TYPE, LATENT_MOE_TYPE
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.model.mlp import build_mlp
@@ -389,6 +389,95 @@ class MoEMLP(nn.Module):
         return output.view(B, L, D)
 
 
+class LatentMoEMLP(MoEMLP):
+    """Mixture-of-Experts layer whose routed experts run at a narrower latent width.
+
+    The router and the shared experts see each token at the model width. After routing,
+    ``latent_down`` projects the token to the latent width, the width the routed experts
+    take and return and the expert-parallel all-to-all carries; the routing weights sum the
+    experts' outputs there, and ``latent_up`` projects the sum back to the model width,
+    once per token. ``experts`` are built at the latent width, and both projections are
+    bias-free ``nn.Linear`` layers. The auxiliary and router z-losses, the expert counts
+    and router bias balancing are the router's, as in ``MoEMLP``.
+    """
+
+    def __init__(
+        self,
+        router: nn.Module,
+        experts: nn.ModuleList,
+        latent_down: nn.Linear,
+        latent_up: nn.Linear,
+        shared_expert: nn.Module | None = None,
+        capacity_factor: float = 0.0,
+        gradient_scale: bool = False,
+        packed_experts: bool = False,
+    ) -> None:
+        super().__init__(
+            router,
+            experts,
+            shared_expert,
+            capacity_factor=capacity_factor,
+            gradient_scale=gradient_scale,
+            packed_experts=packed_experts,
+        )
+        self.latent_down = latent_down
+        self.latent_up = latent_up
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Route ``x``, run the routed experts on its latent projection, and project back.
+
+        A layer that gets no tokens keeps ``latent_down`` in the graph too, so every
+        weight gets a gradient, as ``MoEMLP._local_forward`` gives the expert and router
+        weights.
+
+        Args:
+            x: (batch, seq_len, dim)
+
+        Returns:
+            (batch, seq_len, dim)
+        """
+        B, L, D = x.shape
+        x_flat = x.view(B * L, D)
+
+        weights, indices = self.router(x_flat)
+
+        if self.capacity_factor > 0:
+            weights, indices = _apply_capacity(
+                weights,
+                indices,
+                self.num_experts,
+                self.capacity_factor,
+            )
+
+        latent = self.latent_down(x_flat)
+
+        if self.ep_world_size > 1:
+            from kempnerforge.distributed.expert_parallel import ep_dispatch_and_compute
+
+            combined = ep_dispatch_and_compute(
+                latent,
+                weights,
+                indices,
+                self,
+                self.ep_group,  # type: ignore[reportArgumentType]
+                self.local_expert_start,
+                self.num_local_experts,
+                self.ep_world_size,
+                gradient_scale=self.gradient_scale,
+            )
+        else:
+            combined = self._local_forward(latent, weights, indices)
+            if latent.shape[0] == 0:
+                combined = self._keep_in_graph(combined, [latent])
+
+        output = self.latent_up(combined)
+
+        if self.shared_expert is not None:
+            output = output + self.shared_expert(x_flat)
+
+        return output.view(B, L, D)
+
+
 def build_router(
     dim: int,
     num_experts: int,
@@ -487,7 +576,9 @@ def build_moe_layer(config: ModelConfig) -> MoEMLP:
     and returns an ``MoEMLP``, a subclass included: expert and tensor parallelism,
     activation checkpointing, weight init, the checkpoint expert layout and the model's MoE
     losses and expert counts find MoE layers by that class. Core registers
-    ``CORE_MOE_TYPE``, the layer ``build_moe`` builds from the ``[model.moe]`` settings.
+    ``CORE_MOE_TYPE``, the layer ``build_moe`` builds from the ``[model.moe]`` settings,
+    and ``LATENT_MOE_TYPE``, a ``LatentMoEMLP`` whose routed experts run at
+    ``moe.latent_dim``.
 
     Raises:
         KeyError: Nothing is registered under ``config.moe.type``.
@@ -521,4 +612,34 @@ def _build_standard_moe(config: ModelConfig) -> MoEMLP:
     )
 
 
+def _build_latent_moe(config: ModelConfig) -> LatentMoEMLP:
+    moe = config.moe
+    router = build_router(
+        config.dim,
+        moe.num_experts,
+        moe.top_k,
+        router_type=moe.router,
+        sequence_aux_loss_weight=moe.sequence_aux_loss_weight,
+        bias_schedule=moe.bias_schedule,
+    )
+    hidden_dim = config.computed_expert_ffn_hidden_dim
+    experts = nn.ModuleList(
+        [build_mlp(moe.latent_dim, hidden_dim, config.activation) for _ in range(moe.num_experts)]
+    )
+    shared_expert = None
+    if moe.shared_experts > 0:
+        shared_expert = build_mlp(config.dim, hidden_dim * moe.shared_experts, config.activation)
+    return LatentMoEMLP(
+        router,
+        experts,
+        nn.Linear(config.dim, moe.latent_dim, bias=False),
+        nn.Linear(moe.latent_dim, config.dim, bias=False),
+        shared_expert,
+        capacity_factor=moe.capacity_factor,
+        gradient_scale=moe.gradient_scale,
+        packed_experts=moe.packed_experts,
+    )
+
+
 registry.register("moe", CORE_MOE_TYPE, _build_standard_moe)
+registry.register("moe", LATENT_MOE_TYPE, _build_latent_moe)

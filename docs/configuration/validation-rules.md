@@ -94,6 +94,15 @@ File:
   - `moe.expert_ffn_multiplier > 0`
   - `moe.shared_experts ≥ 0`
   - `moe.router_z_loss_weight ≥ 0`
+  - `moe.latent_dim` a positive multiple of 8 with `moe.type = "latent"`,
+    since the routed experts' grouped GEMMs take rows of a multiple of 16
+    bytes in bf16 and fp16, and `moe.latent_dim = 0` with any other
+    `moe.type`: that error names `moe.type = "latent"`, the only type that
+    reads the width (see [LatentMoE](../moe/latent-moe.md))
+- With `moe.num_experts > 0`, `moe.latent_dim ≤ dim`: the latent MoE layer
+  projects each routed token from `dim` down to `latent_dim`. `JobConfig`
+  checks the `latent_dim` rules again with the MoE names (see
+  [MoE type and router](#moe-type-and-router)).
 
 ### `TrainConfig`
 
@@ -413,17 +422,20 @@ a `ValueError` before they build anything.
 ```
 model.moe.num_experts > 0 && model.moe.type not registered under "moe"         →  ValueError
 model.moe.num_experts > 0 && model.moe.router not registered under "router"    →  ValueError
+model.moe.num_experts > 0 && model.moe.latent_dim does not fit model.moe.type   →  ValueError
 vlm.arch = "moma" && model.moe.type != "standard"                               →  ValueError
 ```
 
 These checks run with the model-type checks: when `JobConfig` is built,
 after `load_config` imports the modules in `plugins`, and again in
-`validate`. Core's `"standard"` layer and its `"softmax_topk"` and
-`"sigmoid_topk"` routers pass whatever was imported; any other name must
-be registered, and the error lists the registered names. A dense model
+`validate`. Core's `"standard"` and `"latent"` layers and its
+`"softmax_topk"` and `"sigmoid_topk"` routers pass whatever was imported;
+any other name must be registered, and the error lists the registered names. A dense model
 (`model.moe.num_experts = 0`) checks neither name, as `MoEConfig` checks
 none of its fields then. A run would otherwise fail on the name only when
-it builds the model, after the process group is up.
+it builds the model, after the process group is up. The `latent_dim` rules
+are `MoEConfig`'s and `ModelConfig`'s (see [`MoEConfig`](#modelconfig));
+`validate` runs them again for a config changed after it was built.
 
 MoMa builds its expert-choice experts from `vlm.moma_experts_per_modality`
 and never looks `model.moe.type` up, so another type would name a layer

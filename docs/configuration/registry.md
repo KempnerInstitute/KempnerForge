@@ -37,7 +37,7 @@ with it).
 | `scheduler` | `cosine`, `linear`, `wsd`, `constant`, `rex`, `none` | `scheduler.name` | `register_scheduler` |
 | `loss` | `cross_entropy`, `chunked_cross_entropy` | `train.loss_fn` | `register_loss` |
 | `norm` | `rmsnorm`, `layernorm` | `model.norm_type`, `adapter.pre_norm` | none |
-| `moe` | `standard` | `model.moe.type` | none |
+| `moe` | `standard`, `latent` | `model.moe.type` | none |
 | `router` | `softmax_topk`, `sigmoid_topk` | `model.moe.router` | none |
 | `mlp` | `swiglu`, `standard_gelu`, `standard_relu` | `model.activation` (mapped) | none |
 | `adapter` | `mlp_2layer`, `linear`, `avgpool`, `attentional_pool` | `adapter.type` | `register_adapter` |
@@ -103,8 +103,9 @@ each stage from its blocks, so `JobConfig` refuses any other
 
 `model.moe.type` and `model.moe.router` are plain strings too, which
 `JobConfig` checks the same way on an MoE model (`moe.num_experts > 0`),
-against the `moe` and `router` categories: core's `standard` layer and
-its `softmax_topk` and `sigmoid_topk` routers pass whatever was imported.
+against the `moe` and `router` categories: core's `standard` and `latent`
+layers (see [LatentMoE](../moe/latent-moe.md)) and its `softmax_topk` and
+`sigmoid_topk` routers pass whatever was imported.
 A dense model checks neither, and a MoMa run, which builds its own
 expert-choice experts, refuses any `moe.type` but `standard` (see
 [Validation rules](validation-rules.md#moe-type-and-router)). See

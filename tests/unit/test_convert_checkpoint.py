@@ -1408,6 +1408,55 @@ class TestRegisteredMoEExport:
             assert torch.equal(back[name], tensor), name
 
 
+_LATENT_EXPORT_REFUSAL = (
+    "moe.type='latent': dcp-to-hf reads the experts into the standard MoE layer, whose tensors "
+    "are Mixtral's experts, and the standard layer cannot read a latent layer's tensors: its "
+    "routed experts run at moe.latent_dim = 32, and its latent_down and latent_up projections "
+    "have no place in Mixtral. --no-architecture-check (check_architecture=False) reads the "
+    "checkpoint into the standard layer too, so it cannot export this model either."
+)
+
+
+class TestLatentMoEExport:
+    """dcp-to-hf reads an MoE model's experts into the standard MoE layer, which cannot read a
+    latent layer's tensors, so it refuses a latent model before anything is read or written,
+    with the architecture check or without it."""
+
+    @pytest.mark.parametrize("flags", [[], ["--no-architecture-check"]])
+    def test_the_cli_refuses_it_with_or_without_the_flag(self, tmp_path, monkeypatch, flags):
+        toml = tmp_path / "job.toml"
+        toml.write_text(
+            _TINY_TOML + '\n[model.moe]\nnum_experts = 2\ntype = "latent"\nlatent_dim = 32\n'
+        )
+        _tiny_dcp(tmp_path / "dcp", load_config(toml, cli_args=[]).model)
+        argv = ["convert_checkpoint.py", "dcp-to-hf", "--config", str(toml)]
+        argv += ["--dcp-dir", str(tmp_path / "dcp"), "--hf-dir", str(tmp_path / "hf"), *flags]
+        monkeypatch.setattr(sys, "argv", argv)
+
+        with pytest.raises(ValueError) as excinfo:
+            main()
+
+        assert str(excinfo.value) == _LATENT_EXPORT_REFUSAL
+        assert not (tmp_path / "hf").exists()
+
+    @pytest.mark.parametrize("check_architecture", [True, False])
+    def test_refused_before_anything_is_read(self, tmp_path, check_architecture):
+        """The refusal comes before the checkpoint is read, here one that does not exist, or
+        anything is written."""
+        config = _moe_config(moe={"type": "latent", "latent_dim": 32})
+
+        with pytest.raises(ValueError) as excinfo:
+            dcp_to_hf(
+                str(tmp_path / "missing"),
+                str(tmp_path / "hf"),
+                config,
+                check_architecture=check_architecture,
+            )
+
+        assert str(excinfo.value) == _LATENT_EXPORT_REFUSAL
+        assert not (tmp_path / "hf").exists()
+
+
 class TestSigmoidRouterMasters:
     """The sigmoid router's FP32 masters stay out of the export and are derived on import.
 

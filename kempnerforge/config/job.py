@@ -14,6 +14,7 @@ from kempnerforge.config.metrics import MetricsConfig
 from kempnerforge.config.model import (
     CORE_MODEL_TYPE,
     CORE_MOE_TYPE,
+    CORE_MOE_TYPES,
     CORE_ROUTERS,
     FLEX_BLOCK_SIZE,
     ModelConfig,
@@ -326,15 +327,16 @@ class JobConfig:
 
         On an MoE model each name must be registered, ``type`` under ``moe`` and ``router``
         under ``router``, as ``_check_model_type`` requires of ``model.model_type``: core's
-        ``CORE_MOE_TYPE`` and ``CORE_ROUTERS`` pass whatever was imported. A dense model
-        (``model.moe.num_experts = 0``) checks neither. A MoMa run builds its experts without
-        the ``moe`` registry, so it refuses any ``type`` but ``CORE_MOE_TYPE``.
+        ``CORE_MOE_TYPES`` and ``CORE_ROUTERS`` pass whatever was imported. ``latent_dim``
+        must fit ``type`` and ``model.dim`` (``MoEConfig.validate_latent_dim``). A dense model
+        (``model.moe.num_experts = 0``) checks none of these. A MoMa run builds its experts
+        without the ``moe`` registry, so it refuses any ``type`` but ``CORE_MOE_TYPE``.
         ``__post_init__`` runs this, and ``validate`` again for a config changed after it was
         built.
 
         Raises:
-            ValueError: A name is not registered (the message lists those that are), or a
-                MoMa run names another MoE type.
+            ValueError: A name is not registered (the message lists those that are), a
+                MoMa run names another MoE type, or ``model.moe.latent_dim`` does not fit.
         """
         moe = self.model.moe
         if isinstance(self.vlm, MoMaConfig) and moe.type != CORE_MOE_TYPE:
@@ -348,8 +350,9 @@ class JobConfig:
             )
         if not self.model.is_moe:
             return
-        _refuse_unregistered("model.moe.type", moe.type, "moe", (CORE_MOE_TYPE,), "MoE layer")
+        _refuse_unregistered("model.moe.type", moe.type, "moe", CORE_MOE_TYPES, "MoE layer")
         _refuse_unregistered("model.moe.router", moe.router, "router", CORE_ROUTERS, "router")
+        moe.validate_latent_dim(self.model.dim)
 
     @property
     def images_per_document(self) -> int:

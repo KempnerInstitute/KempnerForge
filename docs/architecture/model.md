@@ -474,9 +474,12 @@ applies the GPT-2 / Llama convention:
 
 - 2-D parameters (`Linear` weights, `Embedding`) get
   `normal(0, config.init_std)` — default `0.02`.
-- Parameters whose name ends in `o_proj.weight` or `down_proj.weight` get
-  scaled by `1 / sqrt(2 * n_layers)`. Without this, the residual stream's
-  variance grows linearly with depth.
+- Parameters whose name ends in `o_proj.weight` or `down_proj.weight`, or
+  in `latent_up.weight` (a latent MoE layer's projection back to `dim`),
+  get scaled by `1 / sqrt(2 * n_layers)`. Without this, the residual
+  stream's variance grows linearly with depth. A latent layer's
+  `latent_down` keeps `init_std`, and its routed experts are drawn after
+  both projections (see [LatentMoE](../moe/latent-moe.md)).
 - Packed experts (`moe.packed_experts = true`) are drawn as the unpacked
   experts they stack: after the layer's router and shared expert, one
   expert at a time, each projection drawn in a linear layer's `(out, in)`

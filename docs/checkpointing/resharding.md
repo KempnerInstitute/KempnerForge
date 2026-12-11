@@ -196,6 +196,9 @@ checkpoint loads into an EP run. Packed experts under FSDP need torch
   round trip carries a model with a registered `model_type` or `moe.type`
   over as the built-in `Transformer` with the standard MoE layer, without
   the weights only the registered one has: `hf-to-dcp` refuses any other.
+  A latent MoE model (`moe.type = "latent"`) cannot take this route:
+  `dcp-to-hf` refuses it even with `--no-architecture-check` (see
+  [MoE](hf-conversion.md#moe)).
 - **Extra tensors** (`... holds N model tensors this run's model does
   not have, such as [...]`): the saver wrote tensors the loader's model
   lacks, as when the model has fewer layers, or a module or component
