@@ -512,7 +512,8 @@ def _architecture_problems(config: ModelConfig) -> list[str]:
         problems.append(
             f"model_type={config.model_type!r}: the export reads the checkpoint into the "
             "built-in Transformer, so weights only the model registered under that name has "
-            "are not exported"
+            "are not exported, and hf-to-dcp reads the export back with "
+            f"model_type = {CORE_MODEL_TYPE!r}"
         )
     if config.is_moe and config.moe.type != CORE_MOE_TYPE:
         problems.append(

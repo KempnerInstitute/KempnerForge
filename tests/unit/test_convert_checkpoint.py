@@ -1241,7 +1241,8 @@ class ScaledModel(Transformer):
 _REGISTERED_REFUSAL = (
     "Cannot export this model as Llama: model_type='scaled_model': the export reads the "
     "checkpoint into the built-in Transformer, so weights only the model registered under "
-    "that name has are not exported."
+    "that name has are not exported, and hf-to-dcp reads the export back with "
+    "model_type = 'transformer'."
 )
 
 
@@ -1282,6 +1283,7 @@ class TestRegisteredModelExport:
             )
 
         assert "model_type='scaled_model': the export reads the checkpoint" in caplog.text
+        assert "hf-to-dcp reads the export back with model_type = 'transformer'" in caplog.text
         exported = load_file(tmp_path / "hf" / "model.safetensors")
         assert len(exported) == len(Transformer(tiny_model_config).state_dict())
         assert not any("logit_scale" in name for name in exported)
