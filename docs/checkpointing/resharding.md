@@ -41,13 +41,13 @@ checkpoint on every rank, naming the tensors it lacks (see
 | `dp_shard` | yes | Any factor of the parameter shape |
 | `dp_replicate` | yes | With a `dp_shard` dimension it changes how many ranks hold each shard; without one, FSDP2 shards over it, so it reshards like `dp_shard` |
 | `tp` | yes | Heads must still divide evenly |
-| `ep` | yes | `num_experts` must still divide evenly; see [EP](#ep-every-expert-under-its-global-index) |
+| `ep` | yes | `moe.num_experts` must still divide evenly; see [EP](#ep-every-expert-under-its-global-index) |
 | World size | yes | Pure rebalance across fewer/more ranks |
 | **`pp` stage count** | **no** | Per-stage `pp{N}/` subdirs; changing `pp` reassigns layers and moves the embedding/output to different stages. The weights move by conversion, and a PP run loads a checkpoint saved without PP, optimizer state included; see [PP](#pp-the-one-special-case) |
 | Precision (bf16 → fp32) | yes | DCP upcasts on load |
 | Add a new parameter | no | Not in `.metadata` → `... lacks N model tensors this run loads`; see Missing tensors below |
 | Rename a parameter | no | Old name not in `.metadata` → error (or you patch the state dict keys before `load_state_dict`) |
-| MoE expert packing (`moe_packed_experts`) | no | Packed experts are saved as `up_w` and `down_w`, with `gate_w` for SwiGLU experts, and unpacked ones as `experts.{i}.*`, so neither checkpoint holds the other's names. The load refuses the other layout before it reads a tensor, naming the setting it was saved with. `dcp-to-hf` under that setting, then `hf-to-dcp` under the new one, carries the weights over with a fresh optimizer |
+| MoE expert packing (`moe.packed_experts`) | no | Packed experts are saved as `up_w` and `down_w`, with `gate_w` for SwiGLU experts, and unpacked ones as `experts.{i}.*`, so neither checkpoint holds the other's names. The load refuses the other layout before it reads a tensor, naming the setting it was saved with. `dcp-to-hf` under that setting, then `hf-to-dcp` under the new one, carries the weights over with a fresh optimizer |
 
 `tests/unit/test_checkpoint_resharding.py` checks the `dp_shard`,
 `dp_replicate`, `tp` and world size rows on CPU gloo ranks. A run trains
@@ -345,6 +345,13 @@ batch size, or a mixture checkpoint saved before mixtures used one
 global order, the data restarts from its first sample, with a warning.
 Without that last flag the resume stops instead, naming the saved and
 current world sizes.
+
+The larger `train.max_steps` takes effect from step 5001, the first
+resumed step: the scheduler continues from step 5000 with the saved base
+LR, and the schedule's shape comes from the resumed config, so the cosine
+decay of `7b.toml` now runs to step 20000. Step 5001 trains at about
+2.82e-4, where the 5000-step schedule had decayed to its floor of 3.0e-5,
+and rank 0 warns with both LRs.
 
 The other thing that changes is the effective batch size: 4× the DP
 ranks means 4× the batch per step. Adjust `grad_accum_steps` downward

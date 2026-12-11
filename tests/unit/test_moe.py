@@ -15,7 +15,13 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
 from kempnerforge.config.registry import registry
-from kempnerforge.config.schema import DistributedConfig, JobConfig, ModelConfig, TrainConfig
+from kempnerforge.config.schema import (
+    DistributedConfig,
+    JobConfig,
+    ModelConfig,
+    MoEConfig,
+    TrainConfig,
+)
 from kempnerforge.distributed.parallel import apply_fsdp2
 from kempnerforge.model.mlp import StandardMLP, SwiGLUMLP, build_mlp
 from kempnerforge.model.moe import MoEMLP, build_moe
@@ -141,20 +147,20 @@ _SMALL = dict(dim=128, n_layers=4, n_heads=4, vocab_size=1000, max_seq_len=64)
 
 class TestMoETransformer:
     def test_block_dense_unchanged(self):
-        """TransformerBlock with num_experts=0 builds SwiGLUMLP (existing behavior)."""
+        """TransformerBlock with moe.num_experts=0 builds SwiGLUMLP (existing behavior)."""
         config = ModelConfig(**_SMALL)
         block = TransformerBlock(config, layer_idx=0)
         assert isinstance(block.mlp, SwiGLUMLP)
 
     def test_block_moe(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
         block = TransformerBlock(config, layer_idx=0)
         assert isinstance(block.mlp, MoEMLP)
         assert block.mlp.num_experts == 4
 
     def test_moe_frequency(self):
-        """moe_frequency=2: layers 1,3 → MoE, layers 0,2 → dense (4 layers total)."""
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_frequency=2)
+        """moe.frequency=2: layers 1,3 → MoE, layers 0,2 → dense (4 layers total)."""
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, frequency=2))
         model = Transformer(config)
         for name, layer in model.layers.items():
             idx = int(name)
@@ -164,7 +170,7 @@ class TestMoETransformer:
                 assert isinstance(layer.mlp, SwiGLUMLP), f"layer {idx} should be dense"
 
     def test_moe_forward_shape(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
         model = Transformer(config).to(DEVICE)
         tokens = torch.randint(0, 1000, (2, 32), device=DEVICE)
         with torch.no_grad():
@@ -172,7 +178,7 @@ class TestMoETransformer:
         assert out.shape == (2, 32, 1000)
 
     def test_get_moe_aux_loss(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
         model = Transformer(config).to(DEVICE)
         tokens = torch.randint(0, 1000, (2, 32), device=DEVICE)
         with torch.no_grad():
@@ -190,7 +196,7 @@ class TestMoETransformer:
         assert model.get_moe_aux_loss().item() == 0.0
 
     def test_get_moe_router_z_loss(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
         model = Transformer(config).to(DEVICE)
         tokens = torch.randint(0, 1000, (2, 32), device=DEVICE)
         with torch.no_grad():
@@ -209,12 +215,12 @@ class TestMoETransformer:
 
     def test_z_loss_not_in_state_dict(self):
         """z_loss is a transient attribute (like aux_loss), not a checkpointed buffer."""
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
         model = Transformer(config)
         assert not any("z_loss" in k for k in model.state_dict())
 
     def test_get_expert_counts(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
         model = Transformer(config).to(DEVICE)
         tokens = torch.randint(0, 1000, (2, 32), device=DEVICE)
         with torch.no_grad():
@@ -234,7 +240,7 @@ class TestMoETransformer:
         assert model.get_expert_counts() == {}
 
     def test_moe_backward_all_grads(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
         model = Transformer(config).to(DEVICE)
         tokens = torch.randint(0, 1000, (2, 32), device=DEVICE)
         logits = model(tokens)
@@ -251,9 +257,9 @@ class TestMoETransformer:
         assert actual == config.num_params_estimate
 
     def test_finegrained_experts_built_smaller(self):
-        """moe_expert_ffn_multiplier=0.5 -> experts have F/2 hidden; dense layers unchanged."""
+        """moe.expert_ffn_multiplier=0.5 -> experts have F/2 hidden; dense layers unchanged."""
         config = ModelConfig(
-            **_SMALL, num_experts=4, moe_top_k=2, moe_frequency=2, moe_expert_ffn_multiplier=0.5
+            **_SMALL, moe=MoEConfig(num_experts=4, top_k=2, frequency=2, expert_ffn_multiplier=0.5)
         )
         f = config.computed_ffn_hidden_dim
         model = Transformer(config)
@@ -265,7 +271,9 @@ class TestMoETransformer:
 
     def test_finegrained_param_count_matches(self):
         """num_params_estimate matches actual params for a fine-grained MoE model."""
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_expert_ffn_multiplier=0.5)
+        config = ModelConfig(
+            **_SMALL, moe=MoEConfig(num_experts=4, top_k=2, expert_ffn_multiplier=0.5)
+        )
         model = Transformer(config)
         actual = sum(p.numel() for p in model.parameters())
         assert actual == config.num_params_estimate
@@ -374,7 +382,7 @@ class TestSigmoidMoEIntegration:
         assert moe.router.gate.weight.grad is not None
 
     def test_sigmoid_transformer_forward(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_router="sigmoid_topk")
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, router="sigmoid_topk"))
         model = Transformer(config).to(DEVICE)
         tokens = torch.randint(0, 1000, (2, 32), device=DEVICE)
         with torch.no_grad():
@@ -382,7 +390,7 @@ class TestSigmoidMoEIntegration:
         assert out.shape == (2, 32, 1000)
 
     def test_sigmoid_aux_loss_zero_in_transformer(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_router="sigmoid_topk")
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, router="sigmoid_topk"))
         model = Transformer(config).to(DEVICE)
         tokens = torch.randint(0, 1000, (2, 32), device=DEVICE)
         with torch.no_grad():
@@ -392,7 +400,7 @@ class TestSigmoidMoEIntegration:
     def test_config_switch_router_type(self):
         """Same architecture, different router — both produce valid forward."""
         for router in ["softmax_topk", "sigmoid_topk"]:
-            config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_router=router)
+            config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, router=router))
             model = Transformer(config).to(DEVICE)
             tokens = torch.randint(0, 1000, (2, 32), device=DEVICE)
             with torch.no_grad():
@@ -431,7 +439,7 @@ class TestSharedExperts:
             assert p.grad.abs().sum() > 0
 
     def test_shared_expert_config(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_shared_experts=1)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, shared_experts=1))
         model = Transformer(config).to(DEVICE)
         layer = model.layers["0"]
         assert isinstance(layer.mlp, MoEMLP)
@@ -439,8 +447,12 @@ class TestSharedExperts:
 
     def test_shared_expert_param_count(self):
         """Shared expert adds one extra MLP worth of parameters per MoE layer."""
-        config_no_shared = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_shared_experts=0)
-        config_shared = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_shared_experts=1)
+        config_no_shared = ModelConfig(
+            **_SMALL, moe=MoEConfig(num_experts=4, top_k=2, shared_experts=0)
+        )
+        config_shared = ModelConfig(
+            **_SMALL, moe=MoEConfig(num_experts=4, top_k=2, shared_experts=1)
+        )
         assert config_shared.num_params_estimate > config_no_shared.num_params_estimate
 
     def test_deepseek_style_config_forward(self):
@@ -451,11 +463,13 @@ class TestSharedExperts:
             n_heads=4,
             vocab_size=1000,
             max_seq_len=64,
-            num_experts=16,
-            moe_top_k=2,
-            moe_router="sigmoid_topk",
-            moe_shared_experts=1,
-            moe_aux_loss_weight=0.0,
+            moe=MoEConfig(
+                num_experts=16,
+                top_k=2,
+                router="sigmoid_topk",
+                shared_experts=1,
+                aux_loss_weight=0.0,
+            ),
         )
         model = Transformer(config).to(DEVICE)
         tokens = torch.randint(0, 1000, (2, 32), device=DEVICE)
@@ -510,10 +524,9 @@ class TestSharedExperts:
         """num_params_estimate counts the parameters a model with N shared experts builds."""
         config = ModelConfig(
             **_SMALL,
-            num_experts=4,
-            moe_top_k=2,
-            moe_shared_experts=n,
-            moe_expert_ffn_multiplier=multiplier,
+            moe=MoEConfig(
+                num_experts=4, top_k=2, shared_experts=n, expert_ffn_multiplier=multiplier
+            ),
         )
         model = Transformer(config)
         assert sum(p.numel() for p in model.parameters()) == config.num_params_estimate
@@ -574,13 +587,12 @@ class TestEPConfig:
                 n_heads=2,
                 vocab_size=100,
                 max_seq_len=32,
-                num_experts=5,
-                moe_top_k=2,
+                moe=MoEConfig(num_experts=5, top_k=2),
             ),
             train=TrainConfig(seq_len=32),
             distributed=DistributedConfig(ep=2),
         )
-        with pytest.raises(ValueError, match="num_experts.*must be divisible by ep"):
+        with pytest.raises(ValueError, match=r"moe\.num_experts.*must be divisible by ep"):
             config.validate(world_size=2)
 
     def test_ep_valid_moe_config(self):
@@ -591,8 +603,7 @@ class TestEPConfig:
                 n_heads=2,
                 vocab_size=100,
                 max_seq_len=32,
-                num_experts=4,
-                moe_top_k=2,
+                moe=MoEConfig(num_experts=4, top_k=2),
             ),
             train=TrainConfig(seq_len=32),
             distributed=DistributedConfig(ep=2),
@@ -817,6 +828,79 @@ class TestGroupedPathBf16:
         monkeypatch.setattr(moe_mod, "_HAS_GROUPED_MM", False)
         sequential = moe(x)
         torch.testing.assert_close(grouped, sequential, atol=2e-2, rtol=2e-2)
+
+
+class TestGroupedGemmDims:
+    @staticmethod
+    def _config(dim, packed=False, n_layers=1, frequency=1):
+        heads = {"n_heads": 2} if dim % 4 == 0 else {"n_heads": 4, "head_dim_override": 8}
+        moe = MoEConfig(num_experts=4, top_k=2, frequency=frequency, packed_experts=packed)
+        return ModelConfig(
+            dim=dim, n_layers=n_layers, vocab_size=64, max_seq_len=16, moe=moe, **heads
+        )
+
+    @staticmethod
+    def _refused(config, dtype):
+        try:
+            config.check_grouped_mm_dims(dtype, "test")
+        except ValueError:
+            return True
+        return False
+
+    @staticmethod
+    def _model_runs(config, dtype):
+        torch.manual_seed(0)
+        model = Transformer(config).to(dtype)
+        try:
+            model(torch.randint(0, 64, (2, 8))).float().sum().backward()
+        except RuntimeError as error:
+            assert "multiple of 16 bytes" in str(error)
+            return False
+        return True
+
+    @pytest.mark.parametrize("packed", [False, True], ids=["modules", "packed"])
+    @pytest.mark.parametrize(
+        "dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"]
+    )
+    @pytest.mark.parametrize("dim", [8, 12, 20, 36, 37, 40, 64, 100])
+    def test_refuses_exactly_the_dims_the_model_fails_at(self, dim, dtype, packed):
+        from kempnerforge.model.moe import _HAS_GROUPED_MM
+
+        if not _HAS_GROUPED_MM:
+            pytest.skip("torch._grouped_mm not available")
+
+        config = self._config(dim, packed)
+        assert self._refused(config, dtype) is not self._model_runs(config, dtype)
+
+    @pytest.mark.parametrize(
+        ("n_layers", "frequency"),
+        [(1, 2), (2, 2), (3, 4), (4, 2)],
+        ids=["1-2", "2-2", "3-4", "4-2"],
+    )
+    @pytest.mark.parametrize("dim", [36, 40])
+    def test_refuses_only_a_model_with_an_moe_layer(self, dim, n_layers, frequency):
+        from kempnerforge.model.moe import _HAS_GROUPED_MM
+
+        if not _HAS_GROUPED_MM:
+            pytest.skip("torch._grouped_mm not available")
+
+        config = self._config(dim, n_layers=n_layers, frequency=frequency)
+        refused = self._refused(config, torch.bfloat16)
+        assert refused is not self._model_runs(config, torch.bfloat16)
+        assert refused is (dim % 8 != 0 and n_layers >= frequency)
+
+    @pytest.mark.parametrize(
+        "dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"]
+    )
+    def test_a_dense_model_is_never_refused(self, dtype):
+        ModelConfig(dim=36, n_heads=2).check_grouped_mm_dims(dtype, "test")
+
+    def test_a_model_a_plugin_registers_is_never_refused(self):
+        config = ModelConfig(
+            dim=36, n_heads=2, model_type="plugin_model", moe=MoEConfig(num_experts=4, top_k=2)
+        )
+        assert not config.builds_core_moe_layers
+        config.check_grouped_mm_dims(torch.bfloat16, "test")
 
 
 class TestCapacityFactor:
@@ -1045,7 +1129,7 @@ class TestGradientScaling:
 class TestSetMoeStep:
     def test_set_moe_step_propagates(self):
         """set_moe_step propagates step to all sigmoid routers."""
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_router="sigmoid_topk")
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, router="sigmoid_topk"))
         model = Transformer(config)
         model.set_moe_step(42, 1000)
         for layer in model.layers.values():
@@ -1054,7 +1138,7 @@ class TestSetMoeStep:
 
     def test_set_moe_step_noop_for_softmax(self):
         """set_moe_step is a no-op for softmax routers (no set_step method needed)."""
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_router="softmax_topk")
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, router="softmax_topk"))
         model = Transformer(config)
         model.set_moe_step(42, 1000)
 
@@ -1067,23 +1151,27 @@ class TestSetMoeStep:
 
 class TestMoESigmoidConfigValidation:
     def test_sequence_aux_loss_negative_rejected(self):
-        with pytest.raises(ValueError, match="moe_sequence_aux_loss_weight must be non-negative"):
-            ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_sequence_aux_loss_weight=-0.1)
+        with pytest.raises(ValueError, match=r"moe\.sequence_aux_loss_weight must be non-negative"):
+            ModelConfig(
+                **_SMALL, moe=MoEConfig(num_experts=4, top_k=2, sequence_aux_loss_weight=-0.1)
+            )
 
     def test_bias_schedule_unknown_rejected(self):
-        with pytest.raises(ValueError, match="Unknown moe_bias_schedule"):
-            ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_bias_schedule="unknown")
+        with pytest.raises(ValueError, match=r"Unknown moe\.bias_schedule"):
+            ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, bias_schedule="unknown"))
 
     def test_valid_bias_schedules_accepted(self):
         for schedule in ("constant", "cosine_decay", "linear_warmup"):
-            config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_bias_schedule=schedule)
-            assert config.moe_bias_schedule == schedule
+            config = ModelConfig(
+                **_SMALL, moe=MoEConfig(num_experts=4, top_k=2, bias_schedule=schedule)
+            )
+            assert config.moe.bias_schedule == schedule
 
     def test_new_fields_default_values(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2)
-        assert config.moe_sequence_aux_loss_weight == 0.0
-        assert config.moe_gradient_scale is False
-        assert config.moe_bias_schedule == "constant"
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
+        assert config.moe.sequence_aux_loss_weight == 0.0
+        assert config.moe.gradient_scale is False
+        assert config.moe.bias_schedule == "constant"
 
     def test_build_moe_with_all_sigmoid_features(self):
         """Build MoE with sigmoid router + gradient scaling + aux loss."""
@@ -1106,12 +1194,14 @@ class TestMoESigmoidConfigValidation:
         """Full transformer forward with sigmoid router + gradient scaling + aux loss."""
         config = ModelConfig(
             **_SMALL,
-            num_experts=4,
-            moe_top_k=2,
-            moe_router="sigmoid_topk",
-            moe_gradient_scale=True,
-            moe_sequence_aux_loss_weight=0.01,
-            moe_bias_schedule="cosine_decay",
+            moe=MoEConfig(
+                num_experts=4,
+                top_k=2,
+                router="sigmoid_topk",
+                gradient_scale=True,
+                sequence_aux_loss_weight=0.01,
+                bias_schedule="cosine_decay",
+            ),
         )
         model = Transformer(config).to(DEVICE)
         model.train()
@@ -1133,8 +1223,8 @@ class TestPackedExperts:
     """Phase 17a: packed expert weight storage in MoEMLP."""
 
     def test_config_default_is_false(self):
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2)
-        assert config.moe_packed_experts is False
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
+        assert config.moe.packed_experts is False
 
     def test_disabled_by_default_no_packed_attrs(self):
         moe = build_moe(dim=64, hidden_dim=128, num_experts=4, top_k=2)
@@ -1220,9 +1310,7 @@ class TestPackedExperts:
     def test_transformer_propagates_packed_flag(self):
         config = ModelConfig(
             **_SMALL,
-            num_experts=4,
-            moe_top_k=2,
-            moe_packed_experts=True,
+            moe=MoEConfig(num_experts=4, top_k=2, packed_experts=True),
         )
         model = Transformer(config)
         moe_layers = [m for m in model.modules() if isinstance(m, MoEMLP)]
@@ -1398,7 +1486,7 @@ class TestPackedExperts:
 
     def test_transformer_forward_backward_packed(self):
         """End-to-end Transformer forward + backward uses packed params exclusively."""
-        config = ModelConfig(**_SMALL, num_experts=4, moe_top_k=2, moe_packed_experts=True)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, packed_experts=True))
         model = Transformer(config)
         tokens = torch.randint(0, _SMALL["vocab_size"], (2, 16))
 
@@ -1494,10 +1582,7 @@ def _fsdp2_backward(
                 n_heads=4,
                 vocab_size=128,
                 max_seq_len=16,
-                num_experts=8,
-                moe_top_k=1,
-                moe_router=router,
-                moe_packed_experts=packed,
+                moe=MoEConfig(num_experts=8, top_k=1, router=router, packed_experts=packed),
             )
             model = Transformer(config)
             apply_fsdp2(model, mesh, mp_policy=fp32)

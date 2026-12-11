@@ -23,7 +23,13 @@ from kempnerforge.config.checkpoint import AsyncCheckpointMode
 from kempnerforge.config.distributed import PipelineSchedule
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import load_config
-from kempnerforge.config.model import CORE_MLP_KEY_ACTIVATIONS, Activation, ModelConfig, NormType
+from kempnerforge.config.model import (
+    CORE_MLP_KEY_ACTIVATIONS,
+    Activation,
+    ModelConfig,
+    MoEConfig,
+    NormType,
+)
 from kempnerforge.config.registry import registry
 from kempnerforge.config.scheduler import SchedulerType
 from kempnerforge.config.training import ActivationCheckpointing
@@ -282,22 +288,23 @@ class TestCoreMlpKeys:
 
 class TestPluginMlpInMoE:
     """MoE experts compute core's SwiGLU or standard MLP from their weights, so a plugin's MLP
-    is rejected with ``num_experts > 0``. MoMa's experts run each expert module as it is."""
+    is rejected with ``moe.num_experts > 0``. MoMa's experts run each expert module as it is."""
 
     @pytest.mark.parametrize("route", ["toml", "cli"])
     def test_rejected_with_moe(self, tmp_path, write_plugin, route):
         module = write_plugin(f"kf250_moe_{route}")
-        model = {**TINY_MODEL, "activation": f"{module}_mlp", "num_experts": 2, "moe_top_k": 1}
+        model = {**TINY_MODEL, "activation": f"{module}_mlp"}
+        experts = {"num_experts": 2, "top_k": 1}
         with pytest.raises(ValueError) as excinfo:
-            _load(tmp_path, route, module, {"model": model})
+            _load(tmp_path, route, module, {"model": model, "model.moe": experts})
         assert str(excinfo.value).startswith(
             f"activation='{module}_mlp' selects a plugin-registered MLP, which MoE experts "
-            "do not support (num_experts=2)"
+            "do not support (moe.num_experts=2)"
         )
 
     @pytest.mark.parametrize(
         ("override", "activation", "num_experts"),
-        [("--model.num_experts=0", None, 0), ("--model.activation=silu", Activation.silu, 2)],
+        [("--model.moe.num_experts=0", None, 0), ("--model.activation=silu", Activation.silu, 2)],
     )
     def test_an_override_that_drops_one_of_the_pair_loads(
         self, tmp_path, write_plugin, override, activation, num_experts
@@ -308,10 +315,10 @@ class TestPluginMlpInMoE:
         path = tmp_path / "job.toml"
         path.write_text(
             f'plugins = ["{module}"]\n[model]\nactivation = "{module}_mlp"\n'
-            "num_experts = 2\nmoe_top_k = 1\n"
+            "[model.moe]\nnum_experts = 2\ntop_k = 1\n"
         )
         model = load_config(str(path), cli_args=[override]).model
-        assert (model.activation, model.num_experts) == (
+        assert (model.activation, model.moe.num_experts) == (
             activation or f"{module}_mlp",
             num_experts,
         )
@@ -321,26 +328,28 @@ class TestPluginMlpInMoE:
         path = tmp_path / "job.toml"
         path.write_text(f'plugins = ["{module}"]\n[model]\nactivation = "{module}_mlp"\n')
         with pytest.raises(ValueError) as excinfo:
-            load_config(str(path), cli_args=["--model.num_experts=2", "--model.moe_top_k=1"])
+            load_config(str(path), cli_args=["--model.moe.num_experts=2", "--model.moe.top_k=1"])
         assert str(excinfo.value).startswith(
             f"activation='{module}_mlp' selects a plugin-registered MLP, which MoE experts "
-            "do not support (num_experts=2)"
+            "do not support (moe.num_experts=2)"
         )
 
     def test_rejected_with_moe_when_the_config_is_built_directly(self):
         with pytest.raises(ValueError, match="^activation='kf250_direct' selects a plugin"):
-            ModelConfig(**TINY_MODEL, activation="kf250_direct", num_experts=2, moe_top_k=1)
+            ModelConfig(
+                **TINY_MODEL, activation="kf250_direct", moe=MoEConfig(num_experts=2, top_k=1)
+            )
 
     def test_rejected_for_mot_with_moe(self, write_plugin):
-        """MoT builds an MoE layer per modality when ``num_experts > 0``."""
+        """MoT builds an MoE layer per modality when ``moe.num_experts > 0``."""
         module = write_plugin("kf250_mot")
         args = [f'--plugins=["{module}"]', f"--model.activation={module}_mlp"]
-        args += ["--model.num_experts=2", "--vlm.arch=mot", "--vision_encoder.type=random"]
+        args += ["--model.moe.num_experts=2", "--vlm.arch=mot", "--vision_encoder.type=random"]
         with pytest.raises(ValueError, match="which MoE experts do not support"):
             load_config(cli_args=args)
 
     def test_moma_experts_run_a_plugin_mlp_as_it_is(self, write_plugin):
-        """MoMa keeps ``num_experts = 0``, and each of its expert-choice experts calls its own
+        """MoMa keeps ``moe.num_experts = 0``, and each of its expert-choice experts calls its own
         module, so a plugin MLP loads and computes its own forward, in fp32 and bf16."""
         module = write_plugin("kf250_moma")
         args = [f'--plugins=["{module}"]', f"--model.activation={module}_mlp"]

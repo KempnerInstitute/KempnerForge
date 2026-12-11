@@ -216,7 +216,7 @@ and for every arch while SequenceParallel is on:
 |------------|------------------------------------------------|-----------------------------------------------|
 | `mot` | Rejected: the build fails with a `KeyError` | Rejected: nothing is sharded |
 | `joint_decoder` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains |
-| `moma` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains with tied embeddings (MoMa keeps `model.num_experts = 0`), with the expert hidden dim divisible by `tp` |
+| `moma` | Rejected: the first forward fails where the image prefix joins the token embeddings | Trains with tied embeddings (MoMa keeps `model.moe.num_experts = 0`), with the expert hidden dim divisible by `tp` |
 | `cross_attention` | Rejected: the cross-attention blocks have no SequenceParallel plan | Trains, with both cross-attention head counts and the MLP hidden dim divisible by `tp` |
 | A plugin's arch | Rejected | Rejected until its config class turns `supports_tensor_parallel` on |
 

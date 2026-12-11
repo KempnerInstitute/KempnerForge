@@ -41,7 +41,9 @@ class KVCache:
 
     Stores key and value tensors for all previous positions, enabling
     incremental decoding without recomputing attention over the full sequence.
-    Keys are stored after RoPE application but before GQA expansion.
+    Keys are stored after RoPE application but before GQA expansion. A model
+    with ``model.sliding_window`` can decode with ``SlidingWindowKVCache``
+    instead, which holds only the last ``sliding_window`` keys.
     """
 
     def __init__(
@@ -79,10 +81,180 @@ class KVCache:
         self.seq_len = end
         return self.k[:, :, :end], self.v[:, :, :end]
 
+    def keys_for(self, new_len: int) -> int:
+        """Number of keys ``update`` returns when ``new_len`` keys are appended: all of them."""
+        return self.seq_len + new_len
+
     def keep_rows(self, rows: torch.Tensor) -> None:
         """Keep only the batch rows ``rows``, in that order, e.g. to drop finished sequences."""
         self.k = self.k[rows]
         self.v = self.v[rows]
+
+
+class SlidingWindowKVCache:
+    """KV cache of ``sliding_window`` slots, for decoding a model with ``model.sliding_window``.
+
+    Under a window of ``W`` keys an appended token sees at most the last ``W`` keys
+    ``valid_keys`` keeps, its own included, so this cache holds only those: per row,
+    the last ``W`` keys kept so far, oldest first, after empty slots until ``W`` are
+    kept. Its memory is ``W`` slots per layer at any sequence length, where ``KVCache``
+    holds every position up to its ``max_seq_len``.
+
+    ``update`` returns the held keys the appended tokens can see, then the appended
+    keys, and keeps the last ``W`` kept keys among them. So each append copies the held
+    keys it returns and then the ``W`` it keeps, up to ``2W`` keys and as many values.
+    ``Transformer.forward`` builds the mask over the keys ``update`` returns and tells
+    each cache which appended keys ``valid_keys`` keeps (``plan_update``), so decoding
+    gives a ``KVCache``'s logits to float tolerance. Keys are stored after RoPE and
+    before GQA expansion, as in ``KVCache``.
+
+    Attributes:
+        k: Keys, shape ``(batch, n_kv_heads, sliding_window, head_dim)``.
+        v: Values, same shape as ``k``.
+        positions: Index of each slot's key among the keys appended so far, shape
+            ``(batch, sliding_window)``; ``-1`` marks an empty slot. It is not the
+            key's RoPE position when ``position_ids`` are passed.
+        seq_len: Keys appended so far, as in ``KVCache``: the number of earlier keys
+            ``valid_keys`` covers, and the next token's RoPE position when no
+            ``position_ids`` are passed.
+    """
+
+    def __init__(
+        self,
+        batch_size: int,
+        sliding_window: int,
+        n_kv_heads: int,
+        head_dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        if sliding_window < 1:
+            raise ValueError(f"sliding_window must be a positive int, got {sliding_window}")
+        self.sliding_window = sliding_window
+        self.k = torch.zeros(
+            batch_size, n_kv_heads, sliding_window, head_dim, dtype=dtype, device=device
+        )
+        self.v = torch.zeros(
+            batch_size, n_kv_heads, sliding_window, head_dim, dtype=dtype, device=device
+        )
+        self.positions = torch.full(
+            (batch_size, sliding_window), -1, dtype=torch.long, device=device
+        )
+        self.seq_len = 0
+        self._kept_every_key = True
+        self._keep: torch.Tensor | None = None
+
+    def _held(self, keep_all: bool) -> int:
+        """Number of held keys the next append can see, the newest ones.
+
+        When every appended key is kept, an appended token sees at most ``W - 1`` earlier
+        keys, so the oldest slot is left out and a single appended token sees exactly the
+        keys it attends to. A token whose own key is skipped sees ``W`` earlier keys.
+        """
+        return min(self.seq_len, self.sliding_window - keep_all)
+
+    def keys_for(self, new_len: int) -> int:
+        """Number of keys ``update`` returns when ``new_len`` keys are appended."""
+        return self._held(self._keep is None) + new_len
+
+    def plan_update(self, keep: torch.Tensor | None) -> torch.Tensor | None:
+        """Set which keys the next ``update`` appends are kept.
+
+        Args:
+            keep: Bool ``(batch, new_len)`` over the keys the next ``update``
+                appends, ``True`` = keep, from ``valid_keys``; ``None`` keeps them all.
+
+        Returns:
+            Bool ``(batch, keys_for(new_len))`` over the keys the next ``update``
+            returns, ``True`` = attend, or ``None`` when ``keep`` is ``None``, as
+            every key it returns is then kept.
+        """
+        self._keep = keep
+        if keep is None:
+            return None
+        held = self.positions[:, self.sliding_window - self._held(False) :]
+        return torch.cat([held >= 0, keep], dim=1)
+
+    def check_valid_keys(self, valid_keys: torch.Tensor | None) -> None:
+        """Refuse ``valid_keys`` that keep other earlier keys than this cache holds.
+
+        The cache holds the last ``W`` keys kept when they were appended. A forward
+        whose ``valid_keys`` keeps another set among the last ``W`` it keeps of the
+        earlier keys would need a key the cache dropped, so it is refused. A forward
+        without ``valid_keys`` keeps every earlier key.
+
+        Args:
+            valid_keys: Bool ``(batch, seq_len + new_len)``, as ``Transformer.forward``
+                takes it, or ``None``.
+
+        Raises:
+            ValueError: If the last ``W`` keys ``valid_keys`` keeps before this
+                forward are not the keys the cache holds.
+        """
+        if self.seq_len == 0 or (valid_keys is None and self._kept_every_key):
+            return
+        batch, device = self.positions.shape[0], self.positions.device
+        earlier = (
+            torch.ones(batch, self.seq_len, dtype=torch.bool, device=device)
+            if valid_keys is None
+            else valid_keys[:, : self.seq_len]
+        )
+        order = earlier.cumsum(dim=1)
+        expected = earlier & (order > order[:, -1:] - self.sliding_window)
+        slots = torch.where(self.positions >= 0, self.positions, self.seq_len)
+        held = torch.zeros(batch, self.seq_len + 1, dtype=torch.bool, device=device)
+        held = held.scatter_(1, slots, True)[:, : self.seq_len]
+        if not torch.equal(held, expected):
+            raise ValueError(
+                f"valid_keys keeps other keys of earlier forwards than this "
+                f"SlidingWindowKVCache holds: it holds only the last {self.sliding_window} "
+                "keys kept when they were appended, so valid_keys must keep the same earlier "
+                "keys at every forward, and a forward without valid_keys keeps every key. Pass "
+                "valid_keys from the prefill on, or decode with a KVCache."
+            )
+
+    def update(self, k_new: torch.Tensor, v_new: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Append new key/value entries; return the held ones they can see, then the new ones.
+
+        Keeps the last ``sliding_window`` of the returned keys that are kept: every
+        appended key, or those ``plan_update`` marked for this call.
+
+        Args:
+            k_new: New keys, shape (batch, n_kv_heads, new_len, head_dim).
+            v_new: New values, shape (batch, n_kv_heads, new_len, head_dim).
+
+        Returns:
+            Tuple of (keys, values), each
+            (batch, n_kv_heads, keys_for(new_len), head_dim), oldest first.
+        """
+        keep, self._keep = self._keep, None
+        batch, _, new_len, _ = k_new.shape
+        window, device = self.sliding_window, self.positions.device
+        held = self._held(keep is None)
+        start = window - held
+        keys = torch.cat([self.k[:, :, start:], k_new.to(self.k.dtype)], dim=2)
+        values = torch.cat([self.v[:, :, start:], v_new.to(self.v.dtype)], dim=2)
+        appended = torch.arange(self.seq_len, self.seq_len + new_len, device=device)
+        positions = torch.cat([self.positions[:, start:], appended.expand(batch, -1)], dim=1)
+        kept = positions >= 0
+        if keep is not None:
+            kept[:, held:] = keep
+            self._kept_every_key = False
+        order = kept.cumsum(dim=1)
+        rank = order[:, -1:] - window + 1 + torch.arange(window, device=device)
+        source = torch.searchsorted(order, rank.clamp(min=1)).clamp(max=order.shape[1] - 1)
+        index = source[:, None, :, None].expand(-1, self.k.shape[1], -1, self.k.shape[3])
+        self.k = keys.gather(2, index)
+        self.v = values.gather(2, index)
+        self.positions = torch.where(rank >= 1, positions.gather(1, source), -1)
+        self.seq_len += new_len
+        return keys, values
+
+    def keep_rows(self, rows: torch.Tensor) -> None:
+        """Keep only the batch rows ``rows``, in that order, e.g. to drop finished sequences."""
+        self.k = self.k[rows]
+        self.v = self.v[rows]
+        self.positions = self.positions[rows]
 
 
 class Attention(nn.Module):
@@ -132,7 +304,7 @@ class Attention(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         *,
-        kv_cache: KVCache | None = None,
+        kv_cache: KVCache | SlidingWindowKVCache | None = None,
         attn_mask: torch.Tensor | BlockMask | None = None,
     ) -> torch.Tensor:
         """Forward pass.
@@ -152,38 +324,54 @@ class Attention(nn.Module):
             rope_sin: RoPE sine frequencies, same shape as ``rope_cos``.
             kv_cache: Optional KV cache for incremental generation. The tokens
                 of this forward are appended to it, and without ``attn_mask``
-                each attends to every cached key and to the appended keys up
-                to its own position.
+                each attends to every key ``kv_cache.update`` returns before
+                them and to the appended keys up to its own position. A
+                ``SlidingWindowKVCache`` returns only the keys it holds, so an
+                append whose keys outnumber its window needs ``attn_mask``.
             attn_mask: The mask from
                 ``kempnerforge.model.masking.build_attention_mask``: a
                 FlexAttention ``BlockMask``, a dense bool tensor broadcastable
                 to (batch, n_heads, seq_len, seq_len) where ``True`` = attend,
                 or ``None`` for plain causal attention. With ``kv_cache`` its
-                key axis covers the cached keys and the appended ones, so a
-                ``BlockMask``, which is square, needs an empty cache.
+                key axis covers the keys ``kv_cache.update`` returns, the
+                cached ones and the appended ones, so a ``BlockMask``, which is
+                square, needs a cache that returns no cached key.
 
         Returns:
             Output tensor of shape (batch, seq_len, dim).
 
         Raises:
             ValueError: If ``attn_mask``'s key axis does not cover the keys
-                ``kv_cache`` holds after this forward, or a dense ``attn_mask``
-                comes with ``sdpa_backend="flash"`` on CUDA.
+                ``kv_cache`` returns in this forward, a ``SlidingWindowKVCache``
+                returns more keys than its window without ``attn_mask``, or a
+                dense ``attn_mask`` comes with ``sdpa_backend="flash"`` on CUDA.
             NotImplementedError: If ``capture_attention_weights`` is set and
                 ``attn_mask`` is a ``BlockMask``.
         """
         if kv_cache is not None and attn_mask is not None:
-            keys = kv_cache.seq_len + x.shape[1]
+            keys = kv_cache.keys_for(x.shape[1])
             if isinstance(attn_mask, BlockMask):
-                mask_keys = attn_mask.seq_lengths[1] if kv_cache.seq_len == 0 else -1
+                mask_keys = attn_mask.seq_lengths[1] if keys == x.shape[1] else -1
             else:
                 mask_keys = attn_mask.shape[-1] if attn_mask.dim() == 4 else -1
             if mask_keys != keys:
                 raise ValueError(
                     f"attn_mask cannot be combined with kv_cache unless it is a "
                     f"(batch, 1, seq_len, cached + seq_len) mask over the {keys} keys "
-                    "after this forward, or a BlockMask on an empty cache"
+                    "the cache returns in this forward, or a BlockMask on a cache that "
+                    "returns no cached key"
                 )
+        if (
+            isinstance(kv_cache, SlidingWindowKVCache)
+            and attn_mask is None
+            and kv_cache.keys_for(x.shape[1]) > kv_cache.sliding_window
+        ):
+            raise ValueError(
+                f"A SlidingWindowKVCache of {kv_cache.sliding_window} slots returns "
+                f"{kv_cache.keys_for(x.shape[1])} keys in this forward, more than its window, "
+                "so it needs the window's attn_mask, as Transformer.forward builds it with "
+                "kempnerforge.model.masking.build_cached_attention_mask"
+            )
         if (
             isinstance(attn_mask, torch.Tensor)
             and not self.capture_attention_weights
@@ -278,7 +466,7 @@ class Attention(nn.Module):
         v: torch.Tensor,
         seq_len: int,
         attn_mask: torch.Tensor | None,
-        kv_cache: KVCache | None,
+        kv_cache: KVCache | SlidingWindowKVCache | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute attention output and weights manually (for analysis).
 
@@ -293,9 +481,10 @@ class Attention(nn.Module):
             seq_len: Query length.
             attn_mask: Dense bool mask where ``True`` = attend, or ``None`` for
                 plain causal attention.
-            kv_cache: The cache in use. Every query attends to the keys cached
-                before this forward and to the new keys up to its own position,
-                so a ``seq_len == 1`` decode step attends to every cached key.
+            kv_cache: The cache in use. Without ``attn_mask`` every query
+                attends to the cached keys the cache returns and to the new keys
+                up to its own position, so a ``seq_len == 1`` decode step attends
+                to every key returned.
 
         Returns:
             Tuple of (output, attention_weights).

@@ -44,7 +44,7 @@ Once upon a time
 | `--top_p` | `1.0` | Nucleus sampling threshold (1.0 = disabled) |
 | `--interactive` | `false` | REPL mode — enter prompts, see output |
 | `--device` | `cuda` if available | Target device |
-| `--dtype` | `bfloat16` | Parameter dtype (also: `float32`, `float16`) |
+| `--dtype` | `bfloat16` | Parameter dtype (also: `float32`, `float16`). An MoE model whose `model.dim` is not a multiple of 8 needs `float32`; the script refuses the other two before it loads the model |
 
 The script uses `argparse.parse_known_args()` — flags it recognizes
 (the table above) are consumed as script arguments, and everything
@@ -202,6 +202,27 @@ into the pre-allocated buffer. Safe inside `@torch.no_grad()`.
 
 If `prompt_len + max_new_tokens > model.config.max_seq_len` the call
 raises — the cache is pre-allocated up to that bound.
+
+### Sliding window
+
+A model trained with `model.sliding_window = W` attends to the last `W`
+keys only, so it can decode against a `SlidingWindowKVCache` of `W` slots
+per layer instead of `prompt_len + max_new_tokens` positions. Ask for it
+with `generate(..., window_cache=True)` or `--window_cache`:
+
+```bash
+uv run python scripts/generate.py configs/train/debug.toml \
+    --model.sliding_window=128 \
+    --checkpoint.load_path=checkpoints/step_1000 \
+    --data.tokenizer_path=gpt2 \
+    --prompt "The Kempner Institute" --max_tokens 256 --window_cache
+```
+
+The logits match the full cache's to float tolerance. Without the flag, or
+for a window of at least `prompt_len + max_new_tokens`, the full cache is
+used; a model without a window refuses the flag. See
+[Training § Generation § Sliding-window KV cache](../training/generation.md#sliding-window-kv-cache)
+for decode loops of your own.
 
 ## Batch generation from Python
 

@@ -17,7 +17,7 @@ from torch.distributed.tensor import DTensor
 
 from kempnerforge.checkpoint.expert_layout import state_dict_name
 from kempnerforge.config.adapter import AdapterConfig
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.schema import ActivationCheckpointing
 from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import MoTConfig
@@ -38,10 +38,7 @@ _CONFIG = ModelConfig(
     vocab_size=128,
     max_seq_len=64,
     ffn_hidden_dim=128,
-    num_experts=4,
-    moe_top_k=2,
-    moe_aux_loss_weight=0.01,
-    moe_router_z_loss_weight=0.001,
+    moe=MoEConfig(num_experts=4, top_k=2, aux_loss_weight=0.01, router_z_loss_weight=0.001),
 )
 _LAYOUTS = {
     "fsdp2": ((4,), ("dp_shard",)),
@@ -61,7 +58,7 @@ def _run(arch, layout, router, dtype, mode) -> tuple[list, list, dict]:
     shape, names = _LAYOUTS[layout]
     mesh = init_device_mesh("cuda", shape, mesh_dim_names=names)
     device = torch.device("cuda", torch.cuda.current_device())
-    config = replace(_CONFIG, moe_router=router)
+    config = replace(_CONFIG, moe=replace(_CONFIG.moe, router=router))
     torch.manual_seed(0)
     if arch == "text":
         model = build_parallel_model(config, device, mesh, ac_mode=mode, param_dtype=dtype)

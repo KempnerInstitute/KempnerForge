@@ -42,7 +42,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard
 
-from kempnerforge.config.schema import ModelConfig
+from kempnerforge.config.schema import ModelConfig, MoEConfig
 from kempnerforge.config.vlm import MoMaConfig
 from kempnerforge.distributed.parallel import apply_ac, apply_fsdp2, default_mp_policy
 from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
@@ -82,9 +82,14 @@ def _config(
 
 
 def test_moma_finegrained_experts():
-    """MoMa expert-choice MoE experts honor moe_expert_ffn_multiplier (fine-grained)."""
+    """MoMa expert-choice MoE experts honor moe.expert_ffn_multiplier (fine-grained)."""
     cfg = ModelConfig(
-        dim=64, n_layers=2, n_heads=4, vocab_size=128, max_seq_len=64, moe_expert_ffn_multiplier=0.5
+        dim=64,
+        n_layers=2,
+        n_heads=4,
+        vocab_size=128,
+        max_seq_len=64,
+        moe=MoEConfig(expert_ffn_multiplier=0.5),
     )
     ffn = MoMaFFN(
         cfg,

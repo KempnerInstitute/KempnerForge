@@ -57,7 +57,7 @@ and
 
 | GPUs | Nodes | Parallelism | Config | When to pick this |
 |-----:|------:|-------------|--------|-------------------|
-| 1+ | 1+ | FSDP | [`debug_moe.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/debug_moe.toml) | Smoke test; tiny MoE, `moe_frequency=2` |
+| 1+ | 1+ | FSDP | [`debug_moe.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/debug_moe.toml) | Smoke test; tiny MoE, `moe.frequency=2` |
 | 8 | 2 | TP=4 × FSDP=2 | [`moe_8gpu_stress.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/moe_8gpu_stress.toml) | Real dataset, full AC, saturates 2 nodes |
 | 24 | 6 | TP=4 × FSDP=6 | [`moe_24gpu.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/moe_24gpu.toml) | `grad_accum=32` for throughput saturation |
 | 32 | 8 | TP=4 × EP=2 × FSDP=4 | [`moe_ep_32gpu.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/moe_ep_32gpu.toml) | Expert Parallel — all-to-all across IB |
@@ -65,8 +65,8 @@ and
 `PP=1` is mandatory for MoE (routing is data-dependent and resists
 pipeline-stage splitting — see the cross-section rules in
 [Validation rules](../configuration/validation-rules.md)).
-`ep > 1` requires `num_experts > 0` and
-`num_experts % ep == 0` — see
+`ep > 1` requires `moe.num_experts > 0` and
+`moe.num_experts % ep == 0` — see
 [§ Expert parallel](../configuration/validation-rules.md#expert-parallel).
 
 ## Choosing a parallelism combination

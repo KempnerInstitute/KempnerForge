@@ -45,11 +45,11 @@ def check_supported(config: JobConfig) -> None:
         raise ValueError(
             "a [video] config is not supported: the evaluator renders one image per document"
         )
-    if config.model.is_moe and config.model.moe_capacity_factor > 0:
+    if config.model.is_moe and config.model.moe.capacity_factor > 0:
         raise ValueError(
-            f"model.moe_capacity_factor={config.model.moe_capacity_factor} is not supported: a "
+            f"model.moe.capacity_factor={config.model.moe.capacity_factor} is not supported: a "
             "capped expert drops tokens by what else is in the batch, so an answer would depend "
-            "on its batch; evaluate with --model.moe_capacity_factor=0"
+            "on its batch; evaluate with --model.moe.capacity_factor=0"
         )
     if config.distributed.pp > 1:
         raise ValueError(
@@ -111,10 +111,13 @@ def decode_model_config(model: ModelConfig, device: torch.device) -> ModelConfig
     SDPA's masks need no compile for each row length the decode meets. On a GPU
     the memory-efficient kernel is pinned, which takes the view-group mask, so a
     near-tie breaks the same way on any run instead of with whichever kernel SDPA
-    picks; ``sdpa_backend = "flash"``, which takes no mask, is replaced too.
+    picks; ``sdpa_backend = "flash"``, which takes no mask, is replaced too, and
+    ``flash_attention_impl``, which runs behind it, is dropped.
     """
     backend = "efficient" if device.type == "cuda" else "auto"
-    return dataclasses.replace(model, attention_backend="sdpa", sdpa_backend=backend)
+    return dataclasses.replace(
+        model, attention_backend="sdpa", sdpa_backend=backend, flash_attention_impl=None
+    )
 
 
 def load_model(config: JobConfig, step_dir: Path, device: torch.device) -> VLMWrapper:

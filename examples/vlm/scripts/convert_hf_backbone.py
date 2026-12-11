@@ -207,7 +207,7 @@ def check_config(hf_config: dict[str, Any], model: ModelConfig) -> None:
     if str(model.norm_type) != "rmsnorm":
         problems.append(f"the source uses RMSNorm but model.norm_type={str(model.norm_type)!r}")
     if model.is_moe:
-        problems.append("the source is dense but model.num_experts > 0")
+        problems.append("the source is dense but model.moe.num_experts > 0")
     if problems:
         raise ValueError("target config does not match the source:\n  " + "\n  ".join(problems))
 

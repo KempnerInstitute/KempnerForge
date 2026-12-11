@@ -240,7 +240,7 @@ class TestModalityDispatch:
     def test_unbalanced_expert_counts_build_and_forward(self):
         """Paper's moe_7t1i (7 text experts + 1 image expert) builds and
         forwards. Validates the per-modality expert dict supports asymmetric
-        allocations (which MoT's single num_experts field cannot express)."""
+        allocations (which MoT's single moe.num_experts field cannot express)."""
         from kempnerforge.model.moma import MoMaBlock
 
         cfg = _tiny_moma_configs(experts_per_modality={"image": 1, "text": 7})

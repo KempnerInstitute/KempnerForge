@@ -68,7 +68,7 @@ registered under another name has would not be exported.
 
 An MoE model exports as `MixtralForCausalLM`, under the names a Mixtral
 checkpoint uses (see [Key mapping](#key-mapping)); transformers 5 packs each
-layer's experts when it loads them. Packed experts (`moe_packed_experts`) are
+layer's experts when it loads them. Packed experts (`moe.packed_experts`) are
 written as one tensor per expert, like unpacked ones.
 
 Mixtral takes a sliding window, so the export of an MoE model with
@@ -77,11 +77,11 @@ same keys the model does.
 
 A Mixtral model routes with softmax top-k in every layer and has no shared
 experts, so besides the settings above `dcp-to-hf` refuses an MoE model with
-`moe_shared_experts > 0`, `moe_frequency > 1` or a `moe_router` other than
+`moe.shared_experts > 0`, `moe.frequency > 1` or a `moe.router` other than
 `"softmax_topk"` (see [What transformers can load](#what-transformers-can-load)).
 
 transformers has no expert capacity: the export of a model with
-`moe_capacity_factor > 0` drops no tokens, where KempnerForge drops those
+`moe.capacity_factor > 0` drops no tokens, where KempnerForge drops those
 past an expert's capacity in evaluation as in training. `dcp-to-hf` warns
 about it.
 

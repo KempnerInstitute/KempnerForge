@@ -211,7 +211,7 @@ CI runs on every push to `main` and every PR. Every job that runs must pass befo
 | Job | What it checks | Runs on |
 |-----|----------------|---------|
 | `lint` | `ruff check` + `ruff format --check` + `pyright` | Every push/PR |
-| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg, which first checks that each one is installed at exactly that bound) | Manual dispatch, and pushes/PRs that change a file outside `docs/`, `examples/`, `plugins/`, `benchmarks/` and the repository files the workflow's `changes` job lists (such as `README.md`, `CONTRIBUTING.md` and `codebase-map.json`). When every changed file is in that set and one of them is `README.md`, `CONTRIBUTING.md` or a `.md` page under `docs/`, `examples/` or `plugins/`, the `unit-tests (doc pages)` job runs just the tests that read those pages |
+| `unit-tests` | `pytest tests/unit/ -v --timeout=60` on Python 3.12 and 3.14 with `uv.lock`, and on Python 3.12 with every runtime dependency at its lower bound in `pyproject.toml` (the `unit-tests (dependency floors)` leg, which first checks that each one is installed at exactly that bound) | Manual dispatch, and pushes/PRs that change a file outside `docs/`, `examples/`, `plugins/`, `benchmarks/` and the repository files the workflow's `changes` job lists (such as `README.md`, `CONTRIBUTING.md` and `codebase-map.json`). When every changed file is in that set and one of them is `README.md`, `CONTRIBUTING.md`, a `.md`, `.py` or `.sh` file under `docs/`, `examples/` or `plugins/`, or a `.toml` file under `examples/`, the `unit-tests (doc pages)` job runs just the tests that read those files |
 | `integration-cpu` | `pytest tests/integration/ -m "not slow"` on a CPU runner, so the integration tests that need a GPU skip | Manual dispatch |
 | `<example>-tests` | `examples/<example>/tests` in one pytest session, manual-only tiers excluded | Pushes/PRs touching `examples/<example>/`, `kempnerforge/`, `pyproject.toml`, `uv.lock` or the workflow |
 
@@ -347,7 +347,7 @@ tests/
    from kempnerforge.config.registry import registry
    registry.register("router", "my_router", _build_my_router)
    ```
-3. Wire it up via config — a string field selects the registered builder (e.g., `moe_router = "sigmoid_topk"`).
+3. Wire it up via config — a string field selects the registered builder (e.g., `router = "sigmoid_topk"` under `[model.moe]`).
 4. Add unit tests for shapes, dtypes, edge cases, and backward/gradient flow.
 5. If it changes distributed behavior, add distributed tests.
 

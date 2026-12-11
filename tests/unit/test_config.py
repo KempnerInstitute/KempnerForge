@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 import torch
 
-from kempnerforge.config import JobConfig, ModelConfig, load_config, loader
+from kempnerforge.config import JobConfig, ModelConfig, MoEConfig, load_config, loader
 from kempnerforge.config.loader import _parse_cli_overrides
 from kempnerforge.config.registry import Registry, registry
 from kempnerforge.config.schema import (
@@ -102,56 +102,74 @@ class TestModelConfig:
 
     def test_moe_defaults_are_dense(self):
         m = ModelConfig()
-        assert m.num_experts == 0
+        assert m.moe.num_experts == 0
         assert m.is_moe is False
 
     def test_moe_validation_passes(self):
-        m = ModelConfig(num_experts=8, moe_top_k=2)
+        m = ModelConfig(moe=MoEConfig(num_experts=8, top_k=2))
         assert m.is_moe is True
-        assert m.moe_top_k == 2
+        assert m.moe.top_k == 2
 
     def test_expert_ffn_multiplier_default_matches_dense(self):
-        m = ModelConfig(dim=1024, n_heads=16, num_experts=4, moe_top_k=2)
-        assert m.moe_expert_ffn_multiplier == 1.0
+        m = ModelConfig(dim=1024, n_heads=16, moe=MoEConfig(num_experts=4, top_k=2))
+        assert m.moe.expert_ffn_multiplier == 1.0
         assert m.computed_expert_ffn_hidden_dim == m.computed_ffn_hidden_dim
 
     def test_expert_ffn_multiplier_half(self):
         m = ModelConfig(
-            dim=1024, n_heads=16, num_experts=4, moe_top_k=2, moe_expert_ffn_multiplier=0.5
+            dim=1024, n_heads=16, moe=MoEConfig(num_experts=4, top_k=2, expert_ffn_multiplier=0.5)
         )
         assert m.computed_expert_ffn_hidden_dim == m.computed_ffn_hidden_dim // 2
 
     def test_expert_ffn_isoflop_top2(self):
         m = ModelConfig(
-            dim=1024, n_heads=16, num_experts=4, moe_top_k=2, moe_expert_ffn_multiplier=0.5
+            dim=1024, n_heads=16, moe=MoEConfig(num_experts=4, top_k=2, expert_ffn_multiplier=0.5)
         )
-        assert m.moe_top_k * m.computed_expert_ffn_hidden_dim == m.computed_ffn_hidden_dim
+        assert m.moe.top_k * m.computed_expert_ffn_hidden_dim == m.computed_ffn_hidden_dim
+
+    @pytest.mark.parametrize("ffn_hidden_dim", [None, 36, 100, 1000])
+    @pytest.mark.parametrize("multiplier", [0.01, 0.33, 0.5, 1.0, 1.7])
+    def test_expert_ffn_hidden_dim_is_a_multiple_grouped_gemm_takes(
+        self, ffn_hidden_dim, multiplier
+    ):
+        from kempnerforge.config.model import GROUPED_MM_DIM_MULTIPLE
+
+        m = ModelConfig(
+            dim=36,
+            n_heads=2,
+            ffn_hidden_dim=ffn_hidden_dim,
+            moe=MoEConfig(num_experts=4, top_k=2, expert_ffn_multiplier=multiplier),
+        )
+        assert m.computed_expert_ffn_hidden_dim % GROUPED_MM_DIM_MULTIPLE == 0
 
     def test_expert_ffn_multiplier_rejects_nonpositive(self):
-        with pytest.raises(ValueError, match="moe_expert_ffn_multiplier must be positive"):
-            ModelConfig(num_experts=4, moe_top_k=2, moe_expert_ffn_multiplier=0.0)
+        with pytest.raises(ValueError, match=r"moe\.expert_ffn_multiplier must be positive"):
+            ModelConfig(moe=MoEConfig(num_experts=4, top_k=2, expert_ffn_multiplier=0.0))
 
     def test_finegrained_reduces_param_estimate(self):
-        common = dict(dim=512, n_layers=2, n_heads=8, vocab_size=1000, num_experts=4, moe_top_k=2)
+        common = dict(dim=512, n_layers=2, n_heads=8, vocab_size=1000)
+        moe = dict(num_experts=4, top_k=2)
         assert (
-            ModelConfig(**common, moe_expert_ffn_multiplier=0.5).num_params_estimate
-            < ModelConfig(**common).num_params_estimate
+            ModelConfig(
+                **common, moe=MoEConfig(**moe, expert_ffn_multiplier=0.5)
+            ).num_params_estimate
+            < ModelConfig(**common, moe=MoEConfig(**moe)).num_params_estimate
         )
 
     def test_router_z_loss_weight_default(self):
-        m = ModelConfig(num_experts=4, moe_top_k=2)
-        assert m.moe_router_z_loss_weight == 0.0
+        m = ModelConfig(moe=MoEConfig(num_experts=4, top_k=2))
+        assert m.moe.router_z_loss_weight == 0.0
 
     def test_router_z_loss_weight_rejects_negative(self):
-        with pytest.raises(ValueError, match="moe_router_z_loss_weight must be non-negative"):
-            ModelConfig(num_experts=4, moe_top_k=2, moe_router_z_loss_weight=-1.0)
+        with pytest.raises(ValueError, match=r"moe\.router_z_loss_weight must be non-negative"):
+            ModelConfig(moe=MoEConfig(num_experts=4, top_k=2, router_z_loss_weight=-1.0))
 
     def test_moe_rejects_top_k_greater_than_experts(self):
-        with pytest.raises(ValueError, match="moe_top_k.*must be <= num_experts"):
-            ModelConfig(num_experts=8, moe_top_k=16)
+        with pytest.raises(ValueError, match=r"moe\.top_k.*must be <= moe\.num_experts"):
+            ModelConfig(moe=MoEConfig(num_experts=8, top_k=16))
 
     def test_moe_disabled_ignores_top_k(self):
-        m = ModelConfig(num_experts=0, moe_top_k=99)
+        m = ModelConfig(moe=MoEConfig(num_experts=0, top_k=99))
         assert m.is_moe is False
 
     @pytest.mark.parametrize(
@@ -168,25 +186,27 @@ class TestModelConfig:
     ):
         """Tensor parallelism shards activations along the sequence only when the model is
         dense and does not tie its embeddings."""
-        m = ModelConfig(num_experts=num_experts, moe_top_k=1, tie_embeddings=tie_embeddings)
+        m = ModelConfig(
+            moe=MoEConfig(num_experts=num_experts, top_k=1), tie_embeddings=tie_embeddings
+        )
         assert m.tp_sequence_parallel is expected
 
     def test_moe_rejects_zero_top_k(self):
-        with pytest.raises(ValueError, match="moe_top_k must be positive"):
-            ModelConfig(num_experts=8, moe_top_k=0)
+        with pytest.raises(ValueError, match=r"moe\.top_k must be positive"):
+            ModelConfig(moe=MoEConfig(num_experts=8, top_k=0))
 
     def test_moe_rejects_zero_frequency(self):
-        with pytest.raises(ValueError, match="moe_frequency must be positive"):
-            ModelConfig(num_experts=8, moe_frequency=0)
+        with pytest.raises(ValueError, match=r"moe\.frequency must be positive"):
+            ModelConfig(moe=MoEConfig(num_experts=8, frequency=0))
 
     def test_moe_rejects_negative_shared_experts(self):
-        with pytest.raises(ValueError, match="moe_shared_experts must be >= 0, got -1"):
-            ModelConfig(num_experts=8, moe_shared_experts=-1)
+        with pytest.raises(ValueError, match=r"moe\.shared_experts must be >= 0, got -1"):
+            ModelConfig(moe=MoEConfig(num_experts=8, shared_experts=-1))
 
     def test_moe_param_estimate(self):
         dense = ModelConfig(dim=256, n_layers=2, n_heads=4, vocab_size=1000)
         moe = ModelConfig(
-            dim=256, n_layers=2, n_heads=4, vocab_size=1000, num_experts=8, moe_top_k=2
+            dim=256, n_layers=2, n_heads=4, vocab_size=1000, moe=MoEConfig(num_experts=8, top_k=2)
         )
         assert moe.num_params_estimate > dense.num_params_estimate
         dense_mlp = 3 * 256 * dense.computed_ffn_hidden_dim
@@ -216,6 +236,40 @@ class TestModelConfig:
     def test_attention_backend_rejects_unknown(self):
         with pytest.raises(ValueError, match="Unknown attention_backend"):
             ModelConfig(attention_backend="flash3")
+
+    def test_flash_attention_impl_defaults_to_none(self):
+        assert ModelConfig().flash_attention_impl is None
+
+    def test_flash_attention_impl_accepts_fa3_which_torch_lists(self):
+        assert "FA3" in torch.nn.attention.list_flash_attention_impls()
+        model = ModelConfig(sdpa_backend="flash", flash_attention_impl="FA3")
+        assert model.flash_attention_impl == "FA3"
+
+    @pytest.mark.parametrize("impl", ["FA4", "fa3", "FA2", "flash", 3])
+    def test_flash_attention_impl_rejects_anything_else(self, impl):
+        match = re.escape(
+            f"Unknown flash_attention_impl: {impl!r}. Options: 'FA3', or None for PyTorch's "
+            "default FlashAttention-2"
+        )
+        with pytest.raises(ValueError, match=match):
+            ModelConfig(sdpa_backend="flash", flash_attention_impl=impl)
+
+    @pytest.mark.parametrize("backend", ["auto", "efficient", "cudnn", "math"])
+    def test_flash_attention_impl_needs_sdpa_backend_flash(self, backend):
+        match = f"flash_attention_impl='FA3' needs sdpa_backend='flash', got '{backend}'"
+        with pytest.raises(ValueError, match=match):
+            ModelConfig(sdpa_backend=backend, flash_attention_impl="FA3")
+
+    def test_flash_attention_impl_needs_attention_backend_sdpa(self):
+        match = "flash_attention_impl='FA3' needs attention_backend='sdpa', got 'flex'"
+        with pytest.raises(ValueError, match=match):
+            ModelConfig(attention_backend="flex", sdpa_backend="flash", flash_attention_impl="FA3")
+
+    def test_flash_attention_impl_is_set_and_unset_from_the_cli(self):
+        overrides = ["--model.sdpa_backend=flash", "--model.flash_attention_impl=FA3"]
+        assert load_config(cli_args=overrides).model.flash_attention_impl == "FA3"
+        unset = load_config(cli_args=[*overrides, "--model.flash_attention_impl=None"])
+        assert unset.model.flash_attention_impl is None
 
     def test_flex_rejects_head_dim_below_16(self):
         """FlexAttention's Triton template does not lower below head_dim 16."""
@@ -278,6 +332,36 @@ class TestTrainConfig:
         config.compute_precision = "fp16"
         with pytest.raises(ValueError, match="'fp16' is not supported: .*no loss scaling"):
             _ = config.param_dtype
+
+    @pytest.mark.parametrize("value", ["typo", "BF16", "fp64", "", None])
+    def test_rejects_an_unknown_compute_precision(self, value) -> None:
+        message = f"train.compute_precision must be one of ['bf16', 'fp32', 'fp8'] (got {value!r})"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            TrainConfig(compute_precision=value)
+
+    @pytest.mark.parametrize("value", ["typo", None])
+    def test_unknown_compute_precision_set_after_construction_fails_in_param_dtype(
+        self, value
+    ) -> None:
+        config = TrainConfig()
+        config.compute_precision = value
+        message = f"train.compute_precision must be one of ['bf16', 'fp32', 'fp8'] (got {value!r})"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            _ = config.param_dtype
+
+    @pytest.mark.parametrize("value", ["typo", "Full", "", None, True])
+    def test_rejects_an_unknown_activation_checkpointing(self, value) -> None:
+        message = (
+            "train.activation_checkpointing must be one of ['none', 'full', 'selective'] "
+            f"(got {value!r})"
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            TrainConfig(activation_checkpointing=value)
+
+    @pytest.mark.parametrize("mode", list(ActivationCheckpointing))
+    def test_takes_each_activation_checkpointing_mode_and_its_string_value(self, mode) -> None:
+        assert TrainConfig(activation_checkpointing=mode).activation_checkpointing == mode
+        assert TrainConfig(activation_checkpointing=mode.value).activation_checkpointing == mode
 
     def test_fp32_master_weights_default_off(self) -> None:
         t = TrainConfig()
@@ -873,7 +957,7 @@ class TestJobConfig:
 
     def test_validate_moe_with_pp_rejected(self):
         config = JobConfig(
-            model=ModelConfig(num_experts=8, moe_top_k=2),
+            model=ModelConfig(moe=MoEConfig(num_experts=8, top_k=2)),
             distributed=DistributedConfig(pp=2, dp_shard=1),
         )
         with pytest.raises(ValueError, match="MoE.*Pipeline Parallelism"):
@@ -881,13 +965,13 @@ class TestJobConfig:
 
     def test_validate_moe_without_pp_passes(self):
         config = JobConfig(
-            model=ModelConfig(num_experts=8, moe_top_k=2),
+            model=ModelConfig(moe=MoEConfig(num_experts=8, top_k=2)),
         )
         config.validate(world_size=1)
 
     def test_validate_moe_fp32_master_weights_on_one_gpu_rejected(self) -> None:
         config = JobConfig(
-            model=ModelConfig(num_experts=8, moe_top_k=2),
+            model=ModelConfig(moe=MoEConfig(num_experts=8, top_k=2)),
             train=TrainConfig(fp32_master_weights=True),
         )
         with pytest.raises(ValueError, match="fp32_master_weights with an MoE model"):
@@ -895,10 +979,122 @@ class TestJobConfig:
 
     def test_validate_moe_fp32_master_weights_under_fsdp2_passes(self) -> None:
         config = JobConfig(
-            model=ModelConfig(num_experts=8, moe_top_k=2),
+            model=ModelConfig(moe=MoEConfig(num_experts=8, top_k=2)),
             train=TrainConfig(fp32_master_weights=True),
         )
         config.validate(world_size=2)
+
+    @pytest.mark.parametrize(
+        ("dim", "heads"),
+        [(36, {"n_heads": 2}), (37, {"n_heads": 4, "head_dim_override": 8}), (100, {"n_heads": 2})],
+        ids=["36", "37", "100"],
+    )
+    @pytest.mark.parametrize("training", [True, False], ids=["training", "evaluation"])
+    def test_validate_moe_dim_grouped_gemm_cannot_take_in_bf16_rejected(
+        self, dim, heads, training
+    ) -> None:
+        config = JobConfig(
+            model=ModelConfig(dim=dim, moe=MoEConfig(num_experts=8, top_k=2), **heads)
+        )
+        message = (
+            rf"^model.dim \({dim}\) must be a multiple of 8 when an MoE model's experts compute "
+            r"in bf16 or fp16 \(train.compute_precision = 'bf16'\): they multiply through "
+            r"torch._grouped_mm"
+        )
+        with pytest.raises(ValueError, match=message):
+            config.validate(world_size=1, training=training)
+
+    @pytest.mark.parametrize(
+        ("distributed", "train"),
+        [
+            ({"dp_shard": -1}, {}),
+            ({"dp_shard": 1, "ep": 2}, {}),
+            ({"dp_shard": 1, "tp": 2}, {}),
+            ({"dp_shard": -1}, {"fp32_master_weights": True}),
+        ],
+        ids=["fsdp", "ep", "tp", "fp32_master_weights"],
+    )
+    def test_validate_moe_dim_grouped_gemm_cannot_take_rejected_on_every_mesh(
+        self, distributed, train
+    ) -> None:
+        config = JobConfig(
+            model=ModelConfig(dim=36, n_heads=2, moe=MoEConfig(num_experts=8, top_k=2)),
+            train=TrainConfig(**train),
+            distributed=DistributedConfig(**distributed),
+        )
+        with pytest.raises(ValueError, match=r"^model.dim \(36\) must be a multiple of 8 "):
+            config.validate(world_size=2)
+
+    @pytest.mark.parametrize(
+        ("dim", "num_experts", "precision"),
+        [(36, 8, "fp32"), (36, 0, "bf16"), (40, 8, "bf16"), (8, 8, "bf16")],
+        ids=["moe_fp32", "dense_bf16", "moe_bf16_dim_40", "moe_bf16_dim_8"],
+    )
+    def test_validate_moe_dims_and_dtypes_grouped_gemm_takes_pass(
+        self, dim, num_experts, precision
+    ) -> None:
+        config = JobConfig(
+            model=ModelConfig(dim=dim, n_heads=2, moe=MoEConfig(num_experts=num_experts, top_k=2)),
+            train=TrainConfig(compute_precision=precision),
+        )
+        config.validate(world_size=1)
+        config.validate(world_size=1, training=False)
+
+    @pytest.mark.parametrize(
+        ("train", "distributed", "world_size", "reason"),
+        [
+            ({"compute_precision": "fp8"}, {}, 1, "needs model.dim divisible by 16"),
+            ({"fp32_master_weights": True}, {}, 1, "fp32_master_weights with an MoE model"),
+            ({}, {"pp": 2, "dp_shard": 1}, 2, "MoE.*Pipeline Parallelism"),
+        ],
+        ids=["fp8", "fp32_master_weights_on_one_gpu", "pipeline"],
+    )
+    def test_validate_moe_dim_check_leaves_an_earlier_refusal_its_reason(
+        self, train, distributed, world_size, reason
+    ) -> None:
+        config = JobConfig(
+            model=ModelConfig(dim=36, n_heads=2, moe=MoEConfig(num_experts=8, top_k=2)),
+            train=TrainConfig(**train),
+            distributed=DistributedConfig(**distributed),
+        )
+        with pytest.raises(ValueError, match=reason):
+            config.validate(world_size=world_size)
+
+    def test_validate_mot_moe_dim_grouped_gemm_cannot_take_rejected(self) -> None:
+        config = _vlm_job("mot", n_heads=2, num_experts=2)
+        config.model.dim = 36
+        with pytest.raises(ValueError, match=r"^model.dim \(36\) must be a multiple of 8 "):
+            config.validate(world_size=1)
+
+    def test_validate_moma_with_experts_keeps_its_reason_at_any_dim(self) -> None:
+        config = _vlm_job("moma", n_heads=2, num_experts=2)
+        config.model.dim = 36
+        with pytest.raises(ValueError, match=r"MoMa \+ model.moe.num_experts > 0 is rejected"):
+            config.validate(world_size=1)
+
+    def test_validate_moma_at_a_dim_grouped_gemm_cannot_take_passes(self) -> None:
+        config = _vlm_job("moma", n_heads=2)
+        config.model.dim = 36
+        config.train.compile_model = False
+        config.validate(world_size=1)
+
+    @pytest.mark.parametrize(("n_layers", "frequency"), [(1, 2), (3, 4)], ids=["1-2", "3-4"])
+    def test_validate_moe_config_without_an_moe_layer_passes_at_any_dim(
+        self, n_layers, frequency
+    ) -> None:
+        moe = MoEConfig(num_experts=8, top_k=2, frequency=frequency)
+        config = JobConfig(model=ModelConfig(dim=36, n_heads=2, n_layers=n_layers, moe=moe))
+        config.validate(world_size=1)
+
+    def test_validate_a_plugin_model_with_experts_passes_at_any_dim(
+        self, isolated_registry
+    ) -> None:
+        isolated_registry.register("model", "plugin_experts_model", lambda model_config: None)
+        moe = MoEConfig(num_experts=8, top_k=2)
+        config = JobConfig(
+            model=ModelConfig(dim=36, n_heads=2, model_type="plugin_experts_model", moe=moe)
+        )
+        config.validate(world_size=1)
 
     @pytest.mark.parametrize("arch", [None, "joint_decoder", "cross_attention", "mot"])
     @pytest.mark.parametrize("router", ["sigmoid_topk", "softmax_topk"])
@@ -906,7 +1102,7 @@ class TestJobConfig:
     def test_validate_every_router_passes_with_every_ac_mode(self, arch, router, mode) -> None:
         """A checkpoint's recompute leaves the routers' state alone, so no pairing is refused."""
         config = _vlm_job(arch, num_experts=2)
-        config.model.moe_router = router
+        config.model.moe.router = router
         config.train.activation_checkpointing = mode
         config.validate(world_size=1)
 
@@ -1326,13 +1522,22 @@ class TestJobConfig:
         lives in TransformerBlocks; CrossAttentionBlocks remain dense.
         """
         config = JobConfig(
-            model=ModelConfig(max_seq_len=1024, num_experts=4, moe_top_k=2),
+            model=ModelConfig(max_seq_len=1024, moe=MoEConfig(num_experts=4, top_k=2)),
             vision_encoder=VisionEncoderConfig(type="random", num_tokens=64),
             adapter=AdapterConfig(),
             vlm=VLMConfig(max_text_len=512),
             train=TrainConfig(seq_len=600),
         )
         config.validate(world_size=1)
+
+    @pytest.mark.parametrize("experts", [1, 4])
+    def test_validate_moma_refuses_moe_experts(self, experts):
+        """MoMa sets its expert counts in ``vlm.moma_experts_per_modality``, so validate
+        refuses ``moe.num_experts`` above 0 and takes the default 0."""
+        _vlm_job("moma").validate(world_size=1)
+        refusal = r"^MoMa \+ model\.moe\.num_experts > 0 is rejected\. MoMa derives expert"
+        with pytest.raises(ValueError, match=refusal):
+            _vlm_job("moma", num_experts=experts).validate(world_size=1)
 
 
 def _vlm_job(
@@ -1366,8 +1571,7 @@ def _vlm_job(
             n_heads=n_heads,
             vocab_size=256,
             max_seq_len=128,
-            num_experts=num_experts,
-            moe_top_k=1,
+            moe=MoEConfig(num_experts=num_experts, top_k=1),
             tie_embeddings=tie_embeddings,
         ),
         train=TrainConfig(seq_len=64),
@@ -1412,7 +1616,7 @@ class TestVLMParallelismSupport:
         ],
     )
     def test_sequence_parallel_error_names_the_ways_to_turn_it_off(self, arch, ways):
-        """MoMa keeps ``model.num_experts = 0``, so tied embeddings are its only way."""
+        """MoMa keeps ``model.moe.num_experts = 0``, so tied embeddings are its only way."""
         match = rf"only with sequence parallelism off, which {ways}"
         with pytest.raises(ValueError, match=match):
             _vlm_job(arch, tp=2).validate(world_size=2)
@@ -1481,7 +1685,7 @@ class TestVLMParallelismSupport:
     @pytest.mark.parametrize("num_experts", [0, 2, 3])
     def test_expert_parallel_rejected(self, arch, reason, num_experts):
         """0 experts would fail the MoE check, 3 the divisibility check by ep = 2, and any
-        count above 0 MoMa's own num_experts check; the arch's reason comes first."""
+        count above 0 MoMa's own moe.num_experts check; the arch's reason comes first."""
         match = (
             rf"vlm.arch='{arch}' does not support expert parallelism \(distributed.ep=2\)"
             rf".*{reason}.*ep = 1"
@@ -1523,7 +1727,7 @@ class TestCrossAttentionUnderTensorParallelism:
 
     @staticmethod
     def _job(
-        ca_heads: int = 0, ca_kv_heads: int = 0, tp: int = 4, **model: int | bool
+        ca_heads: int = 0, ca_kv_heads: int = 0, tp: int = 4, **model: int | bool | MoEConfig
     ) -> JobConfig:
         """A cross-attention job on ``tp`` ranks with these cross-attention head counts; the
         model has 8 heads, 4 KV heads and tied embeddings unless ``model`` overrides them."""
@@ -1572,7 +1776,7 @@ class TestCrossAttentionUnderTensorParallelism:
         [
             pytest.param(
                 4,
-                {"ffn_hidden_dim": 198, "num_experts": 4, "tie_embeddings": False},
+                {"ffn_hidden_dim": 198, "moe": MoEConfig(num_experts=4), "tie_embeddings": False},
                 "198",
                 id="set-moe",
             ),
@@ -1595,7 +1799,9 @@ class TestCrossAttentionUnderTensorParallelism:
             self._job(tp=tp, **model).validate(world_size=tp)
 
     def test_an_mlp_hidden_dim_that_splits_over_tp_validates(self):
-        self._job(ffn_hidden_dim=200, num_experts=4, tie_embeddings=False).validate(world_size=4)
+        self._job(ffn_hidden_dim=200, moe=MoEConfig(num_experts=4), tie_embeddings=False).validate(
+            world_size=4
+        )
 
 
 class TestMoMaUnderTensorParallelism:
@@ -1604,7 +1810,7 @@ class TestMoMaUnderTensorParallelism:
     That width is a multiple of 16, so only a ``tp`` such as 3 or 6 can fail it."""
 
     @staticmethod
-    def _job(tp: int, **model: int | float) -> JobConfig:
+    def _job(tp: int, **model: int | float | MoEConfig) -> JobConfig:
         """A MoMa job on ``tp`` ranks with tied embeddings and 6 heads, which split over 2, 3
         and 6 ranks; ``model`` sets the FFN fields."""
         return JobConfig(
@@ -1629,7 +1835,10 @@ class TestMoMaUnderTensorParallelism:
         [
             pytest.param(3, {}, 256, id="derived"),
             pytest.param(
-                6, {"ffn_hidden_dim": 160, "moe_expert_ffn_multiplier": 0.5}, 80, id="set"
+                6,
+                {"ffn_hidden_dim": 160, "moe": MoEConfig(expert_ffn_multiplier=0.5)},
+                80,
+                id="set",
             ),
         ],
     )
@@ -2679,21 +2888,21 @@ _SPLIT_RULES: dict[str, tuple[dict[str, typing.Any], ...]] = {
         {"model.attention_backend": "flex", "model.dim": 256},
         {"model.n_heads": 8, "model.n_kv_heads": 8},
     ),
-    "model-top-k-within-experts": ({}, {"model.num_experts": 1}, {"model.moe_top_k": 1}),
+    "model-top-k-within-experts": ({}, {"model.moe.num_experts": 1}, {"model.moe.top_k": 1}),
     **{
-        f"model-{field}-with-experts": (
+        f"model-moe-{field}-with-experts": (
             {},
-            {"model.num_experts": 4, f"model.{field}": refused},
-            {f"model.{field}": accepted},
+            {"model.moe.num_experts": 4, f"model.moe.{field}": refused},
+            {f"model.moe.{field}": accepted},
         )
         for field, refused, accepted in (
-            ("moe_top_k", 0, 1),
-            ("moe_frequency", 0, 2),
-            ("moe_sequence_aux_loss_weight", -1.0, 0.001),
-            ("moe_bias_schedule", "step", "cosine_decay"),
-            ("moe_expert_ffn_multiplier", 0.0, 0.5),
-            ("moe_shared_experts", -1, 1),
-            ("moe_router_z_loss_weight", -1.0, 0.001),
+            ("top_k", 0, 1),
+            ("frequency", 0, 2),
+            ("sequence_aux_loss_weight", -1.0, 0.001),
+            ("bias_schedule", "step", "cosine_decay"),
+            ("expert_ffn_multiplier", 0.0, 0.5),
+            ("shared_experts", -1, 1),
+            ("router_z_loss_weight", -1.0, 0.001),
         )
     },
     "train-fp32-master-weights": (
@@ -2896,9 +3105,9 @@ class TestChecksReadTheMergedLayers:
                 id="adapter",
             ),
             pytest.param(
-                "[model]\nnum_experts = 4\n",
-                ["--model.moe_frequency=0"],
-                "moe_frequency must be positive",
+                "[model.moe]\nnum_experts = 4\n",
+                ["--model.moe.frequency=0"],
+                "moe.frequency must be positive",
                 id="moe",
             ),
             pytest.param(

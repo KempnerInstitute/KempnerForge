@@ -7,7 +7,7 @@
 # text-only; image features flow as K/V into separate CrossAttentionBlocks.
 #
 # MoE lives in the text TransformerBlocks (every other layer at
-# moe_frequency=2). CrossAttentionBlocks remain dense MLPs. The two
+# moe.frequency=2). CrossAttentionBlocks remain dense MLPs. The two
 # arches compose: image features flow as K/V into CA blocks, while
 # the text residual stream routes through both dense and MoE blocks
 # at the configured cadence.
@@ -32,8 +32,10 @@ vocab_size = 50257       # gpt2 vocab
 norm_type = "rmsnorm"
 activation = "silu"
 max_seq_len = 576        # CA residual stream is text-only; >= max_text_len with headroom
+
+[model.moe]
 num_experts = 4
-moe_frequency = 2        # MoE every 2 layers; layers 1, 3 are MoE; 0, 2 are dense
+frequency = 2        # MoE every 2 layers; layers 1, 3 are MoE; 0, 2 are dense
 
 [vision_encoder]
 type = "random"

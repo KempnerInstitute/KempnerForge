@@ -245,7 +245,12 @@ Passed through verbatim: whatever `scheduler.state_dict()` returns.
 For `LambdaLR` (the base of every registered scheduler — cosine,
 linear, wsd, rex, constant) the dict contains the step count and
 base LR, which together determine the next LR value. Restoring it
-gets you back the same LR schedule from that step.
+gets you back the same LR schedule from that step. The schedule's
+shape, its factor at each step, is not saved: the resumed run builds it
+from its own `train.max_steps` and `[scheduler]` settings. A resume
+that changes them runs every step on the new schedule from the restored
+step count and base LR, its first step included (see
+[Training loop § Optimizer step](../training/training-loop.md#optimizer-and-scheduler-step)).
 
 The base LR is kept per param group, in the order of the optimizer's
 groups. When a group names a module under `"module"`, as

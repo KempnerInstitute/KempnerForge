@@ -112,7 +112,9 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    window shorter than the keys): no mask, so the query attends to all
    cached positions.
    `is_causal=True` here would incorrectly restrict attention to only the
-   first key. A prefill into an
+   first key. A single token appended to a `SlidingWindowKVCache` without
+   `valid_keys` gets back exactly the keys its window sees, at most `W`, so
+   it takes this path at any length. A prefill into an
    empty cache accepts attention groups (as an argument or on the
    `ModalityContext`) and `valid_keys`, and builds its mask as path 1 does,
    except that a prefill given both `valid_keys` and a sliding window builds
@@ -127,7 +129,8 @@ before RoPE. Stabilizes attention logits at scale (Gemma, DeepSeek-V3).
    dense mask from
    `kempnerforge.model.masking.build_cached_attention_mask` instead: the same
    end-aligned causal triangle, narrowed to each row's valid keys and then to
-   the last `W` of those.
+   the last `W` of those. With a `SlidingWindowKVCache` the cached keys are
+   the ones it holds and returns, not every earlier position.
 
 A further, slower path fires only when `capture_attention_weights=True`:
 `_attention_with_weights` computes `softmax(Q·Kᵀ / √d)` manually so
@@ -175,8 +178,12 @@ model does:
   or cache slots, from the prefill into empty caches on. So a row of a batch
   padded on the right decodes as it would alone, as one padded on the left
   does, and a prompt whose `valid_keys` skip keys inside it gives the same
-  logits prefilled in one forward or in chunks. The cache still holds every
-  position up to its `max_seq_len`; a cache of `W` slots is not implemented.
+  logits prefilled in one forward or in chunks. A `KVCache` still holds
+  every position up to its `max_seq_len`; a `SlidingWindowKVCache` holds
+  only the last `W` keys, `W` slots per layer, and gives the same logits to
+  float tolerance (`generate(..., window_cache=True)`, `scripts/generate.py
+  --window_cache`; see
+  [Generation § Sliding-window KV cache](../training/generation.md#sliding-window-kv-cache)).
 - A window that covers every key, at least `seq_len` in a forward or at
   least the cached and appended keys in a decoding step, narrows nothing and
   builds no mask, so attention takes path 2, 3 or 4 as it does without a
@@ -230,6 +237,59 @@ affected.
 Under `attention_backend = "flex"`, only a forward given a `BlockMask` runs
 FlexAttention, which `sdpa_backend` does not select. Every other forward runs
 exactly as under `"sdpa"`, and `sdpa_backend` applies to it as it does there.
+
+### Flash-attention implementations
+
+`flash_attention_impl` (default `None`) runs a PyTorch prototype flash-attention
+implementation behind SDPA's flash backend in place of its default
+FlashAttention-2. Its one value is `"FA3"` (FlashAttention-3), a name
+`torch.nn.attention.list_flash_attention_impls()` returns. PyTorch marks it a
+prototype and does not use it unless asked. It does not ship its kernels either:
+activating it imports a module built from
+[flash-attention](https://github.com/Dao-AILab/flash-attention), which
+KempnerForge does not depend on, so you install it yourself.
+
+| Value | Module PyTorch imports | GPU | Install |
+|-------|------------------------|-----|---------|
+| `"FA3"` | `flash_attn_interface` | Hopper (compute capability 9.0, such as H100 and H200) | build the `hopper/` directory of flash-attention: `cd hopper && python setup.py install` |
+
+PyTorch also lists `"FA4"`, which the field refuses. flash-attn-4 has only beta
+releases (`pip install --pre flash-attn-4`), and PyTorch before 2.14 unpacks two
+values from its forward, which returns five, so under KempnerForge's
+`torch>=2.12` floor it would pass setup and fail at the first forward.
+
+A set value needs `attention_backend = "sdpa"` and `sdpa_backend = "flash"`,
+checked when the config is built. Only `"flash"` pins the backend the
+implementation replaces: under `"auto"` PyTorch picks the kernel, and on GPUs
+of compute capability 9.x or 10.x (Hopper, data-center Blackwell) with cuDNN
+newer than 9.15.0 it tries cuDNN attention first. `"flash"` takes no attention
+mask, so the runs that build one are
+refused as before (see
+[Validation rules](../configuration/validation-rules.md#flash-attention-and-masked-runs)).
+
+The training setup, `scripts/eval.py` and `scripts/generate.py` activate it
+once per process, before the first forward
+(`kempnerforge.training.runtime.apply_flash_attention_impl`), and refuse a
+process that cannot run it (see
+[Validation rules](../configuration/validation-rules.md#flash-attention-implementations-at-setup)).
+Code that builds the model from the config without these setups, such as a
+direct `build_parallel_model` call, does not activate it and runs
+FlashAttention-2 under `"flash"`. The kernels are registered process-wide, for
+every SDPA call that runs the flash backend on CUDA. Attention that does not run
+under `sdpa_backend`, such as MoT's, the cross-attention layers' or a vision
+encoder's, runs them only where PyTorch picks the flash backend for it, which is
+rare on the GPUs where `"auto"` tries cuDNN attention first.
+
+- FP8: `train.compute_precision = "fp8"` converts linear layers only, so
+  attention inputs stay bf16 and run the bf16 kernels. FlashAttention-3's FP8
+  attention, forward-only in PyTorch's prototype, is not used.
+- `torch.compile`: the kernels are registered with PyTorch's dispatcher, so a
+  compiled model calls them too, and PyTorch's own tests cover compiled
+  FlashAttention-3 forward and backward.
+- Inputs: the kernels take bf16 or fp16 and no dropout; `Attention` passes no
+  dropout.
+
+`None` changes nothing: SDPA runs as it did before the field existed.
 
 ### Attention backend
 
@@ -307,9 +367,9 @@ in the `"mlp"` registry.
 ### MoE variant
 
 When `ModelConfig.is_moe` is True, layers where
-`(layer_idx + 1) % moe_frequency == 0` swap `SwiGLUMLP` for `MoEMLP` (see
+`(layer_idx + 1) % moe.frequency == 0` swap `SwiGLUMLP` for `MoEMLP` (see
 [`kempnerforge/model/moe.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py)).
-`moe_frequency=1` makes every layer MoE; `moe_frequency=2` interleaves
+`moe.frequency=1` makes every layer MoE; `moe.frequency=2` interleaves
 dense and MoE layers, with layer 0 staying dense. See
 [`docs/moe/`](../moe/index.md) for the full MoE stack.
 
@@ -413,7 +473,7 @@ applies the GPT-2 / Llama convention:
 - Parameters whose name ends in `o_proj.weight` or `down_proj.weight` get
   scaled by `1 / sqrt(2 * n_layers)`. Without this, the residual stream's
   variance grows linearly with depth.
-- Packed experts (`moe_packed_experts = true`) are drawn as the unpacked
+- Packed experts (`moe.packed_experts = true`) are drawn as the unpacked
   experts they stack: after the layer's router and shared expert, one
   expert at a time, each projection drawn in a linear layer's `(out, in)`
   layout and stored transposed, with `down_w` at the same
@@ -473,7 +533,7 @@ builder under the right category:
 | `"model"` | `"transformer"` | `model.model_type` | `@registry.register_model(...)` | `build_parallel_model` |
 | `"mlp"` | `"swiglu"`, `"standard_gelu"`, `"standard_relu"` | `model.activation` (mapped) | `registry.register("mlp", ...)` | `build_mlp` |
 | `"norm"` | `"rmsnorm"`, `"layernorm"` | `model.norm_type`, `adapter.pre_norm` | `registry.register("norm", ...)` | `build_norm` |
-| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `model.moe_router` | `registry.register("router", ...)` | `build_moe` |
+| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `model.moe.router` | `registry.register("router", ...)` | `build_moe` |
 | `"optimizer"` | `"adamw"`, `"lion"`, `"muon"`, `"schedule_free_adamw"` | `optimizer.name` | `@registry.register_optimizer(...)` | `build_optimizer` |
 | `"scheduler"` | `"cosine"`, `"linear"`, `"wsd"`, `"constant"`, `"rex"`, `"none"` | `scheduler.name` | `@registry.register_scheduler(...)` | `build_scheduler` |
 | `"loss"` | `"cross_entropy"`, `"chunked_cross_entropy"` | `train.loss_fn` | `@registry.register_loss(...)` | `build_loss_fn` |

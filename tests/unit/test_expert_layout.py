@@ -22,7 +22,7 @@ from kempnerforge.checkpoint.expert_layout import (
     expert_layout,
     moe_layers,
 )
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.schema import ActivationCheckpointing
 from kempnerforge.distributed.parallel import apply_ac
 from kempnerforge.model.moe import MoEMLP, build_moe
@@ -66,7 +66,7 @@ class TestMoELayers:
     def test_names_match_the_state_dict_under_ac_and_compile(self):
         """The layer names leave out the AC and compile wrappers, as the state dict does."""
         config = ModelConfig(
-            dim=16, n_layers=2, n_heads=2, vocab_size=32, num_experts=4, moe_top_k=2
+            dim=16, n_layers=2, n_heads=2, vocab_size=32, moe=MoEConfig(num_experts=4, top_k=2)
         )
         model = Transformer(config)
         apply_ac(model, ActivationCheckpointing.full)
@@ -78,7 +78,9 @@ class TestMoELayers:
 
     def test_no_layout_without_expert_parallelism(self):
         """With ``ep = 1`` nothing is translated, so the checkpoint keeps its names."""
-        config = ModelConfig(dim=16, n_layers=1, n_heads=2, vocab_size=32, num_experts=4)
+        config = ModelConfig(
+            dim=16, n_layers=1, n_heads=2, vocab_size=32, moe=MoEConfig(num_experts=4)
+        )
         assert expert_layout(Transformer(config)) is None
 
 
@@ -230,9 +232,7 @@ def _model(packed: bool = False, num_experts: int = 4) -> Transformer:
         n_layers=2,
         n_heads=2,
         vocab_size=32,
-        num_experts=num_experts,
-        moe_top_k=1,
-        moe_packed_experts=packed,
+        moe=MoEConfig(num_experts=num_experts, top_k=1, packed_experts=packed),
     )
     return Transformer(config)
 
@@ -276,8 +276,8 @@ class TestCheckSavedExperts:
             check_saved_experts(_model(packed), index, "ckpt/step_4")
         message = str(error.value)
         assert message.startswith(f"ckpt/step_4 holds the experts of {LAYER} ")
-        assert f"saved with model.moe_packed_experts = {str(not packed).lower()}" in message
-        assert f"built with model.moe_packed_experts = {str(packed).lower()}" in message
+        assert f"saved with model.moe.packed_experts = {str(not packed).lower()}" in message
+        assert f"built with model.moe.packed_experts = {str(packed).lower()}" in message
         assert "dcp-to-hf" in message and "hf-to-dcp" in message
 
 

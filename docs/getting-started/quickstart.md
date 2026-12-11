@@ -94,7 +94,7 @@ Or turn on MoE via CLI on the dense debug config:
 
 ```bash
 uv run torchrun --nproc_per_node=4 scripts/train.py configs/train/debug.toml \
-  --model.num_experts=8 --model.moe_top_k=2 --model.moe_router=sigmoid_topk \
+  --model.moe.num_experts=8 --model.moe.top_k=2 --model.moe.router=sigmoid_topk \
   --checkpoint.dir=/tmp/kf_quickstart/step6_cli
 ```
 

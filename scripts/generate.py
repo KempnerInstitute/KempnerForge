@@ -23,6 +23,14 @@ Usage:
         --checkpoint.load_path=checkpoints/step_1000 \
         --data.tokenizer_path=gpt2 \
         --interactive
+
+    # A model trained with model.sliding_window = 128, decoded against a KV cache
+    # of 128 slots per layer instead of one of prompt + max_tokens positions
+    uv run python scripts/generate.py configs/train/debug.toml \
+        --model.sliding_window=128 \
+        --checkpoint.load_path=checkpoints/step_1000 \
+        --data.tokenizer_path=gpt2 \
+        --prompt "The Kempner Institute" --max_tokens 256 --window_cache
 """
 
 from __future__ import annotations
@@ -39,6 +47,7 @@ from kempnerforge.checkpoint.manager import drop_derived_model_keys
 from kempnerforge.config.loader import load_config
 from kempnerforge.config.registry import registry
 from kempnerforge.model.generate import generate
+from kempnerforge.training.runtime import apply_flash_attention_impl
 
 
 def _load_model(config, device, dtype):
@@ -46,7 +55,7 @@ def _load_model(config, device, dtype):
 
     A checkpoint whose MoE layers hold fewer experts than the model, as one saved with
     expert parallelism before each rank's experts were saved under their global index,
-    or hold them in the other expert layout (``model.moe_packed_experts``), is refused (see
+    or hold them in the other expert layout (``model.moe.packed_experts``), is refused (see
     ``check_saved_experts``). A checkpoint that predates a derived
     buffer, such as the sigmoid router's FP32 masters, loads with the buffer derived
     from the loaded state (see ``drop_derived_model_keys``).
@@ -87,6 +96,7 @@ def _generate_and_print(model, tokenizer, prompt, args):
         top_k=args.top_k,
         top_p=args.top_p,
         eos_token_id=tokenizer.eos_token_id,
+        window_cache=args.window_cache,
     )
 
     generated_ids = output_ids[0, input_ids.shape[1] :]
@@ -108,6 +118,12 @@ def main() -> None:
     parser.add_argument("--top_p", type=float, default=1.0, help="Nucleus sampling threshold")
     parser.add_argument("--interactive", action="store_true", help="Interactive REPL mode")
     parser.add_argument(
+        "--window_cache",
+        action="store_true",
+        help="Keep only the last model.sliding_window keys per layer in the KV cache "
+        "(needs model.sliding_window)",
+    )
+    parser.add_argument(
         "--device", type=str, default=None, help="Device (default: cuda if available)"
     )
     parser.add_argument(
@@ -117,12 +133,21 @@ def main() -> None:
     args, config_overrides = parser.parse_known_args()
 
     config = load_config(args.config, cli_args=config_overrides)
+    if args.window_cache and config.model.sliding_window is None:
+        print(
+            "Error: --window_cache needs model.sliding_window; set it in the config or pass "
+            "--model.sliding_window=W as the model was trained",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     if args.device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         device = torch.device(args.device)
     dtype = getattr(torch, args.dtype)
+    config.model.check_grouped_mm_dims(dtype, f"--dtype {args.dtype}")
+    apply_flash_attention_impl(config.model, device)
 
     model = _load_model(config, device, dtype)
 

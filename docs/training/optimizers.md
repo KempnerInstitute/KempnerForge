@@ -291,7 +291,7 @@ the module that owns it rather than by its shape:
 - `nn.Embedding` tables (the token embedding, a vision tower's position
   embedding), conv kernels (a vision tower's patch embedding), norms and
   biases → internal AdamW fallback.
-- Packed 3-D expert weights (`model.moe_packed_experts = true`) → Muon
+- Packed 3-D expert weights (`model.moe.packed_experts = true`) → Muon
   one expert at a time, or the internal AdamW fallback with
   `muon_packed_experts = false` (see [Packed experts](#packed-experts)).
 - Every parameter of a module that sets `muon_exempt = "always"`, as the
@@ -412,7 +412,7 @@ test of all three features together.
 
 ### Packed experts
 
-With `model.moe_packed_experts = true` an MoE layer keeps its experts'
+With `model.moe.packed_experts = true` an MoE layer keeps its experts'
 weights as `up_w`, `down_w` and, under SwiGLU, `gate_w`: one
 `(num_experts, in, out)` tensor per projection, each expert's slice the
 transpose of the `nn.Linear` weight it replaces. The same experts

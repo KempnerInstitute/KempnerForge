@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import copy
+import functools
 import math
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import torch
 
 
 class NormType(StrEnum):
@@ -30,6 +37,146 @@ FLEX_BLOCK_SIZE = 128
 
 FLEX_MIN_HEAD_DIM = 16
 
+FLASH_ATTENTION_IMPLS = ("FA3",)
+
+GROUPED_MM_DIM_MULTIPLE = 8
+"""``torch._grouped_mm`` needs each row of a bf16 or fp16 operand to span a multiple of 16
+bytes, so every width the MoE experts multiply at must be a multiple of this."""
+
+
+@dataclass
+class MoEConfig:
+    """Mixture-of-Experts settings: ``ModelConfig.moe``, the ``[model.moe]`` TOML table.
+
+    ``num_experts > 0`` makes every ``frequency``-th block an MoE layer whose router sends
+    each token to ``top_k`` of ``num_experts`` experts. The default, 0, builds a dense
+    model, and ``__post_init__`` then checks none of the fields.
+    """
+
+    num_experts: int = 0
+    top_k: int = 2
+    frequency: int = 1
+    router: str = "softmax_topk"
+    shared_experts: int = 0
+    aux_loss_weight: float = 0.01
+    capacity_factor: float = 0.0
+    sequence_aux_loss_weight: float = 0.0
+    gradient_scale: bool = False
+    bias_schedule: str = "constant"
+    packed_experts: bool = False
+    expert_ffn_multiplier: float = 1.0
+    router_z_loss_weight: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.num_experts <= 0:
+            return
+        if self.top_k <= 0:
+            raise ValueError("moe.top_k must be positive when moe.num_experts > 0")
+        if self.top_k > self.num_experts:
+            raise ValueError(
+                f"moe.top_k ({self.top_k}) must be <= moe.num_experts ({self.num_experts})"
+            )
+        if self.frequency <= 0:
+            raise ValueError("moe.frequency must be positive")
+        if self.sequence_aux_loss_weight < 0:
+            raise ValueError("moe.sequence_aux_loss_weight must be non-negative")
+        if self.bias_schedule not in ("constant", "cosine_decay", "linear_warmup"):
+            raise ValueError(
+                f"Unknown moe.bias_schedule: '{self.bias_schedule}'. "
+                "Options: 'constant', 'cosine_decay', 'linear_warmup'"
+            )
+        if self.expert_ffn_multiplier <= 0:
+            raise ValueError("moe.expert_ffn_multiplier must be positive")
+        if self.shared_experts < 0:
+            raise ValueError(
+                f"moe.shared_experts must be >= 0, got {self.shared_experts}. Set it to the "
+                "number of shared experts every token goes through, or 0 for none."
+            )
+        if self.router_z_loss_weight < 0:
+            raise ValueError("moe.router_z_loss_weight must be non-negative")
+
+
+FLAT_MOE_KEYS: dict[str, str] = {
+    "num_experts": "num_experts",
+    "moe_top_k": "top_k",
+    "moe_frequency": "frequency",
+    "moe_router": "router",
+    "moe_shared_experts": "shared_experts",
+    "moe_aux_loss_weight": "aux_loss_weight",
+    "moe_capacity_factor": "capacity_factor",
+    "moe_sequence_aux_loss_weight": "sequence_aux_loss_weight",
+    "moe_gradient_scale": "gradient_scale",
+    "moe_bias_schedule": "bias_schedule",
+    "moe_packed_experts": "packed_experts",
+    "moe_expert_ffn_multiplier": "expert_ffn_multiplier",
+    "moe_router_z_loss_weight": "router_z_loss_weight",
+}
+
+
+def nest_flat_moe_keys(table: dict[str, Any], prefix: str = "") -> tuple[dict[str, Any], list[str]]:
+    """Move the flat MoE keys of ``table``, a ``ModelConfig``'s settings, into its ``moe``.
+
+    The flat keys, ``FLAT_MOE_KEYS``, are the deprecated names ``ModelConfig`` gave the
+    ``MoEConfig`` fields before they moved into ``ModelConfig.moe``. ``moe`` may be absent,
+    a table of ``MoEConfig`` settings or a ``MoEConfig``, which the result keeps; otherwise
+    the result's ``moe`` is a table with the flat keys' values added. ``table`` is left as
+    it is. ``prefix``, such as ``"model."``, starts each name an error gives.
+
+    Returns:
+        The settings with the flat keys moved, and the flat keys ``table`` held.
+
+    Raises:
+        ValueError: A flat key and ``moe`` set the same field to different values, or
+            ``moe`` is neither a table nor a ``MoEConfig``.
+    """
+    flat = [key for key in FLAT_MOE_KEYS if key in table]
+    if not flat:
+        return table, []
+    moe = table.get("moe")
+    if "moe" in table and not isinstance(moe, (dict, MoEConfig)):
+        raise ValueError(f"{prefix}moe must be a MoEConfig or a table of its settings, got {moe!r}")
+    merged = copy.copy(moe) if isinstance(moe, dict) else {}
+    for key in flat:
+        name, value = FLAT_MOE_KEYS[key], table[key]
+        if isinstance(moe, MoEConfig) or name in merged:
+            given = getattr(moe, name) if isinstance(moe, MoEConfig) else merged[name]
+            if given != value:
+                raise ValueError(
+                    f"{prefix}{key} = {value!r} and {prefix}moe.{name} = {given!r} set the "
+                    f"same field: {prefix}{key} is the deprecated name of {prefix}moe.{name}, "
+                    f"so set {prefix}moe.{name} alone"
+                )
+        merged[name] = value
+    nested = {key: value for key, value in table.items() if key not in FLAT_MOE_KEYS}
+    nested["moe"] = moe if isinstance(moe, MoEConfig) else merged
+    return nested, flat
+
+
+def flat_moe_keys_renamed(keys: list[str], prefix: str = "") -> str:
+    """Each of the flat MoE ``keys`` with the name that replaces it, as ``a -> moe.b``."""
+    return ", ".join(f"{prefix}{key} -> {prefix}moe.{FLAT_MOE_KEYS[key]}" for key in keys)
+
+
+def _flat_moe_alias(key: str) -> property:
+    """A read-only ``ModelConfig`` property for the flat MoE name ``key``, which warns."""
+    name = FLAT_MOE_KEYS[key]
+
+    def read(self: ModelConfig) -> Any:
+        warnings.warn(
+            f"ModelConfig.{key} is deprecated and will be removed; read "
+            f"ModelConfig.moe.{name} instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return getattr(self.moe, name)
+
+    def write(self: ModelConfig, value: Any) -> None:
+        raise AttributeError(
+            f"ModelConfig.{key} is a read-only deprecated name: set ModelConfig.moe.{name}"
+        )
+
+    return property(read, write, doc=f"Deprecated: reads ``moe.{name}`` with a warning.")
+
 
 @dataclass
 class ModelConfig:
@@ -38,7 +185,13 @@ class ModelConfig:
     ``activation`` is an ``Activation`` member, or the name of an MLP a plugin registered
     under ``mlp``. Core's own ``mlp`` keys (``CORE_MLP_KEY_ACTIVATIONS``) are rejected in
     favor of the activation that selects each, and a plugin's MLP is rejected with
-    ``num_experts > 0``: the MoE expert kernels compute core's SwiGLU or standard MLP.
+    ``moe.num_experts > 0``: the MoE expert kernels compute core's SwiGLU or standard MLP.
+
+    ``flash_attention_impl`` names a PyTorch prototype flash-attention implementation
+    (``FLASH_ATTENTION_IMPLS``: ``"FA3"``, FlashAttention-3) to run behind SDPA's flash
+    backend in place of its default FlashAttention-2, so it needs ``attention_backend="sdpa"``
+    and ``sdpa_backend="flash"``. ``None`` leaves PyTorch's default. The setup of a run
+    activates it once per process (``kempnerforge.training.runtime.apply_flash_attention_impl``).
 
     ``model_type`` names a builder registered under ``model``: core's ``Transformer``
     (``CORE_MODEL_TYPE``) or a plugin's model. Only a text run without pipeline
@@ -51,6 +204,18 @@ class ModelConfig:
     earlier position. A window that covers all of a forward's keys builds no mask there,
     so one of at least ``max_seq_len`` never binds. ``JobConfig`` refuses it on a VLM
     run, and the MoT model refuses it when it is built.
+
+    ``moe`` holds the Mixture-of-Experts settings (``MoEConfig``); a dict given for it is
+    built into one, so ``ModelConfig(**dataclasses.asdict(config))`` rebuilds ``config``,
+    and any other value is refused.
+    The flat names these settings had before, ``num_experts`` and ``moe_*``
+    (``FLAT_MOE_KEYS``), are deprecated: as keywords they move into ``moe`` with a
+    ``DeprecationWarning`` (see ``nest_flat_moe_keys``), and as attributes they are
+    read-only properties that read ``moe`` with one.
+
+    Core's MoE layers need a ``dim`` that is a multiple of ``GROUPED_MM_DIM_MULTIPLE`` when
+    their experts compute in bf16 or fp16 (see ``check_grouped_mm_dims``);
+    ``JobConfig.validate`` checks it against the run's compute dtype.
     """
 
     dim: int = 4096
@@ -71,24 +236,33 @@ class ModelConfig:
     init_std: float = 0.02
     model_type: str = CORE_MODEL_TYPE
     sdpa_backend: str = "auto"
+    flash_attention_impl: str | None = None
     attention_backend: str = "sdpa"
     sliding_window: int | None = None
 
-    num_experts: int = 0
-    moe_top_k: int = 2
-    moe_frequency: int = 1
-    moe_router: str = "softmax_topk"
-    moe_shared_experts: int = 0
-    moe_aux_loss_weight: float = 0.01
-    moe_capacity_factor: float = 0.0
-    moe_sequence_aux_loss_weight: float = 0.0
-    moe_gradient_scale: bool = False
-    moe_bias_schedule: str = "constant"
-    moe_packed_experts: bool = False
-    moe_expert_ffn_multiplier: float = 1.0
-    moe_router_z_loss_weight: float = 0.0
+    moe: MoEConfig = field(default_factory=MoEConfig)
+
+    num_experts = _flat_moe_alias("num_experts")
+    moe_top_k = _flat_moe_alias("moe_top_k")
+    moe_frequency = _flat_moe_alias("moe_frequency")
+    moe_router = _flat_moe_alias("moe_router")
+    moe_shared_experts = _flat_moe_alias("moe_shared_experts")
+    moe_aux_loss_weight = _flat_moe_alias("moe_aux_loss_weight")
+    moe_capacity_factor = _flat_moe_alias("moe_capacity_factor")
+    moe_sequence_aux_loss_weight = _flat_moe_alias("moe_sequence_aux_loss_weight")
+    moe_gradient_scale = _flat_moe_alias("moe_gradient_scale")
+    moe_bias_schedule = _flat_moe_alias("moe_bias_schedule")
+    moe_packed_experts = _flat_moe_alias("moe_packed_experts")
+    moe_expert_ffn_multiplier = _flat_moe_alias("moe_expert_ffn_multiplier")
+    moe_router_z_loss_weight = _flat_moe_alias("moe_router_z_loss_weight")
 
     def __post_init__(self) -> None:
+        if isinstance(self.moe, dict):
+            self.moe = MoEConfig(**self.moe)
+        if not isinstance(self.moe, MoEConfig):
+            raise ValueError(
+                f"moe must be a MoEConfig or a table of its settings, got {self.moe!r}"
+            )
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
 
@@ -130,12 +304,12 @@ class ModelConfig:
                 f"activation={self.activation!r} is the mlp registry key that "
                 f"activation={selects!r} selects; set activation={selects!r} instead"
             )
-        if self.num_experts > 0 and self.activation not in Activation:
+        if self.is_moe and self.activation not in Activation:
             raise ValueError(
                 f"activation={self.activation!r} selects a plugin-registered MLP, which MoE "
-                f"experts do not support (num_experts={self.num_experts}): the expert kernels "
-                "compute core's SwiGLU or standard MLP from the expert weights. Use 'silu', "
-                "'gelu' or 'relu' with MoE, or set num_experts = 0"
+                f"experts do not support (moe.num_experts={self.moe.num_experts}): the expert "
+                "kernels compute core's SwiGLU or standard MLP from the expert weights. Use "
+                "'silu', 'gelu' or 'relu' with MoE, or set moe.num_experts = 0"
             )
 
         if self.sdpa_backend not in ("auto", "flash", "efficient", "cudnn", "math"):
@@ -148,6 +322,28 @@ class ModelConfig:
             raise ValueError(
                 f"Unknown attention_backend: '{self.attention_backend}'. Options: 'sdpa', 'flex'"
             )
+        impl = self.flash_attention_impl
+        if impl is not None:
+            if impl not in FLASH_ATTENTION_IMPLS:
+                options = ", ".join(repr(name) for name in FLASH_ATTENTION_IMPLS)
+                raise ValueError(
+                    f"Unknown flash_attention_impl: {impl!r}. Options: {options}, or None for "
+                    "PyTorch's default FlashAttention-2"
+                )
+            if self.attention_backend != "sdpa":
+                raise ValueError(
+                    f"flash_attention_impl={impl!r} needs attention_backend='sdpa', got "
+                    f"{self.attention_backend!r}: it runs behind SDPA's flash backend, and "
+                    "FlexAttention runs the forwards given a BlockMask"
+                )
+            if self.sdpa_backend != "flash":
+                raise ValueError(
+                    f"flash_attention_impl={impl!r} needs sdpa_backend='flash', got "
+                    f"{self.sdpa_backend!r}: it runs behind SDPA's flash backend, which only "
+                    "'flash' pins. Under 'auto' PyTorch picks the kernel, and on GPUs of "
+                    "compute capability 9.x or 10.x (Hopper, data-center Blackwell) with cuDNN "
+                    "newer than 9.15.0 it tries cuDNN attention first"
+                )
         if self.attention_backend == "flex":
             if self.head_dim < FLEX_MIN_HEAD_DIM:
                 raise ValueError(
@@ -193,36 +389,10 @@ class ModelConfig:
                     self.sliding_window,
                 )
 
-        if self.num_experts > 0:
-            if self.moe_top_k <= 0:
-                raise ValueError("moe_top_k must be positive when num_experts > 0")
-            if self.moe_top_k > self.num_experts:
-                raise ValueError(
-                    f"moe_top_k ({self.moe_top_k}) must be <= num_experts ({self.num_experts})"
-                )
-            if self.moe_frequency <= 0:
-                raise ValueError("moe_frequency must be positive")
-            if self.moe_sequence_aux_loss_weight < 0:
-                raise ValueError("moe_sequence_aux_loss_weight must be non-negative")
-            if self.moe_bias_schedule not in ("constant", "cosine_decay", "linear_warmup"):
-                raise ValueError(
-                    f"Unknown moe_bias_schedule: '{self.moe_bias_schedule}'. "
-                    "Options: 'constant', 'cosine_decay', 'linear_warmup'"
-                )
-            if self.moe_expert_ffn_multiplier <= 0:
-                raise ValueError("moe_expert_ffn_multiplier must be positive")
-            if self.moe_shared_experts < 0:
-                raise ValueError(
-                    f"moe_shared_experts must be >= 0, got {self.moe_shared_experts}. Set it "
-                    "to the number of shared experts every token goes through, or 0 for none."
-                )
-            if self.moe_router_z_loss_weight < 0:
-                raise ValueError("moe_router_z_loss_weight must be non-negative")
-
     @property
     def is_moe(self) -> bool:
-        """Whether this config uses Mixture-of-Experts."""
-        return self.num_experts > 0
+        """Whether this config uses Mixture-of-Experts (``moe.num_experts > 0``)."""
+        return self.moe.num_experts > 0
 
     @property
     def tp_sequence_parallel(self) -> bool:
@@ -256,16 +426,16 @@ class ModelConfig:
 
     @property
     def computed_expert_ffn_hidden_dim(self) -> int:
-        """Per-expert FFN hidden dim = ``computed_ffn_hidden_dim`` * ``moe_expert_ffn_multiplier``.
+        """Per-expert FFN hidden dim = ``computed_ffn_hidden_dim`` * ``moe.expert_ffn_multiplier``.
 
         Rounded to a multiple of 16 for tensor-core alignment. With the default
         multiplier 1.0 this equals ``computed_ffn_hidden_dim`` (zero behavior
         change); set 0.5 for fine-grained experts so top-2 routing matches the
         dense FFN's activated FLOPs (2 * F/2 = F). Routed experts are this wide
         (build_moe and MoMa's ExpertChoiceMoE); build_moe's shared experts are one
-        MLP ``moe_shared_experts`` times this wide.
+        MLP ``moe.shared_experts`` times this wide.
         """
-        raw = int(self.computed_ffn_hidden_dim * self.moe_expert_ffn_multiplier)
+        raw = int(self.computed_ffn_hidden_dim * self.moe.expert_ffn_multiplier)
         return max(16, 16 * round(raw / 16))
 
     @property
@@ -298,11 +468,11 @@ class ModelConfig:
         if self.is_moe:
             he = self.computed_expert_ffn_hidden_dim
             expert_mlp = self.mlp_matrices * d * he
-            n_moe = sum(1 for i in range(self.n_layers) if (i + 1) % self.moe_frequency == 0)
+            n_moe = sum(1 for i in range(self.n_layers) if (i + 1) % self.moe.frequency == 0)
             n_dense = self.n_layers - n_moe
-            router = d * self.num_experts
-            shared_mlp = self.moe_shared_experts * expert_mlp
-            moe_per_layer = attn + self.num_experts * expert_mlp + router + shared_mlp + norm
+            router = d * self.moe.num_experts
+            shared_mlp = self.moe.shared_experts * expert_mlp
+            moe_per_layer = attn + self.moe.num_experts * expert_mlp + router + shared_mlp + norm
             dense_per_layer = attn + mlp + norm
             layer_params = n_moe * moe_per_layer + n_dense * dense_per_layer
         else:
@@ -312,3 +482,68 @@ class ModelConfig:
         output = 0 if self.tie_embeddings else self.vocab_size * d
         final_norm = d
         return layer_params + embedding + output + final_norm
+
+    @property
+    def builds_core_moe_layers(self) -> bool:
+        """Whether core's model, built from this config, has at least one MoE layer.
+
+        Core's ``Transformer`` blocks and the MoT blocks make every ``moe.frequency``-th
+        layer an MoE layer when ``moe.num_experts > 0``, so there is one when ``n_layers``
+        is at least ``moe.frequency``. A model a plugin registers under another
+        ``model_type`` builds its own layers and is not counted.
+        """
+        return (
+            self.model_type == CORE_MODEL_TYPE
+            and self.is_moe
+            and self.n_layers >= self.moe.frequency
+        )
+
+    def check_grouped_mm_dims(self, dtype: torch.dtype, setting: str) -> None:
+        """Refuse a ``dim`` the routed experts of core's MoE layers cannot multiply at in ``dtype``.
+
+        In bf16 and fp16 those experts run ``torch._grouped_mm``, which needs every width
+        they multiply at to be a multiple of ``GROUPED_MM_DIM_MULTIPLE``. Their hidden width,
+        ``computed_expert_ffn_hidden_dim``, is a multiple of 16, so ``dim`` is the one a
+        config can get wrong. A config that builds no such layer (``builds_core_moe_layers``)
+        passes at any ``dim``, as does fp32, where the experts run one at a time.
+
+        Args:
+            dtype: The dtype the experts compute in.
+            setting: The setting that chose ``dtype``, as the error names it.
+
+        Raises:
+            ValueError: The config builds core MoE layers, ``dtype`` is bf16 or fp16, and
+                ``dim`` is not a multiple of ``GROUPED_MM_DIM_MULTIPLE``.
+        """
+        import torch
+
+        grouped = dtype in (torch.bfloat16, torch.float16)
+        if self.builds_core_moe_layers and grouped and self.dim % GROUPED_MM_DIM_MULTIPLE:
+            raise ValueError(
+                f"model.dim ({self.dim}) must be a multiple of {GROUPED_MM_DIM_MULTIPLE} when an "
+                f"MoE model's experts compute in bf16 or fp16 ({setting}): they multiply "
+                "through torch._grouped_mm, which needs every row of a bf16 or fp16 operand to "
+                "span a multiple of 16 bytes, so the first forward would fail. Use a model.dim "
+                f"that is a multiple of {GROUPED_MM_DIM_MULTIPLE}, or compute in fp32, where the "
+                "experts run one at a time."
+            )
+
+
+_dataclass_init = ModelConfig.__init__
+
+
+@functools.wraps(_dataclass_init)
+def _init_with_flat_moe_keywords(self: ModelConfig, *args: Any, **kwargs: Any) -> None:
+    """The dataclass ``__init__``, once the flat MoE keywords move into ``moe`` with a warning."""
+    kwargs, flat = nest_flat_moe_keys(kwargs)
+    if flat:
+        warnings.warn(
+            "ModelConfig's flat MoE keywords are deprecated and will be removed: "
+            f"{flat_moe_keys_renamed(flat)}. Pass moe=MoEConfig(...) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    _dataclass_init(self, *args, **kwargs)
+
+
+ModelConfig.__init__ = _init_with_flat_moe_keywords

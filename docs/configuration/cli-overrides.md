@@ -20,7 +20,10 @@ uv run python scripts/train.py configs/train/debug.toml \
 Each flag must begin with `--`. Parsing splits once on `=`:
 
 - Left of `=` is the dotted path. It builds a nested dict:
-  `--model.dim=512` becomes `{"model": {"dim": 512}}`.
+  `--model.dim=512` becomes `{"model": {"dim": 512}}`. A path reaches
+  as deep as the config does: `--model.moe.top_k=4` sets `top_k` in
+  the `[model.moe]` table. The flat MoE form it replaces,
+  `--model.moe_top_k=4`, still works with a deprecation warning.
 - Right of `=` is the literal value. The loader calls
   `ast.literal_eval` on it. If that raises, the raw string is kept.
 - A flag without `=` is shorthand for true: `--train.compile_model`
@@ -153,7 +156,7 @@ lists both. The other enums (`train.activation_checkpointing`,
 `distributed.pp_schedule`, `checkpoint.async_mode`) accept only their
 members. `model.activation` also rejects core's own `mlp` keys
 (`swiglu`, `standard_gelu`, `standard_relu`) in favor of `silu`, `gelu`
-and `relu`, and rejects a plugin's MLP when `num_experts > 0`, since the
+and `relu`, and rejects a plugin's MLP when `moe.num_experts > 0`, since the
 MoE expert kernels compute core's MLPs from the expert weights.
 
 `model.model_type` is a string that selects a `model` builder, so

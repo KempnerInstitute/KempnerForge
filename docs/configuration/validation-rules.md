@@ -39,12 +39,20 @@ File:
 - `activation` is not one of core's `mlp` keys (`swiglu`,
   `standard_gelu`, `standard_relu`); the error names the activation
   that selects it (`silu`, `gelu`, `relu`).
-- With `num_experts > 0`, `activation` is `silu`, `gelu` or `relu`: a
+- With `moe.num_experts > 0`, `activation` is `silu`, `gelu` or `relu`: a
   plugin's registered MLP is rejected, since the MoE expert kernels
   (grouped GEMM, packed experts) compute core's SwiGLU or standard MLP
   from the expert weights.
 - `sdpa_backend ∈ {"auto", "flash", "efficient", "cudnn", "math"}`.
 - `attention_backend ∈ {"sdpa", "flex"}`.
+- `flash_attention_impl ∈ {None, "FA3"}`; PyTorch's `"FA4"` is refused. A set
+  value requires `attention_backend = "sdpa"` and `sdpa_backend = "flash"`: the
+  implementation runs behind SDPA's flash backend, which only `"flash"` pins.
+  Under `"auto"` PyTorch picks the kernel, and on GPUs of compute capability
+  9.x or 10.x (Hopper, data-center Blackwell) with cuDNN newer than 9.15.0 it
+  tries cuDNN attention first. Whether the process can run it is checked at
+  setup (see
+  [Flash-attention implementations at setup](#flash-attention-implementations-at-setup)).
 - `attention_backend = "flex"` requires `dim // n_heads ≥ 16` (below that the
   Triton template fails to lower). There is no upper bound: head_dim
   256/320/384/512 are all verified working. Note the usable set is not an
@@ -76,13 +84,16 @@ File:
   A window of at least `max_seq_len` never binds and builds no mask, so it
   logs nothing. `JobConfig` refuses it with `[vlm]` (see
   [Sliding window](#sliding-window)).
-- When `num_experts > 0` (MoE):
-  - `moe_top_k > 0`
-  - `moe_top_k ≤ num_experts`
-  - `moe_frequency > 0`
-  - `moe_sequence_aux_loss_weight ≥ 0`
-  - `moe_bias_schedule ∈ {"constant", "cosine_decay", "linear_warmup"}`
-  - `moe_shared_experts ≥ 0`
+- When `moe.num_experts > 0` (MoE), `MoEConfig.__post_init__` checks its
+  `[model.moe]` table:
+  - `moe.top_k > 0`
+  - `moe.top_k ≤ moe.num_experts`
+  - `moe.frequency > 0`
+  - `moe.sequence_aux_loss_weight ≥ 0`
+  - `moe.bias_schedule ∈ {"constant", "cosine_decay", "linear_warmup"}`
+  - `moe.expert_ffn_multiplier > 0`
+  - `moe.shared_experts ≥ 0`
+  - `moe.router_z_loss_weight ≥ 0`
 
 ### `TrainConfig`
 
@@ -93,6 +104,13 @@ File:
 - `grad_clip_norm > 0`.
 - `nan_action ∈ {"warn", "skip", "raise"}`; the TOML and CLI loader rejects any other value
   first, through the field's `Literal`.
+- `compute_precision ∈ {"bf16", "fp32", "fp8"}`, with `"fp16"` rejected for its own reason
+  (the `"fp16"` item below); the TOML and CLI loader rejects any value outside the
+  field's `Literal` first. A value set after construction skips the check, so
+  `TrainConfig.param_dtype` raises the same error.
+- `activation_checkpointing ∈ {"none", "full", "selective"}`, as an `ActivationCheckpointing`
+  member or its string value; the TOML and CLI loader rejects any other value first,
+  through the field's enum.
 - `compute_precision = "fp16"` is rejected, since there is no loss scaling; use `"bf16"`,
   or `"fp32"` on GPUs without bf16. A TOML that sets it fails to load everywhere,
   including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, unless an
@@ -683,7 +701,7 @@ is written for `TransformerBlock`, `MoMaBlock` and `CrossAttentionBlock`.
   sequence-parallel plan, so `apply_tensor_parallel` refuses them.
 
 With sequence parallelism off, which an MoE model or tied embeddings give
-(for `moma` only tied embeddings, since MoMa keeps `model.num_experts = 0`),
+(for `moma` only tied embeddings, since MoMa keeps `model.moe.num_experts = 0`),
 `joint_decoder`, `cross_attention` and `moma` train under tensor parallelism
 and match an unsharded model with the same weights. The plan shards the
 transformer blocks, the cross-attention blocks and every MoMa expert, while
@@ -721,7 +739,7 @@ moma && model.computed_expert_ffn_hidden_dim % distributed.tp != 0  →  ValueEr
 ```
 
 The expert width is `model.ffn_hidden_dim`, or the width derived from
-`model.dim` when that is unset, times `model.moe_expert_ffn_multiplier`,
+`model.dim` when that is unset, times `model.moe.expert_ffn_multiplier`,
 rounded to a multiple of 16. A `tp` of 2, 4, 8 or 16 therefore always
 divides it, and one such as 3 or 6 may not. The error names the width and
 `tp`, such as `model.computed_expert_ffn_hidden_dim (256) must be divisible
@@ -829,18 +847,53 @@ When `distributed.ep > 1`:
   author has checked it under expert parallelism. `joint_decoder` and
   `cross_attention` turn it on, and `mot` and `moma` keep it off; a subclass
   of one of these classes inherits its answer. Checked first, so these jobs get their own reason
-  (the class's `expert_parallel_refusal`) whatever `model.num_experts` is:
+  (the class's `expert_parallel_refusal`) whatever `model.moe.num_experts` is:
   - `mot`: the FSDP2 wrap for expert-parallel blocks expects
     `layer.attention` and `layer.mlp`, and `MoTBlock` names its attention
     `attn` and keeps its experts per modality, so the model build fails. MoT
     with MoE trains with `ep = 1`.
   - `moma`: `apply_expert_parallel` partitions `MoEMLP` experts only, and
     MoMa's per-modality expert groups need an EP-aware dispatch that is not
-    wired yet. MoMa also requires `model.num_experts = 0`, which the next
+    wired yet. MoMa also requires `model.moe.num_experts = 0`, which the next
     check rejects, so this one has to come first to be seen at all.
 - `model.is_moe` must be `True` (the error reads
-  `"ep > 1 requires an MoE model (num_experts > 0)"`).
-- `model.num_experts % distributed.ep == 0`.
+  `"ep > 1 requires an MoE model (moe.num_experts > 0)"`).
+- `model.moe.num_experts % distributed.ep == 0`.
+
+### MoE width in bf16
+
+```
+model.builds_core_moe_layers && train.param_dtype == bfloat16 && model.dim % 8 != 0  →  ValueError
+```
+
+In bf16 and fp16 the routed experts of core's MoE layers multiply through
+`torch._grouped_mm`, which needs every row of a bf16 or fp16 operand to
+span a multiple of 16 bytes, so every width the experts multiply at must
+be a multiple of 8 (`GROUPED_MM_DIM_MULTIPLE` in
+`kempnerforge/config/model.py`). Tokens enter and leave the experts
+`model.dim` wide, and their hidden width, `computed_expert_ffn_hidden_dim`,
+is a multiple of 16, so `model.dim` is the one width a config can get
+wrong. With any other `dim` the run would fail at its first forward, with
+`RuntimeError: strides should be multiple of 16 bytes` (under
+`torch.compile`, a stride error while tracing), on any mesh: FSDP2,
+tensor and expert parallelism alike.
+
+`model.builds_core_moe_layers` holds when `model.model_type` is core's
+Transformer (which every VLM run builds) and `model.moe.num_experts > 0`
+gives it at least one MoE layer: every `model.moe.frequency`-th layer is
+one, so there is one when `model.n_layers >= model.moe.frequency`. A
+model a plugin registers under another `model_type` builds its own
+layers and is not checked, nor is a dense model or one whose
+`moe.frequency` exceeds `n_layers`. `train.param_dtype` is bf16 for
+`compute_precision = "bf16"` and `"fp8"`, whose `model.dim` the
+[FP8 geometry](#fp8-geometry) rule already holds to a multiple of 16;
+with `"fp32"` the experts run one at a time and any `dim` passes. The
+check runs last, so a config with another problem gets that reason, and
+`validate(world_size, training=False)`, which `scripts/eval.py` calls,
+runs it too, since evaluation builds the model in the same dtype.
+`scripts/generate.py` does not call `validate`: it runs the same check
+(`ModelConfig.check_grouped_mm_dims`) against its `--dtype` before it
+loads the model.
 
 ### bf16 gradient reduce without a data-parallel mesh
 
@@ -951,6 +1004,29 @@ pipeline is built, since only the dataset knows it has such rows. A
 forward that passes a dense mask to SDPA some other way on CUDA, such as
 attention groups from a collator of your own, raises a `ValueError` that
 names the setting instead of PyTorch's `No available kernel`.
+
+### Flash-attention implementations at setup
+
+```
+model.flash_attention_impl is not None && (
+    the process runs without a CUDA device
+    || torch.nn.attention.list_flash_attention_impls() does not list it
+    || the GPU's compute capability major is not 9, the one FA3's kernels accept
+    || flash_attn_interface, the module PyTorch imports for FA3, is not installed
+    || torch.nn.attention.activate_flash_attention_impl raises
+)  →  RuntimeError
+```
+
+Checked by `kempnerforge.training.runtime.apply_flash_attention_impl`,
+which the training setup and `scripts/eval.py` call after the config
+checks and before the process group starts, and `scripts/generate.py`
+calls before it builds the model. These are refusals of the process, not
+of the config, so they raise `RuntimeError`. A missing module is named
+with how to install it, since PyTorch does not ship it and KempnerForge
+does not depend on it (see
+[Model § Flash-attention implementations](../architecture/model.md#flash-attention-implementations)).
+Otherwise the implementation is activated once per process; with
+`None` nothing is checked or activated.
 
 ## Example: a failing config and its error
 

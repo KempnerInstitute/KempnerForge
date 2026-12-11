@@ -26,7 +26,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 
 from kempnerforge.config.adapter import AdapterConfig
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import ModelConfig, MoEConfig
 from kempnerforge.config.schema import ActivationCheckpointing
 from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import (
@@ -407,9 +407,11 @@ ROUTERS = ["softmax_topk", "sigmoid_topk"]
 
 
 def _moe_model(arch: str, router: str, mode: ActivationCheckpointing, **overrides) -> nn.Module:
-    """A 4-layer fp32 MoE model on CPU: text, or MoT with one router per modality."""
+    """A 4-layer fp32 MoE model on CPU: text, or MoT with one router per modality;
+    ``overrides`` set ``MoEConfig`` fields."""
     torch.manual_seed(0)
-    config = replace(_model_config(), num_experts=4, moe_top_k=2, moe_router=router, **overrides)
+    moe = MoEConfig(num_experts=4, top_k=2, router=router, **overrides)
+    config = replace(_model_config(), moe=moe)
     if arch == "text":
         return build_parallel_model(
             config, torch.device("cpu"), None, ac_mode=mode, param_dtype=torch.float32
@@ -436,7 +438,9 @@ def _counts(model: nn.Module) -> list[torch.Tensor]:
 
 def _moe_loss(arch: str, model: nn.Module, step: int) -> torch.Tensor:
     """The fixed batch's loss at ``step`` plus the MoE terms, the way the loop adds them."""
-    config = replace(_model_config(), moe_aux_loss_weight=0.01, moe_router_z_loss_weight=0.001)
+    config = replace(
+        _model_config(), moe=MoEConfig(aux_loss_weight=0.01, router_z_loss_weight=0.001)
+    )
     gen = torch.Generator().manual_seed(step)
     ids = torch.randint(0, 256, (4, 16), generator=gen)
     pixels = torch.randn(4, 3, 32, 32, generator=gen)
@@ -519,7 +523,7 @@ class TestMoERecompute:
             assert torch.equal(routed["recompute"][module], indices)
 
     def test_only_blocks_with_an_moe_layer_get_the_routing_wrapper(self):
-        model = _moe_model("text", "softmax_topk", FULL, moe_frequency=2)
+        model = _moe_model("text", "softmax_topk", FULL, frequency=2)
         wrappers = [m for m in model.modules() if isinstance(m, CheckpointWrapper)]
         routing = [isinstance(m, _RoutingCheckpointWrapper) for m in wrappers]
         assert routing == [False, True, False, True]
