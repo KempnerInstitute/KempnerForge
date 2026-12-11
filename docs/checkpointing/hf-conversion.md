@@ -60,7 +60,8 @@ transformers would load such an export with those parts dropped or left
 random, or attending past the window. It refuses a
 `model_type` other than `"transformer"` the same way: the export reads the
 checkpoint into the built-in `Transformer`, so the weights only a model
-registered under another name has would not be exported.
+registered under another name has would not be exported. `hf-to-dcp`
+reads such an export back with `model_type = "transformer"`.
 `--no-architecture-check` exports such a model anyway, with a warning, for
 `hf-to-dcp` to read back (see [Resharding](resharding.md)).
 
