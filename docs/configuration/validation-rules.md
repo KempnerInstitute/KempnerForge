@@ -844,6 +844,35 @@ When `distributed.ep > 1`:
   `"ep > 1 requires an MoE model (moe.num_experts > 0)"`).
 - `model.moe.num_experts % distributed.ep == 0`.
 
+### MoE width in bf16
+
+```
+model.is_moe && train.param_dtype == bfloat16 && model.dim % 8 != 0  →  ValueError
+```
+
+In bf16 and fp16 the routed experts of an MoE layer multiply through
+`torch._grouped_mm`, which needs every row of a bf16 or fp16 operand to
+span a multiple of 16 bytes, so every width the experts multiply at must
+be a multiple of 8 (`GROUPED_MM_DIM_MULTIPLE` in
+`kempnerforge/config/model.py`). Tokens enter and leave the experts
+`model.dim` wide, and their hidden width, `computed_expert_ffn_hidden_dim`,
+is a multiple of 16, so `model.dim` is the one width a config can get
+wrong. With any other `dim` the run would fail at its first forward, with
+`RuntimeError: strides should be multiple of 16 bytes` (under
+`torch.compile`, a stride error while tracing), on any mesh: FSDP2,
+tensor and expert parallelism alike.
+
+`train.param_dtype` is bf16 for `compute_precision = "bf16"` and
+`"fp8"`, whose `model.dim` the [FP8 geometry](#fp8-geometry) rule
+already holds to a multiple of 16. With `"fp32"` the experts run one at
+a time and any `dim` passes, and a dense model is not checked. The check
+runs last, so a config with another problem gets that reason, and
+`validate(world_size, training=False)`, which `scripts/eval.py` calls,
+runs it too, since evaluation builds the model in the same dtype.
+`scripts/generate.py` does not call `validate`: it runs the same check
+(`ModelConfig.check_grouped_mm_dims`) against its `--dtype` before it
+loads the model.
+
 ### bf16 gradient reduce without a data-parallel mesh
 
 ```

@@ -830,6 +830,61 @@ class TestGroupedPathBf16:
         torch.testing.assert_close(grouped, sequential, atol=2e-2, rtol=2e-2)
 
 
+class TestGroupedGemmDims:
+    @staticmethod
+    def _config(dim):
+        heads = {"n_heads": 2} if dim % 4 == 0 else {"n_heads": 4, "head_dim_override": 8}
+        return ModelConfig(
+            dim=dim, n_layers=1, vocab_size=64, moe=MoEConfig(num_experts=4, top_k=2), **heads
+        )
+
+    @staticmethod
+    def _refused(config, dtype):
+        try:
+            config.check_grouped_mm_dims(dtype, "test")
+        except ValueError:
+            return True
+        return False
+
+    @staticmethod
+    def _experts_run(config, dtype, packed):
+        torch.manual_seed(0)
+        moe = build_moe(
+            dim=config.dim,
+            hidden_dim=config.computed_expert_ffn_hidden_dim,
+            num_experts=config.moe.num_experts,
+            top_k=config.moe.top_k,
+            packed_experts=packed,
+        ).to(dtype)
+        x = torch.randn(2, 8, config.dim, dtype=dtype)
+        try:
+            moe(x).float().sum().backward()
+        except RuntimeError as error:
+            assert "multiple of 16 bytes" in str(error)
+            return False
+        return True
+
+    @pytest.mark.parametrize("packed", [False, True], ids=["modules", "packed"])
+    @pytest.mark.parametrize(
+        "dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"]
+    )
+    @pytest.mark.parametrize("dim", [8, 12, 20, 36, 37, 40, 64, 100])
+    def test_refuses_exactly_the_dims_the_experts_fail_at(self, dim, dtype, packed):
+        from kempnerforge.model.moe import _HAS_GROUPED_MM
+
+        if not _HAS_GROUPED_MM:
+            pytest.skip("torch._grouped_mm not available")
+
+        config = self._config(dim)
+        assert self._refused(config, dtype) is not self._experts_run(config, dtype, packed)
+
+    @pytest.mark.parametrize(
+        "dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"]
+    )
+    def test_a_dense_model_is_never_refused(self, dtype):
+        ModelConfig(dim=36, n_heads=2).check_grouped_mm_dims(dtype, "test")
+
+
 class TestCapacityFactor:
     """Capacity factor token dropping."""
 

@@ -75,6 +75,9 @@
             "computed_ffn_hidden_dim",
             "mlp_matrices",
             "num_params_estimate"
+          ],
+          "methods": [
+            "check_grouped_mm_dims(dtype, setting) (refuses an MoE model whose dim is not a multiple of GROUPED_MM_DIM_MULTIPLE when its routed experts compute in bf16 or fp16, through torch._grouped_mm; JobConfig.validate checks train.param_dtype, scripts/generate.py its --dtype)"
           ]
         }
       },
@@ -85,7 +88,8 @@
       "tested_by": [
         "tests/unit/test_moe_config.py::TestNestedMoEConfig",
         "tests/unit/test_moe_config.py::TestFlatMoEKeys",
-        "tests/unit/test_moe_config.py::TestFlatAndNestedTrainAlike"
+        "tests/unit/test_moe_config.py::TestFlatAndNestedTrainAlike",
+        "tests/unit/test_moe.py::TestGroupedGemmDims"
       ]
     },
     "kempnerforge/config/training.py": {
@@ -2116,11 +2120,12 @@
       ]
     },
     "scripts/generate.py": {
-      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer",
+      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer; an MoE model.dim that --dtype cannot run (ModelConfig.check_grouped_mm_dims) is refused before the model loads",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_ep_checkpoint.py::TestUnfixedCheckpoint",
-        "tests/unit/test_flash_attention_impl.py::TestTheSetupsActivateIt"
+        "tests/unit/test_flash_attention_impl.py::TestTheSetupsActivateIt",
+        "tests/unit/test_generate.py::TestGenerateScriptGroupedGemmDims"
       ]
     },
     "scripts/convert_checkpoint.py": {

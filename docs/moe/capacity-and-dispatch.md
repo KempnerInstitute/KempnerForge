@@ -123,6 +123,13 @@ one. The counts stay on the device; the dispatch never syncs with the host.
 The same call runs on CPU through torch's reference kernel, so the unit
 tests exercise this exact dispatch.
 
+The kernel needs every row of a bf16 or fp16 operand to span a multiple of
+16 bytes, so each width the experts multiply at must be a multiple of 8.
+Their hidden width is a multiple of 16 by construction, and
+`JobConfig.validate` refuses an MoE `model.dim` that is not a multiple of 8
+when the run computes in bf16 (see
+[Validation rules § MoE width in bf16](../configuration/validation-rules.md#moe-width-in-bf16)).
+
 ### Path B: sequential loop (fp32)
 
 Fallback when grouped GEMM can't run:

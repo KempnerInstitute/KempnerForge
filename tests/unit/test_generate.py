@@ -432,3 +432,35 @@ class TestGenerateScriptWindowCache:
             script.main()
         assert stopped.value.code == 1
         assert "--window_cache needs model.sliding_window" in capsys.readouterr().err
+
+
+class TestGenerateScriptGroupedGemmDims:
+    MOE_DIM_36 = ["--model.dim=36", "--model.n_heads=2", "--model.n_kv_heads=2", "--prompt", "Hi"]
+
+    @pytest.mark.parametrize("dtype", [None, "bfloat16", "float16"])
+    def test_a_16_bit_dtype_is_refused_before_the_model_loads(self, monkeypatch, dtype):
+        script = _generate_script()
+        monkeypatch.setattr(script, "_load_model", lambda *args: pytest.fail("model loaded"))
+        config = str(ROOT / "configs" / "train" / "debug_moe.toml")
+        asked = ["--dtype", dtype] if dtype else []
+        monkeypatch.setattr(sys, "argv", ["generate.py", config, *self.MOE_DIM_36, *asked])
+        name = dtype or "bfloat16"
+        message = rf"^model.dim \(36\) must be a multiple of 8 .*\(--dtype {name}\)"
+        with pytest.raises(ValueError, match=message):
+            script.main()
+
+    def test_float32_loads_the_model(self, monkeypatch):
+        script = _generate_script()
+        seen = []
+
+        def _load_model(config, device, dtype):
+            seen.append(dtype)
+            raise _Loaded
+
+        monkeypatch.setattr(script, "_load_model", _load_model)
+        config = str(ROOT / "configs" / "train" / "debug_moe.toml")
+        argv = ["generate.py", config, *self.MOE_DIM_36, "--dtype", "float32", "--device", "cpu"]
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(_Loaded):
+            script.main()
+        assert seen == [torch.float32]
