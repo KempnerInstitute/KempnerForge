@@ -92,11 +92,14 @@ def build_model(
     reduce-scatters its gradients then, or after every microbatch's backward
     with ``train.grad_reduce_dtype = "bf16"``.
 
-    Every rank agrees on its stage's build before any goes on (``agree_across_ranks``).
-    A stage whose build raises, such as one ``apply_float8`` refuses because it would
-    convert no Linear, raises its error on its own ranks and a ``RuntimeError`` naming
-    them on every other rank, which would otherwise wait for it in the schedule.
-    ``JobConfig.validate`` refuses that FP8 geometry before any process group exists.
+    Every rank agrees on its stage's build before any goes on (``agree_across_ranks``):
+    one all-reduce over the default process group, of a flag per rank on ``runtime.device``,
+    in every pipeline build, with or without FP8. A build without pipeline stages runs no
+    such collective. A stage whose build raises, such as one ``apply_float8`` refuses
+    because it would convert no Linear, raises its error on its own ranks and a
+    ``RuntimeError`` naming them on every other rank, which would otherwise wait for it in
+    the schedule. ``JobConfig.validate`` refuses that FP8 geometry before any process group
+    exists.
     """
     tc = config.train
     device = runtime.device

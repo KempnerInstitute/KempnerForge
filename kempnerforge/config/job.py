@@ -302,9 +302,10 @@ class JobConfig:
         ``float8_linear_counts`` runs the build's float8 filter on it with the TP degree: a
         stage runs tensor parallelism without sequence parallelism, so its attention and MLP
         projections split across the TP ranks and the last stage's output head stays whole.
-        ``apply_float8`` refuses a stage that would convert no Linear, and only that stage's
-        ranks would raise, while the other stages wait for them in the pipeline schedule.
-        Building the stages logs nothing.
+        ``apply_float8`` refuses a stage that would convert no Linear, but only at build, once
+        the process groups exist, and only that stage's ranks would get its reason:
+        ``build_model`` fails the other ranks with an error that names those ranks alone.
+        Here every rank gets the reason first. Building the stages logs nothing.
 
         Raises:
             ValueError: A stage would keep every Linear in high precision; the message names
@@ -340,8 +341,8 @@ class JobConfig:
                     f"every stage to run some Linear in FP8, but stage {stage_id} ({blocks}{head}) "
                     f"would keep all {total} of its Linear layers in high precision: "
                     "torch._scaled_mm needs both dimensions of a Linear's weight on each rank "
-                    f"divisible by {FP8_DIM_MULTIPLE}, and these are not: {kept}. That stage's "
-                    "ranks would fail at build while the other stages wait for them. Make those "
+                    f"divisible by {FP8_DIM_MULTIPLE}, and these are not: {kept}. The build "
+                    "would refuse that stage on its ranks and stop the run. Make those "
                     f"dimensions multiples of {FP8_DIM_MULTIPLE} (times distributed.tp for a "
                     "dimension tensor parallelism splits), or train in bf16."
                 )

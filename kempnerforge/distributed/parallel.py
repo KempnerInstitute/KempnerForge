@@ -365,15 +365,14 @@ def _kept_in_high_precision(unaligned: dict[str, int]) -> str:
 def float8_linear_counts(model: torch.nn.Module, tp: int = 1) -> tuple[int, int, str]:
     """How many of ``model``'s Linears ``apply_float8(model, tp=tp)`` would convert.
 
-    Runs ``apply_float8``'s filter on each Linear without converting any, so ``model`` may be
-    on the meta device. Returns the number it would convert, the number of Linears, and the
-    Linears it would keep in high precision for their shape, as its warning lists them
-    (empty when there are none).
+    Runs ``apply_float8``'s filter on each module by name without converting any, so ``model``
+    may be on the meta device; the filter passes over a module that is not a Linear. Returns
+    the number it would convert, the number of Linears, and the Linears it would keep in high
+    precision for their shape, as its warning lists them (empty when there are none).
     """
     filter_fn, counts, unaligned = _float8_filter(model, tp)
     for fqn, module in model.named_modules():
-        if isinstance(module, torch.nn.Linear):
-            filter_fn(module, fqn)
+        filter_fn(module, fqn)
     return counts["converted"], counts["linear"], _kept_in_high_precision(unaligned)
 
 

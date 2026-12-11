@@ -19,6 +19,8 @@ from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.runtime import PipelineBundle, RuntimeContext
 from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, spawn, write_outcome
 
+DEBUG_TOML = Path(__file__).resolve().parents[2] / "configs" / "train" / "debug.toml"
+
 
 class TestFP8Config:
     def test_compute_precision_fp8_accepted(self):
@@ -147,6 +149,163 @@ class TestFP8Config:
             "--model.ffn_hidden_dim=64",
         ]
         load_config(path, cli_args=args).validate(world_size=4)
+
+    @pytest.mark.parametrize("precision", ["bf16", "fp32"])
+    def test_only_fp8_checks_the_pipeline_stages(self, precision):
+        """The geometry FP8 refuses on a pipeline validates in bf16 and fp32, which convert
+        nothing."""
+        from kempnerforge.config.loader import load_config
+
+        args = [
+            f"--train.compute_precision={precision}",
+            "--distributed.pp=2",
+            "--distributed.tp=2",
+            "--distributed.dp_shard=1",
+            "--train.grad_accum_steps=2",
+            "--model.dim=48",
+            "--model.n_heads=6",
+            "--model.n_kv_heads=6",
+            "--model.ffn_hidden_dim=40",
+        ]
+        load_config(DEBUG_TOML, cli_args=args).validate(world_size=4)
+
+    @pytest.mark.parametrize(
+        ("pp", "tp", "geometry", "refused"),
+        [
+            pytest.param(2, 2, {"dim": 48, "n_heads": 6, "ffn_hidden_dim": 40}, True, id="tp2"),
+            pytest.param(
+                2, 2, {"dim": 48, "n_heads": 6, "ffn_hidden_dim": 64}, False, id="tp2-mlp"
+            ),
+            pytest.param(
+                2,
+                1,
+                {"dim": 64, "n_heads": 4, "head_dim_override": 10, "ffn_hidden_dim": 40},
+                True,
+                id="tp1",
+            ),
+            pytest.param(
+                2,
+                1,
+                {"dim": 64, "n_heads": 4, "head_dim_override": 10, "ffn_hidden_dim": 48},
+                False,
+                id="tp1-mlp",
+            ),
+            pytest.param(
+                3,
+                2,
+                {"dim": 64, "n_heads": 4, "ffn_hidden_dim": 48, "n_layers": 5},
+                False,
+                id="pp3-tp2-attention",
+            ),
+            pytest.param(
+                3,
+                1,
+                {
+                    "dim": 64,
+                    "n_heads": 4,
+                    "head_dim_override": 10,
+                    "ffn_hidden_dim": 40,
+                    "n_layers": 5,
+                    "vocab_size": 250,
+                },
+                True,
+                id="pp3-no-head",
+            ),
+            pytest.param(2, 4, {"dim": 64, "n_heads": 4}, False, id="tp4"),
+            pytest.param(2, 4, {"dim": 32, "n_heads": 4, "ffn_hidden_dim": 96}, True, id="tp4-8"),
+        ],
+    )
+    def test_fp8_with_pp_refuses_what_the_stage_build_would(self, pp, tp, geometry, refused):
+        """``validate`` refuses an FP8 pipeline exactly when ``apply_float8`` refuses one of
+        its stages, built as ``build_model`` builds it and converted with the TP degree, and
+        it names the first such stage."""
+        from kempnerforge.config.loader import load_config
+        from kempnerforge.distributed.parallel import apply_float8
+        from kempnerforge.distributed.pipeline_parallel import build_stage_module
+
+        model = {"vocab_size": 256, "n_kv_heads": geometry["n_heads"], **geometry}
+        args = [
+            "--train.compute_precision=fp8",
+            f"--distributed.pp={pp}",
+            f"--distributed.tp={tp}",
+            "--distributed.dp_shard=1",
+            f"--train.grad_accum_steps={pp}",
+            *(f"--model.{name}={value}" for name, value in model.items()),
+        ]
+        config = load_config(DEBUG_TOML, cli_args=args)
+        fails = []
+        for stage_id in range(pp):
+            try:
+                apply_float8(build_stage_module(config.model, stage_id, pp), tp=tp)
+            except ValueError as error:
+                assert str(error).startswith("Float8 converted 0 of "), error
+                fails.append(stage_id)
+        assert bool(fails) is refused, fails
+        if not fails:
+            config.validate(world_size=pp * tp)
+            return
+        with pytest.raises(ValueError, match=rf"but stage {fails[0]} \(blocks? "):
+            config.validate(world_size=pp * tp)
+
+    def test_fp8_stage_refusal_names_a_last_stage_of_one_block_with_its_head(self, monkeypatch):
+        """The refusal names a stage of one block as ``block N`` and the last stage with its
+        output head, and at ``tp = 1`` it gives the pipeline degree alone. Core's blocks share
+        one geometry, so the first stage is the one a real config is refused for; the counts
+        here stand for a model whose last stage alone converts nothing."""
+        import kempnerforge.distributed.parallel as parallel
+        from kempnerforge.config.loader import load_config
+
+        counts = iter([(7, 7, ""), (7, 7, ""), (0, 8, "output_head.proj (250x64) x1")])
+        monkeypatch.setattr(parallel, "float8_linear_counts", lambda stage, tp=1: next(counts))
+        args = [
+            "--train.compute_precision=fp8",
+            "--distributed.pp=3",
+            "--distributed.dp_shard=1",
+            "--train.grad_accum_steps=3",
+            "--model.n_layers=3",
+        ]
+        with pytest.raises(ValueError) as refused:
+            load_config(DEBUG_TOML, cli_args=args).validate(world_size=3)
+        message = str(refused.value)
+        assert "with pipeline parallelism (distributed.pp=3) needs every stage" in message
+        assert (
+            "but stage 2 (block 2 and the output head) would keep all 8 of its Linear layers"
+            in message
+        )
+        assert "and these are not: output_head.proj (250x64) x1. The build would" in message
+
+    def test_fp8_stage_check_logs_nothing_and_leaves_the_rng_alone(self, caplog, monkeypatch):
+        """``validate`` builds the stages without their info lines, on a config it accepts and
+        on one it refuses, restores the stage logger's level, and draws no random number."""
+        from kempnerforge.config.loader import load_config
+        from kempnerforge.distributed.pipeline_parallel import build_stage_module
+
+        name = "kempnerforge.distributed.pipeline_parallel"
+        fp8_pipeline = [
+            "--train.compute_precision=fp8",
+            "--distributed.pp=2",
+            "--distributed.dp_shard=1",
+            "--train.grad_accum_steps=2",
+        ]
+        accepted = load_config(DEBUG_TOML, cli_args=fp8_pipeline)
+        refused = load_config(
+            DEBUG_TOML,
+            cli_args=[*fp8_pipeline, "--model.head_dim_override=10", "--model.ffn_hidden_dim=40"],
+        )
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with caplog.at_level(logging.INFO, logger=name):
+            with torch.device("meta"):
+                build_stage_module(accepted.model, 0, 2)
+            assert [r.name for r in caplog.records] == [name]
+            caplog.clear()
+            torch.manual_seed(0)
+            state = torch.get_rng_state()
+            accepted.validate(world_size=2)
+            with pytest.raises(ValueError, match="needs every stage to run some Linear in FP8"):
+                refused.validate(world_size=2)
+            assert caplog.records == []
+            assert logging.getLogger(name).level == logging.INFO
+            assert torch.equal(torch.get_rng_state(), state)
 
     def test_fp8_plus_fsdp_accepted(self):
         """FP8 + FSDP (no TP) should pass config validation."""

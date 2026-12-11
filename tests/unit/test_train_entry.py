@@ -3409,6 +3409,62 @@ class TestBuildModel:
         entry.build_model(config, _pp_runtime(FakeMesh(dims)), "LOSS")
         assert [(w["model"], w["reshard_after_forward"]) for w in wraps] == [(stage, False)]
 
+    @pytest.mark.parametrize("dims", [("pp", "dp_shard"), ("pp", "tp")])
+    def test_pp_agrees_on_the_stage_build_on_the_runtime_device(self, monkeypatch, dims) -> None:
+        """Every rank reports its stage build once, with the flags on its own device."""
+        stage, calls = FakeStageModule(), {}
+        entry = _stub_pp(monkeypatch, stage, calls)
+        agreed: list = []
+        monkeypatch.setattr(entry, "agree_across_ranks", lambda *a, **k: agreed.append((a, k)))
+        config = make_config()
+        config.distributed.pp = 2
+        runtime = _pp_runtime(FakeMesh(dims))
+        entry.build_model(config, runtime, "LOSS")
+        assert agreed == [((None, "Pipeline stage build"), {"device": runtime.device})]
+
+    @pytest.mark.parametrize("dims", [("pp", "dp_shard"), ("pp", "tp")])
+    def test_pp_takes_a_failed_stage_build_to_the_agreement(self, monkeypatch, dims) -> None:
+        """A stage whose build raises still reaches the agreement, with its error, which the
+        agreement raises before any pipeline stage is made of it."""
+        import kempnerforge.distributed.pipeline_parallel as pp
+
+        stage, calls = FakeStageModule(), {}
+        entry = _stub_pp(monkeypatch, stage, calls)
+        failure = ValueError("Float8 converted 0 of 7 Linear layers")
+        agreed: list = []
+
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise failure
+
+        def agree(error: BaseException | None, what: str, **kwargs: Any) -> None:
+            agreed.append(error)
+            if error is not None:
+                raise error
+
+        monkeypatch.setattr(entry, "apply_float8", refuse)
+        monkeypatch.setattr(entry, "agree_across_ranks", agree)
+        monkeypatch.setattr(
+            pp, "build_pipeline_stage", lambda *a, **k: calls.setdefault("pipeline_stage", True)
+        )
+        config = make_config()
+        config.distributed.pp = 2
+        config.train.compute_precision = "fp8"
+        with pytest.raises(ValueError) as raised:
+            entry.build_model(config, _pp_runtime(FakeMesh(dims)), "LOSS")
+        assert raised.value is failure
+        assert agreed == [failure]
+        assert "pipeline_stage" not in calls
+
+    def test_non_pp_build_runs_no_agreement(self, monkeypatch) -> None:
+        """Only a pipeline build adds the agreement's collective."""
+        import kempnerforge.training.entry as entry
+
+        agreed: list = []
+        monkeypatch.setattr(entry, "build_parallel_model", lambda *a, **k: "MODEL")
+        monkeypatch.setattr(entry, "agree_across_ranks", lambda *a, **k: agreed.append(a))
+        assert entry.build_model(make_config(), _runtime(), "LOSS") == ("MODEL", None)
+        assert agreed == []
+
     def test_pp_without_a_mesh_raises_rather_than_asserting(self, monkeypatch):
         stage, calls = FakeStageModule(), {}
         entry = _stub_pp(monkeypatch, stage, calls)
