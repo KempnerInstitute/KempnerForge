@@ -104,6 +104,13 @@ File:
 - `grad_clip_norm > 0`.
 - `nan_action ∈ {"warn", "skip", "raise"}`; the TOML and CLI loader rejects any other value
   first, through the field's `Literal`.
+- `compute_precision ∈ {"bf16", "fp32", "fp8"}`, with `"fp16"` rejected for its own reason
+  (next item); the TOML and CLI loader rejects any value outside the field's `Literal`
+  first. A value set after construction skips the check, so `TrainConfig.param_dtype`
+  raises the same error.
+- `activation_checkpointing ∈ {"none", "full", "selective"}`, as an `ActivationCheckpointing`
+  member or its string value; the TOML and CLI loader rejects any other value first,
+  through the field's enum.
 - `compute_precision = "fp16"` is rejected, since there is no loss scaling; use `"bf16"`,
   or `"fp32"` on GPUs without bf16. A TOML that sets it fails to load everywhere,
   including `scripts/eval.py`, `generate.py` and `convert_checkpoint.py`, unless an

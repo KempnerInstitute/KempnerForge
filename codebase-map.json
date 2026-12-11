@@ -2211,7 +2211,7 @@
       "tests/unit/test_config.py": {
         "classes": [
           "TestModelConfig(29)",
-          "TestTrainConfig(24)",
+          "TestTrainConfig(28)",
           "TestOptimizerConfig(7)",
           "TestDistributedConfig(6)",
           "TestCheckpointConfig(40)",
@@ -2232,7 +2232,7 @@
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 226
+        "count": 230
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [

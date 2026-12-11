@@ -318,6 +318,36 @@ class TestTrainConfig:
         with pytest.raises(ValueError, match="'fp16' is not supported: .*no loss scaling"):
             _ = config.param_dtype
 
+    @pytest.mark.parametrize("value", ["typo", "BF16", "fp64", "", None])
+    def test_rejects_an_unknown_compute_precision(self, value) -> None:
+        message = f"train.compute_precision must be one of ['bf16', 'fp32', 'fp8'] (got {value!r})"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            TrainConfig(compute_precision=value)
+
+    @pytest.mark.parametrize("value", ["typo", None])
+    def test_unknown_compute_precision_set_after_construction_fails_in_param_dtype(
+        self, value
+    ) -> None:
+        config = TrainConfig()
+        config.compute_precision = value
+        message = f"train.compute_precision must be one of ['bf16', 'fp32', 'fp8'] (got {value!r})"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            _ = config.param_dtype
+
+    @pytest.mark.parametrize("value", ["typo", "Full", "", None, True])
+    def test_rejects_an_unknown_activation_checkpointing(self, value) -> None:
+        message = (
+            "train.activation_checkpointing must be one of ['none', 'full', 'selective'] "
+            f"(got {value!r})"
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            TrainConfig(activation_checkpointing=value)
+
+    @pytest.mark.parametrize("mode", list(ActivationCheckpointing))
+    def test_takes_each_activation_checkpointing_mode_and_its_string_value(self, mode) -> None:
+        assert TrainConfig(activation_checkpointing=mode).activation_checkpointing == mode
+        assert TrainConfig(activation_checkpointing=mode.value).activation_checkpointing == mode
+
     def test_fp32_master_weights_default_off(self) -> None:
         t = TrainConfig()
         assert t.fp32_master_weights is False
