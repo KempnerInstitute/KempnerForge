@@ -5,7 +5,8 @@ They now live in ``MoEConfig``, the ``[model.moe]`` table. The flat names still 
 TOML, the command line, a saved config or keywords, and still read as attributes, each with
 a warning; a layer that sets a field both ways, to different values, is refused.
 ``MoEConfig.type`` never had a flat name. It and ``router`` name registered components,
-which ``JobConfig`` checks on an MoE model.
+which ``JobConfig`` checks on an MoE model. ``MoEConfig.latent_dim``, the routed experts'
+width in a latent MoE layer, never had one either.
 """
 
 from __future__ import annotations
@@ -23,7 +24,13 @@ import torch.nn.functional as F
 
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import _instantiate_from_dict, load_config
-from kempnerforge.config.model import CORE_MOE_TYPE, CORE_ROUTERS, ModelConfig
+from kempnerforge.config.model import (
+    CORE_MOE_TYPE,
+    CORE_MOE_TYPES,
+    CORE_ROUTERS,
+    LATENT_MOE_TYPE,
+    ModelConfig,
+)
 from kempnerforge.config.registry import registry
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.loop import add_moe_losses
@@ -65,7 +72,7 @@ EVERY_FIELD = {
 }
 """A value other than the default for every ``MoEConfig`` field with a flat name."""
 
-NEVER_FLAT = {"type"}
+NEVER_FLAT = {"type", "latent_dim"}
 """The ``MoEConfig`` fields that never had a flat name."""
 
 FLAT_EVERY_FIELD = {flat: EVERY_FIELD[name] for flat, name in RENAMED.items()}
@@ -127,9 +134,8 @@ def _load(*args, **kwargs) -> tuple[JobConfig, list[str]]:
 class TestNestedMoEConfig:
     """``[model.moe]`` and ``--model.moe.<field>`` set ``ModelConfig.moe``."""
 
-    def test_a_nested_toml_table_sets_the_moe_fields(self, tmp_path, isolated_registry):
-        isolated_registry.register("moe", "kf_nested_moe", registry.get("moe", CORE_MOE_TYPE))
-        table = {**EVERY_FIELD, "type": "kf_nested_moe"}
+    def test_a_nested_toml_table_sets_the_moe_fields(self, tmp_path):
+        table = {**EVERY_FIELD, "type": LATENT_MOE_TYPE, "latent_dim": 32}
         path = _write(tmp_path, "nested.toml", {"model": SMALL, "model.moe": table})
         config, flat = _load(path, cli_args=[])
         assert dataclasses.asdict(config.model.moe) == table
@@ -177,7 +183,7 @@ class TestNestedMoEConfig:
 MOE = ["--model.moe.num_experts=4", "--model.moe.top_k=2"]
 
 NAMED = {
-    "type": ("moe", "MoE layer", (CORE_MOE_TYPE,)),
+    "type": ("moe", "MoE layer", CORE_MOE_TYPES),
     "router": ("router", "router", CORE_ROUTERS),
 }
 """Each ``MoEConfig`` field that names a component: its registry category, the component in
@@ -238,11 +244,85 @@ class TestMoENames:
         for router in CORE_ROUTERS:
             args = [*MOE, f"--model.moe.type={CORE_MOE_TYPE}", f"--model.moe.router={router}"]
             load_config(cli_args=args).validate(world_size=1)
-        with pytest.raises(ValueError, match=r"Registered 'moe' names: \['standard'\]\. "):
+        latent = [*MOE, f"--model.moe.type={LATENT_MOE_TYPE}", "--model.moe.latent_dim=64"]
+        load_config(cli_args=latent).validate(world_size=1)
+        listed = r"Registered 'moe' names: \['latent', 'standard'\]\. "
+        with pytest.raises(ValueError, match=listed):
             load_config(cli_args=[*MOE, "--model.moe.type=kf_missing"])
         listed = r"Registered 'router' names: \['sigmoid_topk', 'softmax_topk'\]\. "
         with pytest.raises(ValueError, match=listed):
             load_config(cli_args=[*MOE, "--model.moe.router=kf_missing"])
+
+
+LATENT = {"num_experts": 4, "top_k": 2, "type": LATENT_MOE_TYPE}
+
+
+class TestLatentDim:
+    """``model.moe.latent_dim`` is the width a latent MoE layer's routed experts run at: that
+    type needs it from 1 to ``model.dim``, and every other type leaves it at 0. A dense model
+    checks neither."""
+
+    def test_a_latent_layer_loads_with_its_width(self, tmp_path):
+        table = {**LATENT, "latent_dim": 16}
+        tables = {"model": SMALL, "model.moe": table, "train": {"seq_len": 32}}
+        path = _write(tmp_path, "latent.toml", tables)
+        config, flat = _load(path, cli_args=["--model.moe.latent_dim=32"])
+        config.validate(world_size=1)
+        assert (config.model.moe.type, config.model.moe.latent_dim) == (LATENT_MOE_TYPE, 32)
+        assert flat == []
+
+    @pytest.mark.parametrize("latent_dim", [0, -8])
+    def test_the_latent_type_needs_a_width(self, tmp_path, latent_dim):
+        refusal = (
+            rf"^moe\.latent_dim must be >= 1 with moe\.type = 'latent', got {latent_dim}: it is "
+            r"the width the routed experts run at, at most model\.dim\.$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            ModelConfig(**SMALL, moe={**LATENT, "latent_dim": latent_dim})
+        path = _write(tmp_path, "latent.toml", {"model": SMALL, "model.moe": LATENT})
+        with pytest.raises(ValueError, match=refusal):
+            load_config(path, cli_args=[f"--model.moe.latent_dim={latent_dim}"])
+
+    def test_the_width_runs_up_to_the_model_width(self, tmp_path):
+        assert ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 64}).moe.latent_dim == 64
+        refusal = (
+            r"^moe\.latent_dim \(65\) must be <= dim \(64\): the 'latent' MoE layer projects "
+            r"each routed token from dim down to latent_dim$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 65})
+        path = _write(tmp_path, "latent.toml", {"model": SMALL, "model.moe": LATENT})
+        with pytest.raises(ValueError, match=refusal):
+            load_config(path, cli_args=["--model.moe.latent_dim=65"])
+
+    @pytest.mark.parametrize("moe_type", [CORE_MOE_TYPE, "kf_other_moe"])
+    def test_another_type_leaves_the_width_at_0(self, moe_type):
+        refusal = (
+            rf"^moe\.latent_dim = 16 is read only with moe\.type = 'latent', and moe\.type = "
+            rf"'{moe_type}'\. Set moe\.type = 'latent' to run the routed experts at that width, "
+            r"or leave moe\.latent_dim at 0\.$"
+        )
+        moe = {"num_experts": 4, "top_k": 2, "type": moe_type}
+        with pytest.raises(ValueError, match=refusal):
+            ModelConfig(**SMALL, moe={**moe, "latent_dim": 16})
+        with pytest.raises(ValueError, match=refusal):
+            load_config(
+                cli_args=[*MOE, f"--model.moe.type={moe_type}", "--model.moe.latent_dim=16"]
+            )
+        assert ModelConfig(**SMALL, moe=moe).moe.latent_dim == 0
+
+    @pytest.mark.parametrize(
+        "moe",
+        [
+            {"type": LATENT_MOE_TYPE},
+            {"latent_dim": 16},
+            {"type": LATENT_MOE_TYPE, "latent_dim": 65},
+        ],
+        ids=["latent_without_width", "width_without_latent", "wider_than_the_model"],
+    )
+    def test_a_dense_model_checks_neither(self, moe):
+        config = ModelConfig(**SMALL, moe=moe)
+        assert not config.is_moe
 
 
 class TestFlatMoEKeys:

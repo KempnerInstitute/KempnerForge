@@ -151,7 +151,9 @@ Pulled from the filter in
   `torch._grouped_mm` and bypass `Float8Linear.forward`; the shared
   expert (`shared_expert.*`), a plain `Linear` call, by convention to
   match them; the MoE router because its output dim is small and not
-  compute-bound; embeddings and norms because they aren't `nn.Linear`.
+  compute-bound; a latent MoE layer's `latent_down` and `latent_up`,
+  which carry the routed experts' inputs and outputs; embeddings and
+  norms because they aren't `nn.Linear`.
 - **Kept in bf16**: a layer from the converted list whose
   `in_features` or `out_features` is not a multiple of 16, which
   `torch._scaled_mm` rejects, or, under tensor parallelism, whose shard

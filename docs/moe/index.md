@@ -21,6 +21,8 @@ the distributed mechanics (all-to-all, expert parallelism) live under
   experts.
 - [**MoE + FP8**](moe-fp8.md) — which Linears get excluded from Float8
   conversion and why.
+- [**LatentMoE**](latent-moe.md): the `"latent"` MoE layer type, whose
+  routed experts run at a narrower width, `moe.latent_dim`.
 
 ## Config at a glance
 
@@ -41,6 +43,7 @@ On the command line they are `--model.moe.<field>=<value>`, such as
 | `top_k` | `2` | Number of experts each token routes to |
 | `router` | `"softmax_topk"` | Router type (see [Routers](routers.md)) |
 | `type` | `"standard"` | MoE layer type, a builder registered under `moe` (see [MoE layer type](#moe-layer-type)) |
+| `latent_dim` | `0` | Width the routed experts of `type = "latent"` run at, `1` to `dim`; `0` with every other type (see [LatentMoE](latent-moe.md)) |
 | `frequency` | `1` | Every Nth layer is MoE; others are dense |
 | `shared_experts` | `0` | Number of experts applied to every token on top of routed, built as one MLP that many times the expert width (see [Routers § Shared experts](routers.md#shared-experts)) |
 | `capacity_factor` | `0.0` | `>0` caps the routes each expert keeps across its top-`k` slots (see [Capacity and dispatch](capacity-and-dispatch.md)) |
@@ -56,7 +59,7 @@ All fields live in
 [`kempnerforge/config/model.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/model.py)
 (`MoEConfig`). The flat names they had under `[model]` before, `num_experts` and
 `moe_<field>` such as `moe_top_k`, still load with a deprecation warning; `type`
-never had one. See
+and `latent_dim` never had one. See
 [Config sections § `[model.moe]`](../configuration/config-sections.md#modelmoe-moeconfig-all-defaults-produce-a-dense-model).
 
 ## MoE layer placement
@@ -72,7 +75,9 @@ this section.
 Each MoE block builds its layer with `build_moe_layer(config)`, once per
 modality in a MoT block: it calls the builder registered under `moe` for
 `moe.type`. Core's `"standard"` is the `MoEMLP` this section describes,
-built by `build_moe` from the `[model.moe]` settings. A plugin can
+built by `build_moe` from the `[model.moe]` settings. Core's `"latent"` is
+a `LatentMoEMLP`, which runs the routed experts at `moe.latent_dim` (see
+[LatentMoE](latent-moe.md)). A plugin can
 register another layer, an `MoEMLP` or a subclass of it, and build its
 router with `build_router`; see
 [Build a model § Register an MoE layer](../how-to/build-a-model.md#register-an-moe-layer).
@@ -92,8 +97,9 @@ build, refuses any `type` but `"standard"`.
   it turns it on) are rejected (see
   [Validation rules § Expert parallel](../configuration/validation-rules.md#expert-parallel)).
   See [Expert parallelism](../distributed/expert-parallelism.md).
-- **MoE + FP8**: supported with exclusions. Experts, shared expert, and
-  router gate stay bf16 — [MoE + FP8](moe-fp8.md).
+- **MoE + FP8**: supported with exclusions. Experts, shared expert,
+  router gate, and a latent layer's two projections stay bf16 (see
+  [MoE + FP8](moe-fp8.md)).
 
 ## Pages
 
@@ -104,6 +110,7 @@ routers
 aux-loss-and-balancing
 capacity-and-dispatch
 moe-fp8
+latent-moe
 ```
 
 ## See also

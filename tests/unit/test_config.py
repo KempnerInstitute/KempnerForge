@@ -19,7 +19,7 @@ import torch
 
 from kempnerforge.config import JobConfig, ModelConfig, MoEConfig, load_config, loader
 from kempnerforge.config.loader import _parse_cli_overrides
-from kempnerforge.config.model import CORE_MOE_TYPE, CORE_ROUTERS
+from kempnerforge.config.model import CORE_MOE_TYPE, CORE_MOE_TYPES, CORE_ROUTERS, LATENT_MOE_TYPE
 from kempnerforge.config.registry import Registry, registry
 from kempnerforge.config.schema import (
     ActivationCheckpointing,
@@ -1400,6 +1400,11 @@ class TestJobConfig:
             job.validate(world_size=1)
         _vlm_job("mot", moe_type="kf_moe").validate(world_size=1)
 
+    def test_moma_refuses_the_latent_type(self):
+        refusal = r"^model\.moe\.type = 'latent' is not supported with vlm\.arch='moma': "
+        with pytest.raises(ValueError, match=refusal):
+            _vlm_job("moma", moe_type=LATENT_MOE_TYPE)
+
 
 def _vlm_job(
     arch: str | None,
@@ -2599,6 +2604,14 @@ class TestRegistry:
             name for name in registry.list("router") if owners[name].startswith("kempnerforge.")
         }
         assert core == set(CORE_ROUTERS)
+
+    def test_core_moe_types_are_the_types_core_registers(self):
+        """``JobConfig`` passes ``CORE_MOE_TYPES`` before any model module registers them."""
+        from kempnerforge.model import moe as _  # noqa: F401
+
+        owners = registry._owners["moe"]
+        core = {name for name in registry.list("moe") if owners[name].startswith("kempnerforge.")}
+        assert core == set(CORE_MOE_TYPES)
 
 
 class TestDottedDictOverrides:

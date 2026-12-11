@@ -14,6 +14,7 @@ from kempnerforge.config.metrics import MetricsConfig
 from kempnerforge.config.model import (
     CORE_MODEL_TYPE,
     CORE_MOE_TYPE,
+    CORE_MOE_TYPES,
     CORE_ROUTERS,
     FLEX_BLOCK_SIZE,
     ModelConfig,
@@ -326,7 +327,7 @@ class JobConfig:
 
         On an MoE model each name must be registered, ``type`` under ``moe`` and ``router``
         under ``router``, as ``_check_model_type`` requires of ``model.model_type``: core's
-        ``CORE_MOE_TYPE`` and ``CORE_ROUTERS`` pass whatever was imported. A dense model
+        ``CORE_MOE_TYPES`` and ``CORE_ROUTERS`` pass whatever was imported. A dense model
         (``model.moe.num_experts = 0``) checks neither. A MoMa run builds its experts without
         the ``moe`` registry, so it refuses any ``type`` but ``CORE_MOE_TYPE``.
         ``__post_init__`` runs this, and ``validate`` again for a config changed after it was
@@ -348,7 +349,7 @@ class JobConfig:
             )
         if not self.model.is_moe:
             return
-        _refuse_unregistered("model.moe.type", moe.type, "moe", (CORE_MOE_TYPE,), "MoE layer")
+        _refuse_unregistered("model.moe.type", moe.type, "moe", CORE_MOE_TYPES, "MoE layer")
         _refuse_unregistered("model.moe.router", moe.router, "router", CORE_ROUTERS, "router")
 
     @property

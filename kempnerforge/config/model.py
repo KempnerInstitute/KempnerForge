@@ -32,6 +32,10 @@ CORE_MODEL_TYPE = "transformer"
 
 CORE_MOE_TYPE = "standard"
 
+LATENT_MOE_TYPE = "latent"
+
+CORE_MOE_TYPES = (CORE_MOE_TYPE, LATENT_MOE_TYPE)
+
 CORE_ROUTERS = ("softmax_topk", "sigmoid_topk")
 
 FLEX_BLOCK_SIZE = 128
@@ -49,11 +53,16 @@ class MoEConfig:
     each token to ``top_k`` of ``num_experts`` experts. The default, 0, builds a dense
     model, and ``__post_init__`` then checks none of the fields.
 
-    ``type`` names the MoE layer, a builder registered under ``moe``: core's
-    ``CORE_MOE_TYPE`` or a plugin's. ``router`` names a router registered under ``router``:
+    ``type`` names the MoE layer, a builder registered under ``moe``: one of core's
+    ``CORE_MOE_TYPES`` or a plugin's. ``router`` names a router registered under ``router``:
     one of core's ``CORE_ROUTERS`` or a plugin's. ``JobConfig`` refuses either name when
     nothing registers it on an MoE model, and any ``type`` but ``CORE_MOE_TYPE`` on a MoMa
     run, whose experts the registry does not build.
+
+    ``latent_dim`` is the width the routed experts of a ``LATENT_MOE_TYPE`` layer run at:
+    each routed token is projected from ``ModelConfig.dim`` down to it before dispatch, and
+    the weighted sum of its experts' outputs back up. That type needs ``latent_dim >= 1``
+    (``ModelConfig`` also caps it at ``dim``), and every other type leaves it at 0.
     """
 
     num_experts: int = 0
@@ -70,6 +79,7 @@ class MoEConfig:
     expert_ffn_multiplier: float = 1.0
     router_z_loss_weight: float = 0.0
     type: str = CORE_MOE_TYPE
+    latent_dim: int = 0
 
     def __post_init__(self) -> None:
         if self.num_experts <= 0:
@@ -98,6 +108,19 @@ class MoEConfig:
             )
         if self.router_z_loss_weight < 0:
             raise ValueError("moe.router_z_loss_weight must be non-negative")
+        if self.type == LATENT_MOE_TYPE and self.latent_dim < 1:
+            raise ValueError(
+                f"moe.latent_dim must be >= 1 with moe.type = {LATENT_MOE_TYPE!r}, got "
+                f"{self.latent_dim}: it is the width the routed experts run at, at most "
+                "model.dim."
+            )
+        if self.type != LATENT_MOE_TYPE and self.latent_dim != 0:
+            raise ValueError(
+                f"moe.latent_dim = {self.latent_dim} is read only with moe.type = "
+                f"{LATENT_MOE_TYPE!r}, and moe.type = {self.type!r}. Set moe.type = "
+                f"{LATENT_MOE_TYPE!r} to run the routed experts at that width, or leave "
+                "moe.latent_dim at 0."
+            )
 
 
 FLAT_MOE_KEYS: dict[str, str] = {
@@ -211,7 +234,8 @@ class ModelConfig:
 
     ``moe`` holds the Mixture-of-Experts settings (``MoEConfig``); a dict given for it is
     built into one, so ``ModelConfig(**dataclasses.asdict(config))`` rebuilds ``config``,
-    and any other value is refused.
+    and any other value is refused. On an MoE model, ``moe.latent_dim`` may be at most
+    ``dim``.
     The flat names these settings had before, ``num_experts`` and ``moe_*``
     (``FLAT_MOE_KEYS``), are deprecated: as keywords they move into ``moe`` with a
     ``DeprecationWarning`` (see ``nest_flat_moe_keys``), and as attributes they are
@@ -310,6 +334,12 @@ class ModelConfig:
                 f"experts do not support (moe.num_experts={self.moe.num_experts}): the expert "
                 "kernels compute core's SwiGLU or standard MLP from the expert weights. Use "
                 "'silu', 'gelu' or 'relu' with MoE, or set moe.num_experts = 0"
+            )
+        if self.is_moe and self.moe.latent_dim > self.dim:
+            raise ValueError(
+                f"moe.latent_dim ({self.moe.latent_dim}) must be <= dim ({self.dim}): the "
+                f"{LATENT_MOE_TYPE!r} MoE layer projects each routed token from dim down to "
+                "latent_dim"
             )
 
         if self.sdpa_backend not in ("auto", "flash", "efficient", "cudnn", "math"):
@@ -432,8 +462,8 @@ class ModelConfig:
         multiplier 1.0 this equals ``computed_ffn_hidden_dim`` (zero behavior
         change); set 0.5 for fine-grained experts so top-2 routing matches the
         dense FFN's activated FLOPs (2 * F/2 = F). Routed experts are this wide
-        (build_moe and MoMa's ExpertChoiceMoE); build_moe's shared experts are one
-        MLP ``moe.shared_experts`` times this wide.
+        (build_moe, the latent MoE layer and MoMa's ExpertChoiceMoE); the shared experts
+        of core's MoE layers are one MLP ``moe.shared_experts`` times this wide.
         """
         raw = int(self.computed_ffn_hidden_dim * self.moe.expert_ffn_multiplier)
         return max(16, 16 * round(raw / 16))
@@ -455,7 +485,9 @@ class ModelConfig:
         """Rough total parameter count estimate (excluding embedding if tied).
 
         For MoE models, counts all expert parameters (total, not active). Each MLP
-        counts ``mlp_matrices`` weight matrices.
+        counts ``mlp_matrices`` weight matrices. With ``moe.latent_dim`` set, the routed
+        experts take and return ``latent_dim`` wide rows, and each MoE layer adds its two
+        ``dim x latent_dim`` projections.
         """
         d = self.dim
         h = self.computed_ffn_hidden_dim
@@ -468,11 +500,20 @@ class ModelConfig:
         if self.is_moe:
             he = self.computed_expert_ffn_hidden_dim
             expert_mlp = self.mlp_matrices * d * he
+            routed_mlp = self.mlp_matrices * (self.moe.latent_dim or d) * he
+            latent_projections = 2 * d * self.moe.latent_dim
             n_moe = sum(1 for i in range(self.n_layers) if (i + 1) % self.moe.frequency == 0)
             n_dense = self.n_layers - n_moe
             router = d * self.moe.num_experts
             shared_mlp = self.moe.shared_experts * expert_mlp
-            moe_per_layer = attn + self.moe.num_experts * expert_mlp + router + shared_mlp + norm
+            moe_per_layer = (
+                attn
+                + self.moe.num_experts * routed_mlp
+                + latent_projections
+                + router
+                + shared_mlp
+                + norm
+            )
             dense_per_layer = attn + mlp + norm
             layer_params = n_moe * moe_per_layer + n_dense * dense_per_layer
         else:
