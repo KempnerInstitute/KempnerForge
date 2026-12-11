@@ -869,3 +869,9 @@ class JobConfig:
                         "(modality_ids-based scatter/gather + expert-choice top-k cause "
                         "graph breaks). Set compile_model=false for MoMa models."
                     )
+
+        if self.model.builds_core_moe_layers:
+            self.model.check_grouped_mm_dims(
+                self.train.param_dtype,
+                f"train.compute_precision = {self.train.compute_precision!r}",
+            )
