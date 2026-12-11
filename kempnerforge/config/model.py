@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import copy
 import functools
+import logging
 import math
 import warnings
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+
+from kempnerforge.config.registry import registry
 
 
 class NormType(StrEnum):
@@ -179,6 +182,8 @@ class ModelConfig:
     under ``mlp``. Core's own ``mlp`` keys (``CORE_MLP_KEY_ACTIVATIONS``) are rejected in
     favor of the activation that selects each, and a plugin's MLP is rejected with
     ``moe.num_experts > 0``: the MoE expert kernels compute core's SwiGLU or standard MLP.
+    ``norm_type`` is a ``NormType`` member, or the name of a norm a plugin registered under
+    ``norm``.
 
     ``flash_attention_impl`` names a PyTorch prototype flash-attention implementation
     (``FLASH_ATTENTION_IMPLS``: ``"FA3"``, FlashAttention-3) to run behind SDPA's flash
@@ -248,18 +253,49 @@ class ModelConfig:
     def __post_init__(self) -> None:
         if isinstance(self.moe, dict):
             self.moe = MoEConfig(**self.moe)
+        if self.n_kv_heads is None:
+            self.n_kv_heads = self.n_heads
+        self.check()
+        if self.attention_backend == "flex" and self.sdpa_backend != "auto":
+            logging.getLogger(__name__).warning(
+                "With attention_backend='flex', only a forward given a BlockMask "
+                "(document or attention-group ids, or a sliding window shorter than a "
+                "sequence of at least %d tokens, without a key padding mask) runs "
+                "FlexAttention, which ignores sdpa_backend=%r. Every other forward runs "
+                "exactly as with attention_backend='sdpa', and sdpa_backend applies to it "
+                "as it does there.",
+                FLEX_BLOCK_SIZE,
+                self.sdpa_backend,
+            )
+        window = self.sliding_window
+        if window is not None and self.attention_backend == "sdpa" and window < self.max_seq_len:
+            logging.getLogger(__name__).warning(
+                "model.sliding_window = %d with attention_backend='sdpa' builds a dense "
+                "seq_len x seq_len mask for every forward longer than the window, which "
+                "costs O(seq_len^2) memory and keeps SDPA off its FlashAttention kernel. "
+                "attention_backend='flex' applies the window inside the kernel and skips "
+                "the blocks outside it.",
+                window,
+            )
+
+    def check(self) -> None:
+        """Refuse a setting the model cannot be built with; set nothing.
+
+        ``__post_init__`` runs it once ``n_kv_heads`` is filled and a ``moe`` table is built,
+        and ``JobConfig.validate`` runs it again for a value assigned after construction.
+
+        Raises:
+            ValueError: A setting is out of range, or selects nothing this model can build.
+        """
         if not isinstance(self.moe, MoEConfig):
             raise ValueError(
                 f"moe must be a MoEConfig or a table of its settings, got {self.moe!r}"
             )
-        if self.n_kv_heads is None:
-            self.n_kv_heads = self.n_heads
-
         if self.dim <= 0 or self.n_layers <= 0 or self.n_heads <= 0:
             raise ValueError("dim, n_layers, and n_heads must be positive")
         if self.vocab_size <= 0:
             raise ValueError("vocab_size must be positive")
-        if self.n_kv_heads <= 0:
+        if self.n_kv_heads is None or self.n_kv_heads <= 0:
             raise ValueError("n_kv_heads must be positive")
         if self.head_dim_override < 0:
             raise ValueError(
@@ -287,6 +323,11 @@ class ModelConfig:
             raise ValueError(
                 f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
             )
+        if self.norm_type not in NormType and self.norm_type not in registry.list("norm"):
+            raise ValueError(
+                f"model.norm_type must be one of {[norm.value for norm in NormType]} or a name "
+                f"registered under 'norm' (got {self.norm_type!r})"
+            )
         if self.activation in CORE_MLP_KEY_ACTIVATIONS:
             selects = CORE_MLP_KEY_ACTIVATIONS[self.activation].value
             raise ValueError(
@@ -299,6 +340,11 @@ class ModelConfig:
                 f"experts do not support (moe.num_experts={self.moe.num_experts}): the expert "
                 "kernels compute core's SwiGLU or standard MLP from the expert weights. Use "
                 "'silu', 'gelu' or 'relu' with MoE, or set moe.num_experts = 0"
+            )
+        if self.activation not in Activation and self.activation not in registry.list("mlp"):
+            raise ValueError(
+                f"model.activation must be one of {[act.value for act in Activation]} or the "
+                f"name of an MLP registered under 'mlp' (got {self.activation!r})"
             )
 
         if self.sdpa_backend not in ("auto", "flash", "efficient", "cudnn", "math"):
@@ -333,50 +379,23 @@ class ModelConfig:
                     "compute capability 9.x or 10.x (Hopper, data-center Blackwell) with cuDNN "
                     "newer than 9.15.0 it tries cuDNN attention first"
                 )
-        if self.attention_backend == "flex":
-            if self.head_dim < FLEX_MIN_HEAD_DIM:
-                raise ValueError(
-                    f"attention_backend='flex' requires head_dim >= {FLEX_MIN_HEAD_DIM}, got "
-                    f"{self.head_dim} (dim={self.dim} // n_heads={self.n_heads}). "
-                    "FlexAttention's Triton template does not lower below that "
-                    "(head_dim 8 fails with 'NYI: embedding dimension')."
-                )
-            if self.sdpa_backend != "auto":
-                import logging
-
-                logging.getLogger(__name__).warning(
-                    "With attention_backend='flex', only a forward given a BlockMask "
-                    "(document or attention-group ids, or a sliding window shorter than a "
-                    "sequence of at least %d tokens, without a key padding mask) runs "
-                    "FlexAttention, which ignores sdpa_backend=%r. Every other forward runs "
-                    "exactly as with attention_backend='sdpa', and sdpa_backend applies to it "
-                    "as it does there.",
-                    FLEX_BLOCK_SIZE,
-                    self.sdpa_backend,
-                )
-
-        if self.sliding_window is not None:
-            if (
-                isinstance(self.sliding_window, bool)
-                or not isinstance(self.sliding_window, int)
-                or self.sliding_window <= 0
-            ):
-                raise ValueError(
-                    "sliding_window must be a positive int, the number of positions each token "
-                    "attends to (its own included), or None to attend to every earlier position "
-                    f"(got {self.sliding_window!r})"
-                )
-            if self.attention_backend == "sdpa" and self.sliding_window < self.max_seq_len:
-                import logging
-
-                logging.getLogger(__name__).warning(
-                    "model.sliding_window = %d with attention_backend='sdpa' builds a dense "
-                    "seq_len x seq_len mask for every forward longer than the window, which "
-                    "costs O(seq_len^2) memory and keeps SDPA off its FlashAttention kernel. "
-                    "attention_backend='flex' applies the window inside the kernel and skips "
-                    "the blocks outside it.",
-                    self.sliding_window,
-                )
+        if self.attention_backend == "flex" and self.head_dim < FLEX_MIN_HEAD_DIM:
+            raise ValueError(
+                f"attention_backend='flex' requires head_dim >= {FLEX_MIN_HEAD_DIM}, got "
+                f"{self.head_dim} (dim={self.dim} // n_heads={self.n_heads}). "
+                "FlexAttention's Triton template does not lower below that "
+                "(head_dim 8 fails with 'NYI: embedding dimension')."
+            )
+        if self.sliding_window is not None and (
+            isinstance(self.sliding_window, bool)
+            or not isinstance(self.sliding_window, int)
+            or self.sliding_window <= 0
+        ):
+            raise ValueError(
+                "sliding_window must be a positive int, the number of positions each token "
+                "attends to (its own included), or None to attend to every earlier position "
+                f"(got {self.sliding_window!r})"
+            )
 
     @property
     def is_moe(self) -> bool:

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, is_dataclass
+from typing import Any
 
 from kempnerforge.config.adapter import AdapterConfig
 from kempnerforge.config.checkpoint import CheckpointConfig
@@ -70,6 +71,32 @@ def _arch_of(vlm: VLMConfig) -> str:
     return type(vlm).declared_arch()
 
 
+def _held_dataclasses(config: Any) -> list[Any]:
+    """The dataclass instances the fields of ``config`` hold, alone or in a list or tuple."""
+    held: list[Any] = []
+    for spec in fields(config):
+        value = getattr(config, spec.name)
+        for item in value if isinstance(value, list | tuple) else (value,):
+            if is_dataclass(item) and not isinstance(item, type):
+                held.append(item)
+    return held
+
+
+def _check_again(section: Any) -> None:
+    """Run again the checks ``section`` and the dataclasses it holds ran when they were built.
+
+    The dataclasses it holds go first, as they were built first. A class whose
+    ``__post_init__`` also fills a default, converts a value or logs a warning keeps its
+    checks in a ``check`` method, which runs in its place; any other ``__post_init__``
+    only checks, so it runs again.
+    """
+    for held in _held_dataclasses(section):
+        _check_again(held)
+    check = getattr(section, "check", None) or getattr(section, "__post_init__", None)
+    if check is not None:
+        check()
+
+
 @dataclass
 class JobConfig:
     """Top-level configuration aggregating all sub-configs.
@@ -99,6 +126,38 @@ class JobConfig:
     plugins: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        """Give a VLM run without ``[adapter]`` the default one, then run ``check``.
+
+        A Hugging Face vision encoder with ``feature_dim`` or ``num_tokens`` set then logs a
+        warning, since either overrides the dims the encoder probes.
+        """
+        if self.vlm is not None and self.adapter is None:
+            self.adapter = AdapterConfig()
+        self.check()
+        encoder = self.vision_encoder
+        if (
+            self.vlm is not None
+            and encoder is not None
+            and encoder.type in _HF_VISION_ENCODER_TYPES
+            and (encoder.feature_dim > 0 or encoder.num_tokens > 0)
+        ):
+            import logging
+
+            overrides = []
+            if encoder.feature_dim > 0:
+                overrides.append(f"feature_dim={encoder.feature_dim}")
+            if encoder.num_tokens > 0:
+                overrides.append(f"num_tokens={encoder.num_tokens}")
+            logging.getLogger(__name__).warning(
+                "vision_encoder.type=%r is HF-backed and probes its own dims; "
+                "setting %s overrides the probe and may desync from the loaded "
+                "model. Leave both at 0 to use the probed values; feature_dim is "
+                "needed only for a model whose config has no hidden_size.",
+                encoder.type,
+                " and ".join(overrides),
+            )
+
+    def check(self) -> None:
         """Cross-section invariants that fire at construction time.
 
         ``validate(world_size)`` covers checks that depend on the
@@ -106,7 +165,9 @@ class JobConfig:
         config alone runs here so loader-time mistakes surface before
         any distributed init. ``load_config`` builds the config once, from
         the TOML with the command-line overrides laid over it, so these
-        checks read both layers together.
+        checks read both layers together. ``__post_init__`` runs them once a
+        VLM run has its default adapter, and ``validate`` runs them again for a
+        value assigned after construction; they set nothing.
         """
         if not isinstance(self.plugins, list) or not all(isinstance(p, str) for p in self.plugins):
             raise ValueError(f"plugins must be a list of module paths (got {self.plugins!r})")
@@ -149,27 +210,11 @@ class JobConfig:
                     "vision encoder section."
                 )
             if self.adapter is None:
-                self.adapter = AdapterConfig()
-            if self.vision_encoder.type in _HF_VISION_ENCODER_TYPES and (
-                self.vision_encoder.feature_dim > 0 or self.vision_encoder.num_tokens > 0
-            ):
-                import logging
-
-                overrides = []
-                if self.vision_encoder.feature_dim > 0:
-                    overrides.append(f"feature_dim={self.vision_encoder.feature_dim}")
-                if self.vision_encoder.num_tokens > 0:
-                    overrides.append(f"num_tokens={self.vision_encoder.num_tokens}")
-                logging.getLogger(__name__).warning(
-                    "vision_encoder.type=%r is HF-backed and probes its own dims; "
-                    "setting %s overrides the probe and may desync from the loaded "
-                    "model. Leave both at 0 to use the probed values; feature_dim is "
-                    "needed only for a model whose config has no hidden_size.",
-                    self.vision_encoder.type,
-                    " and ".join(overrides),
+                raise ValueError(
+                    "[vlm] is set but adapter is None; a VLM run requires an adapter, which "
+                    "is AdapterConfig() when the config is built without [adapter]."
                 )
             if self.vision_encoder.num_tokens > 0:
-                assert self.adapter is not None
                 per_frame = self.adapter.output_num_tokens(self.vision_encoder.num_tokens)
                 visual_tokens = self.views_per_sample * self.images_per_document * per_frame
                 residual_image_tokens = self.vlm.residual_stream_image_tokens(visual_tokens)
@@ -394,10 +439,15 @@ class JobConfig:
         mesh, and checks that tp divides ``train.seq_len`` under sequence parallelism whatever
         ``distributed.pp`` is; a training run checks that only at ``distributed.pp = 1``,
         since its pipeline stages run without sequence parallelism.
+
+        Each section's own checks, with those of the dataclasses it holds, run first, then
+        ``check``, as when the config was built, so a value assigned after construction is
+        refused before the process group starts. They set, convert and log nothing.
         """
+        for section in _held_dataclasses(self):
+            _check_again(section)
+        self.check()
         self.distributed.validate_world_size(world_size)
-        self._check_model_type()
-        self._check_sliding_window()
 
         if self.train.seq_len > self.model.max_seq_len:
             raise ValueError(

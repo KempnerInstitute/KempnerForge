@@ -12,7 +12,12 @@ Validation runs in two passes:
    ([`training/runtime.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/training/runtime.py),
    [`scripts/eval.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/eval.py))
    once `world_size` is known, before the process group starts. Checks
-   rules that cross section boundaries.
+   rules that cross section boundaries. It first runs each section's own
+   checks again, with those of the dataclasses the section holds, then
+   `JobConfig.check`, the cross-section rules `JobConfig.__post_init__`
+   runs, so a value assigned after construction is refused with the error
+   it gets at construction. This pass fills no default, converts no value
+   and logs no warning.
 
 All invalid cases raise `ValueError` with a message naming the fields
 involved, unless noted otherwise.
@@ -36,6 +41,10 @@ File:
   built rather than at model build; set an even `head_dim_override` to
   keep that `dim` and `n_heads`.
 - `n_heads % n_kv_heads == 0` (GQA replication factor is integral).
+- `norm_type ∈ {"rmsnorm", "layernorm"}` or a name a plugin registered under `norm`; the
+  TOML and CLI loader rejects any other value first.
+- `activation ∈ {"silu", "gelu", "relu"}` or the name of an MLP a plugin registered under
+  `mlp`; the TOML and CLI loader rejects any other value first.
 - `activation` is not one of core's `mlp` keys (`swiglu`,
   `standard_gelu`, `standard_relu`); the error names the activation
   that selects it (`silu`, `gelu`, `relu`).
@@ -146,6 +155,8 @@ File:
 File:
 [`kempnerforge/config/scheduler.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/scheduler.py).
 
+- `name ∈ {"cosine", "linear", "wsd", "constant", "rex", "none"}` or a name a plugin
+  registered under `scheduler`; the TOML and CLI loader rejects any other value first.
 - `warmup_steps ≥ 0`.
 - `warmup_start_factor ∈ [0, 1]`.
 - `min_lr_ratio ∈ [0, 1]`.
@@ -227,6 +238,8 @@ File:
   `cp` dimension, so `cp > 1` would build a mesh that leaves ranks out,
   or train as plain FSDP when `cp` equals the world size. Rejecting it
   here stops the run before `init_distributed`.
+- `pp_schedule ∈ {"1f1b", "gpipe", "interleaved_1f1b"}`; the TOML and CLI loader rejects
+  any other value first, through the field's enum.
 
 World-size validation happens in `validate_world_size` (called from
 `JobConfig.validate`).
@@ -237,6 +250,10 @@ File:
 [`kempnerforge/config/checkpoint.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/checkpoint.py).
 
 - `interval > 0`.
+- `async_mode ∈ {"disabled", "async", "async_with_pinned_mem"}`; the TOML and CLI loader
+  rejects any other value first, through the field's enum.
+- `export_dtype ∈ {"float32", "bfloat16"}`; the TOML and CLI loader rejects any other value
+  first, through the field's `Literal`.
 - If `wait_timeout_sec` is set:
   - it is a finite number of seconds `> 0`;
   - `async_mode` is `"async"` or `"async_with_pinned_mem"`, since with
@@ -345,7 +362,8 @@ File:
 File:
 [`kempnerforge/config/job.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/job.py).
 
-These run when `JobConfig` is built, with the per-dataclass checks:
+These run in `JobConfig.check`, which `JobConfig.__post_init__` runs when the config is
+built, after the per-dataclass checks, and `JobConfig.validate` runs again:
 
 - `plugins` must be a list of module path strings.
 - `data.hf_max_images != 1` applies to VLM image runs only, not text runs
@@ -355,7 +373,8 @@ These run when `JobConfig` is built, with the per-dataclass checks:
 - `[video]` needs a `[vlm]` section, and `vlm.tile_grid` must stay 0
   with `[video]`.
 - `[vlm]` needs a `[vision_encoder]` section; a missing `[adapter]`
-  takes the defaults.
+  takes the defaults when the config is built, and an `adapter` set to
+  `None` after construction is refused.
 - With `vision_encoder.num_tokens > 0`, `model.max_seq_len` must hold
   the image tokens the residual stream carries plus `vlm.max_text_len`.
   The image tokens count every image a document may hold
@@ -364,8 +383,9 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   the adapter, and none under Cross-Attention, whose residual stream
   carries text only.
 - On a VLM run, an HF-backed encoder (`siglip2`, `clip`) with
-  `feature_dim` or `num_tokens` above 0 logs a warning: the values
-  override the ones the encoder probes.
+  `feature_dim` or `num_tokens` above 0 logs a warning once these rules
+  pass, when the config is built: the values override the ones the
+  encoder probes.
 - `data.pack_sequences` on a VLM run needs `vlm.arch = "joint_decoder"`
   and takes neither `[video]` nor `train.compute_precision = "fp8"`.
 - A nonempty `optimizer.lr_multipliers` needs a `[vlm]` section whose

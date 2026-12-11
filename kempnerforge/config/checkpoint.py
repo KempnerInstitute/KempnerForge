@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, get_args
 
 from kempnerforge.config.registry import registry
 
@@ -14,6 +14,10 @@ class AsyncCheckpointMode(StrEnum):
     disabled = "disabled"
     async_ = "async"
     async_pinned = "async_with_pinned_mem"
+
+
+ExportDtype = Literal["float32", "bfloat16"]
+"""The values of ``checkpoint.export_dtype``, the dtype of a Hugging Face export."""
 
 
 @dataclass
@@ -103,7 +107,7 @@ class CheckpointConfig:
     wait_timeout_sec: float | None = None
     keep_last_n: int = 3
     load_path: str | None = None
-    export_dtype: Literal["float32", "bfloat16"] = "bfloat16"
+    export_dtype: ExportDtype = "bfloat16"
     exclude_from_loading: list[str] = field(default_factory=list)
     ignore_freeze_mismatch: bool = False
     ignore_rank_state_mismatch: bool = False
@@ -113,6 +117,16 @@ class CheckpointConfig:
     def __post_init__(self) -> None:
         if self.interval <= 0:
             raise ValueError("interval must be positive")
+        if self.async_mode not in AsyncCheckpointMode:
+            raise ValueError(
+                "checkpoint.async_mode must be one of "
+                f"{[mode.value for mode in AsyncCheckpointMode]} (got {self.async_mode!r})"
+            )
+        if self.export_dtype not in get_args(ExportDtype):
+            raise ValueError(
+                f"checkpoint.export_dtype must be one of {list(get_args(ExportDtype))} "
+                f"(got {self.export_dtype!r})"
+            )
         if self.wait_timeout_sec is not None:
             if not 0 < self.wait_timeout_sec < math.inf:
                 raise ValueError(

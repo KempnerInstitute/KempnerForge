@@ -159,8 +159,10 @@ class TestScheduler:
     def test_unknown_scheduler_raises(self):
         model = Transformer(TINY_CONFIG)
         opt = build_optimizer(model, OptimizerConfig())
+        config = SchedulerConfig()
+        config.name = "invalid"
         with pytest.raises(KeyError, match="Unknown scheduler"):
-            build_scheduler(opt, SchedulerConfig(name="invalid"), max_steps=100)
+            build_scheduler(opt, config, max_steps=100)
 
     def test_zero_warmup(self):
         model = Transformer(TINY_CONFIG)

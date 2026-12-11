@@ -75,6 +75,9 @@
             "computed_ffn_hidden_dim",
             "mlp_matrices",
             "num_params_estimate"
+          ],
+          "methods": [
+            "check() (the checks __post_init__ runs once n_kv_heads is filled and a moe table built; sets nothing, so JobConfig.validate runs it again)"
           ]
         }
       },
@@ -115,7 +118,10 @@
     "kempnerforge/config/optimizer.py": {
       "classes": {
         "OptimizerConfig": {
-          "purpose": "Optimizer settings (name, lr, betas, weight_decay, muon params incl. muon_packed_experts (packed MoE expert weights to Muon, one expert at a time, by default; False keeps them on AdamW), schedule_free_warmup_steps, weight_decay_scope, lr_multipliers per vlm.module_patterns module)"
+          "purpose": "Optimizer settings (name, lr, betas, weight_decay, muon params incl. muon_packed_experts (packed MoE expert weights to Muon, one expert at a time, by default; False keeps them on AdamW), schedule_free_warmup_steps, weight_decay_scope, lr_multipliers per vlm.module_patterns module)",
+          "methods": [
+            "check() (the checks __post_init__ runs before it turns lr_multipliers into floats; sets nothing, so JobConfig.validate runs it again)"
+          ]
         }
       },
       "functions": [
@@ -178,6 +184,9 @@
       "enums": [
         "AsyncCheckpointMode"
       ],
+      "globals": [
+        "ExportDtype: the Literal of checkpoint.export_dtype"
+      ],
       "classes": {
         "CheckpointConfig": {
           "purpose": "Checkpointing (dir, interval, keep, async mode, wait_timeout_sec: the bound on each wait for an async write, a finite number of seconds > 0 or None for no bound, refused with async_mode='disabled')"
@@ -203,7 +212,8 @@
         "JobConfig": {
           "purpose": "Top-level config aggregating all sub-configs, cross-section validation",
           "methods": [
-            "validate(world_size)",
+            "validate(world_size) (first runs each section's own checks again, and those of the dataclasses it holds: check() where the class has one, else __post_init__; then check())",
+            "check() (the cross-section rules __post_init__ runs once a VLM run has its default adapter; sets nothing, so validate runs it again)",
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
@@ -222,6 +232,8 @@
         "tests/unit/test_config.py::TestMetricsConfig",
         "tests/unit/test_config.py::TestProfilingConfig",
         "tests/unit/test_config.py::TestJobConfig",
+        "tests/unit/test_config.py::TestValidateChecksEachSectionAgain",
+        "tests/unit/test_config.py::TestValidateChecksTheCrossSectionRulesAgain",
         "tests/unit/test_model_type.py::TestRegisteredModelType",
         "tests/unit/test_model_type.py::TestUnregisteredModelType",
         "tests/unit/test_model_type.py::TestBuiltInModelType",
@@ -2210,12 +2222,12 @@
       },
       "tests/unit/test_config.py": {
         "classes": [
-          "TestModelConfig(29)",
+          "TestModelConfig(32)",
           "TestTrainConfig(24)",
           "TestOptimizerConfig(7)",
-          "TestDistributedConfig(6)",
-          "TestCheckpointConfig(40)",
-          "TestSchedulerConfig(3)",
+          "TestDistributedConfig(8)",
+          "TestCheckpointConfig(44)",
+          "TestSchedulerConfig(5)",
           "TestDataConfig(2)",
           "TestMetricsConfig(2)",
           "TestProfilingConfig(1)",
@@ -2230,9 +2242,11 @@
           "TestEvalConfig(7)",
           "TestDottedDictOverrides(13)",
           "TestChecksReadTheMergedLayers(7)",
-          "TestDerivedDefaultsFollowTheMergedLayers(3)"
+          "TestDerivedDefaultsFollowTheMergedLayers(3)",
+          "TestValidateChecksEachSectionAgain(4)",
+          "TestValidateChecksTheCrossSectionRulesAgain(5)"
         ],
-        "count": 226
+        "count": 246
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [

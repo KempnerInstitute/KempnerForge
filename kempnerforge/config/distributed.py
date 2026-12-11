@@ -82,3 +82,8 @@ class DistributedConfig:
                 "so cp > 1 would leave ranks out of the DeviceMesh or train as plain FSDP. "
                 "Set cp = 1 or remove it from the config."
             )
+        if self.pp_schedule not in PipelineSchedule:
+            raise ValueError(
+                "distributed.pp_schedule must be one of "
+                f"{[schedule.value for schedule in PipelineSchedule]} (got {self.pp_schedule!r})"
+            )
