@@ -893,28 +893,41 @@ When `distributed.ep > 1`:
 ### MoE width in bf16
 
 ```
-model.builds_core_moe_layers && train.param_dtype == bfloat16 && model.dim % 8 != 0  →  ValueError
+model.moe.type == "standard" && model.builds_core_moe_layers
+  && train.param_dtype == bfloat16 && model.dim % 8 != 0  →  ValueError
 ```
 
 In bf16 and fp16 the routed experts of core's MoE layers multiply through
 `torch._grouped_mm`, which needs every row of a bf16 or fp16 operand to
 span a multiple of 16 bytes, so every width the experts multiply at must
 be a multiple of 8 (`GROUPED_MM_DIM_MULTIPLE` in
-`kempnerforge/config/model.py`). Tokens enter and leave the experts
-`model.dim` wide, and their hidden width, `computed_expert_ffn_hidden_dim`,
-is a multiple of 16, so `model.dim` is the one width a config can get
-wrong. With any other `dim` the run would fail at its first forward, with
+`kempnerforge/config/model.py`). In a `"standard"` MoE layer tokens enter
+and leave the experts `model.dim` wide, and their hidden width,
+`computed_expert_ffn_hidden_dim`, is a multiple of 16, so `model.dim` is
+the one width a config can get wrong. With any other `dim` the run would
+fail at its first forward, with
 `RuntimeError: strides should be multiple of 16 bytes` (under
 `torch.compile`, a stride error while tracing), on any mesh: FSDP2,
 tensor and expert parallelism alike.
 
+The rule checks `model.moe.type = "standard"` alone. A `"latent"` layer's
+routed experts multiply at `model.moe.latent_dim`, which must already be
+a positive multiple of 8 (see
+[LatentMoE § Config fields](../moe/latent-moe.md#config-fields)), while
+its router, its `latent_down` and `latent_up` projections and its shared
+experts are dense layers at `model.dim`, which take any width, so a
+latent model passes at any `model.dim`. An MoE type a plugin registers
+builds its own layer, whose widths core does not know, and is not
+checked either.
+
 `model.builds_core_moe_layers` holds when `model.model_type` is core's
-Transformer (which every VLM run builds) and `model.moe.num_experts > 0`
-gives it at least one MoE layer: every `model.moe.frequency`-th layer is
-one, so there is one when `model.n_layers >= model.moe.frequency`. A
-model a plugin registers under another `model_type` builds its own
-layers and is not checked, nor is a dense model or one whose
-`moe.frequency` exceeds `n_layers`. `train.param_dtype` is bf16 for
+Transformer (which every VLM run builds), `model.moe.type` is
+`"standard"` and `model.moe.num_experts > 0` gives it at least one MoE
+layer: every `model.moe.frequency`-th layer is one, so there is one when
+`model.n_layers >= model.moe.frequency`. A model a plugin registers under
+another `model_type` builds its own layers and is not checked, nor is a
+dense model or one whose `moe.frequency` exceeds `n_layers`.
+`train.param_dtype` is bf16 for
 `compute_precision = "bf16"` and `"fp8"`, whose `model.dim` the
 [FP8 geometry](#fp8-geometry) rule already holds to a multiple of 16;
 with `"fp32"` the experts run one at a time and any `dim` passes. The

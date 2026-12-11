@@ -78,10 +78,10 @@
             "computed_ffn_hidden_dim",
             "mlp_matrices",
             "num_params_estimate",
-            "builds_core_moe_layers (model_type is core's and n_layers >= moe.frequency gives the MoE model at least one MoE layer)"
+            "builds_core_moe_layers (model_type is core's, moe.type is CORE_MOE_TYPE and n_layers >= moe.frequency gives the MoE model at least one standard MoE layer; a latent layer, whose routed experts multiply at moe.latent_dim, and an MoE type a plugin registers are not counted)"
           ],
           "methods": [
-            "check_grouped_mm_dims(dtype, setting) (refuses a dim that is not a multiple of GROUPED_MM_DIM_MULTIPLE when builds_core_moe_layers and the routed experts compute in bf16 or fp16, through torch._grouped_mm; JobConfig.validate checks train.param_dtype, scripts/generate.py its --dtype)"
+            "check_grouped_mm_dims(dtype, setting) (refuses a dim that is not a multiple of GROUPED_MM_DIM_MULTIPLE when builds_core_moe_layers and the standard layers' routed experts compute in bf16 or fp16, through torch._grouped_mm; JobConfig.validate checks train.param_dtype, scripts/generate.py its --dtype)"
           ]
         }
       },
@@ -2156,7 +2156,7 @@
       ]
     },
     "scripts/generate.py": {
-      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer; an MoE model.dim that --dtype cannot run (ModelConfig.check_grouped_mm_dims) is refused before the model loads",
+      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer; a standard MoE model's model.dim that --dtype cannot run (ModelConfig.check_grouped_mm_dims) is refused before the model loads",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_ep_checkpoint.py::TestUnfixedCheckpoint",
@@ -2254,27 +2254,27 @@
         "classes": [
           "TestModelConfig(46)",
           "TestTrainConfig(28)",
-          "TestOptimizerConfig(7)",
-          "TestDistributedConfig(6)",
-          "TestCheckpointConfig(40)",
-          "TestSchedulerConfig(3)",
-          "TestDataConfig(2)",
-          "TestMetricsConfig(2)",
+          "TestOptimizerConfig(11)",
+          "TestDistributedConfig(11)",
+          "TestCheckpointConfig(24)",
+          "TestSchedulerConfig(5)",
+          "TestDataConfig(9)",
+          "TestMetricsConfig(4)",
           "TestProfilingConfig(1)",
-          "TestJobConfig(62)",
+          "TestJobConfig(64)",
           "TestCrossAttentionUnderTensorParallelism(4)",
           "TestMoMaUnderTensorParallelism(2)",
-          "TestTomlLoading(12)",
+          "TestTomlLoading(11)",
           "TestCliOverrides(11)",
           "TestScalarCoercion(13)",
-          "TestCliParsing(6)",
+          "TestCliParsing(16)",
           "TestRegistry(18)",
-          "TestEvalConfig(7)",
+          "TestEvalConfig(9)",
           "TestDottedDictOverrides(13)",
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 352
+        "count": 354
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [
@@ -2528,25 +2528,26 @@
       },
       "tests/unit/test_moe.py": {
         "classes": [
-          "TestMoEMLP(9)",
-          "TestMoETransformer(10)",
+          "TestMoEMLP(11)",
+          "TestMoETransformer(15)",
           "TestMoELayerRegistry(7)",
           "TestLatentMoE(6)",
-          "TestSigmoidTopKRouter(9)",
+          "TestSigmoidTopKRouter(10)",
           "TestSigmoidMoEIntegration(5)",
-          "TestSharedExperts(6)",
+          "TestSharedExperts(11)",
           "TestEPConfig(9)",
-          "TestGroupedGEMM(5)",
-          "TestCapacityFactor(3)",
+          "TestGroupedGEMM(8)",
+          "TestGroupedGemmDims(5)",
+          "TestCapacityFactor(5)",
           "TestCompile(2)",
           "TestEPAttributes(1)",
           "TestGradientScaling(6)",
           "TestSetMoeStep(3)",
           "TestMoESigmoidConfigValidation(6)",
-          "TestPackedExperts(17)",
+          "TestPackedExperts(18)",
           "TestIdleExperts(8)"
         ],
-        "count": 134
+        "count": 139
       },
       "tests/unit/test_moe_config.py": {
         "classes": [
@@ -2618,9 +2619,9 @@
           "TestWindowCache(3)",
           "TestGenerateScriptOverrides(2)",
           "TestGenerateScriptWindowCache(2)",
-          "TestGenerateScriptGroupedGemmDims(2)"
+          "TestGenerateScriptGroupedGemmDims(3)"
         ],
-        "count": 31
+        "count": 32
       },
       "tests/unit/test_convert_checkpoint.py": {
         "classes": [

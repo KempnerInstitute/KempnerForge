@@ -1174,9 +1174,16 @@ class TestGroupedPathBf16:
 
 class TestGroupedGemmDims:
     @staticmethod
-    def _config(dim, packed=False, n_layers=1, frequency=1):
+    def _config(dim, packed=False, n_layers=1, frequency=1, moe_type=CORE_MOE_TYPE):
         heads = {"n_heads": 2} if dim % 4 == 0 else {"n_heads": 4, "head_dim_override": 8}
-        moe = MoEConfig(num_experts=4, top_k=2, frequency=frequency, packed_experts=packed)
+        moe = MoEConfig(
+            num_experts=4,
+            top_k=2,
+            frequency=frequency,
+            packed_experts=packed,
+            type=moe_type,
+            latent_dim=8 if moe_type == LATENT_MOE_TYPE else 0,
+        )
         return ModelConfig(
             dim=dim, n_layers=n_layers, vocab_size=64, max_seq_len=16, moe=moe, **heads
         )
@@ -1205,13 +1212,14 @@ class TestGroupedGemmDims:
         "dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"]
     )
     @pytest.mark.parametrize("dim", [8, 12, 20, 36, 37, 40, 64, 100])
-    def test_refuses_exactly_the_dims_the_model_fails_at(self, dim, dtype, packed):
+    @pytest.mark.parametrize("moe_type", [CORE_MOE_TYPE, LATENT_MOE_TYPE])
+    def test_refuses_exactly_the_dims_the_model_fails_at(self, moe_type, dim, dtype, packed):
         from kempnerforge.model.moe import _HAS_GROUPED_MM
 
         if not _HAS_GROUPED_MM:
             pytest.skip("torch._grouped_mm not available")
 
-        config = self._config(dim, packed)
+        config = self._config(dim, packed, moe_type=moe_type)
         assert self._refused(config, dtype) is not self._model_runs(config, dtype)
 
     @pytest.mark.parametrize(
@@ -1243,6 +1251,17 @@ class TestGroupedGemmDims:
         )
         assert not config.builds_core_moe_layers
         config.check_grouped_mm_dims(torch.bfloat16, "test")
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    @pytest.mark.parametrize(
+        ("moe_type", "standard"),
+        [(CORE_MOE_TYPE, True), (LATENT_MOE_TYPE, False), ("plugin_moe", False)],
+        ids=["standard", "latent", "plugin"],
+    )
+    def test_only_the_standard_type_builds_core_moe_layers(self, moe_type, standard, dtype):
+        config = self._config(36, moe_type=moe_type)
+        assert config.builds_core_moe_layers is standard
+        assert self._refused(config, dtype) is standard
 
 
 class TestCapacityFactor:

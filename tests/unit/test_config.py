@@ -1097,6 +1097,32 @@ class TestJobConfig:
         )
         config.validate(world_size=1)
 
+    @pytest.mark.parametrize(
+        ("dim", "heads"),
+        [(36, {"n_heads": 2}), (37, {"n_heads": 4, "head_dim_override": 8}), (100, {"n_heads": 2})],
+        ids=["36", "37", "100"],
+    )
+    @pytest.mark.parametrize("training", [True, False], ids=["training", "evaluation"])
+    def test_validate_latent_moe_passes_at_a_dim_the_standard_type_is_refused_at(
+        self, dim, heads, training
+    ) -> None:
+        latent = MoEConfig(num_experts=8, top_k=2, type=LATENT_MOE_TYPE, latent_dim=32)
+        config = JobConfig(model=ModelConfig(dim=dim, moe=latent, **heads))
+        config.validate(world_size=1, training=training)
+        standard = dataclasses.replace(latent, type=CORE_MOE_TYPE, latent_dim=0)
+        config = JobConfig(model=ModelConfig(dim=dim, moe=standard, **heads))
+        with pytest.raises(ValueError, match=rf"^model.dim \({dim}\) must be a multiple of 8 "):
+            config.validate(world_size=1, training=training)
+
+    def test_validate_an_moe_type_a_plugin_registers_passes_at_any_dim(
+        self, isolated_registry
+    ) -> None:
+        isolated_registry.register("moe", "plugin_experts_layer", lambda model_config: None)
+        moe = MoEConfig(num_experts=8, top_k=2, type="plugin_experts_layer")
+        config = JobConfig(model=ModelConfig(dim=36, n_heads=2, moe=moe))
+        config.validate(world_size=1)
+        config.validate(world_size=1, training=False)
+
     @pytest.mark.parametrize("arch", [None, "joint_decoder", "cross_attention", "mot"])
     @pytest.mark.parametrize("router", ["sigmoid_topk", "softmax_topk"])
     @pytest.mark.parametrize("mode", list(ActivationCheckpointing))

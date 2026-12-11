@@ -60,7 +60,7 @@ Architecture hyperparameters and MoE knobs.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
-| `dim` | `int` | `4096` | hidden size; a multiple of 8 when the model has MoE layers and computes in bf16 (see [Validation rules](validation-rules.md#moe-width-in-bf16)) |
+| `dim` | `int` | `4096` | hidden size; a multiple of 8 when the model has `moe.type = "standard"` MoE layers and computes in bf16 (see [Validation rules](validation-rules.md#moe-width-in-bf16)); a `"latent"` model is not held to it, since its routed experts run at `moe.latent_dim`, already a multiple of 8 (see [LatentMoE](../moe/latent-moe.md#config-fields)) |
 | `n_layers` | `int` | `32` | number of transformer blocks |
 | `n_heads` | `int` | `32` | attention heads |
 | `n_kv_heads` | `int \| None` | `None` | GQA: `None` → MHA (= `n_heads`), `1` → MQA, else GQA |
