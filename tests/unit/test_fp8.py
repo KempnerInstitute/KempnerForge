@@ -1041,17 +1041,18 @@ class TestFloat8TensorParallelPipeline:
     and SequenceParallel off: the same loss at each of three AdamW steps of two 1F1B
     micro-batches. Each stage block runs that model's TP math, on the same shards with the
     same partial sums and float8 casts, so the two agree to the bit; in a measurement over
-    seeds 0 to 9 on AMD EPYC 9374F, Intel Xeon 8480CL and Intel Xeon 8268 CPUs, both layouts
-    agreed at every one of six steps. The unsharded float8 model is checked at the first step
-    only, before any update, to within ``FIRST_STEP_ATOL``: TP sums each row-parallel
-    projection's partial products in another order than one GEMM, which can round a later
-    float8 cast to its neighboring value, and AdamW and later casts grow that. In the same
-    measurement the first losses were at most 3.6e-5 apart, and within three steps up to
-    2.6e-3 apart, depending on the seed and on the CPU's GEMM kernels (2.4e-4 at the third
-    step for seed 0 on the Intel CPUs, 0 on the AMD one). All three models train with oneDNN
-    off, as in ``TestFloat8TensorParallelTraining``, and compute in fp32
-    (``TrainConfig.param_dtype`` is patched), so the check sees the parallel math, not bf16
-    rounding. Each case trains the pipeline and the ``pp = 1`` model, about twice a
+    model seeds s = 0 to 9, each with data seed s + 1 as here and with data seed 1, on AMD EPYC
+    9374F, Intel Xeon 8480CL and Intel Xeon 8268 CPUs, both layouts agreed at every one of
+    six steps. The unsharded float8 model is checked at the first step only, before any
+    update, to within ``FIRST_STEP_ATOL``: TP sums each row-parallel projection's partial
+    products in another order than one GEMM, which can round a later float8 cast to its
+    neighboring value, and AdamW and later casts grow that. In the same measurement the first
+    losses were at most 3.6e-5 apart, and within three steps up to 1.6e-2 apart (model seed 4
+    with data seed 1, on the AMD CPU), depending on the seed and on the CPU's GEMM kernels
+    (2.4e-4 at the third step for seed 0 on the Intel CPUs, 0 on the AMD one). All three
+    models train with oneDNN off, as in ``TestFloat8TensorParallelTraining``, and compute in
+    fp32 (``TrainConfig.param_dtype`` is patched), so the check sees the parallel math, not
+    bf16 rounding. Each case trains the pipeline and the ``pp = 1`` model, about twice a
     ``TestFloat8TensorParallelTraining`` case's work, hence the 180 s timeout."""
 
     @pytest.mark.parametrize(
