@@ -1092,10 +1092,6 @@ def _train_pipeline(
     return losses
 
 
-FIRST_STEP_ATOL = 1e-4
-"""How far the pipeline's first loss may be from the unsharded float8 model's, before any update."""
-
-
 def _check_tp_pipeline(rank: int, world: int, port: int, layout: str, ac: str, seed: int) -> None:
     from unittest import mock
 
@@ -1182,12 +1178,11 @@ def _check_tp_pipeline(rank: int, world: int, port: int, layout: str, ac: str, s
         try:
             losses = _train_pipeline(model, pipeline, data_seed=seed + 1)
             twin_losses = _train(twin, micro_batches=2, data_seed=seed + 1)
-            first = _train(reference, steps=1, micro_batches=2, data_seed=seed + 1)[0]
         finally:
             torch.backends.mkldnn.enabled = onednn
         if pipeline.rank == pipeline.size - 1:
+            assert len(losses) == 3
             torch.testing.assert_close(losses, twin_losses, rtol=0, atol=0)
-            assert abs(losses[0] - first) <= FIRST_STEP_ATOL, (losses[0], first)
 
 
 @pytest.mark.timeout(180)
@@ -1201,18 +1196,23 @@ class TestFloat8TensorParallelPipeline:
     The pipeline trains exactly as the same model built at ``pp = 1`` with tensor parallelism
     and SequenceParallel off: the same loss at each of three AdamW steps of two 1F1B
     micro-batches. Each stage block runs that model's TP math, on the same shards with the
-    same partial sums and float8 casts, so the two agree to the bit; in a measurement over
-    model seeds s = 0 to 9, each with data seed s + 1 as here and with data seed 1, on AMD EPYC
-    9374F, Intel Xeon 8480CL and Intel Xeon 8268 CPUs, both layouts agreed at every one of
-    six steps. The unsharded float8 model is checked at the first step only, before any
-    update, to within ``FIRST_STEP_ATOL``: TP sums each row-parallel projection's partial
-    products in another order than one GEMM, which can round a later float8 cast to its
-    neighboring value, and AdamW and later casts grow that. In the same measurement the first
-    losses were at most 3.6e-5 apart, and within three steps up to 1.6e-2 apart (model seed 4
-    with data seed 1, on the AMD CPU), depending on the seed and on the CPU's GEMM kernels
-    (2.4e-4 at the third step for seed 0 on the Intel CPUs, 0 on the AMD one). All three
-    models train with oneDNN off, as in ``TestFloat8TensorParallelTraining``, and compute in
-    fp32 (``TrainConfig.param_dtype`` is patched), so the check sees the parallel math, not
+    same partial sums and float8 casts, so the two agree to the bit whatever the seed: in a
+    measurement over model seeds s = 0 to 39 with data seed s + 1, on AMD EPYC 9374F, Intel
+    Xeon 8480CL and Intel Xeon 8268 CPUs, both layouts agreed at every step, as they did
+    over seeds 0 to 9 with data seed 1 and over six steps.
+
+    No loss is compared with the unsharded float8 model's, since no tolerance fits. TP sums
+    each row-parallel projection's partial products in another order than one GEMM, which can
+    round a later float8 cast to its neighboring value. Over model seeds 0 to 299 on those
+    CPUs the first losses, before any update, are equal for about nine seeds in ten and up to
+    2.6e-4 apart for the others (2.3e-4 for seed 10), and AdamW and later casts grow the gap,
+    up to 1.6e-2 within three steps (seed 4 with data seed 1, on the AMD CPU). A stage
+    converted without its TP degree moves the first loss by as much (2.9e-4 for seed 0), which
+    the comparison with the ``pp = 1`` model catches. ``TestFloat8TensorParallelTraining``
+    compares the ``pp = 1`` build with the unsharded model.
+
+    Both models train with oneDNN off, as in ``TestFloat8TensorParallelTraining``, and compute
+    in fp32 (``TrainConfig.param_dtype`` is patched), so the check sees the parallel math, not
     bf16 rounding. Each case trains the pipeline and the ``pp = 1`` model, about twice a
     ``TestFloat8TensorParallelTraining`` case's work, hence the 180 s timeout."""
 
