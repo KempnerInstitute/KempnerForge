@@ -105,9 +105,9 @@ File:
 - `nan_action ∈ {"warn", "skip", "raise"}`; the TOML and CLI loader rejects any other value
   first, through the field's `Literal`.
 - `compute_precision ∈ {"bf16", "fp32", "fp8"}`, with `"fp16"` rejected for its own reason
-  (next item); the TOML and CLI loader rejects any value outside the field's `Literal`
-  first. A value set after construction skips the check, so `TrainConfig.param_dtype`
-  raises the same error.
+  (the `"fp16"` item below); the TOML and CLI loader rejects any value outside the
+  field's `Literal` first. A value set after construction skips the check, so
+  `TrainConfig.param_dtype` raises the same error.
 - `activation_checkpointing ∈ {"none", "full", "selective"}`, as an `ActivationCheckpointing`
   member or its string value; the TOML and CLI loader rejects any other value first,
   through the field's enum.
