@@ -93,9 +93,15 @@ if not nan_detector.check_loss(avg_loss, step, grad_norm=grad_norm):
     _route_balance(session, step_ran=False)
     optimizer.zero_grad()
     stop = nan_detector.rollback_recommended
+    if tc.nan_max_rollbacks:
+        stop = any_rank(stop, session.control_group)
     hook_runner.on_nan_step(NaNStepContext(step=step + 1, ...))
     if stop:
-        break
+        rolled_back = _roll_back(session, step) if tc.nan_max_rollbacks else None
+        if rolled_back is None:
+            break
+        step, tokens_seen = rolled_back
+        continue
     step += 1
     _apply_step_transitions(session, step)
     _advance_lr_schedule(session)
@@ -140,7 +146,13 @@ schedule advances, the freeze stages and data phases due at the new
 step are applied, and a pending shutdown writes the emergency
 checkpoint, if every rank's weights are finite, and stops the loop. The
 step that trips `rollback_recommended` runs its `on_nan_step` hooks,
-then stops before any of that. See
+then stops before any of that, or, while `train.nan_max_rollbacks`
+allows, rolls back to an earlier checkpoint, as an auto-resume would
+load it, with the learning rate cut, and goes on from its step (see
+[NaN detection § Automatic rollback](../resilience/nan-detection.md#automatic-rollback)).
+With rollbacks allowed the ranks agree on `rollback_recommended` over
+the control group first, one all-reduce of a flag on each skipped step.
+See
 [NaN detection § What a skipped step still does](../resilience/nan-detection.md#what-a-skipped-step-still-does).
 
 ## Optimizer and scheduler step

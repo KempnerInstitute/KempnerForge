@@ -10,7 +10,7 @@ diagnose each.
 
 | Tool | What it catches | Config | Enabled by default? |
 |------|------------------|:------:|:-------------------:|
-| [`NaNDetector`](../resilience/nan-detection.md) | NaN/Inf in loss or gradient norm | `train.nan_action`, `train.nan_max_consecutive` | yes (warn mode) |
+| [`NaNDetector`](../resilience/nan-detection.md) | NaN/Inf in loss or gradient norm | `train.nan_action`, `train.nan_max_consecutive`, `train.nan_max_rollbacks` | yes (warn mode); automatic rollback no |
 | [`MetricsTracker`](../metrics-and-profiling/metrics-tracker.md) | loss, grad-norm, tok/s, MFU, memory | `[metrics]` | yes |
 | [`DeviceMemoryMonitor`](../metrics-and-profiling/memory-monitor.md) | per-interval peak memory, snapshot export | manual instantiation | no |
 | [`torch.profiler` wrapper](../metrics-and-profiling/profiler.md) | kernel traces, efficiency breakdown | `[profiling]` | no |
@@ -40,9 +40,15 @@ The training loop reacts:
   ≥ `max_consecutive`), rank 0 logs `"Too many consecutive NaNs at step N:
   stopping without a checkpoint"`, followed by the manual rollback, and
   breaks the loop
+- With `train.nan_max_rollbacks` set, it rolls back to an earlier
+  checkpoint instead, with the learning rate cut, and logs a
+  `Recovery event:` line of JSON naming the step, the checkpoint and the
+  new rate, until the rollbacks are spent (see
+  [NaN detection § Automatic rollback](../resilience/nan-detection.md#automatic-rollback))
 
-You still need to act: the detector doesn't roll back, it just keeps
-you from optimizing into garbage. The usual flow:
+Without automatic rollbacks you still need to act: the detector doesn't
+roll back, it just keeps you from optimizing into garbage. The usual
+flow:
 
 1. Grep the log for the first NaN step → get `N`.
 2. Identify the last clean checkpoint at `step_M` where `M < N`.
@@ -63,11 +69,14 @@ you from optimizing into garbage. The usual flow:
 
 ### Configuration
 
-Both settings are in `[train]`. `nan_action = "raise"` fails the run
+The settings are in `[train]`. `nan_action = "raise"` fails the run
 on the first NaN / Inf step, on every rank, and `nan_max_consecutive`
 sets how many in a row stop it. `"skip"` acts like `"warn"` in the
 training loop: both skip the step, and only the warning differs. See
 [Resilience § NaN detection § Three actions](../resilience/nan-detection.md#three-actions).
+`nan_max_rollbacks`, `nan_rollback_depth` and `nan_rollback_lr_factor`
+turn the stop into a bounded number of rollbacks with a learning-rate
+cut; grep the log for `Recovery event` to see each one.
 
 ### Related signals
 
