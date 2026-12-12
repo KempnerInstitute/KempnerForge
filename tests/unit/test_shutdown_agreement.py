@@ -6,6 +6,9 @@ control group it made, and a NaN loss on one rank skips the step on every rank
 (#375). A run resumed partway through a run of NaN steps restores the same NaN
 count on every rank, so every rank stops at the step the uninterrupted run stops at.
 Every rank times the shutdown vote and logs its mean on each logged step (#564).
+With ``train.nan_max_rollbacks`` every rank rolls back together, to the same checkpoint,
+also when only one rank's NaN count calls for it, and an FSDP2 run gets back the shards it
+saved (#2).
 
 Two gloo ranks run the real ``run_training_loop``, or ``run_training`` for the
 resume, and only one of them sees the event. The loop tests start the ranks with
@@ -251,6 +254,146 @@ def _train_through_nans(
         write_outcome(out_dir, rank, outcome)
 
 
+def _roll_back_through_nans(
+    rank: int, world: int, port: int, case: str, root: str, out_dir: str
+) -> None:
+    """Run ``run_training`` with rollbacks on one rank and write the steps it ran.
+
+    Rank 0 alone sees a NaN loss, on the first visit of the iterations that start at steps 3
+    and 4. Two NaN steps in a row roll back, so both ranks go back to step 2, the newest
+    checkpoint, and run on to step 6. In ``"vote"`` only the iteration that starts at step 3
+    is NaN, and rank 1 rolls back after one NaN step while rank 0 waits for two, so rank 1
+    alone recommends the rollback there, and the ranks' agreement rolls both back.
+    """
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=PG_TIMEOUT_S)):
+        try:
+            import kempnerforge.training.entry as entry
+            from kempnerforge.training.loop import text_step
+            from tests.unit.test_train_entry import (
+                FakeShutdownHandler,
+                TinyTextModel,
+                _runtime,
+                _stub_entry,
+                make_config,
+            )
+
+            alone = case == "vote" and rank == 1
+            config = make_config(
+                max_steps=6, nan_max_consecutive=1 if alone else 2, nan_max_rollbacks=1
+            )
+            config.checkpoint.dir = root
+            config.checkpoint.interval = 2
+            config.distributed.nccl_timeout_sec = PG_TIMEOUT_S
+            runtime = dataclasses.replace(_runtime(), rank=rank, local_rank=rank, world_size=world)
+            nan_steps = (3,) if case == "vote" else (3, 4)
+            visits: dict[int, int] = {}
+            seen: list[int] = []
+
+            def step_fn(session, step):
+                visits[step] = visits.get(step, 0) + 1
+                seen.append(step)
+                result = text_step(session, step)
+                if rank == 0 and step in nan_steps and visits[step] == 1:
+                    result = dataclasses.replace(result, loss=float("nan"))
+                return result
+
+            with pytest.MonkeyPatch.context() as patch:
+                _stub_entry(patch, TinyTextModel(), real_checkpoints=True)
+                patch.setattr(entry, "setup_distributed", lambda _config: runtime)
+                patch.setattr(entry, "ShutdownHandler", lambda **_kw: FakeShutdownHandler())
+                mark(out_dir, rank)
+                entry.run_training(config, step_fn=step_fn)
+            final = torch.load(Path(root) / "step_6" / "train_state.pt", weights_only=False)
+            outcome = f"steps={seen} rollbacks={final.get('nan_rollbacks')}"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
+def _roll_back_under_fsdp2(
+    rank: int, world: int, port: int, case: str, root: str, out_dir: str
+) -> None:
+    """Train an FSDP2-sharded model twice and write whether both runs end with the same shards.
+
+    The second run rolls back, without a cut, from the NaN loss rank 0 alone sees in the first
+    visit of the iterations that start at steps 3 and 4, so it runs steps 3 to 6 again from
+    the checkpoint of step 2: its shards, its AdamW moments and the random tokens each rank
+    draws then match the first run's, which saw no NaN.
+    """
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=PG_TIMEOUT_S)):
+        try:
+            from torch.distributed.device_mesh import init_device_mesh
+            from torch.distributed.fsdp import MixedPrecisionPolicy
+
+            from kempnerforge.checkpoint.manager import CheckpointManager
+            from kempnerforge.distributed.parallel import apply_fsdp2
+            from kempnerforge.distributed.utils import get_dp_info
+            from kempnerforge.model.transformer import Transformer
+            from kempnerforge.resilience.health import NaNDetector
+            from kempnerforge.training.loop import run_training_loop, text_step
+            from tests.unit.test_train_entry import _runtime, make_config, make_session
+
+            mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+            fp32 = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
+            shards: list[dict[str, torch.Tensor]] = []
+            seen: list[int] = []
+            for run in ("plain", "rolled"):
+                config = make_config(
+                    max_steps=6,
+                    nan_max_consecutive=2,
+                    nan_max_rollbacks=1,
+                    nan_rollback_lr_factor=1.0,
+                )
+                config.checkpoint.dir = f"{root}/{run}"
+                config.checkpoint.interval = 2
+                config.distributed.nccl_timeout_sec = PG_TIMEOUT_S
+                torch.manual_seed(0)
+                model = Transformer(config.model)
+                apply_fsdp2(model, mesh, mp_policy=fp32)
+                optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+                scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: 1.0 / (1 + s))
+                visits: dict[int, int] = {}
+
+                def step_fn(session, step, run=run, visits=visits):
+                    visits[step] = visits.get(step, 0) + 1
+                    if run == "rolled":
+                        seen.append(step)
+                    result = text_step(session, step)
+                    nan = run == "rolled" and rank == 0 and step in (3, 4)
+                    if nan and visits[step] == 1:
+                        result = dataclasses.replace(result, loss=float("nan"))
+                    return result
+
+                session = make_session(
+                    config,
+                    model=model,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    step_fn=step_fn,
+                    nan_detector=NaNDetector(action="warn", max_consecutive=2),
+                )
+                session.runtime = dataclasses.replace(
+                    _runtime(), rank=rank, local_rank=rank, world_size=world, device_mesh=mesh
+                )
+                session.checkpointer = CheckpointManager(
+                    config.checkpoint, model, optimizer, dp_info=get_dp_info(mesh)
+                )
+                if run == "plain":
+                    mark(out_dir, rank)
+                run_training_loop(session)
+                shards.append(
+                    {key: value.to_local().clone() for key, value in model.state_dict().items()}
+                )
+            plain, rolled = shards
+            same = plain.keys() == rolled.keys() and all(
+                torch.equal(plain[key], rolled[key]) for key in plain
+            )
+            outcome = f"steps={seen} same_shards={same}"
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
 def _outcomes(
     tmp_path: Path, case: str, target=_run_loop, part: str = "run_training_loop()"
 ) -> dict[int, str]:
@@ -385,6 +528,42 @@ class TestLoopStopsOnEveryRank:
         assert outcomes == {
             "save": {r: "steps=[0, 1] counts=[0, 1]" for r in range(WORLD)},
             "resume": {r: "steps=[2] counts=[2]" for r in range(WORLD)},
+        }
+
+
+@pytest.mark.timeout(360)
+class TestRollbackOnEveryRank:
+    @pytest.fixture(autouse=True)
+    def _hide_cuda(self, monkeypatch):
+        """Start the ranks with CUDA hidden, so the loop's NaN check reduces a CPU flag."""
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+
+    def test_a_nan_on_one_rank_rolls_every_rank_back_to_the_same_checkpoint(self, tmp_path):
+        """Both ranks skip steps 4 and 5, roll back to step 2 together, run steps 3 to 6 again
+        and save the rollback with step 6."""
+        outcomes = _outcomes(tmp_path, "nan", target=_roll_back_through_nans, part="run_training()")
+        expected = "steps=[0, 1, 2, 3, 4, 2, 3, 4, 5] rollbacks=1"
+        assert outcomes == {r: expected for r in range(WORLD)}
+
+    def test_a_rank_whose_count_alone_reached_the_threshold_rolls_back_with_every_rank(
+        self, tmp_path
+    ):
+        """Rank 1 recommends the rollback at the first NaN step and rank 0 does not; the ranks
+        agree on it, so both go back to step 2 there instead of rank 1 going back alone."""
+        outcomes = _outcomes(
+            tmp_path, "vote", target=_roll_back_through_nans, part="run_training()"
+        )
+        expected = "steps=[0, 1, 2, 3, 2, 3, 4, 5] rollbacks=1"
+        assert outcomes == {r: expected for r in range(WORLD)}
+
+    def test_an_fsdp2_run_rolls_back_to_the_shards_it_saved(self, tmp_path):
+        """Each rank holds half of every parameter; after the rollback both end with the
+        shards of the run that saw no NaN, bit for bit."""
+        outcomes = _outcomes(
+            tmp_path, "fsdp2", target=_roll_back_under_fsdp2, part="two FSDP2 training runs"
+        )
+        assert outcomes == {
+            r: "steps=[0, 1, 2, 3, 4, 2, 3, 4, 5] same_shards=True" for r in range(WORLD)
         }
 
 

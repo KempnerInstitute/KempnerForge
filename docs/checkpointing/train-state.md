@@ -331,6 +331,8 @@ if config.metrics.mlflow_run_id:
     extra["mlflow_run_id"] = config.metrics.mlflow_run_id
 if consecutive_nans:
     extra["consecutive_nans"] = consecutive_nans
+if nan_rollbacks:
+    extra["nan_rollbacks"] = nan_rollbacks
 ...
 return extra
 
@@ -338,6 +340,7 @@ return extra
 ckpt_extra = checkpoint_extra(
     config, step, phases, session.documents_seen,
     consecutive_nans=session.nan_detector.state.consecutive_nans,
+    nan_rollbacks=session.nan_rollbacks,
 )
 ckpt_mgr.save(step=step, tokens_seen=tokens_seen, scheduler=scheduler,
               dataloader=data.dataloader, extra=ckpt_extra)
@@ -384,6 +387,14 @@ KempnerForge uses this for:
   the uninterrupted run stops at; a checkpoint without it resumes the
   count at zero (see
   [NaN detection § State tracking](../resilience/nan-detection.md#state-tracking)).
+  An automatic rollback sets the count to the one its checkpoint saved.
+- `nan_rollbacks`: the automatic rollbacks the run has made, saved only
+  when it is not zero. `run_training` restores it with the train state,
+  so a resumed run makes no more than `train.nan_max_rollbacks` in all,
+  unless it was stopped between a rollback and its next save, and a
+  rollback cuts the learning rate by the factor once for each rollback
+  made since the checkpoint it returns to (see
+  [NaN detection § Automatic rollback](../resilience/nan-detection.md#automatic-rollback)).
 
 Custom training workflows can use it for anything
 `torch.save`-serializable.

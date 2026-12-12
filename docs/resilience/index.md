@@ -13,7 +13,9 @@ Three failure modes the module addresses:
   queue is full.
 - **Numerical blow-up** — NaN / Inf loss or gradient norm detected;
   with the default `nan_action`, optimizer step skipped and gradients
-  zeroed. If it persists, stop so a human can roll back.
+  zeroed. If it persists, stop so a human can roll back, or, with
+  `train.nan_max_rollbacks`, roll back to an earlier checkpoint with a
+  lower learning rate, a bounded number of times.
 - **Silent distributed hangs** — periodic NCCL liveness ping detects
   a dead peer before the training loop deadlocks.
 
@@ -23,7 +25,7 @@ Three failure modes the module addresses:
 |-----------|--------|-------------------------|
 | `ShutdownHandler` | `resilience/signal_handler.py` | always-on |
 | `resolve_shutdown_timeouts` | `resilience/signal_handler.py` | always-on; the handler's forced-exit timeouts for `SIGUSR1` and `SIGTERM`, from `train.shutdown_timeout_sec` and the launch script's `KEMPNERFORGE_SHUTDOWN_LEAD_SEC` |
-| `NaNDetector` | `resilience/health.py` | always-on; `train.nan_action`, `train.nan_max_consecutive` |
+| `NaNDetector` | `resilience/health.py` | always-on; `train.nan_action`, `train.nan_max_consecutive`; the loop's automatic rollback is opt-in via `train.nan_max_rollbacks` |
 | `check_nccl_health` | `resilience/health.py` | opt-in via `train.nccl_health_check_interval` |
 | `check_gpu_health` | `resilience/health.py` | no — manual utility |
 | `SLURMInfo` / `get_slurm_info` / `log_job_info` | `resilience/elastic.py` | `log_job_info()` at startup |
@@ -44,10 +46,15 @@ nccl_health_check_interval = 0       # NCCL ping every N steps (0 = disabled)
 nan_action                 = "warn"  # on a NaN/Inf step: "warn" or "skip" (the loop skips it either way),
                                      # or "raise" (every rank raises RuntimeError)
 nan_max_consecutive        = 10      # NaN/Inf steps in a row that stop the run for a manual rollback
+nan_max_rollbacks          = 0       # automatic rollbacks before that stop (0 = disabled)
+nan_rollback_depth         = 1       # roll back to the newest checkpoint (2 = the one before it)
+nan_rollback_lr_factor     = 0.5     # each rollback multiplies the base learning rates by this
 ```
 
-Four knobs, all in `[train]`. The last two set the `NaNDetector` that
-the training loop checks every step; see [NaN detection](nan-detection.md).
+Seven knobs, all in `[train]`. `nan_action` and `nan_max_consecutive`
+set the `NaNDetector` that the training loop checks every step, and the
+last three its automatic rollback; see [NaN detection](nan-detection.md)
+and [its automatic rollback](nan-detection.md#automatic-rollback).
 
 ## SLURM launch
 

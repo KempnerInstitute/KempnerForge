@@ -113,6 +113,9 @@ File:
 - `grad_clip_norm > 0`.
 - `nan_action ∈ {"warn", "skip", "raise"}`; the TOML and CLI loader rejects any other value
   first, through the field's `Literal`.
+- `nan_max_rollbacks ≥ 0`, `nan_rollback_depth ≥ 1` and `0 < nan_rollback_lr_factor ≤ 1`.
+  `nan_max_rollbacks > 0` is refused with `nan_action = "raise"`, which raises at the first
+  NaN / Inf step, before any rollback could run.
 - `compute_precision ∈ {"bf16", "fp32", "fp8"}`, with `"fp16"` rejected for its own reason
   (the `"fp16"` item below); the TOML and CLI loader rejects any value outside the
   field's `Literal` first. A value set after construction skips the check, so
@@ -397,6 +400,15 @@ These run when `JobConfig` is built, with the per-dataclass checks:
   [MoE type and router](#moe-type-and-router)).
 - `model.sliding_window` is refused with `[vlm]` (see
   [Sliding window](#sliding-window)).
+- With `train.nan_max_rollbacks > 0`, `train.nan_rollback_depth` may not
+  exceed a positive `checkpoint.keep_last_n`, which would remove the
+  checkpoint the depth names, and a VLM run may have no
+  `vlm.freeze_schedule`, since a rollback past a freeze stage would not
+  undo it (see
+  [NaN detection § Automatic rollback](../resilience/nan-detection.md#automatic-rollback)).
+  `validate` checks both again, for a config changed after it was built.
+  A `keep_last_n` equal to the depth passes, but retention also counts
+  the emergency checkpoints a rollback skips, so keep it above the depth.
 
 ### Model type
 
@@ -1070,6 +1082,21 @@ does not depend on it (see
 [Model § Flash-attention implementations](../architecture/model.md#flash-attention-implementations)).
 Otherwise the implementation is activated once per process; with
 `None` nothing is checked or activated.
+
+### A rollback cut without scheduler base rates
+
+```
+train.nan_max_rollbacks > 0 && train.nan_rollback_lr_factor < 1
+&& the built scheduler has no base_lrs  →  ValueError
+```
+
+Checked by `run_training_loop` before the first step, since only the
+built scheduler tells: every built-in scheduler is a `LambdaLR`, which
+has `base_lrs`, but one a plugin registers may have none, as a
+`SequentialLR` does not. The cut multiplies the base rates, so without
+this check the first rollback would fail after it had moved the newer
+checkpoints aside (see
+[NaN detection § How the cut composes with the schedule](../resilience/nan-detection.md#how-the-cut-composes-with-the-schedule)).
 
 ## Example: a failing config and its error
 
