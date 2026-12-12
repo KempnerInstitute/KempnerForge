@@ -1,7 +1,7 @@
 # Build a model
 
 KempnerForge builds a `Transformer` from a `ModelConfig` via a
-component registry. Its `mlp`, `router`, `norm` and `model` categories
+component registry. Its `mlp`, `moe`, `router`, `norm` and `model` categories
 build the model and `optimizer`, `scheduler` and `loss` train it, each
 swappable by name; [Registry](../configuration/registry.md) lists every
 category. This page walks through the common cases: choose the
@@ -53,6 +53,7 @@ registry.register("mlp",       "standard_gelu", _build_standard_gelu)
 registry.register("mlp",       "standard_relu", _build_standard_relu)
 registry.register("router",    "softmax_topk",  _build_softmax_topk)
 registry.register("router",    "sigmoid_topk",  _build_sigmoid_topk)
+registry.register("moe",       "standard",      _build_standard_moe)
 registry.register_model("transformer")(Transformer)
 # + optimizer, scheduler, loss (see Registry reference)
 ```
@@ -95,6 +96,7 @@ num_experts = 8     # >0 enables MoE layers
 top_k       = 2
 router      = "sigmoid_topk"   # or "softmax_topk"
 frequency   = 1                # every layer; 2 = alternating dense/MoE
+type        = "standard"
 ```
 
 `TransformerBlock.__init__` picks MoE per-layer based on
@@ -104,13 +106,17 @@ frequency   = 1                # every layer; 2 = alternating dense/MoE
 # kempnerforge/model/transformer.py — TransformerBlock.__init__
 use_moe = config.is_moe and ((layer_idx + 1) % config.moe.frequency == 0)
 if use_moe:
-    self.mlp = build_moe(...)
+    self.mlp = build_moe_layer(config)
 else:
     self.mlp = build_mlp(...)
 ```
 
 With `moe.frequency = 2`, odd-indexed layers (1, 3, 5…) are MoE and
-the rest are dense. See [MoE § overview](../moe/index.md).
+the rest are dense. `build_moe_layer` builds the layer `moe.type` names
+with the builder registered under `moe`, as `MoTBlock` does for each
+modality; core's `standard` is `build_moe` with the `[model.moe]`
+settings. See [MoE § overview](../moe/index.md), and
+[Register an MoE layer](#register-an-moe-layer) for a layer of your own.
 
 ## Toggle QK-norm
 
@@ -148,8 +154,8 @@ Same two keys (`rmsnorm`, `layernorm`) — flip via config, no code change.
 
 ## Register a new MLP variant
 
-All four component categories pulled from the registry at block
-construction (`mlp`, `router`, `norm`, `model`) accept new entries at
+All five component categories pulled from the registry at block
+construction (`mlp`, `moe`, `router`, `norm`, `model`) accept new entries at
 import time. Example — a gated MLP with a custom gate function:
 
 ```python
@@ -203,6 +209,65 @@ rejects `activation = "my_mlp"` with a `ValueError` that lists the
 registered `mlp` names. List the module in `plugins`, or import it at
 the top of your entry point before it calls `load_config`.
 ```
+
+## Register an MoE layer
+
+`model.moe.type` names the MoE layer every MoE block builds, a builder
+registered under `moe`. The builder takes the `ModelConfig` and returns
+an `MoEMLP` or a subclass of it. A module such as
+`my_project/moe_layers.py`:
+
+```python
+import torch.nn as nn
+from kempnerforge.config import registry
+from kempnerforge.model.mlp import build_mlp
+from kempnerforge.model.moe import MoEMLP, build_router
+
+class MyMoE(MoEMLP):
+    pass
+
+def _build_my_moe(config) -> MyMoE:
+    moe = config.moe
+    router = build_router(
+        config.dim,
+        moe.num_experts,
+        moe.top_k,
+        router_type=moe.router,
+        sequence_aux_loss_weight=moe.sequence_aux_loss_weight,
+        bias_schedule=moe.bias_schedule,
+    )
+    experts = nn.ModuleList(
+        build_mlp(config.dim, config.computed_expert_ffn_hidden_dim, config.activation)
+        for _ in range(moe.num_experts)
+    )
+    return MyMoE(router, experts)
+
+registry.register("moe", "my_moe", _build_my_moe)
+```
+
+```toml
+plugins = ["my_project.moe_layers"]
+
+[model.moe]
+num_experts = 8
+top_k       = 2
+type        = "my_moe"
+```
+
+- **The layer is an `MoEMLP`.** Expert and tensor parallelism,
+  activation checkpointing, weight init, the checkpoint's expert
+  layout, and the model's MoE losses and expert counts find MoE layers
+  by that class, so a builder that returns anything else raises
+  `TypeError` when the block is built.
+- **`build_router` builds the router.** It looks `moe.router` up in the
+  `router` registry and gives `sigmoid_topk` its two extra settings, as
+  core's layer does, so every registered router works with the new
+  layer.
+- **The name is checked when the config loads.** On an MoE model
+  `JobConfig` refuses a `moe.type` or `moe.router` that nothing
+  registers, with a `ValueError` that lists the registered names. A
+  MoMa run builds its own expert-choice experts, so it refuses any
+  `moe.type` but `standard`.
 
 ## Mark what Muon leaves to AdamW
 
@@ -262,7 +327,9 @@ build_parallel_model(model_config, device, mesh, ...)
     │           ├─ Attention(..., qk_norm=...)     ← hardcoded class
     │           └─ MLP per block (choice by config.is_moe and moe.frequency):
     │                 build_mlp(activation, ...)   ← registry["mlp"]
-    │              OR build_moe(router_type, ...)  ← registry["router"] for the
+    │              OR build_moe_layer(config)      ← registry["moe"] by moe.type;
+    │                                                core's "standard" is build_moe:
+    │                                                registry["router"] for the
     │                                                router + registry["mlp"] for
     │                                                each expert
     ├─ apply_float8(...)            [if compute_precision == "fp8"]

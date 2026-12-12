@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
+from kempnerforge.config.model import CORE_MOE_TYPE, LATENT_MOE_TYPE
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import (
     DistributedConfig,
@@ -24,7 +25,8 @@ from kempnerforge.config.schema import (
 )
 from kempnerforge.distributed.parallel import apply_fsdp2
 from kempnerforge.model.mlp import StandardMLP, SwiGLUMLP, build_mlp
-from kempnerforge.model.moe import MoEMLP, build_moe
+from kempnerforge.model.moe import LatentMoEMLP, MoEMLP, build_moe, build_moe_layer, build_router
+from kempnerforge.model.mot import MoTBlock
 from kempnerforge.model.router import SigmoidTopKRouter, SoftmaxTopKRouter
 from kempnerforge.model.transformer import Transformer, TransformerBlock
 from tests.gloo_ranks import exit_rank
@@ -277,6 +279,346 @@ class TestMoETransformer:
         model = Transformer(config)
         actual = sum(p.numel() for p in model.parameters())
         assert actual == config.num_params_estimate
+
+
+def _direct_moe(config: ModelConfig) -> MoEMLP:
+    """A ``moe`` builder that calls ``build_moe`` with every ``[model.moe]`` setting."""
+    moe = config.moe
+    return build_moe(
+        dim=config.dim,
+        hidden_dim=config.computed_expert_ffn_hidden_dim,
+        num_experts=moe.num_experts,
+        top_k=moe.top_k,
+        activation=config.activation,
+        router_type=moe.router,
+        shared_experts=moe.shared_experts,
+        capacity_factor=moe.capacity_factor,
+        gradient_scale=moe.gradient_scale,
+        sequence_aux_loss_weight=moe.sequence_aux_loss_weight,
+        bias_schedule=moe.bias_schedule,
+        packed_experts=moe.packed_experts,
+    )
+
+
+class _PluginMoE(MoEMLP):
+    """An ``MoEMLP`` subclass that a test registers under ``moe``."""
+
+
+def _plugin_moe(config: ModelConfig) -> _PluginMoE:
+    """A ``moe`` builder of ``_PluginMoE``, with the router ``build_router`` builds."""
+    moe = config.moe
+    router = build_router(
+        config.dim,
+        moe.num_experts,
+        moe.top_k,
+        router_type=moe.router,
+        sequence_aux_loss_weight=moe.sequence_aux_loss_weight,
+        bias_schedule=moe.bias_schedule,
+    )
+    experts = torch.nn.ModuleList(
+        build_mlp(config.dim, config.computed_expert_ffn_hidden_dim, config.activation)
+        for _ in range(moe.num_experts)
+    )
+    return _PluginMoE(router, experts)
+
+
+_MODALITIES = ("image", "text")
+
+_BLOCKS = {
+    "text": lambda config: TransformerBlock(config, layer_idx=0),
+    "mot": lambda config: MoTBlock(config, modalities=_MODALITIES, layer_idx=0),
+}
+
+
+def _moe_layers(block: torch.nn.Module) -> list[torch.nn.Module]:
+    """The MoE layer of a ``TransformerBlock``, or one per modality of a ``MoTBlock``."""
+    return list(block.mlp.values()) if isinstance(block, MoTBlock) else [block.mlp]
+
+
+def _layer_types(block: str, layer: type) -> list[type]:
+    """The types of the MoE layers a ``block`` holds when each is a ``layer``."""
+    return [layer] * (len(_MODALITIES) if block == "mot" else 1)
+
+
+_MOE_SETTINGS = {
+    "softmax": dict(num_experts=4, top_k=2),
+    "sigmoid-shared-packed": dict(
+        num_experts=4,
+        top_k=2,
+        router="sigmoid_topk",
+        shared_experts=2,
+        packed_experts=True,
+        capacity_factor=1.25,
+        gradient_scale=True,
+        sequence_aux_loss_weight=0.01,
+        bias_schedule="cosine_decay",
+        expert_ffn_multiplier=0.5,
+    ),
+}
+
+
+class TestMoELayerRegistry:
+    """Both blocks build the MoE layer ``model.moe.type`` names from the ``moe`` registry."""
+
+    def test_the_default_type_is_the_core_layer(self):
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2))
+        assert config.moe.type == CORE_MOE_TYPE
+        assert type(registry.get("moe", CORE_MOE_TYPE)(config)) is MoEMLP
+
+    @pytest.mark.parametrize("block", sorted(_BLOCKS))
+    @pytest.mark.parametrize("settings", _MOE_SETTINGS.values(), ids=_MOE_SETTINGS.keys())
+    def test_the_core_type_builds_what_build_moe_builds(self, isolated_registry, block, settings):
+        """From one seed, the block holds the same layers and weights as one whose MoE
+        layers ``build_moe`` builds directly."""
+        isolated_registry.register("moe", "kf_direct", _direct_moe)
+        built = {}
+        for moe_type in (CORE_MOE_TYPE, "kf_direct"):
+            torch.manual_seed(0)
+            config = ModelConfig(**_SMALL, moe=MoEConfig(**settings, type=moe_type))
+            built[moe_type] = _BLOCKS[block](config)
+        core, direct = built[CORE_MOE_TYPE], built["kf_direct"]
+        assert [type(layer) for layer in _moe_layers(core)] == _layer_types(block, MoEMLP)
+        assert [type(layer) for layer in _moe_layers(direct)] == _layer_types(block, MoEMLP)
+        core_state, direct_state = core.state_dict(), direct.state_dict()
+        assert list(core_state) == list(direct_state)
+        for name, value in core_state.items():
+            assert value.shape == direct_state[name].shape, name
+            assert torch.equal(value, direct_state[name]), name
+
+    @pytest.mark.parametrize("block", sorted(_BLOCKS))
+    def test_a_registered_subclass_is_built_with_the_router_moe_router_names(
+        self, isolated_registry, block
+    ):
+        isolated_registry.register("moe", "kf_plugin_moe", _plugin_moe)
+        moe = MoEConfig(
+            num_experts=4,
+            top_k=2,
+            type="kf_plugin_moe",
+            router="sigmoid_topk",
+            sequence_aux_loss_weight=0.01,
+            bias_schedule="cosine_decay",
+        )
+        layers = _moe_layers(_BLOCKS[block](ModelConfig(**_SMALL, moe=moe)))
+        assert [type(layer) for layer in layers] == _layer_types(block, _PluginMoE)
+        for layer in layers:
+            assert type(layer.router) is SigmoidTopKRouter
+            assert layer.router.sequence_aux_loss_weight == 0.01
+            assert layer.router.bias_schedule == "cosine_decay"
+
+    def test_the_model_finds_a_registered_subclass(self, isolated_registry):
+        """The model's MoE losses and expert counts reach the subclass's layers."""
+        isolated_registry.register("moe", "kf_plugin_moe", _plugin_moe)
+        moe = MoEConfig(num_experts=4, top_k=2, frequency=2, type="kf_plugin_moe")
+        model = Transformer(ModelConfig(**_SMALL, moe=moe)).to(DEVICE)
+        with torch.no_grad():
+            model(torch.randint(0, 1000, (2, 32), device=DEVICE))
+        counts = model.get_expert_counts()
+        assert sorted(counts) == [1, 3]
+        assert all(c.sum().item() == 2 * 32 * 2 for c in counts.values())
+        assert model.get_moe_aux_loss().item() > 0
+
+    @pytest.mark.parametrize("block", sorted(_BLOCKS))
+    def test_a_builder_that_returns_no_moe_mlp_is_refused(self, isolated_registry, block):
+        def dense(config: ModelConfig) -> torch.nn.Module:
+            return build_mlp(config.dim, config.computed_ffn_hidden_dim, config.activation)
+
+        isolated_registry.register("moe", "kf_dense", dense)
+        config = ModelConfig(**_SMALL, moe=MoEConfig(num_experts=4, top_k=2, type="kf_dense"))
+        refusal = (
+            r"^model\.moe\.type = 'kf_dense' built a SwiGLUMLP, not an MoEMLP\. A 'moe' "
+            r"builder must return an MoEMLP or a subclass of it: "
+        )
+        with pytest.raises(TypeError, match=refusal):
+            _BLOCKS[block](config)
+
+    def test_build_router_gives_the_sigmoid_settings_to_sigmoid_topk_alone(self):
+        settings = dict(sequence_aux_loss_weight=0.01, bias_schedule="cosine_decay")
+        softmax = build_router(16, 4, 2, router_type="softmax_topk", **settings)
+        sigmoid = build_router(16, 4, 2, router_type="sigmoid_topk", **settings)
+        assert type(softmax) is SoftmaxTopKRouter
+        assert (softmax.num_experts, softmax.top_k) == (4, 2)
+        assert type(sigmoid) is SigmoidTopKRouter
+        assert (sigmoid.num_experts, sigmoid.top_k) == (4, 2)
+        assert (sigmoid.sequence_aux_loss_weight, sigmoid.bias_schedule) == (0.01, "cosine_decay")
+
+    def test_build_router_gives_a_registered_router_dim_experts_and_top_k(self, isolated_registry):
+        calls = []
+
+        def router(dim: int, num_experts: int, top_k: int) -> SoftmaxTopKRouter:
+            calls.append((dim, num_experts, top_k))
+            return SoftmaxTopKRouter(dim, num_experts, top_k)
+
+        isolated_registry.register("router", "kf_router", router)
+        built = build_router(16, 4, 2, router_type="kf_router", sequence_aux_loss_weight=0.01)
+        assert type(built) is SoftmaxTopKRouter
+        assert calls == [(16, 4, 2)]
+
+
+def _latent_config(latent_dim: int = 32, **settings) -> ModelConfig:
+    """``_SMALL`` with latent MoE layers; ``settings`` set the other ``MoEConfig`` fields."""
+    moe = MoEConfig(**settings, type=LATENT_MOE_TYPE, latent_dim=latent_dim)
+    return ModelConfig(**_SMALL, moe=moe)
+
+
+def _as_latent(standard: torch.nn.Module, config: ModelConfig) -> torch.nn.Module:
+    """A layer or model built from ``config``, at ``latent_dim = dim``, that holds every
+    weight of ``standard`` and identity ``latent_down`` and ``latent_up`` projections."""
+    latent = (Transformer if isinstance(standard, Transformer) else build_moe_layer)(config)
+    missing, unexpected = latent.load_state_dict(standard.state_dict(), strict=False)
+    projections = ("latent_down.weight", "latent_up.weight")
+    assert missing and all(name.endswith(projections) for name in missing)
+    assert not unexpected
+    with torch.no_grad():
+        for module in latent.modules():
+            if isinstance(module, LatentMoEMLP):
+                module.latent_down.weight.copy_(torch.eye(config.dim))
+                module.latent_up.weight.copy_(torch.eye(config.dim))
+    return latent
+
+
+def _full_width_runs(settings: dict, dtype: torch.dtype) -> list[torch.Tensor]:
+    """A standard layer and its full-width latent copy (``_as_latent``) on one input, with one
+    backward through the output and both router losses. Checks that everything but the input
+    gradient is bit for bit the same, and returns the two input gradients."""
+    torch.manual_seed(0)
+    standard = build_moe_layer(ModelConfig(**_SMALL, moe=MoEConfig(**settings)))
+    latent = _as_latent(standard, _latent_config(_SMALL["dim"], **settings))
+    x = torch.randn(2, 16, _SMALL["dim"], device=DEVICE)
+    outputs, input_grads = [], []
+    for layer in (standard.to(DEVICE, dtype), latent.to(DEVICE, dtype)):
+        inputs = x.to(dtype).clone().requires_grad_(True)
+        out = layer(inputs)
+        (out.float().pow(2).mean() + layer.aux_loss + layer.z_loss).backward()
+        outputs.append(out)
+        input_grads.append(inputs.grad)
+    assert torch.equal(outputs[1], outputs[0])
+    for name in ("aux_loss", "z_loss", "expert_counts"):
+        assert torch.equal(getattr(latent, name), getattr(standard, name)), name
+    latent_params = dict(latent.named_parameters())
+    for name, param in standard.named_parameters():
+        if param.grad is None:
+            assert latent_params[name].grad is None, name
+        else:
+            assert torch.equal(latent_params[name].grad, param.grad), name
+    assert latent.latent_down.weight.grad is not None
+    assert latent.latent_up.weight.grad is not None
+    return input_grads
+
+
+def _train_step(model: Transformer, tokens: torch.Tensor) -> torch.Tensor:
+    """One AdamW step on ``tokens`` with the MoE loss terms the training loop adds."""
+    from kempnerforge.training.loop import add_moe_losses
+
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
+    model.set_moe_step(1, 10)
+    logits = model(tokens[:, :-1])
+    loss = F.cross_entropy(logits.flatten(0, 1).float(), tokens[:, 1:].flatten())
+    loss = add_moe_losses(loss, model, model.config)
+    loss.backward()
+    optimizer.step()
+    model.balance_routers()
+    return loss.detach()
+
+
+class TestLatentMoE:
+    """``model.moe.type = "latent"`` builds a ``LatentMoEMLP``: the router and the shared
+    experts see the model width, and the routed experts the latent width between
+    ``latent_down`` and ``latent_up``."""
+
+    @pytest.mark.parametrize("block", sorted(_BLOCKS))
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_the_routed_experts_are_built_at_the_latent_width(self, block, packed):
+        config = _latent_config(num_experts=4, top_k=2, shared_experts=2, packed_experts=packed)
+        layers = _moe_layers(_BLOCKS[block](config))
+        assert [type(layer) for layer in layers] == _layer_types(block, LatentMoEMLP)
+        dim, hidden = config.dim, config.computed_expert_ffn_hidden_dim
+        for layer in layers:
+            assert layer.router.gate.in_features == dim
+            assert (layer.latent_down.in_features, layer.latent_down.out_features) == (dim, 32)
+            assert (layer.latent_up.in_features, layer.latent_up.out_features) == (32, dim)
+            assert layer.latent_down.bias is None and layer.latent_up.bias is None
+            if packed:
+                assert layer.gate_w.shape == layer.up_w.shape == (4, 32, hidden)
+                assert layer.down_w.shape == (4, hidden, 32)
+            else:
+                for expert in layer.experts:
+                    assert expert.up_proj.weight.shape == (hidden, 32)
+                    assert expert.down_proj.weight.shape == (32, hidden)
+            assert layer.shared_expert.up_proj.weight.shape == (2 * hidden, dim)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_gradients_reach_both_projections_and_the_experts(self, packed, dtype):
+        torch.manual_seed(0)
+        config = _latent_config(num_experts=4, top_k=2, shared_experts=1, packed_experts=packed)
+        layer = build_moe_layer(config).to(DEVICE, dtype)
+        x = torch.randn(2, 8, config.dim, device=DEVICE, dtype=dtype, requires_grad=True)
+        out = layer(x)
+        assert out.shape == x.shape and out.dtype == dtype
+        out.float().pow(2).sum().backward()
+        assert x.grad is not None and x.grad.dtype == dtype
+        for name, param in layer.named_parameters():
+            if param.requires_grad:
+                assert param.grad is not None and param.grad.dtype == dtype, name
+        for projection in (layer.latent_down, layer.latent_up):
+            assert torch.count_nonzero(projection.weight.grad)
+        assert any(torch.count_nonzero(p.grad) for p in layer._expert_params())
+
+    @pytest.mark.parametrize("settings", _MOE_SETTINGS.values(), ids=_MOE_SETTINGS.keys())
+    def test_at_full_width_with_identity_projections_it_is_the_standard_layer(self, settings):
+        """``latent_dim = dim``, identity projections and the standard layer's weights give
+        the standard layer's outputs, losses, expert counts and gradients, the input's
+        included, bit for bit in bf16, where the grouped kernels run as training on GPU
+        does."""
+        input_grads = _full_width_runs(settings, torch.bfloat16)
+        assert torch.equal(input_grads[1], input_grads[0])
+
+    @pytest.mark.parametrize("settings", _MOE_SETTINGS.values(), ids=_MOE_SETTINGS.keys())
+    def test_in_fp32_only_the_input_gradient_may_round_differently(self, settings):
+        """fp32 runs the per-expert loop. Each expert's input gradient joins the router's and
+        the shared experts' in the standard layer's input, while the latent layer sums the
+        experts' first, in ``latent``, so the input gradient is the same sum taken in another
+        order: it may differ by rounding, a few ulps of its largest entry. Outputs, losses,
+        counts and every weight gradient are bit for bit."""
+        input_grads = _full_width_runs(settings, torch.float32)
+        bound = 4 * torch.finfo(torch.float32).eps * input_grads[0].abs().max().item()
+        torch.testing.assert_close(input_grads[1], input_grads[0], rtol=0, atol=bound)
+
+    @pytest.mark.parametrize("settings", _MOE_SETTINGS.values(), ids=_MOE_SETTINGS.keys())
+    def test_at_full_width_a_model_takes_the_standard_models_training_step(self, settings):
+        """In bf16, which runs the grouped expert kernels as training on GPU does, a model
+        whose latent layers hold the standard model's weights between frozen identity
+        projections takes its training step bit for bit, and the projections stay the
+        identity."""
+        torch.manual_seed(0)
+        standard = Transformer(ModelConfig(**_SMALL, moe=MoEConfig(**settings)))
+        latent = _as_latent(standard, _latent_config(_SMALL["dim"], **settings))
+        for name, param in latent.named_parameters():
+            param.requires_grad_(not name.endswith(("latent_down.weight", "latent_up.weight")))
+        tokens = torch.randint(0, 1000, (2, 33), generator=torch.Generator().manual_seed(1))
+        losses = [
+            _train_step(model.to(DEVICE, torch.bfloat16), tokens.to(DEVICE))
+            for model in (standard, latent)
+        ]
+        assert torch.equal(losses[1], losses[0])
+        latent_state = latent.state_dict()
+        for name, value in standard.state_dict().items():
+            assert torch.equal(latent_state[name], value), name
+        eye = torch.eye(_SMALL["dim"], device=DEVICE, dtype=torch.bfloat16)
+        for name, value in latent_state.items():
+            if name.endswith(("latent_down.weight", "latent_up.weight")):
+                assert torch.equal(value, eye), name
+
+    def test_the_model_reads_the_latent_layers_losses_and_counts(self):
+        config = _latent_config(num_experts=4, top_k=2, frequency=2)
+        model = Transformer(config).to(DEVICE)
+        with torch.no_grad():
+            model(torch.randint(0, 1000, (2, 32), device=DEVICE))
+        counts = model.get_expert_counts()
+        assert sorted(counts) == [1, 3]
+        assert all(c.sum().item() == 2 * 32 * 2 for c in counts.values())
+        assert model.get_moe_aux_loss().item() > 0
+        assert model.get_moe_router_z_loss().item() > 0
 
 
 class TestSigmoidTopKRouter:
@@ -832,9 +1174,16 @@ class TestGroupedPathBf16:
 
 class TestGroupedGemmDims:
     @staticmethod
-    def _config(dim, packed=False, n_layers=1, frequency=1):
+    def _config(dim, packed=False, n_layers=1, frequency=1, moe_type=CORE_MOE_TYPE):
         heads = {"n_heads": 2} if dim % 4 == 0 else {"n_heads": 4, "head_dim_override": 8}
-        moe = MoEConfig(num_experts=4, top_k=2, frequency=frequency, packed_experts=packed)
+        moe = MoEConfig(
+            num_experts=4,
+            top_k=2,
+            frequency=frequency,
+            packed_experts=packed,
+            type=moe_type,
+            latent_dim=8 if moe_type == LATENT_MOE_TYPE else 0,
+        )
         return ModelConfig(
             dim=dim, n_layers=n_layers, vocab_size=64, max_seq_len=16, moe=moe, **heads
         )
@@ -863,13 +1212,14 @@ class TestGroupedGemmDims:
         "dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"]
     )
     @pytest.mark.parametrize("dim", [8, 12, 20, 36, 37, 40, 64, 100])
-    def test_refuses_exactly_the_dims_the_model_fails_at(self, dim, dtype, packed):
+    @pytest.mark.parametrize("moe_type", [CORE_MOE_TYPE, LATENT_MOE_TYPE])
+    def test_refuses_exactly_the_dims_the_model_fails_at(self, moe_type, dim, dtype, packed):
         from kempnerforge.model.moe import _HAS_GROUPED_MM
 
         if not _HAS_GROUPED_MM:
             pytest.skip("torch._grouped_mm not available")
 
-        config = self._config(dim, packed)
+        config = self._config(dim, packed, moe_type=moe_type)
         assert self._refused(config, dtype) is not self._model_runs(config, dtype)
 
     @pytest.mark.parametrize(
@@ -901,6 +1251,17 @@ class TestGroupedGemmDims:
         )
         assert not config.builds_core_moe_layers
         config.check_grouped_mm_dims(torch.bfloat16, "test")
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    @pytest.mark.parametrize(
+        ("moe_type", "standard"),
+        [(CORE_MOE_TYPE, True), (LATENT_MOE_TYPE, False), ("plugin_moe", False)],
+        ids=["standard", "latent", "plugin"],
+    )
+    def test_only_the_standard_type_builds_core_moe_layers(self, moe_type, standard, dtype):
+        config = self._config(36, moe_type=moe_type)
+        assert config.builds_core_moe_layers is standard
+        assert self._refused(config, dtype) is standard
 
 
 class TestCapacityFactor:
@@ -1560,6 +1921,31 @@ def _assert_zero_grads(moe: MoEMLP) -> None:
         assert not torch.count_nonzero(param.grad), name
 
 
+def _empty_case_layer(case: str, packed: bool, router: str) -> MoEMLP:
+    """The layer of a ``_fsdp2_backward`` case whose second rank gets no tokens: a 32-wide
+    standard layer, or under ``"latent_empty"`` a latent one at width 16."""
+    if case == "latent_empty":
+        experts = MoEConfig(
+            num_experts=4,
+            top_k=1,
+            router=router,
+            packed_experts=packed,
+            type=LATENT_MOE_TYPE,
+            latent_dim=16,
+        )
+        return build_moe_layer(
+            ModelConfig(dim=32, n_layers=1, n_heads=4, vocab_size=128, moe=experts)
+        )
+    return build_moe(
+        dim=32,
+        hidden_dim=64,
+        num_experts=4,
+        top_k=1,
+        router_type=router,
+        packed_experts=packed,
+    )
+
+
 def _fsdp2_backward(
     rank: int, world: int, store: str, case: str, packed: bool, router: str
 ) -> None:
@@ -1591,14 +1977,7 @@ def _fsdp2_backward(
             targets = torch.randint(0, 128, (4,))
             F.cross_entropy(model(tokens).flatten(0, 1), targets).backward()
         else:
-            moe = build_moe(
-                dim=32,
-                hidden_dim=64,
-                num_experts=4,
-                top_k=1,
-                router_type=router,
-                packed_experts=packed,
-            )
+            moe = _empty_case_layer(case, packed, router)
             fully_shard(moe, mesh=mesh, mp_policy=fp32)
             x = torch.randn(1, 0 if rank == 1 else 4, 32, requires_grad=True)
             moe(x).sum().backward()
@@ -1697,3 +2076,23 @@ class TestIdleExperts:
         self, tmp_path: Path, packed: bool, router: str
     ) -> None:
         _spawn_fsdp2(tmp_path / "store", "empty", packed, router)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("router", ["softmax_topk", "sigmoid_topk"])
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_a_latent_layer_without_tokens_gives_every_weight_a_zero_gradient(
+        self, packed: bool, router: str, dtype: torch.dtype
+    ) -> None:
+        """``latent_down`` as well, though no token reaches the experts through it."""
+        moe = _empty_case_layer("latent_empty", packed, router).to(DEVICE, dtype)
+        x = torch.randn(1, 0, 32, device=DEVICE, dtype=dtype, requires_grad=True)
+        out = moe(x)
+        assert out.shape == (1, 0, 32) and out.dtype == dtype
+        out.float().sum().backward()
+        _assert_zero_grads(moe)
+
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_fsdp2_a_rank_whose_latent_layer_gets_no_tokens_finishes_the_backward(
+        self, tmp_path: Path, packed: bool
+    ) -> None:
+        _spawn_fsdp2(tmp_path / "store", "latent_empty", packed, "softmax_topk")

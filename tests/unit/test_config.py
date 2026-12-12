@@ -19,6 +19,7 @@ import torch
 
 from kempnerforge.config import JobConfig, ModelConfig, MoEConfig, load_config, loader
 from kempnerforge.config.loader import _parse_cli_overrides
+from kempnerforge.config.model import CORE_MOE_TYPE, CORE_MOE_TYPES, CORE_ROUTERS, LATENT_MOE_TYPE
 from kempnerforge.config.registry import Registry, registry
 from kempnerforge.config.schema import (
     ActivationCheckpointing,
@@ -1133,6 +1134,32 @@ class TestJobConfig:
         )
         config.validate(world_size=1)
 
+    @pytest.mark.parametrize(
+        ("dim", "heads"),
+        [(36, {"n_heads": 2}), (37, {"n_heads": 4, "head_dim_override": 8}), (100, {"n_heads": 2})],
+        ids=["36", "37", "100"],
+    )
+    @pytest.mark.parametrize("training", [True, False], ids=["training", "evaluation"])
+    def test_validate_latent_moe_passes_at_a_dim_the_standard_type_is_refused_at(
+        self, dim, heads, training
+    ) -> None:
+        latent = MoEConfig(num_experts=8, top_k=2, type=LATENT_MOE_TYPE, latent_dim=32)
+        config = JobConfig(model=ModelConfig(dim=dim, moe=latent, **heads))
+        config.validate(world_size=1, training=training)
+        standard = dataclasses.replace(latent, type=CORE_MOE_TYPE, latent_dim=0)
+        config = JobConfig(model=ModelConfig(dim=dim, moe=standard, **heads))
+        with pytest.raises(ValueError, match=rf"^model.dim \({dim}\) must be a multiple of 8 "):
+            config.validate(world_size=1, training=training)
+
+    def test_validate_an_moe_type_a_plugin_registers_passes_at_any_dim(
+        self, isolated_registry
+    ) -> None:
+        isolated_registry.register("moe", "plugin_experts_layer", lambda model_config: None)
+        moe = MoEConfig(num_experts=8, top_k=2, type="plugin_experts_layer")
+        config = JobConfig(model=ModelConfig(dim=36, n_heads=2, moe=moe))
+        config.validate(world_size=1)
+        config.validate(world_size=1, training=False)
+
     @pytest.mark.parametrize("arch", [None, "joint_decoder", "cross_attention", "mot"])
     @pytest.mark.parametrize("router", ["sigmoid_topk", "softmax_topk"])
     @pytest.mark.parametrize("mode", list(ActivationCheckpointing))
@@ -1612,6 +1639,28 @@ class TestJobConfig:
         with pytest.raises(ValueError, match=refusal):
             _vlm_job("moma", num_experts=experts).validate(world_size=1)
 
+    def test_moma_refuses_another_moe_type(self):
+        """MoMa builds its experts without the ``moe`` registry, so a MoMa job refuses any
+        ``model.moe.type`` but the core one when it is built and again in ``validate``. A
+        dense job of another arch checks no MoE field."""
+        refusal = (
+            r"^model\.moe\.type = 'kf_moe' is not supported with vlm\.arch='moma': MoMa builds "
+            r"its expert groups from vlm\.moma_experts_per_modality and never looks "
+            r"model\.moe\.type up"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            _vlm_job("moma", moe_type="kf_moe")
+        job = _vlm_job("moma")
+        job.model.moe.type = "kf_moe"
+        with pytest.raises(ValueError, match=refusal):
+            job.validate(world_size=1)
+        _vlm_job("mot", moe_type="kf_moe").validate(world_size=1)
+
+    def test_moma_refuses_the_latent_type(self):
+        refusal = r"^model\.moe\.type = 'latent' is not supported with vlm\.arch='moma': "
+        with pytest.raises(ValueError, match=refusal):
+            _vlm_job("moma", moe_type=LATENT_MOE_TYPE)
+
 
 def _vlm_job(
     arch: str | None,
@@ -1621,6 +1670,7 @@ def _vlm_job(
     pp: int = 1,
     n_heads: int = 4,
     num_experts: int = 0,
+    moe_type: str = CORE_MOE_TYPE,
     tie_embeddings: bool = False,
 ) -> JobConfig:
     """A small job on ``tp * ep * pp`` ranks, text-only when ``arch`` is None, that is
@@ -1644,7 +1694,7 @@ def _vlm_job(
             n_heads=n_heads,
             vocab_size=256,
             max_seq_len=128,
-            moe=MoEConfig(num_experts=num_experts, top_k=1),
+            moe=MoEConfig(num_experts=num_experts, top_k=1, type=moe_type),
             tie_embeddings=tie_embeddings,
         ),
         train=TrainConfig(seq_len=64),
@@ -2795,6 +2845,29 @@ class TestRegistry:
 
         for name in ["rmsnorm", "layernorm"]:
             assert callable(registry.get("norm", name))
+
+    def test_builtin_moe_registered(self):
+        from kempnerforge.model import moe as _  # noqa: F401
+
+        assert callable(registry.get("moe", CORE_MOE_TYPE))
+
+    def test_core_routers_are_the_routers_core_registers(self):
+        """``JobConfig`` passes ``CORE_ROUTERS`` before any model module registers them."""
+        from kempnerforge.model import router as _  # noqa: F401
+
+        owners = registry._owners["router"]
+        core = {
+            name for name in registry.list("router") if owners[name].startswith("kempnerforge.")
+        }
+        assert core == set(CORE_ROUTERS)
+
+    def test_core_moe_types_are_the_types_core_registers(self):
+        """``JobConfig`` passes ``CORE_MOE_TYPES`` before any model module registers them."""
+        from kempnerforge.model import moe as _  # noqa: F401
+
+        owners = registry._owners["moe"]
+        core = {name for name in registry.list("moe") if owners[name].startswith("kempnerforge.")}
+        assert core == set(CORE_MOE_TYPES)
 
 
 class TestDottedDictOverrides:
