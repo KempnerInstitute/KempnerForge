@@ -622,6 +622,14 @@ class TestCheckpointExtra:
         extra = checkpoint_extra(make_config(), 5, PhaseState(), consecutive_nans=0)
         assert extra == {"plugins": []}
 
+    def test_includes_a_nonzero_rollback_count(self):
+        extra = checkpoint_extra(make_config(), 5, PhaseState(), nan_rollbacks=2)
+        assert extra == {"plugins": [], "nan_rollbacks": 2}
+
+    def test_a_zero_rollback_count_adds_nothing(self):
+        extra = checkpoint_extra(make_config(), 5, PhaseState(), nan_rollbacks=0)
+        assert extra == {"plugins": []}
+
     def test_includes_metrics_run_ids(self):
         config = make_config()
         config.metrics.wandb_run_id = "wid"

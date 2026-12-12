@@ -137,10 +137,10 @@ before anything else happens to the step:
 if not nan_detector.check_loss(result.loss, step, grad_norm=result.grad_norm):
     _route_balance(session, step_ran=False)
     optimizer.zero_grad()                    # p.grad is None from here on
-    stop = nan_detector.rollback_recommended
+    stop = nan_detector.rollback_recommended  # agreed over the ranks with rollbacks on
     hook_runner.on_nan_step(NaNStepContext(step=step + 1, ..., rollback_recommended=stop))
     if stop:
-        break                                # no checkpoint; the step is not counted
+        ...                                  # roll back, or stop with no checkpoint
     step += 1
     _apply_step_transitions(session, step)
     _advance_lr_schedule(session)            # scheduler.step(), then the phase lr_scale
@@ -152,7 +152,14 @@ last update left, and the learning rate the skipped step would have
 applied: the step counter, the schedule, the freeze stages and the data
 phases have not moved yet. When `rollback_recommended` is True, the
 loop stops as soon as the hooks return, with no checkpoint and without
-counting the step, so `on_train_end` then gets `ctx.step - 1`.
+counting the step, so `on_train_end` then gets `ctx.step - 1`. With a
+rollback that `train.nan_max_rollbacks` allows left, it rolls back to an
+earlier checkpoint instead, and the next `on_step_end` reports the step
+after that checkpoint's (see
+[NaN detection § Automatic rollback](../resilience/nan-detection.md#automatic-rollback)).
+With rollbacks allowed, `rollback_recommended` is the value the ranks
+agreed on, True on every rank when any rank's count reached the
+threshold.
 
 Every rank fires `on_nan_step` at the same step, a rank whose own loss
 is finite included, since the NaN flag is reduced over the ranks. A
@@ -208,6 +215,9 @@ Every rank must make the same change, or the ranks' copies and shards
 drift apart. A hook cannot keep the run going once
 `rollback_recommended` is True, and it must not call `optimizer.step()`
 or `scheduler.step()`: the loop steps the schedule once per step itself.
+An automatic rollback loads the weights, the optimizer state and the
+schedule its checkpoint saved, so it undoes what a hook changed after
+that checkpoint.
 A hook that raises ends the run with its error, as a hook in any other
 event does, and the loop saves nothing on the way out.
 
@@ -217,7 +227,7 @@ event does, and the loop saves nothing on the way out.
 |-------|----------|--------------|
 | `on_train_begin(config)` | Once, after setup, before the loop | Full `JobConfig` |
 | `on_step_end(ctx)` | Every training step that updates the model, after metrics and before its gradients are cleared; not a NaN-skipped step | `StepContext` |
-| `on_nan_step(ctx)` | Every step skipped for a NaN / Inf loss or gradient norm, after its gradients are cleared and before the loop stops on `rollback_recommended`; never with `train.nan_action = "raise"` | `NaNStepContext` |
+| `on_nan_step(ctx)` | Every step skipped for a NaN / Inf loss or gradient norm, after its gradients are cleared and before the loop stops or rolls back on `rollback_recommended`; never with `train.nan_action = "raise"` | `NaNStepContext` |
 | `on_eval_end(metrics, step)` | After every eval round | `{"eval/loss": ..., "eval/perplexity": ...}` |
 | `on_checkpoint_save(step, path)` | After a DCP checkpoint is written | `path` is `config.checkpoint.dir` |
 | `on_train_end(step, tokens_seen)` | Once, after the loop exits (normal, shutdown or NaN stop) | Final counters |
@@ -238,7 +248,7 @@ hook into WandB happens on the same step number, not a step off. At
 the end of a checkpoint-save step, the order is `on_step_end` first,
 then `on_checkpoint_save`. A NaN-skipped step fires no metrics and no
 `on_step_end`: its gradients are cleared, `on_nan_step` fires, and the
-loop stops or moves on to the next step (see
+loop stops, rolls back or moves on to the next step (see
 [`NaNStepContext`](#nanstepcontext)).
 
 ## Registering hooks
@@ -325,5 +335,5 @@ its norm before clipping.
 - [Checkpointing](../checkpointing/index.md) — where
   `on_checkpoint_save` fires.
 - [NaN detection](../resilience/nan-detection.md): when a step is
-  skipped, where `on_nan_step` fires, and the stop on
+  skipped, where `on_nan_step` fires, and the stop or rollback on
   `rollback_recommended`.
