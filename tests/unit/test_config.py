@@ -22,20 +22,25 @@ from kempnerforge.config.loader import _parse_cli_overrides
 from kempnerforge.config.model import CORE_MOE_TYPE, CORE_MOE_TYPES, CORE_ROUTERS, LATENT_MOE_TYPE
 from kempnerforge.config.registry import Registry, registry
 from kempnerforge.config.schema import (
+    Activation,
     ActivationCheckpointing,
     AdapterConfig,
     AsyncCheckpointMode,
     CheckpointConfig,
     DataConfig,
+    DatasetSource,
     DistributedConfig,
     DynamicCheckpointWindow,
     EvalConfig,
     MetricsConfig,
+    NormType,
     OptimizerConfig,
+    PipelineSchedule,
     ProfilingConfig,
     SchedulerConfig,
     SchedulerType,
     TrainConfig,
+    TrainingPhase,
     VisionEncoderConfig,
     VLMConfig,
 )
@@ -295,6 +300,49 @@ class TestModelConfig:
     def test_sdpa_does_not_constrain_head_dim(self):
         """The floor is a flex kernel limit, not an architecture limit."""
         assert ModelConfig(dim=64, n_heads=8).head_dim == 8
+
+    @pytest.mark.parametrize("value", ["typo", "RMSNorm", "", None])
+    def test_rejects_an_unknown_norm_type(self, value) -> None:
+        message = (
+            "model.norm_type must be one of ['rmsnorm', 'layernorm'] or a name registered "
+            f"under 'norm' (got {value!r})"
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            ModelConfig(norm_type=value)
+
+    @pytest.mark.parametrize("value", ["typo", "SiLU", "", None])
+    def test_rejects_an_unknown_activation(self, value) -> None:
+        message = (
+            "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
+            f"registered under 'mlp' (got {value!r})"
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            ModelConfig(activation=value)
+
+    @pytest.mark.parametrize(
+        ("value", "num_experts"),
+        [([], 0), ([], 2), ("typo", 2), (np.array(["silu"]), 0), (np.array(["silu"]), 2)],
+        ids=["list", "list-moe", "moe", "array", "array-moe"],
+    )
+    def test_rejects_an_unknown_activation_before_its_other_checks(
+        self, value, num_experts
+    ) -> None:
+        message = (
+            "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
+            f"registered under 'mlp' (got {value!r})"
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            ModelConfig(activation=value, moe=MoEConfig(num_experts=num_experts, top_k=1))
+
+    def test_takes_each_member_its_string_value_and_a_registered_name(
+        self, isolated_registry
+    ) -> None:
+        isolated_registry.register("norm", "kf_test_norm", object())
+        isolated_registry.register("mlp", "kf_test_mlp", object())
+        for norm in [*NormType, *(norm.value for norm in NormType), "kf_test_norm"]:
+            assert ModelConfig(norm_type=norm).norm_type == norm
+        for act in [*Activation, *(act.value for act in Activation), "kf_test_mlp"]:
+            assert ModelConfig(activation=act).activation == act
 
 
 class TestTrainConfig:
@@ -557,6 +605,37 @@ class TestDistributedConfig:
         with pytest.raises(ValueError, match="not divisible"):
             d.resolve(world_size=8)
 
+    @pytest.mark.parametrize("value", ["typo", "1F1B", "", None])
+    def test_rejects_an_unknown_pp_schedule(self, value) -> None:
+        message = (
+            "distributed.pp_schedule must be one of ['1f1b', 'gpipe', 'interleaved_1f1b'] "
+            f"(got {value!r})"
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            DistributedConfig(pp_schedule=value)
+
+    @pytest.mark.parametrize("schedule", list(PipelineSchedule))
+    def test_takes_each_pp_schedule_and_its_string_value(self, schedule) -> None:
+        assert DistributedConfig(pp_schedule=schedule).pp_schedule == schedule
+        assert DistributedConfig(pp_schedule=schedule.value).pp_schedule == schedule
+
+    @pytest.mark.parametrize("schedule", list(PipelineSchedule))
+    def test_a_schedule_name_becomes_its_member(self, schedule) -> None:
+        assert DistributedConfig(pp_schedule=schedule.value).pp_schedule is schedule
+
+    def test_validate_refuses_a_schedule_name_assigned_after_construction(self) -> None:
+        config = JobConfig()
+        config.distributed.pp_schedule = "1f1b"
+        message = (
+            "distributed.pp_schedule must be a PipelineSchedule member, one of "
+            "['1f1b', 'gpipe', 'interleaved_1f1b'] (got the string '1f1b'). Assign a "
+            "PipelineSchedule member, or build DistributedConfig again, which turns a "
+            "schedule's name into its member."
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            config.validate(world_size=1)
+        assert type(config.distributed.pp_schedule) is str
+
 
 class TestCheckpointConfig:
     def test_defaults(self):
@@ -718,6 +797,30 @@ class TestCheckpointConfig:
         with pytest.raises(ValueError, match="unknown dyn_ckpt_window.strategy"):
             DynamicCheckpointWindow(strategy="not_registered")
 
+    @pytest.mark.parametrize("value", ["typo", "async_pinned", "", None, True])
+    def test_rejects_an_unknown_async_mode(self, value) -> None:
+        message = (
+            "checkpoint.async_mode must be one of ['disabled', 'async', 'async_with_pinned_mem'] "
+            f"(got {value!r})"
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            CheckpointConfig(async_mode=value)
+
+    @pytest.mark.parametrize("mode", list(AsyncCheckpointMode))
+    def test_takes_each_async_mode_and_its_string_value(self, mode) -> None:
+        assert CheckpointConfig(async_mode=mode).async_mode == mode
+        assert CheckpointConfig(async_mode=mode.value).async_mode == mode
+
+    @pytest.mark.parametrize("value", ["float16", "fp32", "", None])
+    def test_rejects_an_unknown_export_dtype(self, value) -> None:
+        message = f"checkpoint.export_dtype must be one of ['float32', 'bfloat16'] (got {value!r})"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            CheckpointConfig(export_dtype=value)
+
+    @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+    def test_takes_each_export_dtype(self, dtype) -> None:
+        assert CheckpointConfig(export_dtype=dtype).export_dtype == dtype
+
 
 class TestSchedulerConfig:
     def test_rejects_negative_warmup(self):
@@ -739,6 +842,22 @@ class TestSchedulerConfig:
     def test_rejects_warmup_start_factor_outside_unit_interval(self, value):
         with pytest.raises(ValueError, match="warmup_start_factor must be in"):
             SchedulerConfig(warmup_start_factor=value)
+
+    @pytest.mark.parametrize("value", ["typo", "Cosine", "", None])
+    def test_rejects_an_unknown_name(self, value) -> None:
+        message = (
+            "scheduler.name must be one of ['cosine', 'linear', 'wsd', 'constant', 'rex', 'none'] "
+            f"or a name registered under 'scheduler' (got {value!r})"
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            SchedulerConfig(name=value)
+
+    def test_takes_each_member_its_string_value_and_a_registered_name(
+        self, isolated_registry
+    ) -> None:
+        isolated_registry.register("scheduler", "kf_test_scheduler", object())
+        for name in [*SchedulerType, *(name.value for name in SchedulerType), "kf_test_scheduler"]:
+            assert SchedulerConfig(name=name).name == name
 
 
 class TestDataConfig:
@@ -1709,13 +1828,14 @@ class TestVLMParallelismSupport:
         with pytest.raises(ValueError, match=r"A VLM run does not support pipeline parallelism"):
             _vlm_job("joint_decoder", tp=2, pp=2).validate(world_size=4)
 
-    def test_errors_name_the_arch_of_the_config_class(self):
-        """The checks act on the config's class, and the arch field can name another arch
-        after an assignment to it, so the error names the class's arch."""
+    def test_an_arch_assigned_after_construction_is_refused_before_the_arch_checks(self):
+        """The arch field must name the config's class, as when the class was built, so
+        validate refuses another arch assigned to it before a check reads either."""
         job = _vlm_job("moma", ep=2)
         assert job.vlm is not None
         job.vlm.arch = "joint_decoder"
-        with pytest.raises(ValueError, match=r"vlm.arch='moma' does not support expert"):
+        message = "vlm.arch='joint_decoder' does not match MoMaConfig.arch ('moma')"
+        with pytest.raises(ValueError, match=re.escape(message)):
             job.validate(world_size=2)
 
     @pytest.mark.parametrize("arch", ["mot", "joint_decoder", "moma", "cross_attention"])
@@ -3576,3 +3696,506 @@ class TestScalarCoercion:
         path.write_text('[[data.datasets]]\npath = "/d"\nweight = "heavy"\n')
         with pytest.raises(ValueError, match=r"DatasetSource\.weight: expected a float"):
             load_config(str(path), cli_args=[])
+
+
+def _text_job() -> JobConfig:
+    """A valid text job with a dataset mixture, a data phase and a checkpoint window."""
+    return JobConfig(
+        model=ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=256, max_seq_len=128),
+        train=TrainConfig(seq_len=128, compile_model=False),
+        data=DataConfig(
+            datasets=[DatasetSource(path="/data/a")], phases=[TrainingPhase(start_step=10)]
+        ),
+        checkpoint=CheckpointConfig(dyn_ckpt_window=DynamicCheckpointWindow(start=0, stop=8)),
+    )
+
+
+def _video_job() -> JobConfig:
+    """A valid video job, with every VLM section set."""
+    return JobConfig(
+        model=ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=256, max_seq_len=1024),
+        train=TrainConfig(seq_len=512, compile_model=False),
+        vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+        adapter=AdapterConfig(),
+        vlm=VLMConfig(max_text_len=64),
+        video=VideoConfig(data_root="/videos"),
+    )
+
+
+def _latent_moe_job() -> JobConfig:
+    """A valid text job whose MoE layers run their routed experts ``latent_dim`` 32 wide."""
+    return JobConfig(
+        model=ModelConfig(
+            dim=64,
+            n_layers=2,
+            n_heads=4,
+            vocab_size=256,
+            max_seq_len=128,
+            moe=MoEConfig(num_experts=4, top_k=2, type=LATENT_MOE_TYPE, latent_dim=32),
+        ),
+        train=TrainConfig(seq_len=128, compile_model=False),
+    )
+
+
+def _assign(config: JobConfig, path: str, value: typing.Any) -> None:
+    """Set the field ``path`` names below ``config``; a number in it indexes a list."""
+    *parents, name = path.split(".")
+    target: typing.Any = config
+    for part in parents:
+        target = target[int(part)] if part.isdigit() else getattr(target, part)
+    setattr(target, name, value)
+
+
+class TestValidateChecksEachSectionAgain:
+    """``JobConfig.validate`` runs each section's own checks again, with those of the
+    dataclasses it holds, so a value set after construction is refused before the process
+    group starts: with the error the section gives when it is built, or, for a value that
+    only construction fills or converts, an error that says so."""
+
+    def setup_method(self):
+        self._kf_logger = logging.getLogger("kempnerforge")
+        self._old_propagate = self._kf_logger.propagate
+        self._kf_logger.propagate = True
+
+    def teardown_method(self):
+        self._kf_logger.propagate = self._old_propagate
+
+    @pytest.mark.parametrize(
+        ("job", "settings", "message"),
+        [
+            pytest.param(
+                _text_job, {"train.batch_size": 0}, "batch_size must be positive", id="batch_size"
+            ),
+            pytest.param(
+                _text_job,
+                {"train.grad_clip_norm": -1.0},
+                "grad_clip_norm must be positive",
+                id="grad_clip_norm",
+            ),
+            pytest.param(
+                _text_job,
+                {"train.nan_action": "typo"},
+                "nan_action must be one of warn, skip, raise (got 'typo')",
+                id="nan_action",
+            ),
+            pytest.param(
+                _text_job,
+                {"train.compute_precision": "typo"},
+                "train.compute_precision must be one of ['bf16', 'fp32', 'fp8'] (got 'typo')",
+                id="compute_precision",
+            ),
+            pytest.param(
+                _text_job,
+                {"train.activation_checkpointing": "typo"},
+                "train.activation_checkpointing must be one of ['none', 'full', 'selective'] "
+                "(got 'typo')",
+                id="activation_checkpointing",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.n_kv_heads": 3},
+                "n_heads (4) must be divisible by n_kv_heads (3)",
+                id="n_kv_heads",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.n_kv_heads": None},
+                "model.n_kv_heads must be a positive number (got None): None is filled from "
+                "n_heads only when ModelConfig is built, so assign a number",
+                id="n_kv_heads-unset",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.norm_type": "typo"},
+                "model.norm_type must be one of ['rmsnorm', 'layernorm'] or a name registered "
+                "under 'norm' (got 'typo')",
+                id="norm_type",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.activation": "typo"},
+                "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
+                "registered under 'mlp' (got 'typo')",
+                id="activation",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.activation": []},
+                "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
+                "registered under 'mlp' (got [])",
+                id="activation-list",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.moe.num_experts": 2, "model.activation": "typo"},
+                "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
+                "registered under 'mlp' (got 'typo')",
+                id="activation-moe",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.activation": np.array(["silu"])},
+                "model.activation must be one of ['silu', 'gelu', 'relu'] or the name of an MLP "
+                f"registered under 'mlp' (got {np.array(['silu'])!r})",
+                id="activation-array",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.moe": {"num_experts": 2}},
+                "model.moe must be a MoEConfig (got the table {'num_experts': 2}): a table "
+                "becomes a MoEConfig only when ModelConfig is built, so assign MoEConfig(...) "
+                "with those settings",
+                id="moe-table",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.moe.num_experts": 2, "model.moe.top_k": 3},
+                "moe.top_k (3) must be <= moe.num_experts (2)",
+                id="moe.top_k",
+            ),
+            pytest.param(
+                _latent_moe_job,
+                {"model.dim": 16},
+                "moe.latent_dim (32) must be <= dim (16): the 'latent' MoE layer projects each "
+                "routed token from dim down to latent_dim",
+                id="dim-below-latent_dim",
+            ),
+            pytest.param(_text_job, {"optimizer.lr": 0.0}, "lr must be positive", id="lr"),
+            pytest.param(
+                _text_job,
+                {"optimizer.lr_multipliers": {"adapter": -1.0}},
+                "lr_multipliers['adapter'] must be a positive finite number, got -1.0",
+                id="lr_multipliers",
+            ),
+            pytest.param(
+                _text_job,
+                {"scheduler.warmup_steps": -1},
+                "warmup_steps must be non-negative",
+                id="warmup_steps",
+            ),
+            pytest.param(
+                _text_job,
+                {"scheduler.name": "typo"},
+                "scheduler.name must be one of ['cosine', 'linear', 'wsd', 'constant', 'rex', "
+                "'none'] or a name registered under 'scheduler' (got 'typo')",
+                id="scheduler.name",
+            ),
+            pytest.param(
+                _text_job,
+                {"data.num_workers": -1},
+                "num_workers must be non-negative",
+                id="num_workers",
+            ),
+            pytest.param(
+                _text_job,
+                {"data.datasets.0.weight": 0.0},
+                "Dataset weight must be positive, got 0.0",
+                id="datasets.weight",
+            ),
+            pytest.param(
+                _text_job,
+                {"data.phases.0.lr_scale": 0.0},
+                "TrainingPhase.lr_scale must be positive",
+                id="phases.lr_scale",
+            ),
+            pytest.param(_text_job, {"eval.steps": 0}, "eval steps must be positive", id="steps"),
+            pytest.param(_text_job, {"distributed.tp": 0}, "tp must be >= 1", id="tp"),
+            pytest.param(
+                _text_job,
+                {"distributed.pp_schedule": "typo"},
+                "distributed.pp_schedule must be one of ['1f1b', 'gpipe', 'interleaved_1f1b'] "
+                "(got 'typo')",
+                id="pp_schedule",
+            ),
+            pytest.param(
+                _text_job, {"checkpoint.interval": 0}, "interval must be positive", id="interval"
+            ),
+            pytest.param(
+                _text_job,
+                {"checkpoint.async_mode": "typo"},
+                "checkpoint.async_mode must be one of ['disabled', 'async', "
+                "'async_with_pinned_mem'] (got 'typo')",
+                id="async_mode",
+            ),
+            pytest.param(
+                _text_job,
+                {"checkpoint.export_dtype": "float16"},
+                "checkpoint.export_dtype must be one of ['float32', 'bfloat16'] (got 'float16')",
+                id="export_dtype",
+            ),
+            pytest.param(
+                _text_job,
+                {"checkpoint.dyn_ckpt_window.stop": -1},
+                "dyn_ckpt_window.stop must be >= start",
+                id="dyn_ckpt_window.stop",
+            ),
+            pytest.param(
+                _text_job,
+                {"metrics.log_interval": 0},
+                "log_interval must be positive",
+                id="log_interval",
+            ),
+            pytest.param(
+                _text_job,
+                {"profiling.end_step": 0},
+                "end_step must be greater than start_step",
+                id="end_step",
+            ),
+            pytest.param(
+                _video_job,
+                {"vision_encoder.num_tokens": -1},
+                "vision_encoder.num_tokens must be non-negative (got -1)",
+                id="num_tokens",
+            ),
+            pytest.param(
+                _video_job,
+                {"adapter.pool_window": 0},
+                "adapter.pool_window must be positive (got 0)",
+                id="pool_window",
+            ),
+            pytest.param(
+                _video_job,
+                {"vlm.max_text_len": 1},
+                "vlm.max_text_len must be >= 2",
+                id="max_text_len",
+            ),
+            pytest.param(
+                _video_job,
+                {"vlm.arch": "mot"},
+                "vlm.arch='mot' does not match VLMConfig.arch ('joint_decoder')",
+                id="arch",
+            ),
+            pytest.param(
+                _video_job, {"video.fps": 0.0}, "video.fps must be positive (got 0.0)", id="fps"
+            ),
+        ],
+    )
+    def test_a_value_set_after_construction_is_refused(self, job, settings, message) -> None:
+        config = job()
+        config.validate(world_size=1)
+        for path, value in settings.items():
+            _assign(config, path, value)
+        with pytest.raises(ValueError, match=re.escape(message)):
+            config.validate(world_size=1)
+
+    def test_a_valid_value_set_after_construction_still_validates(self) -> None:
+        config = _text_job()
+        settings = {
+            "train.batch_size": 4,
+            "model.n_kv_heads": 2,
+            "model.norm_type": "layernorm",
+            "model.activation": "gelu",
+            "scheduler.name": "linear",
+            "distributed.pp_schedule": PipelineSchedule.gpipe,
+            "checkpoint.async_mode": "async",
+            "checkpoint.export_dtype": "float32",
+            "data.datasets.0.weight": 2.0,
+        }
+        for path, value in settings.items():
+            _assign(config, path, value)
+        config.validate(world_size=1)
+
+    @pytest.mark.parametrize(
+        "model",
+        [{"attention_backend": "flex", "sdpa_backend": "math"}, {"sliding_window": 64}],
+        ids=["flex", "sliding_window"],
+    )
+    def test_a_model_warning_is_logged_once_when_built(self, caplog, model) -> None:
+        with caplog.at_level(logging.WARNING, logger="kempnerforge.config.model"):
+            config = JobConfig(
+                model=ModelConfig(dim=64, n_layers=2, n_heads=4, max_seq_len=128, **model),
+                train=TrainConfig(seq_len=128, compile_model=False),
+            )
+            config.validate(world_size=1)
+        records = [r for r in caplog.records if r.name == "kempnerforge.config.model"]
+        assert len(records) == 1
+
+    def test_validate_leaves_every_value_as_it_is(self) -> None:
+        config = _vlm_job("joint_decoder")
+        multipliers = {"adapter": 2}
+        config.optimizer.lr_multipliers = multipliers
+        config.validate(world_size=1)
+        assert config.optimizer.lr_multipliers is multipliers
+        assert type(multipliers["adapter"]) is int
+        table = {"num_experts": 2}
+        config.model.moe = table
+        refusal = "model.moe must be a MoEConfig (got the table {'num_experts': 2}): a table"
+        with pytest.raises(ValueError, match=re.escape(refusal)):
+            config.validate(world_size=1)
+        assert config.model.moe is table
+
+
+class TestValidateChecksTheCrossSectionRulesAgain:
+    """``JobConfig.validate`` runs ``JobConfig.check`` again after the sections' checks, so
+    a value assigned after construction that breaks a rule across sections is refused before
+    the process group starts, with the error the config gives when it is built."""
+
+    def setup_method(self):
+        self._kf_logger = logging.getLogger("kempnerforge")
+        self._old_propagate = self._kf_logger.propagate
+        self._kf_logger.propagate = True
+
+    def teardown_method(self):
+        self._kf_logger.propagate = self._old_propagate
+
+    @pytest.mark.parametrize(
+        ("job", "settings", "message"),
+        [
+            pytest.param(
+                _text_job,
+                {"plugins": "my.plugin"},
+                "plugins must be a list of module paths (got 'my.plugin')",
+                id="plugins",
+            ),
+            pytest.param(
+                _text_job,
+                {"data.hf_max_images": 2},
+                "data.hf_max_images applies to VLM image runs, not text runs or [video]",
+                id="hf_max_images-text",
+            ),
+            pytest.param(
+                _video_job,
+                {"data.hf_max_images": 2},
+                "data.hf_max_images applies to VLM image runs, not text runs or [video]",
+                id="hf_max_images-video",
+            ),
+            pytest.param(
+                lambda: _vlm_job("mot"),
+                {"data.hf_max_images": 2},
+                "data.hf_max_images != 1 requires vlm.arch='joint_decoder' (got 'mot'); only its "
+                "inline route places several images per document",
+                id="hf_max_images-arch",
+            ),
+            pytest.param(
+                lambda: _vlm_job("joint_decoder"),
+                {"data.hf_max_images": 2, "train.compute_precision": "fp8"},
+                "data.hf_max_images != 1 is not supported with train.compute_precision='fp8'",
+                id="hf_max_images-fp8",
+            ),
+            pytest.param(
+                lambda: _vlm_job("joint_decoder"),
+                {"data.hf_max_images": 2, "model.sdpa_backend": "flash"},
+                "data.hf_max_images != 1 is not supported with model.sdpa_backend='flash'",
+                id="hf_max_images-flash",
+            ),
+            pytest.param(
+                _video_job,
+                {"vlm.tile_grid": 2},
+                "vlm.tile_grid tiles the image path, but [video] is set; a video run samples "
+                "frames instead, so leave vlm.tile_grid at 0",
+                id="video-tile_grid",
+            ),
+            pytest.param(
+                lambda: _vlm_job("joint_decoder"),
+                {"vision_encoder": None},
+                "[vlm] is set but [vision_encoder] is missing; a VLM run requires a vision "
+                "encoder section.",
+                id="vlm-without-vision_encoder",
+            ),
+            pytest.param(
+                lambda: _vlm_job("joint_decoder"),
+                {"adapter": None},
+                "[vlm] is set but adapter is None; a VLM run requires an adapter, which is "
+                "AdapterConfig() when the config is built without [adapter].",
+                id="vlm-without-adapter",
+            ),
+            pytest.param(
+                _video_job,
+                {"model.max_seq_len": 256},
+                "model.max_seq_len (256) insufficient for VLM: residual_image_tokens (256) + "
+                "vlm.max_text_len (64) = 320",
+                id="max_seq_len",
+            ),
+            pytest.param(
+                _video_job,
+                {"data.pack_sequences": True},
+                "data.pack_sequences is not supported with [video]",
+                id="pack_sequences-video",
+            ),
+            pytest.param(
+                lambda: _vlm_job("mot"),
+                {"data.pack_sequences": True},
+                "data.pack_sequences on a VLM run requires vlm.arch='joint_decoder' (got 'mot'); "
+                "the other arches place image tokens as a prefix only",
+                id="pack_sequences-arch",
+            ),
+            pytest.param(
+                lambda: _vlm_job("joint_decoder"),
+                {"data.pack_sequences": True, "train.compute_precision": "fp8"},
+                "data.pack_sequences on a VLM run does not support train.compute_precision='fp8'",
+                id="pack_sequences-fp8",
+            ),
+            pytest.param(
+                _text_job,
+                {"optimizer.lr_multipliers": {"adapter": 2.0}},
+                "optimizer.lr_multipliers names modules of vlm.module_patterns, so it needs "
+                "a [vlm] section",
+                id="lr_multipliers-text",
+            ),
+            pytest.param(
+                lambda: _vlm_job("joint_decoder"),
+                {"optimizer.lr_multipliers": {"extra": 2.0}},
+                "optimizer.lr_multipliers names unknown modules ['extra']; the modules of "
+                f"vlm.module_patterns are {sorted(DEFAULT_MODULE_PATTERNS)}",
+                id="lr_multipliers-unknown",
+            ),
+            pytest.param(
+                _text_job,
+                {"model.attention_backend": "flex", "train.seq_len": 64},
+                "attention_backend='flex' requires train.seq_len >= 128, got 64. Use "
+                "attention_backend='sdpa' for shorter sequences.",
+                id="flex-seq_len",
+            ),
+        ],
+    )
+    def test_a_value_set_after_construction_is_refused(self, job, settings, message) -> None:
+        config = job()
+        config.validate(world_size=1)
+        for path, value in settings.items():
+            _assign(config, path, value)
+        with pytest.raises(ValueError, match=re.escape(message)):
+            config.validate(world_size=1)
+
+    def test_a_video_set_after_construction_without_a_vlm_is_refused(self) -> None:
+        config = _text_job()
+        config.validate(world_size=1)
+        config.video = VideoConfig(data_root="/videos")
+        message = (
+            "[video] is set but [vlm] is missing; video training runs through the VLM "
+            "wrapper, so a [vlm] section (and [vision_encoder]) is required."
+        )
+        with pytest.raises(ValueError, match=re.escape(message)):
+            config.validate(world_size=1)
+
+    def test_a_valid_value_set_after_construction_still_validates(self) -> None:
+        config = _vlm_job("joint_decoder")
+        settings = {
+            "data.hf_max_images": 2,
+            "data.pack_sequences": True,
+            "optimizer.lr_multipliers": {"adapter": 2.0},
+        }
+        for path, value in settings.items():
+            _assign(config, path, value)
+        config.validate(world_size=1)
+
+    def test_validate_fills_no_adapter(self) -> None:
+        config = _vlm_job("joint_decoder")
+        config.adapter = None
+        with pytest.raises(ValueError, match=re.escape("[vlm] is set but adapter is None")):
+            config.validate(world_size=1)
+        assert config.adapter is None
+
+    def test_the_encoder_dims_warning_is_logged_once_when_built(self, caplog) -> None:
+        with caplog.at_level(logging.WARNING, logger="kempnerforge.config.job"):
+            config = JobConfig(
+                model=ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=256, max_seq_len=128),
+                train=TrainConfig(seq_len=64, compile_model=False),
+                vision_encoder=VisionEncoderConfig(
+                    type="siglip2", path="google/siglip2-base-patch16-224", num_tokens=8
+                ),
+                vlm=VLMConfig(max_text_len=32),
+            )
+            config.validate(world_size=1)
+        records = [r for r in caplog.records if "probes its own dims" in r.getMessage()]
+        assert len(records) == 1
+        assert config.adapter == AdapterConfig()

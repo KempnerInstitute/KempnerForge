@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+from kempnerforge.config.registry import registry
+
 
 class SchedulerType(StrEnum):
     cosine = "cosine"
@@ -17,7 +19,11 @@ class SchedulerType(StrEnum):
 
 @dataclass
 class SchedulerConfig:
-    """Learning rate schedule settings."""
+    """Learning rate schedule settings.
+
+    ``name`` is a ``SchedulerType`` member, or the name of a schedule a plugin registered
+    under ``scheduler``.
+    """
 
     name: SchedulerType = SchedulerType.cosine
     warmup_steps: int = 2000
@@ -29,6 +35,11 @@ class SchedulerConfig:
     rex_alpha: float = 1.0
 
     def __post_init__(self) -> None:
+        if self.name not in SchedulerType and self.name not in registry.list("scheduler"):
+            raise ValueError(
+                f"scheduler.name must be one of {[name.value for name in SchedulerType]} or a "
+                f"name registered under 'scheduler' (got {self.name!r})"
+            )
         if self.warmup_steps < 0:
             raise ValueError("warmup_steps must be non-negative")
         if not (0 <= self.warmup_start_factor <= 1):

@@ -81,6 +81,7 @@
             "builds_core_moe_layers (model_type is core's, moe.type is CORE_MOE_TYPE and n_layers >= moe.frequency gives the MoE model at least one standard MoE layer; a latent layer, whose routed experts multiply at moe.latent_dim, and an MoE type a plugin registers are not counted)"
           ],
           "methods": [
+            "check() (the checks __post_init__ runs once n_kv_heads is filled and a moe table built; sets nothing, so JobConfig.validate runs it again)",
             "check_grouped_mm_dims(dtype, setting) (refuses a dim that is not a multiple of GROUPED_MM_DIM_MULTIPLE when builds_core_moe_layers and the standard layers' routed experts compute in bf16 or fp16, through torch._grouped_mm; JobConfig.validate checks train.param_dtype, scripts/generate.py its --dtype)"
           ]
         }
@@ -132,7 +133,10 @@
     "kempnerforge/config/optimizer.py": {
       "classes": {
         "OptimizerConfig": {
-          "purpose": "Optimizer settings (name, lr, betas, weight_decay, muon params incl. muon_packed_experts (packed MoE expert weights to Muon, one expert at a time, by default; False keeps them on AdamW), schedule_free_warmup_steps, weight_decay_scope, lr_multipliers per vlm.module_patterns module)"
+          "purpose": "Optimizer settings (name, lr, betas, weight_decay, muon params incl. muon_packed_experts (packed MoE expert weights to Muon, one expert at a time, by default; False keeps them on AdamW), schedule_free_warmup_steps, weight_decay_scope, lr_multipliers per vlm.module_patterns module)",
+          "methods": [
+            "check() (the checks __post_init__ runs before it turns lr_multipliers into floats; sets nothing, so JobConfig.validate runs it again)"
+          ]
         }
       },
       "functions": [
@@ -186,14 +190,22 @@
           "purpose": "Parallelism dimensions (tp, pp, cp, ep, dp_replicate, dp_shard, fsdp)",
           "methods": [
             "validate_world_size(world_size)",
-            "resolve(world_size)"
+            "resolve(world_size)",
+            "check() (the checks __post_init__ runs once a pp_schedule name is its PipelineSchedule member; sets nothing, so JobConfig.validate runs it again and refuses a name assigned later)"
           ]
         }
-      }
+      },
+      "tested_by": [
+        "tests/unit/test_config.py::TestDistributedConfig",
+        "tests/unit/test_config.py::TestValidateChecksEachSectionAgain"
+      ]
     },
     "kempnerforge/config/checkpoint.py": {
       "enums": [
         "AsyncCheckpointMode"
+      ],
+      "globals": [
+        "ExportDtype: the Literal of checkpoint.export_dtype"
       ],
       "classes": {
         "CheckpointConfig": {
@@ -220,7 +232,8 @@
         "JobConfig": {
           "purpose": "Top-level config aggregating all sub-configs, cross-section validation",
           "methods": [
-            "validate(world_size)",
+            "validate(world_size) (first runs each section's own checks again, and those of the dataclasses it holds: check() where the class has one, else __post_init__; then check())",
+            "check() (the cross-section rules __post_init__ runs once a VLM run has its default adapter; sets nothing, so validate runs it again)",
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
             "_check_moe_names() (on an MoE model, refuses a model.moe.type or model.moe.router nothing registers under moe or router, core's CORE_MOE_TYPES and CORE_ROUTERS passing; checks model.moe.latent_dim with MoEConfig.validate_latent_dim; refuses any model.moe.type but CORE_MOE_TYPE with MoMa; runs in __post_init__ and again in validate)",
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
@@ -243,6 +256,8 @@
         "tests/unit/test_config.py::TestMetricsConfig",
         "tests/unit/test_config.py::TestProfilingConfig",
         "tests/unit/test_config.py::TestJobConfig",
+        "tests/unit/test_config.py::TestValidateChecksEachSectionAgain",
+        "tests/unit/test_config.py::TestValidateChecksTheCrossSectionRulesAgain",
         "tests/unit/test_model_type.py::TestRegisteredModelType",
         "tests/unit/test_model_type.py::TestUnregisteredModelType",
         "tests/unit/test_model_type.py::TestBuiltInModelType",
@@ -2252,12 +2267,12 @@
       },
       "tests/unit/test_config.py": {
         "classes": [
-          "TestModelConfig(46)",
+          "TestModelConfig(50)",
           "TestTrainConfig(28)",
           "TestOptimizerConfig(11)",
-          "TestDistributedConfig(11)",
-          "TestCheckpointConfig(24)",
-          "TestSchedulerConfig(5)",
+          "TestDistributedConfig(15)",
+          "TestCheckpointConfig(28)",
+          "TestSchedulerConfig(7)",
           "TestDataConfig(9)",
           "TestMetricsConfig(4)",
           "TestProfilingConfig(1)",
@@ -2272,9 +2287,11 @@
           "TestEvalConfig(9)",
           "TestDottedDictOverrides(13)",
           "TestChecksReadTheMergedLayers(7)",
-          "TestDerivedDefaultsFollowTheMergedLayers(3)"
+          "TestDerivedDefaultsFollowTheMergedLayers(3)",
+          "TestValidateChecksEachSectionAgain(4)",
+          "TestValidateChecksTheCrossSectionRulesAgain(5)"
         ],
-        "count": 354
+        "count": 377
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [

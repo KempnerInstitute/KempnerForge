@@ -65,6 +65,21 @@ class DistributedConfig:
         return resolved
 
     def __post_init__(self) -> None:
+        if self.pp_schedule in PipelineSchedule:
+            self.pp_schedule = PipelineSchedule(self.pp_schedule)
+        self.check()
+
+    def check(self) -> None:
+        """Refuse a setting the device mesh or the pipeline cannot be built with; set nothing.
+
+        ``__post_init__`` runs it once a schedule's name in ``pp_schedule`` is its
+        ``PipelineSchedule`` member, and ``JobConfig.validate`` runs it again for a value
+        assigned after construction.
+
+        Raises:
+            ValueError: A dimension is out of range, ``cp`` is above 1, or ``pp_schedule``
+                is not a ``PipelineSchedule`` member.
+        """
         if self.dp_shard == 0 or self.dp_shard < -1:
             raise ValueError("dp_shard must be -1 (auto) or positive")
         for name, val in [
@@ -81,4 +96,16 @@ class DistributedConfig:
                 f"cp={self.cp} is not supported: context parallelism is not implemented, "
                 "so cp > 1 would leave ranks out of the DeviceMesh or train as plain FSDP. "
                 "Set cp = 1 or remove it from the config."
+            )
+        if self.pp_schedule not in PipelineSchedule:
+            raise ValueError(
+                "distributed.pp_schedule must be one of "
+                f"{[schedule.value for schedule in PipelineSchedule]} (got {self.pp_schedule!r})"
+            )
+        if not isinstance(self.pp_schedule, PipelineSchedule):
+            raise ValueError(
+                "distributed.pp_schedule must be a PipelineSchedule member, one of "
+                f"{[schedule.value for schedule in PipelineSchedule]} (got the string "
+                f"{self.pp_schedule!r}). Assign a PipelineSchedule member, or build "
+                "DistributedConfig again, which turns a schedule's name into its member."
             )
