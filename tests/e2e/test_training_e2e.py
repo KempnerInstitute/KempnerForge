@@ -31,6 +31,7 @@ from pathlib import Path
 import pytest
 
 from kempnerforge.training.optimizer import registry
+from tests import process_tree
 from tests.child_output import traceback_or_tail
 from tests.e2e.conftest import requires_gpus
 
@@ -53,7 +54,7 @@ def _run_training(
     Args:
         args: Arguments to pass after the training script (config path + overrides).
         nproc: Number of GPU processes (1 = plain python, >1 = torchrun).
-        timeout: Max seconds before killing the process.
+        timeout: Max seconds before the run and every process below it are killed.
         env_extra: Extra environment variables.
     """
     env = os.environ.copy()
@@ -77,14 +78,7 @@ def _run_training(
         env.setdefault("RANK", "0")
         env.setdefault("LOCAL_RANK", "0")
 
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=env,
-        cwd=str(PROJECT_ROOT),
-    )
+    return process_tree.run(cmd, timeout=timeout, env=env, cwd=str(PROJECT_ROOT))
 
 
 def _assert_training_complete(result: subprocess.CompletedProcess, expected_steps: int) -> None:
@@ -659,24 +653,11 @@ def test_sigterm_triggers_emergency_checkpoint(tmp_path):
     )
 
 
-def _descendants(pid: int) -> list[int]:
-    """Every process below ``pid``, read from ``/proc``."""
-    found: list[int] = []
-    for task in Path(f"/proc/{pid}/task").glob("*"):
-        try:
-            children = (task / "children").read_text().split()
-        except OSError:
-            continue
-        for child in map(int, children):
-            found += [child, *_descendants(child)]
-    return found
-
-
 def _rank_pid(launcher: subprocess.Popen, local_rank: int) -> int:
     """The PID of the training process ``torch.distributed.run`` started for ``local_rank``."""
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
-        for pid in _descendants(launcher.pid):
+        for pid in process_tree.descendants(launcher.pid):
             try:
                 environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
             except OSError:
@@ -708,9 +689,10 @@ def _signal_and_wait(
 ) -> str:
     """Start ``cmd``, send ``sig`` to ``pid_of(proc)`` after step 5, and return the log.
 
-    At the end the launcher and every process below it are killed: ``torchrun``
-    starts each rank in a session of its own, so killing the launcher's
-    process group would leave the ranks of a hung run on their GPUs.
+    At the end ``process_tree.end_tree`` kills the launcher and every process
+    below it, ranks in sessions of their own included, so the ranks of a hung
+    run do not stay on their GPUs. A process still running after the kill is
+    named in the failure, beside the failure's own message.
     """
     with log.open("w") as out:
         proc = subprocess.Popen(
@@ -727,14 +709,17 @@ def _signal_and_wait(
         os.kill(pid_of(proc), sig)
         with contextlib.suppress(subprocess.TimeoutExpired):
             returncode = proc.wait(timeout=120)
-    finally:
-        for pid in [*_descendants(proc.pid), proc.pid]:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
-        proc.wait()
+    except BaseException as error:
+        if unended := process_tree.end_tree(proc):
+            error.add_note(unended)
+        raise
+    unended = process_tree.end_tree(proc)
     output = log.read_text()
     excerpt = traceback_or_tail(output, 2000)
-    assert returncode is not None, f"training still running 120s after {sig.name}:\n{excerpt}"
+    still_running = f"\n{unended}" if unended else ""
+    assert returncode is not None, (
+        f"training still running 120s after {sig.name}:{still_running}\n{excerpt}"
+    )
     assert returncode == 0, f"training failed (exit {returncode}):\n{excerpt}"
     return output
 
