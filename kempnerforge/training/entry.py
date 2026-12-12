@@ -629,6 +629,7 @@ def run_training(
             profiler=prof,
             autocast_dtype=amp_dtype,
             documents_seen=ckpt_mgr.restored_extra.get("documents_seen"),
+            nan_rollbacks=ckpt_mgr.restored_extra.get("nan_rollbacks", 0),
         )
 
         run_training_loop(session, step=step, tokens_seen=tokens_seen)

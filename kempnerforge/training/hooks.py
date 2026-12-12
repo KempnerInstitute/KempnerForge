@@ -13,7 +13,7 @@ collective, so every rank must run the same hooks.
 
 ``on_nan_step`` runs on each step skipped for a NaN/Inf loss or gradient norm, on
 every rank, after the loop has cleared that step's gradients and before it stops
-on ``rollback_recommended``. Its context holds the live model, optimizer and
+or rolls back on ``rollback_recommended``. Its context holds the live model, optimizer and
 scheduler, so a hook can try a recovery policy there, such as resetting optimizer
 state or lowering the scheduler's base rates.
 
@@ -72,7 +72,9 @@ class NaNStepContext:
     ranks; on at least one rank one of them is not finite. ``consecutive_nans`` counts the
     skipped steps in a row, this one included. ``rollback_recommended`` is True when that
     count has reached ``train.nan_max_consecutive``: the loop then stops once the hooks
-    return, without counting the step or saving a checkpoint.
+    return, without counting the step or saving a checkpoint, or rolls back to an earlier
+    checkpoint while ``train.nan_max_rollbacks`` allows. With rollbacks allowed it is the
+    value the ranks agreed on, True when any rank's count reached the threshold.
     """
 
     step: int
