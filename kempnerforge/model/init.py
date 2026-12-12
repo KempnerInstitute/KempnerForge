@@ -15,7 +15,7 @@ from kempnerforge.model.norm import RMSNorm
 from kempnerforge.model.router import SigmoidTopKRouter
 
 _RESETS_OWN_STATE = (RMSNorm, nn.LayerNorm, SigmoidTopKRouter)
-_RESIDUAL_PROJECTIONS = ("o_proj.weight", "down_proj.weight")
+_RESIDUAL_PROJECTIONS = ("o_proj.weight", "down_proj.weight", "latent_up.weight")
 
 
 def _init_parameter(name: str, param: torch.Tensor, std: float, residual_std: float) -> None:
@@ -105,8 +105,8 @@ def init_weights(model: nn.Module, config: ModelConfig) -> None:
 
     - Linear layers: normal(0, 0.02)
     - Embedding layers: normal(0, 0.02)
-    - Residual output projections (o_proj, down_proj, and a packed MoE layer's
-      down_w): scaled by 1/sqrt(2 * n_layers)
+    - Residual output projections (o_proj, down_proj, a packed MoE layer's down_w,
+      and a latent MoE layer's latent_up): scaled by 1/sqrt(2 * n_layers)
     - Cross-attention block residuals: zero-initialized (identity-at-init warm-start)
     - MoT per-modality residual projections: zero-initialized (identity-at-construction)
     - Norm layers and the sigmoid router's own state: reset to their
@@ -115,10 +115,11 @@ def init_weights(model: nn.Module, config: ModelConfig) -> None:
     Parameters are drawn in ``named_parameters`` order, which lists a module's own
     parameters before its submodules'. That order puts a packed MoE layer's expert
     weights, which belong to the ``MoEMLP`` itself, before its router, so every MoE
-    layer's routed experts are drawn after the layer's last parameter instead, where
-    the unpacked layout's ``experts`` come, one expert at a time (see
-    ``_init_experts`` and ``_init_packed_experts``): from one seed, both layouts get
-    the same weights. An expert-parallel rank initialized after
+    layer's routed experts are drawn after the layer's last parameter instead, one
+    expert at a time (see ``_init_experts`` and ``_init_packed_experts``): where the
+    unpacked layout's ``experts`` come, or in a latent MoE layer after its two
+    projections. From one seed, both layouts get the same weights. An expert-parallel
+    rank initialized after
     ``apply_expert_parallel``, as under tensor parallelism, draws every expert of
     the layer and keeps its own, so the ranks start with different experts, and the
     weights drawn after them get the values of the same build without expert

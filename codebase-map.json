@@ -64,10 +64,13 @@
       ],
       "classes": {
         "MoEConfig": {
-          "purpose": "MoE settings, ModelConfig.moe and the [model.moe] table: num_experts (0 = dense), top_k, frequency, router, shared_experts, aux_loss_weight, capacity_factor, sequence_aux_loss_weight, gradient_scale, bias_schedule, packed_experts, expert_ffn_multiplier, router_z_loss_weight; __post_init__ runs the MoE checks when num_experts > 0"
+          "purpose": "MoE settings, ModelConfig.moe and the [model.moe] table: num_experts (0 = dense), top_k, frequency, router, shared_experts, aux_loss_weight, capacity_factor, sequence_aux_loss_weight, gradient_scale, bias_schedule, packed_experts, expert_ffn_multiplier, router_z_loss_weight, type (the moe registry key of the MoE layer, CORE_MOE_TYPE by default; no flat name), latent_dim (the width the routed experts of a LATENT_MOE_TYPE layer run at: a positive multiple of LATENT_DIM_MULTIPLE, at most ModelConfig.dim, with that type, 0 with any other; no flat name); __post_init__ runs the MoE checks when num_experts > 0, and JobConfig checks that type and router are registered",
+          "methods": [
+            "validate_latent_dim(dim=None) (refuses a latent_dim the type cannot run with; dim caps it when given; run by __post_init__, ModelConfig and JobConfig._check_moe_names)"
+          ]
         },
         "ModelConfig": {
-          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, QK-norm, sliding_window: one causal window for every layer, None for full causal attention) and moe: MoEConfig (a dict given for it is built into one, so ModelConfig(**asdict(config)) rebuilds config, and any other value is refused); the deprecated flat MoE names (num_experts, moe_*) move into moe as keywords and read it as read-only properties, each with a DeprecationWarning",
+          "purpose": "Architecture hyperparameters (dim, layers, heads, vocab, QK-norm, sliding_window: one causal window for every layer, None for full causal attention) and moe: MoEConfig (a dict given for it is built into one, so ModelConfig(**asdict(config)) rebuilds config, and any other value is refused; on an MoE model moe.latent_dim is at most dim); the deprecated flat MoE names (num_experts, moe_*) move into moe as keywords and read it as read-only properties, each with a DeprecationWarning",
           "properties": [
             "is_moe",
             "tp_sequence_parallel",
@@ -75,10 +78,10 @@
             "computed_ffn_hidden_dim",
             "mlp_matrices",
             "num_params_estimate",
-            "builds_core_moe_layers (model_type is core's and n_layers >= moe.frequency gives the MoE model at least one MoE layer)"
+            "builds_core_moe_layers (model_type is core's, moe.type is CORE_MOE_TYPE and n_layers >= moe.frequency gives the MoE model at least one standard MoE layer; a latent layer, whose routed experts multiply at moe.latent_dim, and an MoE type a plugin registers are not counted)"
           ],
           "methods": [
-            "check_grouped_mm_dims(dtype, setting) (refuses a dim that is not a multiple of GROUPED_MM_DIM_MULTIPLE when builds_core_moe_layers and the routed experts compute in bf16 or fp16, through torch._grouped_mm; JobConfig.validate checks train.param_dtype, scripts/generate.py its --dtype)"
+            "check_grouped_mm_dims(dtype, setting) (refuses a dim that is not a multiple of GROUPED_MM_DIM_MULTIPLE when builds_core_moe_layers and the standard layers' routed experts compute in bf16 or fp16, through torch._grouped_mm; JobConfig.validate checks train.param_dtype, scripts/generate.py its --dtype)"
           ]
         }
       },
@@ -86,8 +89,17 @@
         "nest_flat_moe_keys(table, prefix) -> (dict, list) (moves the deprecated flat MoE keys, FLAT_MOE_KEYS, into moe; refuses a flat key and moe that set one field to different values)",
         "flat_moe_keys_renamed(keys, prefix) -> str (each flat key with its new name, for the deprecation warnings)"
       ],
+      "globals": [
+        "CORE_MOE_TYPE (the moe registry key core's MoE layer registers under)",
+        "LATENT_MOE_TYPE (the moe registry key core's latent MoE layer registers under)",
+        "CORE_MOE_TYPES (the moe registry keys core registers)",
+        "LATENT_DIM_MULTIPLE (moe.latent_dim of a latent MoE layer is a multiple of it, for the 16-byte rows of bf16 and fp16 grouped GEMMs)",
+        "CORE_ROUTERS (the router registry keys core registers)"
+      ],
       "tested_by": [
         "tests/unit/test_moe_config.py::TestNestedMoEConfig",
+        "tests/unit/test_moe_config.py::TestMoENames",
+        "tests/unit/test_moe_config.py::TestLatentDim",
         "tests/unit/test_moe_config.py::TestFlatMoEKeys",
         "tests/unit/test_moe_config.py::TestFlatAndNestedTrainAlike",
         "tests/unit/test_moe.py::TestGroupedGemmDims"
@@ -210,12 +222,16 @@
           "methods": [
             "validate(world_size)",
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
+            "_check_moe_names() (on an MoE model, refuses a model.moe.type or model.moe.router nothing registers under moe or router, core's CORE_MOE_TYPES and CORE_ROUTERS passing; checks model.moe.latent_dim with MoEConfig.validate_latent_dim; refuses any model.moe.type but CORE_MOE_TYPE with MoMa; runs in __post_init__ and again in validate)",
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
             "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window shorter than model.max_seq_len under attention_backend='sdpa' included; the training setup calls it on CUDA)"
           ]
         }
       },
+      "functions": [
+        "_refuse_unregistered(setting, name, category, core, what) (refuses a name that neither core nor the registry holds under category, listing the registered names; _check_model_type and _check_moe_names share it)"
+      ],
       "tested_by": [
         "tests/unit/test_config.py::TestModelConfig",
         "tests/unit/test_config.py::TestTrainConfig",
@@ -231,6 +247,7 @@
         "tests/unit/test_model_type.py::TestUnregisteredModelType",
         "tests/unit/test_model_type.py::TestBuiltInModelType",
         "tests/unit/test_model_type.py::TestPluginModelType",
+        "tests/unit/test_moe_config.py::TestMoENames",
         "tests/unit/test_sliding_window.py::TestConfig",
         "tests/unit/test_config.py::TestEvalConfig",
         "tests/unit/test_mixing.py::TestDatasetSource",
@@ -364,7 +381,7 @@
     "kempnerforge/model/transformer.py": {
       "classes": {
         "TransformerBlock": {
-          "purpose": "Single pre-norm transformer block (attention + MLP with residuals). Used on text-only / Joint-Decoder / Cross-Attention paths",
+          "purpose": "Single pre-norm transformer block (attention + MLP with residuals; an MoE block's MLP is the layer build_moe_layer builds for model.moe.type). Used on text-only / Joint-Decoder / Cross-Attention paths",
           "methods": [
             "forward(x, rope_cos, rope_sin, *, kv_cache, attn_mask)"
           ]
@@ -454,7 +471,7 @@
           ]
         },
         "MoTBlock": {
-          "purpose": "Pre-norm block: per-modality attn_norm + MoTAttention + per-modality mlp_norm + per-modality FFN. Dense FFN branches' down_proj zero-init for warm-start identity. MoE FFN branches (when (i+1) % moe.frequency == 0) skip zero-init",
+          "purpose": "Pre-norm block: per-modality attn_norm + MoTAttention + per-modality mlp_norm + per-modality FFN. Dense FFN branches' down_proj zero-init for warm-start identity. MoE FFN branches (when (i+1) % moe.frequency == 0), one build_moe_layer per modality, skip zero-init",
           "methods": [
             "forward(streams, rope)"
           ]
@@ -753,7 +770,7 @@
       ]
     },
     "kempnerforge/model/init.py": {
-      "purpose": "Standard initialization: Linear+Embedding ~ N(0, init_std); residual o_proj/down_proj scaled by 1/sqrt(2*n_layers); packed MoE experts drawn as the unpacked experts they stack (after the layer's router and shared expert, one expert at a time in the (out, in) layout, down_w at the residual scale), so one seed gives both layouts the same weights; under expert parallelism each rank draws all num_experts experts of a layer in order and keeps its own (the rest into spare tensors like its own), so a build initialized after apply_expert_parallel (under TP) starts the EP ranks with different experts and every later weight as without EP (after packed DTensor experts on a CPU mesh, only when ceil(num_experts / dp_shard) = ep * ceil(num_experts / (ep * dp_shard))); cross-attention block o_proj/down_proj zero-init; MoT per-modality o_proj.{m}.weight + mlp.{m}.down_proj.weight zero-init via a second isinstance pass (MoTAttention / MoTBlock)",
+      "purpose": "Standard initialization: Linear+Embedding ~ N(0, init_std); residual o_proj/down_proj and a latent MoE layer's latent_up scaled by 1/sqrt(2*n_layers); a layer's routed experts drawn after its last parameter (after latent_down and latent_up in a latent MoE layer); packed MoE experts drawn as the unpacked experts they stack (after the layer's router and shared expert, one expert at a time in the (out, in) layout, down_w at the residual scale), so one seed gives both layouts the same weights; under expert parallelism each rank draws all num_experts experts of a layer in order and keeps its own (the rest into spare tensors like its own), so a build initialized after apply_expert_parallel (under TP) starts the EP ranks with different experts and every later weight as without EP (after packed DTensor experts on a CPU mesh, only when ceil(num_experts / dp_shard) = ep * ceil(num_experts / (ep * dp_shard))); cross-attention block o_proj/down_proj zero-init; MoT per-modality o_proj.{m}.weight + mlp.{m}.down_proj.weight zero-init via a second isinstance pass (MoTAttention / MoTBlock)",
       "functions": [
         "init_weights(model, config)",
         "_init_parameter(name, param, std, residual_std) (one parameter by its name; skips meta and below-2-D parameters)",
@@ -763,7 +780,8 @@
       "tested_by": [
         "tests/unit/test_model.py::TestInitWeights",
         "tests/unit/test_model.py::TestPackedExpertInit",
-        "tests/unit/test_model.py::TestExpertParallelInit"
+        "tests/unit/test_model.py::TestExpertParallelInit",
+        "tests/unit/test_model.py::TestLatentMoEInit"
       ]
     },
     "kempnerforge/model/moe.py": {
@@ -780,17 +798,32 @@
             "_expert_params() -> list[Parameter]",
             "_keep_in_graph(output, params) -> Tensor (adds a zero-valued term of params so each gets a gradient under FSDP2)"
           ]
+        },
+        "LatentMoEMLP": {
+          "purpose": "MoEMLP subclass (LATENT_MOE_TYPE) whose routed experts run at moe.latent_dim: router and shared experts at dim; latent_down (dim -> latent_dim, no bias) after routing, before dispatch, so every dispatch path and the EP all-to-all carry latent rows; the weighted sum of the experts' outputs at latent_dim, then latent_up (latent_dim -> dim, no bias) once per token; losses, counts and bias balancing as MoEMLP's",
+          "methods": [
+            "forward(x)"
+          ]
         }
       },
       "functions": [
+        "build_router(dim, num_experts, top_k, router_type, sequence_aux_loss_weight, bias_schedule) -> nn.Module (the router registered under router_type; only sigmoid_topk gets the last two)",
         "build_moe(dim, hidden_dim, num_experts, top_k, activation, router_type, shared_experts, capacity_factor, gradient_scale, sequence_aux_loss_weight, bias_schedule, packed_experts) -> MoEMLP",
+        "build_moe_layer(config) -> MoEMLP (the layer the builder registered under moe for config.moe.type builds; TypeError unless an MoEMLP or a subclass; TransformerBlock and MoTBlock call it)",
+        "_build_standard_moe(config) -> MoEMLP (build_moe with the [model.moe] settings)",
+        "_build_latent_moe(config) -> LatentMoEMLP (router via build_router at dim, routed experts at moe.latent_dim, shared experts at dim, the two bias-free projections)",
         "grouped_expert_forward(x_sorted, tokens_per_expert, experts) -> Tensor",
         "grouped_expert_forward_packed(x_sorted, tokens_per_expert, up_w, down_w, gate_w, activation) -> Tensor",
         "_apply_capacity(weights, indices, num_experts, capacity_factor)"
       ],
+      "registry": [
+        "registry.register('moe', CORE_MOE_TYPE) _build_standard_moe(config)",
+        "registry.register('moe', LATENT_MOE_TYPE) _build_latent_moe(config)"
+      ],
       "tested_by": [
         "tests/unit/test_moe.py::TestMoEMLP",
         "tests/unit/test_moe.py::TestMoETransformer",
+        "tests/unit/test_moe.py::TestMoELayerRegistry",
         "tests/unit/test_moe.py::TestSigmoidTopKRouter",
         "tests/unit/test_moe.py::TestSigmoidMoEIntegration",
         "tests/unit/test_moe.py::TestSharedExperts",
@@ -801,8 +834,9 @@
         "tests/unit/test_moe.py::TestEPAttributes",
         "tests/unit/test_moe.py::TestGradientScaling",
         "tests/unit/test_moe.py::TestSetMoeStep",
-        "tests/unit/test_moe.py::TestMoeSigmoidConfigValidation",
-        "tests/unit/test_moe.py::TestPackedExperts"
+        "tests/unit/test_moe.py::TestMoESigmoidConfigValidation",
+        "tests/unit/test_moe.py::TestPackedExperts",
+        "tests/unit/test_moe.py::TestLatentMoE"
       ]
     },
     "kempnerforge/model/router.py": {
@@ -1487,7 +1521,7 @@
         "_is_checkpointed(module) -> bool",
         "_routing_contexts() -> (forward, recompute) contexts (the recompute takes the forward's aten.topk outputs and runs as a Recomputing)",
         "_RoutingCheckpointWrapper (CheckpointWrapper of a block holding an MoEMLP under full AC; runs eagerly under torch.compile)",
-        "apply_float8(model, enable_fsdp_float8_all_gather=None, *, tp=1) (runs before TP; keeps a Linear in high precision unless both dims of its shard on each rank divide by 16; the FSDP2 float8 all-gather is on by default without TP and off with it)",
+        "apply_float8(model, enable_fsdp_float8_all_gather=None, *, tp=1) (runs before TP; excludes experts, shared experts, routers and a latent MoE layer's latent_down and latent_up by name; keeps a Linear in high precision unless both dims of its shard on each rank divide by 16; the FSDP2 float8 all-gather is on by default without TP and off with it)",
         "_keep_tied_head(model, filter_fn) -> filter (keeps an output head tied to the token embedding out of Float8 conversion)",
         "apply_fsdp2(model, device_mesh, mp_policy, reshard_after_forward) (text-only path; shares _fsdp_wrap_transformer_blocks with VLM)",
         "_apply_fsdp_vlm(wrapper, device_mesh, mp_policy, reshard_after_forward) (VLM-aware FSDP: inner Transformer per-block + adapter + encoder wrap unless no step of the run trains it)",
@@ -1935,13 +1969,14 @@
     "kempnerforge/metrics/mfu.py": {
       "functions": [
         "get_gpu_peak_tflops(device) -> float",
-        "estimate_model_flops_per_token(config, seq_len) -> int (the attention term counts min(seq_len, model.sliding_window) positions)",
+        "estimate_model_flops_per_token(config, seq_len) -> int (the attention term counts min(seq_len, model.sliding_window) positions; routed experts at moe.latent_dim when set, plus a latent MoE layer's two projections)",
         "compute_mfu(tokens_per_sec, config, seq_len, gpu_peak_tflops) -> float",
         "vision_flops_per_image(model) -> float (vision encoder and adapter, for train/mfu_vlm)"
       ],
       "tested_by": [
         "tests/unit/test_performance.py::TestMFU",
         "tests/unit/test_performance.py::TestEstimatesCountTheBuiltMLP",
+        "tests/unit/test_performance.py::TestLatentEstimates",
         "tests/unit/test_performance.py::TestVisionFlops",
         "tests/unit/test_sliding_window.py::TestMFU"
       ]
@@ -2121,7 +2156,7 @@
       ]
     },
     "scripts/generate.py": {
-      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer; an MoE model.dim that --dtype cannot run (ModelConfig.check_grouped_mm_dims) is refused before the model loads",
+      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer; a standard MoE model's model.dim that --dtype cannot run (ModelConfig.check_grouped_mm_dims) is refused before the model loads",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_ep_checkpoint.py::TestUnfixedCheckpoint",
@@ -2135,7 +2170,7 @@
         "_kf_to_hf_key()",
         "_hf_to_kf_key()",
         "_build_hf_config() (a Mixtral export carries model.sliding_window)",
-        "_architecture_problems() (each setting the exported Llama or Mixtral cannot hold, a model_type other than the built-in Transformer's and a dense model's sliding window included; refused unless --no-architecture-check)",
+        "_architecture_problems() (each setting the exported Llama or Mixtral cannot hold, a model_type other than the built-in Transformer's, an MoE model's moe.type other than CORE_MOE_TYPE and a dense model's sliding window included; refused unless --no-architecture-check)",
         "_load_stages() (a pipeline-parallel checkpoint, each stage from its own DCP index, the indexes checked together; refuses a tied config)",
         "_stage_model_keys() (each stage's model entries; refuses a stage without an index or a tensor two stages hold)"
       ],
@@ -2203,9 +2238,10 @@
           "TestMoT(10)",
           "TestInitWeights(5)",
           "TestPackedExpertInit(7)",
-          "TestExpertParallelInit(2)"
+          "TestExpertParallelInit(2)",
+          "TestLatentMoEInit(3)"
         ],
-        "count": 89
+        "count": 92
       },
       "tests/unit/test_flash_attention_impl.py": {
         "classes": [
@@ -2216,29 +2252,29 @@
       },
       "tests/unit/test_config.py": {
         "classes": [
-          "TestModelConfig(29)",
+          "TestModelConfig(46)",
           "TestTrainConfig(28)",
-          "TestOptimizerConfig(7)",
-          "TestDistributedConfig(6)",
-          "TestCheckpointConfig(40)",
-          "TestSchedulerConfig(3)",
-          "TestDataConfig(2)",
-          "TestMetricsConfig(2)",
+          "TestOptimizerConfig(11)",
+          "TestDistributedConfig(11)",
+          "TestCheckpointConfig(24)",
+          "TestSchedulerConfig(5)",
+          "TestDataConfig(9)",
+          "TestMetricsConfig(4)",
           "TestProfilingConfig(1)",
-          "TestJobConfig(22)",
+          "TestJobConfig(64)",
           "TestCrossAttentionUnderTensorParallelism(4)",
           "TestMoMaUnderTensorParallelism(2)",
-          "TestTomlLoading(12)",
+          "TestTomlLoading(11)",
           "TestCliOverrides(11)",
           "TestScalarCoercion(13)",
-          "TestCliParsing(6)",
-          "TestRegistry(12)",
-          "TestEvalConfig(7)",
+          "TestCliParsing(16)",
+          "TestRegistry(18)",
+          "TestEvalConfig(9)",
           "TestDottedDictOverrides(13)",
           "TestChecksReadTheMergedLayers(7)",
           "TestDerivedDefaultsFollowTheMergedLayers(3)"
         ],
-        "count": 230
+        "count": 354
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [
@@ -2431,12 +2467,13 @@
       "tests/unit/test_performance.py": {
         "classes": [
           "TestMFU(11)",
+          "TestLatentEstimates(3)",
           "TestVisionFlops(5)",
           "TestMemory(4)",
           "TestProfiler(7)",
           "TestCompile(1)"
         ],
-        "count": 28
+        "count": 31
       },
       "tests/unit/test_pipeline_parallel.py": {
         "classes": [
@@ -2491,32 +2528,37 @@
       },
       "tests/unit/test_moe.py": {
         "classes": [
-          "TestMoEMLP(9)",
-          "TestMoETransformer(10)",
-          "TestSigmoidTopKRouter(9)",
+          "TestMoEMLP(11)",
+          "TestMoETransformer(15)",
+          "TestMoELayerRegistry(7)",
+          "TestLatentMoE(6)",
+          "TestSigmoidTopKRouter(10)",
           "TestSigmoidMoEIntegration(5)",
-          "TestSharedExperts(6)",
+          "TestSharedExperts(11)",
           "TestEPConfig(9)",
-          "TestGroupedGEMM(5)",
-          "TestCapacityFactor(3)",
+          "TestGroupedGEMM(8)",
+          "TestGroupedGemmDims(5)",
+          "TestCapacityFactor(5)",
           "TestCompile(2)",
           "TestEPAttributes(1)",
           "TestGradientScaling(6)",
           "TestSetMoeStep(3)",
           "TestMoESigmoidConfigValidation(6)",
-          "TestPackedExperts(17)",
-          "TestIdleExperts(6)"
+          "TestPackedExperts(18)",
+          "TestIdleExperts(8)"
         ],
-        "count": 119
+        "count": 139
       },
       "tests/unit/test_moe_config.py": {
         "classes": [
           "TestNestedMoEConfig(7)",
+          "TestMoENames(6)",
+          "TestLatentDim(6)",
           "TestFlatMoEKeys(17)",
           "TestShippedConfigs(3)",
           "TestFlatAndNestedTrainAlike(1)"
         ],
-        "count": 28
+        "count": 40
       },
       "tests/unit/test_router.py": {
         "classes": [
@@ -2577,9 +2619,9 @@
           "TestWindowCache(3)",
           "TestGenerateScriptOverrides(2)",
           "TestGenerateScriptWindowCache(2)",
-          "TestGenerateScriptGroupedGemmDims(2)"
+          "TestGenerateScriptGroupedGemmDims(3)"
         ],
-        "count": 31
+        "count": 32
       },
       "tests/unit/test_convert_checkpoint.py": {
         "classes": [
@@ -2591,10 +2633,12 @@
           "TestMoEHFtoKFKeyMapping(5)",
           "TestMoERoundTrip(1)",
           "TestMixtralExport(20)",
+          "TestRegisteredMoEExport(4)",
+          "TestLatentMoEExport(2)",
           "TestSigmoidRouterMasters(3)",
           "TestPipelineParallelExport(14)"
         ],
-        "count": 66
+        "count": 72
       },
       "tests/unit/test_checkpoint_layout.py": {
         "classes": [
@@ -2667,16 +2711,16 @@
       "tests/unit/test_fp8.py": {
         "classes": [
           "TestFP8Config(12)",
-          "TestApplyFloat8(5)",
+          "TestApplyFloat8(6)",
           "TestFloat8Alignment(4)",
           "TestFloat8TensorParallelPlan(4)",
-          "TestTPShardDims(5)",
+          "TestTPShardDims(6)",
           "TestFloat8LocalShapes(4)",
           "TestFloat8AllGatherUnderTensorParallelism(2)",
           "TestFloat8TensorParallelTraining(1)",
           "TestFloat8TensorParallelVLM(1)"
         ],
-        "count": 38
+        "count": 40
       },
       "tests/unit/test_packing.py": {
         "classes": [
@@ -2778,9 +2822,10 @@
           "TestMoTAttentionForward(6)",
           "TestMoTAttentionNumerical(4)",
           "TestMoTBlock(6)",
-          "TestWarmStartHelper(8)"
+          "TestWarmStartHelper(8)",
+          "TestMoTLatentMoE(1)"
         ],
-        "count": 31
+        "count": 32
       },
       "tests/unit/test_moma.py": {
         "classes": [
@@ -3221,6 +3266,10 @@
     "norm": [
       "rmsnorm",
       "layernorm"
+    ],
+    "moe": [
+      "standard",
+      "latent"
     ],
     "router": [
       "softmax_topk",
