@@ -44,7 +44,7 @@ Once upon a time
 | `--top_p` | `1.0` | Nucleus sampling threshold (1.0 = disabled) |
 | `--interactive` | `false` | REPL mode — enter prompts, see output |
 | `--device` | `cuda` if available | Target device |
-| `--dtype` | `bfloat16` | Parameter dtype (also: `float32`, `float16`). An MoE model whose `model.dim` is not a multiple of 8 needs `float32`; the script refuses the other two before it loads the model |
+| `--dtype` | `bfloat16` | Parameter dtype (also: `float32`, `float16`). An MoE model with `moe.type = "standard"` whose `model.dim` is not a multiple of 8 needs `float32`; the script refuses the other two before it loads the model. A `"latent"` model is not held to it, since its routed experts run at `moe.latent_dim`, already a multiple of 8 (see [LatentMoE](../moe/latent-moe.md#config-fields)) |
 
 The script uses `argparse.parse_known_args()` — flags it recognizes
 (the table above) are consumed as script arguments, and everything

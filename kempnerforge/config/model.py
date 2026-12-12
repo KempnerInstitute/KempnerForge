@@ -36,6 +36,16 @@ CORE_MLP_KEY_ACTIVATIONS: dict[str, Activation] = {
 
 CORE_MODEL_TYPE = "transformer"
 
+CORE_MOE_TYPE = "standard"
+
+LATENT_MOE_TYPE = "latent"
+
+CORE_MOE_TYPES = (CORE_MOE_TYPE, LATENT_MOE_TYPE)
+
+LATENT_DIM_MULTIPLE = 8
+
+CORE_ROUTERS = ("softmax_topk", "sigmoid_topk")
+
 FLEX_BLOCK_SIZE = 128
 
 FLEX_MIN_HEAD_DIM = 16
@@ -54,6 +64,18 @@ class MoEConfig:
     ``num_experts > 0`` makes every ``frequency``-th block an MoE layer whose router sends
     each token to ``top_k`` of ``num_experts`` experts. The default, 0, builds a dense
     model, and ``__post_init__`` then checks none of the fields.
+
+    ``type`` names the MoE layer, a builder registered under ``moe``: one of core's
+    ``CORE_MOE_TYPES`` or a plugin's. ``router`` names a router registered under ``router``:
+    one of core's ``CORE_ROUTERS`` or a plugin's. ``JobConfig`` refuses either name when
+    nothing registers it on an MoE model, and any ``type`` but ``CORE_MOE_TYPE`` on a MoMa
+    run, whose experts the registry does not build.
+
+    ``latent_dim`` is the width the routed experts of a ``LATENT_MOE_TYPE`` layer run at:
+    each routed token is projected from ``ModelConfig.dim`` down to it before dispatch, and
+    the weighted sum of its experts' outputs back up. That type needs a positive multiple of
+    ``LATENT_DIM_MULTIPLE``, at most ``ModelConfig.dim``, and every other type leaves it at
+    0 (see ``validate_latent_dim``).
     """
 
     num_experts: int = 0
@@ -69,6 +91,8 @@ class MoEConfig:
     packed_experts: bool = False
     expert_ffn_multiplier: float = 1.0
     router_z_loss_weight: float = 0.0
+    type: str = CORE_MOE_TYPE
+    latent_dim: int = 0
 
     def __post_init__(self) -> None:
         if self.num_experts <= 0:
@@ -97,6 +121,45 @@ class MoEConfig:
             )
         if self.router_z_loss_weight < 0:
             raise ValueError("moe.router_z_loss_weight must be non-negative")
+        self.validate_latent_dim()
+
+    def validate_latent_dim(self, dim: int | None = None) -> None:
+        """Refuse a ``latent_dim`` that ``type`` cannot run with.
+
+        ``LATENT_MOE_TYPE`` needs a positive multiple of ``LATENT_DIM_MULTIPLE``, since its
+        routed experts run through grouped GEMMs whose bf16 and fp16 rows must span a
+        multiple of 16 bytes, and at most ``dim``, the model width, when it is given. Every
+        other type leaves ``latent_dim`` at 0. A dense config (``num_experts = 0``) checks
+        nothing. ``__post_init__`` runs this without ``dim``, ``ModelConfig`` with it, and
+        ``JobConfig.validate`` again for a config changed after it was built.
+
+        Raises:
+            ValueError: ``latent_dim`` does not fit ``type``, or exceeds ``dim``.
+        """
+        if self.num_experts <= 0:
+            return
+        if self.type != LATENT_MOE_TYPE:
+            if self.latent_dim != 0:
+                raise ValueError(
+                    f"moe.latent_dim = {self.latent_dim} is read only with moe.type = "
+                    f"{LATENT_MOE_TYPE!r}, and moe.type = {self.type!r}. Set moe.type = "
+                    f"{LATENT_MOE_TYPE!r} to run the routed experts at that width, or leave "
+                    "moe.latent_dim at 0."
+                )
+            return
+        if self.latent_dim < 1 or self.latent_dim % LATENT_DIM_MULTIPLE:
+            raise ValueError(
+                f"moe.latent_dim must be a positive multiple of {LATENT_DIM_MULTIPLE} with "
+                f"moe.type = {LATENT_MOE_TYPE!r}, got {self.latent_dim}: it is the width the "
+                "routed experts run at, at most model.dim, and their grouped GEMMs take rows "
+                "of a multiple of 16 bytes in bf16 and fp16."
+            )
+        if dim is not None and self.latent_dim > dim:
+            raise ValueError(
+                f"moe.latent_dim ({self.latent_dim}) must be <= dim ({dim}): the "
+                f"{LATENT_MOE_TYPE!r} MoE layer projects each routed token from dim down to "
+                "latent_dim"
+            )
 
 
 FLAT_MOE_KEYS: dict[str, str] = {
@@ -212,15 +275,19 @@ class ModelConfig:
 
     ``moe`` holds the Mixture-of-Experts settings (``MoEConfig``); a dict given for it is
     built into one, so ``ModelConfig(**dataclasses.asdict(config))`` rebuilds ``config``,
-    and any other value is refused.
+    and any other value is refused. On an MoE model, ``moe.latent_dim`` may be at most
+    ``dim``.
     The flat names these settings had before, ``num_experts`` and ``moe_*``
     (``FLAT_MOE_KEYS``), are deprecated: as keywords they move into ``moe`` with a
     ``DeprecationWarning`` (see ``nest_flat_moe_keys``), and as attributes they are
     read-only properties that read ``moe`` with one.
 
-    Core's MoE layers need a ``dim`` that is a multiple of ``GROUPED_MM_DIM_MULTIPLE`` when
-    their experts compute in bf16 or fp16 (see ``check_grouped_mm_dims``);
-    ``JobConfig.validate`` checks it against the run's compute dtype.
+    The standard MoE layer (``moe.type = CORE_MOE_TYPE``) needs a ``dim`` that is a multiple
+    of ``GROUPED_MM_DIM_MULTIPLE`` when its experts compute in bf16 or fp16 (see
+    ``check_grouped_mm_dims``); ``JobConfig.validate`` checks it against the run's compute
+    dtype. A ``LATENT_MOE_TYPE`` layer's routed experts multiply at ``moe.latent_dim``
+    instead, which ``MoEConfig.validate_latent_dim`` holds to a multiple of
+    ``LATENT_DIM_MULTIPLE``.
     """
 
     dim: int = 4096
@@ -369,6 +436,7 @@ class ModelConfig:
                 "kernels compute core's SwiGLU or standard MLP from the expert weights. Use "
                 "'silu', 'gelu' or 'relu' with MoE, or set moe.num_experts = 0"
             )
+        self.moe.validate_latent_dim(self.dim)
 
         if self.sdpa_backend not in ("auto", "flash", "efficient", "cudnn", "math"):
             raise ValueError(
@@ -463,8 +531,8 @@ class ModelConfig:
         multiplier 1.0 this equals ``computed_ffn_hidden_dim`` (zero behavior
         change); set 0.5 for fine-grained experts so top-2 routing matches the
         dense FFN's activated FLOPs (2 * F/2 = F). Routed experts are this wide
-        (build_moe and MoMa's ExpertChoiceMoE); build_moe's shared experts are one
-        MLP ``moe.shared_experts`` times this wide.
+        (build_moe, the latent MoE layer and MoMa's ExpertChoiceMoE); the shared experts
+        of core's MoE layers are one MLP ``moe.shared_experts`` times this wide.
         """
         raw = int(self.computed_ffn_hidden_dim * self.moe.expert_ffn_multiplier)
         return max(16, 16 * round(raw / 16))
@@ -486,7 +554,9 @@ class ModelConfig:
         """Rough total parameter count estimate (excluding embedding if tied).
 
         For MoE models, counts all expert parameters (total, not active). Each MLP
-        counts ``mlp_matrices`` weight matrices.
+        counts ``mlp_matrices`` weight matrices. With ``moe.latent_dim`` set, the routed
+        experts take and return ``latent_dim`` wide rows, and each MoE layer adds its two
+        ``dim x latent_dim`` projections.
         """
         d = self.dim
         h = self.computed_ffn_hidden_dim
@@ -499,11 +569,20 @@ class ModelConfig:
         if self.is_moe:
             he = self.computed_expert_ffn_hidden_dim
             expert_mlp = self.mlp_matrices * d * he
+            routed_mlp = self.mlp_matrices * (self.moe.latent_dim or d) * he
+            latent_projections = 2 * d * self.moe.latent_dim
             n_moe = sum(1 for i in range(self.n_layers) if (i + 1) % self.moe.frequency == 0)
             n_dense = self.n_layers - n_moe
             router = d * self.moe.num_experts
             shared_mlp = self.moe.shared_experts * expert_mlp
-            moe_per_layer = attn + self.moe.num_experts * expert_mlp + router + shared_mlp + norm
+            moe_per_layer = (
+                attn
+                + self.moe.num_experts * routed_mlp
+                + latent_projections
+                + router
+                + shared_mlp
+                + norm
+            )
             dense_per_layer = attn + mlp + norm
             layer_params = n_moe * moe_per_layer + n_dense * dense_per_layer
         else:
@@ -516,34 +595,42 @@ class ModelConfig:
 
     @property
     def builds_core_moe_layers(self) -> bool:
-        """Whether core's model, built from this config, has at least one MoE layer.
+        """Whether core's model, built from this config, has at least one standard MoE layer.
 
         Core's ``Transformer`` blocks and the MoT blocks make every ``moe.frequency``-th
         layer an MoE layer when ``moe.num_experts > 0``, so there is one when ``n_layers``
-        is at least ``moe.frequency``. A model a plugin registers under another
-        ``model_type`` builds its own layers and is not counted.
+        is at least ``moe.frequency``, and ``moe.type = CORE_MOE_TYPE`` makes it the standard
+        layer, whose routed experts multiply at ``dim``. A ``LATENT_MOE_TYPE`` layer's
+        routed experts multiply at ``moe.latent_dim`` instead, and an MoE type a plugin
+        registers, like a model a plugin registers under another ``model_type``, builds its
+        own layers, so neither is counted.
         """
         return (
             self.model_type == CORE_MODEL_TYPE
             and self.is_moe
+            and self.moe.type == CORE_MOE_TYPE
             and self.n_layers >= self.moe.frequency
         )
 
     def check_grouped_mm_dims(self, dtype: torch.dtype, setting: str) -> None:
-        """Refuse a ``dim`` the routed experts of core's MoE layers cannot multiply at in ``dtype``.
+        """Refuse a ``dim`` standard MoE layers' routed experts cannot multiply at in ``dtype``.
 
         In bf16 and fp16 those experts run ``torch._grouped_mm``, which needs every width
         they multiply at to be a multiple of ``GROUPED_MM_DIM_MULTIPLE``. Their hidden width,
         ``computed_expert_ffn_hidden_dim``, is a multiple of 16, so ``dim`` is the one a
         config can get wrong. A config that builds no such layer (``builds_core_moe_layers``)
-        passes at any ``dim``, as does fp32, where the experts run one at a time.
+        passes at any ``dim``, as does fp32, where the experts run one at a time. A
+        ``LATENT_MOE_TYPE`` layer is not one: its routed experts multiply at
+        ``moe.latent_dim``, which ``MoEConfig.validate_latent_dim`` holds to a multiple of
+        ``LATENT_DIM_MULTIPLE``. Nor is the layer of an MoE type a plugin registers, which
+        picks its own widths.
 
         Args:
             dtype: The dtype the experts compute in.
             setting: The setting that chose ``dtype``, as the error names it.
 
         Raises:
-            ValueError: The config builds core MoE layers, ``dtype`` is bf16 or fp16, and
+            ValueError: The config builds standard MoE layers, ``dtype`` is bf16 or fp16, and
                 ``dim`` is not a multiple of ``GROUPED_MM_DIM_MULTIPLE``.
         """
         import torch

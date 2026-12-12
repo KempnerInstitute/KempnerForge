@@ -235,6 +235,29 @@ class TestApplyFloat8:
         assert kept == set(moe)
         assert isinstance(model.output_head.proj, Float8Linear)
 
+    def test_name_rules_keep_a_latent_layers_aligned_projections(self):
+        """``latent_down`` and ``latent_up`` stay in high precision with the rest of the
+        latent MoE layer, though both of their dimensions are multiples of 16."""
+        from torchao.float8.float8_linear import Float8Linear
+
+        from kempnerforge.distributed.parallel import apply_float8
+
+        experts = MoEConfig(num_experts=16, top_k=2, type="latent", latent_dim=32)
+        model = Transformer(ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=256, moe=experts))
+        moe = {
+            fqn: m
+            for fqn, m in model.named_modules()
+            if isinstance(m, torch.nn.Linear) and ".mlp." in fqn
+        }
+        projections = {fqn for fqn in moe if fqn.endswith((".latent_down", ".latent_up"))}
+        assert len(projections) == 4
+        assert all(moe[fqn].in_features % 16 == 0 for fqn in projections)
+        assert all(moe[fqn].out_features % 16 == 0 for fqn in projections)
+        apply_float8(model, enable_fsdp_float8_all_gather=False)
+        kept = {fqn for fqn, m in model.named_modules() if type(m) is torch.nn.Linear}
+        assert kept == set(moe)
+        assert isinstance(model.layers["0"].attention.q_proj, Float8Linear)
+
     def test_apply_float8_forward_backward(self, small_transformer):
         """Float8 model produces finite output and gradients on CPU (emulated)."""
         from kempnerforge.distributed.parallel import apply_float8
@@ -376,6 +399,7 @@ TP_MODELS = {
     "dense": {},
     "tied": {"tie_embeddings": True},
     "moe": {"moe": MoEConfig(num_experts=4, top_k=2)},
+    "latent": {"moe": MoEConfig(num_experts=4, top_k=2, type="latent", latent_dim=32)},
 }
 """SequenceParallel is on for the dense model and off for the tied and MoE ones."""
 
@@ -580,6 +604,13 @@ class TestTPShardDims:
 
         attention = [name for name in self.BLOCK if name.startswith("attention.")]
         dims = tp_shard_dims(Transformer(_tp_config("moe")))
+        assert dims == self._layers(range(2), attention)
+
+    def test_latent_moe_model_keeps_its_projections_whole(self):
+        from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+
+        attention = [name for name in self.BLOCK if name.startswith("attention.")]
+        dims = tp_shard_dims(Transformer(_tp_config("latent")))
         assert dims == self._layers(range(2), attention)
 
     def test_cross_attention_blocks_are_split(self):
@@ -799,6 +830,7 @@ class TestFloat8TensorParallelTraining:
             pytest.param("tp2", "dense", id="tp2-dense-sp"),
             pytest.param("tp2", "tied", id="tp2-tied"),
             pytest.param("tp2", "moe", id="tp2-moe"),
+            pytest.param("tp2", "latent", id="tp2-latent"),
             pytest.param("dp_shard2_tp2", "dense", id="dp_shard2_tp2-dense-sp"),
         ],
     )

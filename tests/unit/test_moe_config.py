@@ -4,6 +4,9 @@ The 13 MoE fields used to be flat on ``ModelConfig`` (``num_experts``, ``moe_top
 They now live in ``MoEConfig``, the ``[model.moe]`` table. The flat names still load from a
 TOML, the command line, a saved config or keywords, and still read as attributes, each with
 a warning; a layer that sets a field both ways, to different values, is refused.
+``MoEConfig.type`` never had a flat name. It and ``router`` name registered components,
+which ``JobConfig`` checks on an MoE model. ``MoEConfig.latent_dim``, the routed experts'
+width in a latent MoE layer, never had one either.
 """
 
 from __future__ import annotations
@@ -21,7 +24,15 @@ import torch.nn.functional as F
 
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import _instantiate_from_dict, load_config
-from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.model import (
+    CORE_MOE_TYPE,
+    CORE_MOE_TYPES,
+    CORE_ROUTERS,
+    LATENT_MOE_TYPE,
+    ModelConfig,
+)
+from kempnerforge.config.registry import registry
+from kempnerforge.config.training import TrainConfig
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.loop import add_moe_losses
 
@@ -60,7 +71,10 @@ EVERY_FIELD = {
     "expert_ffn_multiplier": 0.5,
     "router_z_loss_weight": 0.001,
 }
-"""A value other than the default for every ``MoEConfig`` field."""
+"""A value other than the default for every ``MoEConfig`` field with a flat name."""
+
+NEVER_FLAT = {"type", "latent_dim"}
+"""The ``MoEConfig`` fields that never had a flat name."""
 
 FLAT_EVERY_FIELD = {flat: EVERY_FIELD[name] for flat, name in RENAMED.items()}
 
@@ -122,9 +136,10 @@ class TestNestedMoEConfig:
     """``[model.moe]`` and ``--model.moe.<field>`` set ``ModelConfig.moe``."""
 
     def test_a_nested_toml_table_sets_the_moe_fields(self, tmp_path):
-        path = _write(tmp_path, "nested.toml", {"model": SMALL, "model.moe": EVERY_FIELD})
+        table = {**EVERY_FIELD, "type": LATENT_MOE_TYPE, "latent_dim": 32}
+        path = _write(tmp_path, "nested.toml", {"model": SMALL, "model.moe": table})
         config, flat = _load(path, cli_args=[])
-        assert dataclasses.asdict(config.model.moe) == EVERY_FIELD
+        assert dataclasses.asdict(config.model.moe) == table
         assert config.model.is_moe
         assert flat == []
 
@@ -166,6 +181,173 @@ class TestNestedMoEConfig:
         assert config.is_moe is is_moe
 
 
+MOE = ["--model.moe.num_experts=4", "--model.moe.top_k=2"]
+
+NAMED = {
+    "type": ("moe", "MoE layer", CORE_MOE_TYPES),
+    "router": ("router", "router", CORE_ROUTERS),
+}
+"""Each ``MoEConfig`` field that names a component: its registry category, the component in
+the refusal, and the names core registers there."""
+
+
+def _unregistered(field: str, value: str) -> str:
+    """The refusal of ``value`` as ``model.moe.<field>``, at load and in ``validate``."""
+    category, what, core = NAMED[field]
+    return (
+        f"model.moe.{field} = {value!r} is not registered under {category!r}. Registered "
+        f"{category!r} names: {sorted({*core, *registry.list(category)})}. A plugin's {what} "
+        "is registered once the module that registers it is imported, as load_config does for "
+        "the modules listed in 'plugins'."
+    )
+
+
+class TestMoENames:
+    """``model.moe.type`` and ``model.moe.router`` name registered components, which
+    ``JobConfig`` checks on an MoE model when it is built and again in ``validate``."""
+
+    def test_type_defaults_to_the_core_layer(self):
+        assert ModelConfig().moe.type == CORE_MOE_TYPE
+        config, _ = _load(REPO_ROOT / "configs/train/debug_moe.toml", cli_args=[])
+        assert config.model.moe.type == CORE_MOE_TYPE
+
+    def test_a_registered_type_loads_from_the_command_line(self, isolated_registry):
+        isolated_registry.register("moe", "kf_cli_moe", registry.get("moe", CORE_MOE_TYPE))
+        config, flat = _load(cli_args=[*MOE, "--model.moe.type=kf_cli_moe"])
+        config.validate(world_size=1)
+        assert config.model.moe.type == "kf_cli_moe"
+        assert flat == []
+
+    @pytest.mark.parametrize("field", sorted(NAMED))
+    def test_an_unregistered_name_is_refused_when_the_config_loads(self, field):
+        with pytest.raises(ValueError) as excinfo:
+            load_config(cli_args=[*MOE, f"--model.moe.{field}=kf_missing"])
+        assert str(excinfo.value) == _unregistered(field, "kf_missing")
+
+    @pytest.mark.parametrize("field", sorted(NAMED))
+    def test_validate_refuses_a_name_changed_after_the_config_was_built(self, field):
+        config = load_config(cli_args=MOE)
+        setattr(config.model.moe, field, "kf_missing")
+        with pytest.raises(ValueError) as excinfo:
+            config.validate(world_size=1)
+        assert str(excinfo.value) == _unregistered(field, "kf_missing")
+
+    def test_a_dense_model_checks_neither_name(self):
+        config = load_config(cli_args=["--model.moe.type=kf_missing", "--model.moe.router=kf_x"])
+        config.validate(world_size=1)
+        assert (config.model.moe.type, config.model.moe.router) == ("kf_missing", "kf_x")
+
+    def test_core_names_pass_before_their_modules_register_them(self, monkeypatch):
+        """With nothing registered under ``moe`` or ``router``, as before core's model modules
+        are imported, core's names load and the refusals list them alone."""
+        monkeypatch.setitem(registry._stores, "moe", {})
+        monkeypatch.setitem(registry._stores, "router", {})
+        for router in CORE_ROUTERS:
+            args = [*MOE, f"--model.moe.type={CORE_MOE_TYPE}", f"--model.moe.router={router}"]
+            load_config(cli_args=args).validate(world_size=1)
+        latent = [*MOE, f"--model.moe.type={LATENT_MOE_TYPE}", "--model.moe.latent_dim=64"]
+        load_config(cli_args=latent).validate(world_size=1)
+        listed = r"Registered 'moe' names: \['latent', 'standard'\]\. "
+        with pytest.raises(ValueError, match=listed):
+            load_config(cli_args=[*MOE, "--model.moe.type=kf_missing"])
+        listed = r"Registered 'router' names: \['sigmoid_topk', 'softmax_topk'\]\. "
+        with pytest.raises(ValueError, match=listed):
+            load_config(cli_args=[*MOE, "--model.moe.router=kf_missing"])
+
+
+LATENT = {"num_experts": 4, "top_k": 2, "type": LATENT_MOE_TYPE}
+
+
+class TestLatentDim:
+    """``model.moe.latent_dim`` is the width a latent MoE layer's routed experts run at: that
+    type needs a positive multiple of 8 up to ``model.dim``, and every other type leaves it at
+    0. A dense model checks neither."""
+
+    def test_a_latent_layer_loads_with_its_width(self, tmp_path):
+        table = {**LATENT, "latent_dim": 16}
+        tables = {"model": SMALL, "model.moe": table, "train": {"seq_len": 32}}
+        path = _write(tmp_path, "latent.toml", tables)
+        config, flat = _load(path, cli_args=["--model.moe.latent_dim=32"])
+        config.validate(world_size=1)
+        assert (config.model.moe.type, config.model.moe.latent_dim) == (LATENT_MOE_TYPE, 32)
+        assert flat == []
+
+    @pytest.mark.parametrize("latent_dim", [0, -8, 1, 7, 12, 31])
+    def test_the_latent_type_needs_a_positive_multiple_of_8(self, tmp_path, latent_dim):
+        refusal = (
+            rf"^moe\.latent_dim must be a positive multiple of 8 with moe\.type = 'latent', got "
+            rf"{latent_dim}: it is the width the routed experts run at, at most model\.dim, and "
+            r"their grouped GEMMs take rows of a multiple of 16 bytes in bf16 and fp16\.$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            ModelConfig(**SMALL, moe={**LATENT, "latent_dim": latent_dim})
+        path = _write(tmp_path, "latent.toml", {"model": SMALL, "model.moe": LATENT})
+        with pytest.raises(ValueError, match=refusal):
+            load_config(path, cli_args=[f"--model.moe.latent_dim={latent_dim}"])
+
+    def test_the_width_runs_up_to_the_model_width(self, tmp_path):
+        assert ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 8}).moe.latent_dim == 8
+        assert ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 64}).moe.latent_dim == 64
+        refusal = (
+            r"^moe\.latent_dim \(72\) must be <= dim \(64\): the 'latent' MoE layer projects "
+            r"each routed token from dim down to latent_dim$"
+        )
+        with pytest.raises(ValueError, match=refusal):
+            ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 72})
+        path = _write(tmp_path, "latent.toml", {"model": SMALL, "model.moe": LATENT})
+        with pytest.raises(ValueError, match=refusal):
+            load_config(path, cli_args=["--model.moe.latent_dim=72"])
+
+    @pytest.mark.parametrize(
+        "field,value,refusal",
+        [
+            ("latent_dim", 0, r"^moe\.latent_dim must be a positive multiple of 8 "),
+            ("latent_dim", 12, r"^moe\.latent_dim must be a positive multiple of 8 "),
+            ("latent_dim", 72, r"^moe\.latent_dim \(72\) must be <= dim \(64\)"),
+            ("type", CORE_MOE_TYPE, r"^moe\.latent_dim = 32 is read only with moe\.type = "),
+        ],
+        ids=["no_width", "unaligned", "wider_than_the_model", "standard_type"],
+    )
+    def test_validate_rechecks_a_config_changed_after_it_was_built(self, field, value, refusal):
+        config = JobConfig(
+            model=ModelConfig(**SMALL, moe={**LATENT, "latent_dim": 32}),
+            train=TrainConfig(seq_len=32),
+        )
+        config.validate(world_size=1)
+        setattr(config.model.moe, field, value)
+        with pytest.raises(ValueError, match=refusal):
+            config.validate(world_size=1)
+
+    @pytest.mark.parametrize("moe_type", [CORE_MOE_TYPE, "kf_other_moe"])
+    def test_another_type_leaves_the_width_at_0(self, moe_type):
+        refusal = (
+            rf"^moe\.latent_dim = 16 is read only with moe\.type = 'latent', and moe\.type = "
+            rf"'{moe_type}'\. Set moe\.type = 'latent' to run the routed experts at that width, "
+            r"or leave moe\.latent_dim at 0\.$"
+        )
+        moe = {"num_experts": 4, "top_k": 2, "type": moe_type}
+        with pytest.raises(ValueError, match=refusal):
+            ModelConfig(**SMALL, moe={**moe, "latent_dim": 16})
+        with pytest.raises(ValueError, match=refusal):
+            load_config(
+                cli_args=[*MOE, f"--model.moe.type={moe_type}", "--model.moe.latent_dim=16"]
+            )
+        assert ModelConfig(**SMALL, moe=moe).moe.latent_dim == 0
+
+    @pytest.mark.parametrize(
+        "moe",
+        [
+            {"type": LATENT_MOE_TYPE},
+            {"latent_dim": 16},
+            {"type": LATENT_MOE_TYPE, "latent_dim": 72},
+        ],
+        ids=["latent_without_width", "width_without_latent", "wider_than_the_model"],
+    )
+    def test_a_dense_model_checks_neither(self, moe):
+        config = ModelConfig(**SMALL, moe=moe)
+        assert not config.is_moe
+
+
 class TestFlatMoEKeys:
     """The flat names still work, with a warning, and conflict with the nested ones."""
 
@@ -173,7 +355,9 @@ class TestFlatMoEKeys:
         from kempnerforge.config.model import FLAT_MOE_KEYS, MoEConfig
 
         assert FLAT_MOE_KEYS == RENAMED
-        assert set(RENAMED.values()) == {f.name for f in dataclasses.fields(MoEConfig)}
+        fields = {f.name for f in dataclasses.fields(MoEConfig)}
+        assert set(RENAMED.values()) == fields - NEVER_FLAT
+        assert fields > NEVER_FLAT
         assert not set(RENAMED) & {f.name for f in dataclasses.fields(ModelConfig)}
 
     def test_flat_toml_keys_load_with_one_warning(self, tmp_path):

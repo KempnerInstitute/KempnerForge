@@ -316,7 +316,10 @@ def apply_float8(
 
     Routed MoE experts are excluded because they use grouped GEMM
     (torch._grouped_mm), which bypasses Float8Linear.forward(). The shared expert
-    is a plain Linear call; the same name filter excludes it, by convention.
+    is a plain Linear call; the same name filter excludes it, by convention. A
+    latent MoE layer's ``latent_down`` and ``latent_up`` projections are excluded by
+    name too: the routed experts' inputs and outputs pass through them, so they stay
+    in the precision the experts run in.
 
     A Linear stays in high precision unless both dimensions of its weight on each
     rank are multiples of ``FP8_DIM_MULTIPLE`` (16), because torch._scaled_mm
@@ -384,6 +387,8 @@ def apply_float8(
         - Shared expert: a plain Linear call, excluded with the routed experts by convention
         - Router gate: small output dim (num_experts) often not divisible by 16,
           which torch._scaled_mm requires. Also not compute-bound.
+        - A latent MoE layer's latent_down and latent_up: they carry the routed experts'
+          inputs and outputs, kept in the experts' precision.
         - Any other Linear whose weight on a rank has a dimension not divisible by 16,
           which torch._scaled_mm rejects in its first call. Each is recorded by name,
           with layer indices collapsed to ``*``, and by shape, for the warning.
@@ -392,6 +397,8 @@ def apply_float8(
             return False
         counts["linear"] += 1
         if "experts" in fqn or "shared_expert" in fqn or "router" in fqn:
+            return False
+        if "latent_down" in fqn or "latent_up" in fqn:
             return False
         shape = [module.out_features, module.in_features]
         parts = [1, 1]
@@ -419,9 +426,10 @@ def apply_float8(
         raise ValueError(
             f"Float8 converted 0 of {counts['linear']} Linear layers, so "
             "train.compute_precision='fp8' would train entirely in high precision. Experts, "
-            "shared experts and routers are excluded by name, and torch._scaled_mm needs both "
-            f"dimensions of a weight on each rank divisible by {FP8_DIM_MULTIPLE}, which these "
-            f"are not: {kept or 'none'}. Make those dimensions multiples of "
+            "shared experts, routers and latent MoE projections are excluded by name, and "
+            "torch._scaled_mm needs both dimensions of a weight on each rank divisible by "
+            f"{FP8_DIM_MULTIPLE}, which these are not: {kept or 'none'}. Make those dimensions "
+            "multiples of "
             f"{FP8_DIM_MULTIPLE} (times distributed.tp for a dimension tensor parallelism "
             "splits), or train in bf16."
         )

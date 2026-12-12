@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import pytest
 import torch
@@ -19,7 +20,7 @@ from kempnerforge.metrics.mfu import (
     get_gpu_peak_tflops,
     vision_flops_per_image,
 )
-from kempnerforge.model.moe import MoEMLP
+from kempnerforge.model.moe import LatentMoEMLP, MoEMLP
 from kempnerforge.model.transformer import Transformer
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -163,6 +164,8 @@ def _built_flops_per_token(model: Transformer, seq_len: int) -> int:
             active += mlp.router.top_k * sum(p.numel() for p in mlp.experts[0].parameters())
             if mlp.shared_expert is not None:
                 active += sum(p.numel() for p in mlp.shared_expert.parameters())
+            if isinstance(mlp, LatentMoEMLP):
+                active += mlp.latent_down.weight.numel() + mlp.latent_up.weight.numel()
         else:
             active += sum(p.numel() for p in mlp.parameters())
     return 6 * active + 12 * config.n_layers * config.n_heads * config.head_dim * seq_len
@@ -238,6 +241,81 @@ class TestEstimatesCountTheBuiltMLP:
         assert estimate_model_flops_per_token(config, seq_len=64) == _built_flops_per_token(
             model, 64
         )
+
+
+class TestLatentEstimates:
+    """With ``moe.latent_dim`` both estimates count the routed experts at the latent width
+    and the two ``dim x latent_dim`` projections of each MoE layer, as the model builds them."""
+
+    @staticmethod
+    def _config(latent_dim: int, activation: str = "silu", **settings) -> ModelConfig:
+        experts = MoEConfig(
+            num_experts=4, top_k=2, type="latent", latent_dim=latent_dim, **settings
+        )
+        return ModelConfig(
+            dim=64,
+            n_layers=4,
+            n_heads=4,
+            vocab_size=256,
+            max_seq_len=64,
+            activation=activation,
+            moe=experts,
+        )
+
+    _CASES = pytest.mark.parametrize(
+        "latent_dim,settings",
+        [
+            (16, {}),
+            (64, {}),
+            (32, {"shared_experts": 2, "frequency": 2}),
+            (32, {"activation": "gelu", "expert_ffn_multiplier": 0.5}),
+            (32, {"packed_experts": True}),
+        ],
+        ids=["narrow", "full_width", "shared_every_other_layer", "gelu_fine_grained", "packed"],
+    )
+
+    @_CASES
+    def test_flops_match_the_built_model(self, latent_dim, settings):
+        config = self._config(latent_dim, **settings)
+        unpacked = replace(config, moe=replace(config.moe, packed_experts=False))
+        model = Transformer(unpacked)
+        assert estimate_model_flops_per_token(config, seq_len=64) == _built_flops_per_token(
+            model, 64
+        )
+
+    @_CASES
+    def test_num_params_estimate_matches_the_built_model(self, latent_dim, settings):
+        config = self._config(latent_dim, **settings)
+        model = Transformer(config)
+        assert sum(p.numel() for p in model.parameters()) == config.num_params_estimate
+
+    def test_the_paper_recipes_at_its_16b_ablation_shape(self):
+        """At ``dim`` 2048 with 27 MoE layers of 64 experts, top-6, 2 shared and expert width
+        1408, both recipes run 256 experts at ``latent_dim`` 512: four times the experts, each
+        a quarter the size, so as many expert weights. The efficiency recipe keeps top-6 and
+        runs a quarter of the routed FLOPs; the accuracy recipe takes top-24 and runs the
+        same. Each adds the two projections, and a router four times as wide."""
+        shape = dict(dim=2048, n_layers=27, n_heads=16, vocab_size=32000, ffn_hidden_dim=1408)
+        standard = ModelConfig(**shape, moe=MoEConfig(num_experts=64, top_k=6, shared_experts=2))
+
+        def latent(top_k: int) -> ModelConfig:
+            moe = MoEConfig(
+                num_experts=256, top_k=top_k, shared_experts=2, type="latent", latent_dim=512
+            )
+            return ModelConfig(**shape, moe=moe)
+
+        routed = 6 * 3 * 2048 * 1408
+        projections = 2 * 2048 * 512
+        efficiency, accuracy = latent(6), latent(24)
+        flops = estimate_model_flops_per_token
+        assert flops(standard, 4096) - flops(efficiency, 4096) == 6 * 27 * (
+            routed - routed // 4 - projections
+        )
+        assert flops(accuracy, 4096) - flops(standard, 4096) == 6 * 27 * projections
+        router = 2048 * (256 - 64)
+        added = 27 * (projections + router)
+        assert efficiency.num_params_estimate - standard.num_params_estimate == added
+        assert accuracy.num_params_estimate == efficiency.num_params_estimate
 
 
 class TestMFUDecoupledHeadDim:

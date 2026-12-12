@@ -30,7 +30,7 @@ from kempnerforge.config.schema import ModelConfig, MoEConfig
 from kempnerforge.config.vision import VisionEncoderConfig
 from kempnerforge.config.vlm import MoMaConfig, MoTConfig, VLMConfig
 from kempnerforge.distributed.parallel import build_parallel_model
-from kempnerforge.model.moe import MoEMLP
+from kempnerforge.model.moe import LatentMoEMLP, MoEMLP
 from kempnerforge.model.mot import MoTAttention, MoTBlock, mot_warm_start_from_text_stack
 from kempnerforge.model.position import apply_rope, precompute_rope_frequencies
 from kempnerforge.model.router import SigmoidTopKRouter
@@ -765,3 +765,58 @@ class TestMoTMoEAccessors:
         assert transformer.get_moe_router_z_loss().item() == 0.0
         assert transformer.get_expert_counts() == {}
         assert transformer.get_mot_expert_counts() == {}
+
+
+class TestMoTLatentMoE:
+    """With ``moe.type = "latent"`` each modality of a MoT MoE layer builds its own latent
+    MoE layer, and a training step reaches its projections and experts."""
+
+    def test_each_modality_trains_its_own_latent_layer(self):
+        """Every weight of every latent layer gets a gradient. The output head reads only the
+        text positions, so the last MoE layer's image stream never reaches the loss and its
+        gradients are zero; every other latent layer's are not."""
+        torch.manual_seed(0)
+        cfg = ModelConfig(
+            dim=64,
+            n_layers=4,
+            n_heads=4,
+            vocab_size=256,
+            max_seq_len=128,
+            ffn_hidden_dim=128,
+            moe=MoEConfig(num_experts=4, top_k=2, frequency=2, type="latent", latent_dim=32),
+        )
+        wrapper = build_parallel_model(
+            cfg,
+            torch.device("cpu"),
+            None,
+            vision_config=VisionEncoderConfig(type="random", feature_dim=96, num_tokens=8),
+            adapter_config=AdapterConfig(),
+            vlm_config=MoTConfig(max_text_len=32),
+            param_dtype=torch.float32,
+        )
+        ids = torch.randint(0, 256, (2, 16))
+        logits, _ = wrapper(torch.randn(2, 3, 32, 32), ids, ids)
+        transformer = inner_transformer(wrapper)
+        (logits.float().pow(2).mean() + transformer.get_moe_aux_loss()).backward()
+        layers = _modality_routers(transformer)
+        assert sorted((idx, modality) for idx, modality, _ in layers) == [
+            (1, "image"),
+            (1, "text"),
+            (3, "image"),
+            (3, "text"),
+        ]
+        for idx, modality, mlp in layers:
+            assert isinstance(mlp, LatentMoEMLP)
+            assert mlp.experts[0].gate_proj.weight.shape == (cfg.computed_expert_ffn_hidden_dim, 32)
+            trained = {
+                "latent_down": [mlp.latent_down.weight],
+                "latent_up": [mlp.latent_up.weight],
+                "experts": list(mlp.experts.parameters()),
+            }
+            for name, params in trained.items():
+                grads = [p.grad for p in params]
+                assert all(g is not None for g in grads), f"layer {idx} {modality} {name}"
+                reached = sum(g.abs().sum() for g in grads) > 0
+                assert reached == ((idx, modality) != (3, "image")), (
+                    f"layer {idx} {modality} {name}"
+                )

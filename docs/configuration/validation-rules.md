@@ -108,6 +108,15 @@ File:
   - `moe.expert_ffn_multiplier > 0`
   - `moe.shared_experts ≥ 0`
   - `moe.router_z_loss_weight ≥ 0`
+  - `moe.latent_dim` a positive multiple of 8 with `moe.type = "latent"`,
+    since the routed experts' grouped GEMMs take rows of a multiple of 16
+    bytes in bf16 and fp16, and `moe.latent_dim = 0` with any other
+    `moe.type`: that error names `moe.type = "latent"`, the only type that
+    reads the width (see [LatentMoE](../moe/latent-moe.md))
+- With `moe.num_experts > 0`, `moe.latent_dim ≤ dim`: the latent MoE layer
+  projects each routed token from `dim` down to `latent_dim`. `JobConfig`
+  checks the `latent_dim` rules again with the MoE names (see
+  [MoE type and router](#moe-type-and-router)).
 
 ### `TrainConfig`
 
@@ -409,6 +418,10 @@ built, after the per-dataclass checks, and `JobConfig.validate` runs again:
   [`ModelConfig`](#modelconfig)).
 - `model.model_type` must name a registered model, and the built-in one
   on a VLM or pipeline-parallel run (see [Model type](#model-type)).
+- On an MoE model, `model.moe.type` and `model.moe.router` must name a
+  registered MoE layer and router, and a MoMa run takes no
+  `model.moe.type` but the built-in one (see
+  [MoE type and router](#moe-type-and-router)).
 - `model.sliding_window` is refused with `[vlm]` (see
   [Sliding window](#sliding-window)).
 
@@ -437,6 +450,32 @@ refuse such a `model_type` too, for a caller that builds a model from a
 config changed in code: `build_parallel_model` with a VLM config,
 `build_vlm_wrapper` and `PipelineStageModule` (`build_stage_module`) raise
 a `ValueError` before they build anything.
+
+### MoE type and router
+
+```
+model.moe.num_experts > 0 && model.moe.type not registered under "moe"         →  ValueError
+model.moe.num_experts > 0 && model.moe.router not registered under "router"    →  ValueError
+model.moe.num_experts > 0 && model.moe.latent_dim does not fit model.moe.type   →  ValueError
+vlm.arch = "moma" && model.moe.type != "standard"                               →  ValueError
+```
+
+These checks run with the model-type checks: when `JobConfig` is built,
+after `load_config` imports the modules in `plugins`, and again in
+`validate`. Core's `"standard"` and `"latent"` layers and its
+`"softmax_topk"` and `"sigmoid_topk"` routers pass whatever was imported;
+any other name must be registered, and the error lists the registered names. A dense model
+(`model.moe.num_experts = 0`) checks neither name, as `MoEConfig` checks
+none of its fields then. A run would otherwise fail on the name only when
+it builds the model, after the process group is up. The `latent_dim` rules
+are `MoEConfig`'s and `ModelConfig`'s (see [`MoEConfig`](#modelconfig));
+`validate` runs them again for a config changed after it was built.
+
+MoMa builds its expert-choice experts from `vlm.moma_experts_per_modality`
+and never looks `model.moe.type` up, so another type would name a layer
+the run does not train. The error names the setting and the arch: set
+`model.moe.type = "standard"`, or train the named layer under another
+`vlm.arch` with `model.moe.num_experts > 0`.
 
 ### Sliding window
 
@@ -881,28 +920,41 @@ When `distributed.ep > 1`:
 ### MoE width in bf16
 
 ```
-model.builds_core_moe_layers && train.param_dtype == bfloat16 && model.dim % 8 != 0  →  ValueError
+model.moe.type == "standard" && model.builds_core_moe_layers
+  && train.param_dtype == bfloat16 && model.dim % 8 != 0  →  ValueError
 ```
 
 In bf16 and fp16 the routed experts of core's MoE layers multiply through
 `torch._grouped_mm`, which needs every row of a bf16 or fp16 operand to
 span a multiple of 16 bytes, so every width the experts multiply at must
 be a multiple of 8 (`GROUPED_MM_DIM_MULTIPLE` in
-`kempnerforge/config/model.py`). Tokens enter and leave the experts
-`model.dim` wide, and their hidden width, `computed_expert_ffn_hidden_dim`,
-is a multiple of 16, so `model.dim` is the one width a config can get
-wrong. With any other `dim` the run would fail at its first forward, with
+`kempnerforge/config/model.py`). In a `"standard"` MoE layer tokens enter
+and leave the experts `model.dim` wide, and their hidden width,
+`computed_expert_ffn_hidden_dim`, is a multiple of 16, so `model.dim` is
+the one width a config can get wrong. With any other `dim` the run would
+fail at its first forward, with
 `RuntimeError: strides should be multiple of 16 bytes` (under
 `torch.compile`, a stride error while tracing), on any mesh: FSDP2,
 tensor and expert parallelism alike.
 
+The rule checks `model.moe.type = "standard"` alone. A `"latent"` layer's
+routed experts multiply at `model.moe.latent_dim`, which must already be
+a positive multiple of 8 (see
+[LatentMoE § Config fields](../moe/latent-moe.md#config-fields)), while
+its router, its `latent_down` and `latent_up` projections and its shared
+experts are dense layers at `model.dim`, which take any width, so a
+latent model passes at any `model.dim`. An MoE type a plugin registers
+builds its own layer, whose widths core does not know, and is not
+checked either.
+
 `model.builds_core_moe_layers` holds when `model.model_type` is core's
-Transformer (which every VLM run builds) and `model.moe.num_experts > 0`
-gives it at least one MoE layer: every `model.moe.frequency`-th layer is
-one, so there is one when `model.n_layers >= model.moe.frequency`. A
-model a plugin registers under another `model_type` builds its own
-layers and is not checked, nor is a dense model or one whose
-`moe.frequency` exceeds `n_layers`. `train.param_dtype` is bf16 for
+Transformer (which every VLM run builds), `model.moe.type` is
+`"standard"` and `model.moe.num_experts > 0` gives it at least one MoE
+layer: every `model.moe.frequency`-th layer is one, so there is one when
+`model.n_layers >= model.moe.frequency`. A model a plugin registers under
+another `model_type` builds its own layers and is not checked, nor is a
+dense model or one whose `moe.frequency` exceeds `n_layers`.
+`train.param_dtype` is bf16 for
 `compute_precision = "bf16"` and `"fp8"`, whose `model.dim` the
 [FP8 geometry](#fp8-geometry) rule already holds to a multiple of 16;
 with `"fp32"` the experts run one at a time and any `dim` passes. The
