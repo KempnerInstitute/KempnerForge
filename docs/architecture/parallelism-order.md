@@ -181,7 +181,6 @@ that exercises the new mode in combination with the adjacent ones.
 | AC after FSDP | FSDP bucket boundaries break; reduce-scatter misfires |
 | Float8 after FSDP | FSDP cannot all-gather in float8; comms revert to bf16 |
 | Float8 after TP | The converted modules lose the TP hooks, and with the float8 all-gather on their sharded weights end up inside torchao's float8 weight tensor; the model builds, and its first forward fails, for example with `aten.mm.default got mixed torch.Tensor and DTensor` |
-| FP8 + TP + PP | Rejected at config validation until FP8 with TP is tested on pipeline stages |
 | MoE+EP with per-block FSDP wrap | Backward deadlock between EP all-to-all and FSDP reduce-scatter |
 | MoE + Pipeline Parallelism | Rejected at config validation — data-dependent routing is incompatible with static stage splitting |
 

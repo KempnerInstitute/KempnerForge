@@ -144,13 +144,12 @@ edit `apply_float8` directly.
 
 Three separate constraints:
 
-- **FP8 + TP**: Fine, except on pipeline stages. The build converts to
-  float8 before the TP plan, which gives the attention projections
-  torchao's float8 styles; an MoE block's experts get no TP plan, so they
-  stay whole and in bf16 on every TP rank. MoE runs without
-  SequenceParallel, so the output head stays whole too and converts if
-  its dimensions are multiples of 16. The FSDP2 float8 all-gather stays
-  off under TP. See
+- **FP8 + TP**: Fine. The build converts to float8 before the TP plan,
+  which gives the attention projections torchao's float8 styles; an MoE
+  block's experts get no TP plan, so they stay whole and in bf16 on every
+  TP rank. MoE runs without SequenceParallel, so the output head stays
+  whole too and converts if its dimensions are multiples of 16. The FSDP2
+  float8 all-gather stays off under TP. See
   [FP8 § Under tensor parallelism](../distributed/fp8.md#under-tensor-parallelism).
 - **FP8 + EP**: Fine. Experts are excluded from FP8, so EP — which
   operates on experts — is orthogonal to the conversion.
@@ -168,5 +167,3 @@ Three separate constraints:
   — the grouped-GEMM path that bypasses `Float8Linear`.
 - [Parallelism order § Float8 first](../architecture/parallelism-order.md):
   where FP8 conversion sits in the apply sequence.
-- [Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp):
-  the config check that refuses FP8 with TP on pipeline stages.

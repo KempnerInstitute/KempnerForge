@@ -114,7 +114,11 @@ because the FP8 weight gradient multiplies over the micro-batch's
 tokens. If a model passes both checks and still converts no `Linear`,
 for example `dim = 64` with `n_heads = 4`, `head_dim_override = 10`,
 `ffn_hidden_dim = 200` and `vocab_size = 50257`, `apply_float8` raises
-a `ValueError` rather than let an FP8 run train entirely in bf16. A
+a `ValueError` rather than let an FP8 run train entirely in bf16. Under
+pipeline parallelism `apply_float8` converts each stage alone, so each
+stage must convert some `Linear`, and config validation refuses a
+pipeline with a stage that would not (see
+[Validation rules § FP8 pipeline stages](../configuration/validation-rules.md#fp8-pipeline-stages)). A
 packed VLM run (`data.pack_sequences = true`) is refused with FP8 when
 `JobConfig` is built, because its head's token count changes from
 batch to batch.
@@ -174,9 +178,32 @@ called before each step, the two matched to within 1e-6, and without
 TP the float8 all-gather matched exactly. Calling it in the training
 loop would let the all-gather run under TP.
 
-Config validation refuses FP8 with tensor parallelism on pipeline
-stages, which has not been tested; FP8 with either alone passes (see
-[Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp)).
+Pipeline stages follow the same order: with `distributed.pp > 1`,
+`build_model` converts each stage to float8 on the meta device, with the
+TP degree, before `apply_tensor_parallel` (see
+[Pipeline parallelism § Application order with PP](pipeline-parallelism.md#application-order-with-pp)).
+A stage runs TP without SequenceParallel, so its activations stay
+replicated between blocks, and its output head stays whole on every TP
+rank, in float8 when both of its dimensions are multiples of 16. Each
+stage must convert some `Linear`: config validation builds the stages on
+the meta device and refuses a geometry in which one would keep all of
+its projections in bf16 (see
+[Validation rules § FP8 pipeline stages](../configuration/validation-rules.md#fp8-pipeline-stages)).
+
+On gloo CPU ranks, computing in fp32 with oneDNN off, a pipeline of two
+such stages (`pp = 2, tp = 2`, and `pp = 2, dp_shard = 2, tp = 2` with
+full activation checkpointing) trains exactly as the same model does at
+`pp = 1` with TP and SequenceParallel off: the same loss at every step,
+for each of model seeds 0 to 39, on AMD EPYC 9374F, Intel Xeon 8480CL
+and Intel Xeon 8268 CPUs. The CPU test checks that, and nothing against
+the unsharded float8 model, which no tolerance fits: TP sums a
+row-parallel projection's partial products in another order than one
+GEMM, which can round a later float8 cast to its neighboring value, and
+each AdamW step and cast grows that. Over model seeds 0 to 299 on those
+CPUs, the first losses equal the unsharded model's for about nine seeds
+in ten and are up to 2.6e-4 apart for the others, and later steps drift
+apart, up to 1.6e-2 within three steps, depending on the seed and the
+CPU.
 
 ## Application order
 
@@ -293,5 +320,5 @@ different `compute_precision` to transition phases.
   styles the TP plan gives converted projections.
 - [Parallelism order](../architecture/parallelism-order.md) (see
   **Float8 first**): why FP8 runs before TP.
-- [Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp):
-  the config-level check that refuses FP8 with TP on pipeline stages.
+- [Pipeline parallelism § Application order with PP](pipeline-parallelism.md#application-order-with-pp):
+  where a stage converts to float8, with and without TP.

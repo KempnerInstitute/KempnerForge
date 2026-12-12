@@ -322,6 +322,60 @@ class JobConfig:
                 f"the named model {instead}."
             )
 
+    def _check_fp8_pipeline_stages(self) -> None:
+        """Refuse an FP8 pipeline in which a stage would convert none of its Linears.
+
+        Each stage is built on the meta device as ``build_model`` builds it, and
+        ``float8_linear_counts`` runs the build's float8 filter on it with the TP degree: a
+        stage runs tensor parallelism without sequence parallelism, so its attention and MLP
+        projections split across the TP ranks and the last stage's output head stays whole.
+        ``apply_float8`` refuses a stage that would convert no Linear, but only at build, once
+        the process groups exist, and only that stage's ranks would get its reason:
+        ``build_model`` fails the other ranks with an error that names those ranks alone.
+        Here every rank gets the reason first. Building the stages logs nothing.
+
+        Raises:
+            ValueError: A stage would keep every Linear in high precision; the message names
+                the stage, its blocks and the dimensions that keep them there.
+        """
+        import logging
+
+        import torch
+
+        from kempnerforge.distributed.parallel import float8_linear_counts
+        from kempnerforge.distributed.pipeline_parallel import (
+            build_stage_module,
+            compute_layer_assignment,
+        )
+
+        pp, tp = self.distributed.pp, self.distributed.tp
+        stage_logger = logging.getLogger("kempnerforge.distributed.pipeline_parallel")
+        level = stage_logger.level
+        stage_logger.setLevel(logging.WARNING)
+        try:
+            ranges = compute_layer_assignment(self.model.n_layers, pp)
+            for stage_id, (start, end) in enumerate(ranges):
+                with torch.device("meta"):
+                    stage = build_stage_module(self.model, stage_id, pp)
+                converted, total, kept = float8_linear_counts(stage, tp=tp)
+                if not total or converted:
+                    continue
+                blocks = f"block {start}" if end - start == 1 else f"blocks {start} to {end - 1}"
+                head = " and the output head" if stage_id == pp - 1 else ""
+                degrees = f"distributed.pp={pp}" + (f", distributed.tp={tp}" if tp > 1 else "")
+                raise ValueError(
+                    f"train.compute_precision='fp8' with pipeline parallelism ({degrees}) needs "
+                    f"every stage to run some Linear in FP8, but stage {stage_id} ({blocks}{head}) "
+                    f"would keep all {total} of its Linear layers in high precision: "
+                    "torch._scaled_mm needs both dimensions of a Linear's weight on each rank "
+                    f"divisible by {FP8_DIM_MULTIPLE}, and these are not: {kept}. The build "
+                    "would refuse that stage on its ranks and stop the run. Make those "
+                    f"dimensions multiples of {FP8_DIM_MULTIPLE} (times distributed.tp for a "
+                    "dimension tensor parallelism splits), or train in bf16."
+                )
+        finally:
+            stage_logger.setLevel(level)
+
     def _check_moe_names(self) -> None:
         """Refuse a ``model.moe.type`` or ``model.moe.router`` the run could not build.
 
@@ -450,9 +504,10 @@ class JobConfig:
         ``training=False`` is for a job that computes no gradient and builds the whole model
         on every rank, with no pipeline stages (``scripts/eval.py``). It skips the checks that
         concern only a training run, such as a bf16 gradient reduce without a data-parallel
-        mesh, and checks that tp divides ``train.seq_len`` under sequence parallelism whatever
-        ``distributed.pp`` is; a training run checks that only at ``distributed.pp = 1``,
-        since its pipeline stages run without sequence parallelism.
+        mesh, or an FP8 pipeline stage that would convert no Linear
+        (``_check_fp8_pipeline_stages``), and checks that tp divides ``train.seq_len`` under
+        sequence parallelism whatever ``distributed.pp`` is; a training run checks that only at
+        ``distributed.pp = 1``, since its pipeline stages run without sequence parallelism.
         """
         self.distributed.validate_world_size(world_size)
         self._check_model_type()
@@ -774,14 +829,6 @@ class JobConfig:
                         "model.moe.expert_ffn_multiplier, rounded to a multiple of 16."
                     )
 
-        if self.train.is_fp8 and self.distributed.tp > 1 and self.distributed.pp > 1:
-            raise ValueError(
-                "train.compute_precision='fp8' with tensor parallelism is not supported with "
-                f"pipeline parallelism yet (distributed.tp={self.distributed.tp}, "
-                f"distributed.pp={self.distributed.pp}): torchao's float8 tensor-parallel "
-                "styles have not been tested on pipeline stages. Set distributed.pp = 1 or "
-                "distributed.tp = 1, or train in bf16."
-            )
         if self.train.is_fp8 and self.model.dim % FP8_DIM_MULTIPLE:
             raise ValueError(
                 f"train.compute_precision='fp8' needs model.dim divisible by {FP8_DIM_MULTIPLE} "
@@ -896,6 +943,9 @@ class JobConfig:
                         "(modality_ids-based scatter/gather + expert-choice top-k cause "
                         "graph breaks). Set compile_model=false for MoMa models."
                     )
+
+        if training and self.train.is_fp8 and self.distributed.pp > 1:
+            self._check_fp8_pipeline_stages()
 
         if self.model.builds_core_moe_layers:
             self.model.check_grouped_mm_dims(

@@ -806,20 +806,6 @@ bf16 run fails on every rank in its first forward, and an FP8 run fails
 only on the ranks whose slice is short while the others wait in a
 collective.
 
-### FP8 + TP + PP
-
-```
-train.is_fp8 && distributed.tp > 1 && distributed.pp > 1  →  ValueError
-```
-
-FP8 trains with tensor parallelism: the build converts the model to
-float8 before the TP plan, which gives each converted projection
-torchao's float8 styles (see
-[Tensor parallelism § FP8](../distributed/tensor-parallelism.md#fp8)).
-Pipeline stages with both have not been tested, so the combination is
-refused; FP8 with PP alone, or with TP alone, passes. The error names
-both degrees, such as `(distributed.tp=4, distributed.pp=2)`.
-
 ### FP8 geometry
 
 ```
@@ -854,6 +840,34 @@ packed VLM run (`data.pack_sequences = true`) is refused with FP8 when
 batch's text tokens, a count that changes from batch to batch. With
 `data.hf_streaming`, the last batch of each pass over the stream can be
 short, so keep `train.seq_len` itself a multiple of 16 there.
+
+### FP8 pipeline stages
+
+```
+training && train.is_fp8 && distributed.pp > 1 && some stage converts no Linear  →  ValueError
+```
+
+`apply_float8` refuses a model none of whose `Linear`s converts, and under
+pipeline parallelism it runs on each stage alone: a stage that holds only
+blocks whose projections all stay in bf16 would raise at build, on its
+own ranks, while the last stage, whose output head converts, builds.
+`build_model` then stops the other ranks too, with an error that names
+the ranks that failed but not the reason, which only those ranks log (see
+[Pipeline parallelism § Application order with PP](../distributed/pipeline-parallelism.md#application-order-with-pp)).
+So `validate` builds each stage on the meta device first, as
+`build_model` builds it, and runs `apply_float8`'s filter on it with the
+TP degree (`float8_linear_counts`), and every rank gets the reason before
+any process group exists. A stage runs tensor parallelism without
+sequence parallelism, so its attention and MLP projections split across
+the TP ranks, and the output head stays whole on the last stage. For
+example the debug model with `dim = 48`, 6 heads, 6 KV heads and
+`ffn_hidden_dim = 40` at `tp = 2, pp = 2` is refused: every projection's
+shard on a rank has a dimension of 20 or 24. At `pp = 1` the same model
+trains, since its output head converts. The error names the first such
+stage, its blocks and each `Linear` it would keep, with its shape on a
+rank; the blocks of a model share one geometry, so that is stage 0.
+`validate(training=False)` skips the check: `scripts/eval.py` builds the
+whole model. Any other `train.compute_precision` skips it too.
 
 ### MoE + PP
 
