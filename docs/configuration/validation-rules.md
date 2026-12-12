@@ -813,7 +813,7 @@ pipeline parallelism it runs on each stage alone: a stage that holds only
 blocks whose projections all stay in bf16 would raise at build, on its
 own ranks, while the last stage, whose output head converts, builds.
 `build_model` then stops the other ranks too, with an error that names
-the ranks that failed and not the reason (see
+the ranks that failed but not the reason, which only those ranks log (see
 [Pipeline parallelism § Application order with PP](../distributed/pipeline-parallelism.md#application-order-with-pp)).
 So `validate` builds each stage on the meta device first, as
 `build_model` builds it, and runs `apply_float8`'s filter on it with the

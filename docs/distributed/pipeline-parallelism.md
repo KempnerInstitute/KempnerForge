@@ -76,6 +76,7 @@ apply_tensor_parallel(model, device_mesh)
 apply_ac(model, tc.activation_checkpointing)
 apply_fsdp2(model, device_mesh, mp_policy=mp_policy)
 model.to_empty(device=device)
+agree_across_ranks(error, "Pipeline stage build", device=device)
 model.init_weights_and_freqs()
 
 # PP without TP
@@ -85,6 +86,7 @@ if tc.is_fp8:
     apply_float8(model)
 apply_ac(model, tc.activation_checkpointing)
 apply_fsdp2(model, device_mesh, mp_policy=mp_policy)
+agree_across_ranks(error, "Pipeline stage build", device=device)
 ```
 
 With FP8, a stage under TP converts to float8 before its TP plan, with
@@ -99,10 +101,16 @@ Every stage must convert some `Linear`, which config validation checks
 Every rank agrees on its stage's build before any goes on
 (`agree_across_ranks`): a stage whose build raises, on its own ranks,
 makes every other rank raise a `RuntimeError` naming them, instead of
-leaving them to wait for it in the schedule. The agreement is one
-all-reduce over the default process group, of a flag per rank on the
-rank's device, in every pipeline build, with or without FP8; a build
-without pipeline stages runs none.
+leaving them to wait for it in the schedule; a rank whose build raised
+logs its error before the agreement. The agreement is one all-reduce
+over the default process group, of a flag per rank on the rank's
+device, in every pipeline build, with or without FP8; a build without
+pipeline stages runs none. Under TP, no step of the stage build before
+the agreement communicates: the stage is built on the meta device and
+then given storage, and its weights are initialized only after the
+agreement, since on a CUDA mesh DTensor's first random op broadcasts
+rank 0's RNG state over the default process group, which a rank whose
+build had raised would not join.
 
 With `train.compile_model` (the default), `build_model` then compiles
 the stage in place with `model.compile()`, so it stays the FSDP2 module

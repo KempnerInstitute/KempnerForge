@@ -1227,18 +1227,18 @@ class TestFloat8TensorParallelPipeline:
     def test_trains_as_the_same_model_without_pipeline_stages(self, layout, ac, seed):
         spawn(_check_tp_pipeline, math.prod(PP_TP_LAYOUTS[layout]), layout, ac, seed)
 
-    @pytest.mark.timeout(360)
+    @pytest.mark.timeout(370)
     def test_a_stage_that_converts_no_linear_fails_the_build_on_every_rank(self, tmp_path):
         """``build_model`` without ``JobConfig.validate``: stage 0's one block has no Linear
         whose shard on a TP rank divides by 16, so ``apply_float8`` refuses it, while stage 1
         converts its output head and builds. Every rank agrees on the stage build, so stage 1's
         ranks raise too instead of waiting for stage 0 in the schedule. The ranks get 240 s to
-        start, 60 s to build and 60 s to exit; the 360 s timeout covers all three and the 5 s
+        start, 60 s to build and 60 s to exit; the 370 s timeout covers all three and the 5 s
         grace period for stopping them."""
         outcomes = run_to_outcomes(
-            _build_a_stage_that_converts_no_linear,
+            _build_failing_pipeline_stages,
             4,
-            (),
+            (40, False, False),
             tmp_path / "outcomes",
             part="the pipeline stage build",
             part_s=60,
@@ -1252,13 +1252,94 @@ class TestFloat8TensorParallelPipeline:
                 "RuntimeError: Pipeline stage build failed on ranks [0, 1]"
             ), outcomes[rank]
 
+    @pytest.mark.timeout(370)
+    @pytest.mark.parametrize(
+        ("ffn_hidden_dim", "oom_last", "failed", "reason"),
+        [
+            pytest.param(
+                40,
+                False,
+                [0, 1],
+                "ValueError: Float8 converted 0 of 7 Linear layers",
+                id="first-stage-fp8-refusal",
+            ),
+            pytest.param(
+                64,
+                True,
+                [2, 3],
+                "OutOfMemoryError: the last stage ran out of memory",
+                id="last-stage-out-of-memory",
+            ),
+        ],
+    )
+    def test_a_failed_stage_build_is_agreed_on_before_the_weights_are_initialized(
+        self, tmp_path, ffn_hidden_dim, oom_last, failed, reason
+    ):
+        """As on a CUDA mesh, where DTensor's first random op broadcasts rank 0's RNG state
+        over the default group, initializing a stage's weights first broadcasts 16 bytes from
+        rank 0. One stage's build raises: stage 0's ``apply_float8`` refusal, or the last
+        stage running out of memory as it gets its storage. The other stage's ranks must reach
+        the agreement, not that broadcast, so every rank raises instead of waiting in a
+        collective the others never join. The ranks get 240 s to start, 60 s to build and
+        60 s to exit; the 370 s timeout covers all three and the 5 s grace period for stopping
+        them."""
+        outcomes = run_to_outcomes(
+            _build_failing_pipeline_stages,
+            4,
+            (ffn_hidden_dim, True, oom_last),
+            tmp_path / "outcomes",
+            part="the pipeline stage build",
+            part_s=60,
+        )
+        for rank in failed:
+            assert outcomes[rank].startswith(reason), outcomes[rank]
+        for rank in sorted(set(range(4)) - set(failed)):
+            assert outcomes[rank] == (
+                f"RuntimeError: Pipeline stage build failed on ranks {failed}"
+            ), outcomes[rank]
 
-def _build_a_stage_that_converts_no_linear(rank: int, world: int, port: int, out_dir: str) -> None:
+
+def _build_failing_pipeline_stages(
+    rank: int,
+    world: int,
+    port: int,
+    ffn_hidden_dim: int,
+    rng_sync: bool,
+    oom_last: bool,
+    out_dir: str,
+) -> None:
+    """Build this rank's float8 stage of ``pp = 2 x tp = 2`` with ``build_model``, without
+    ``JobConfig.validate``, and write the outcome.
+
+    With ``rng_sync``, a stage's ``init_weights_and_freqs`` first broadcasts 16 bytes from
+    rank 0 over the default group, as DTensor's RNG tracker does on a CUDA mesh. With
+    ``oom_last``, the last stage raises ``torch.OutOfMemoryError`` as it gets its storage.
+    """
+    import torch.distributed as dist
+
     from kempnerforge.config.schema import DistributedConfig, JobConfig
+    from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
     from kempnerforge.training.entry import build_model
 
+    if rng_sync:
+        initialize = PipelineStageModule.init_weights_and_freqs
+
+        def broadcast_then_initialize(self) -> None:
+            dist.broadcast(torch.zeros(16, dtype=torch.uint8), 0)
+            initialize(self)
+
+        PipelineStageModule.init_weights_and_freqs = broadcast_then_initialize
+    if oom_last:
+        to_empty = PipelineStageModule.to_empty
+
+        def to_empty_short_of_memory(self, *, device, recurse=True):
+            if self.is_last:
+                raise torch.OutOfMemoryError("the last stage ran out of memory")
+            return to_empty(self, device=device, recurse=recurse)
+
+        PipelineStageModule.to_empty = to_empty_short_of_memory
     config = JobConfig(
-        model=_tp_config(dim=48, n_heads=6, n_kv_heads=6, ffn_hidden_dim=40),
+        model=_tp_config(dim=48, n_heads=6, n_kv_heads=6, ffn_hidden_dim=ffn_hidden_dim),
         train=TrainConfig(
             compute_precision="fp8",
             batch_size=1,

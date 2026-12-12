@@ -1239,7 +1239,8 @@
         "tests/unit/test_slurm_scripts.py",
         "tests/unit/test_shutdown_timeout.py::TestResolveShutdownTimeouts",
         "tests/unit/test_train_entry.py::TestADataPipelineErrorFailsEveryRank",
-        "tests/unit/test_fp8.py::TestFloat8TensorParallelPipeline"
+        "tests/unit/test_fp8.py::TestFloat8TensorParallelPipeline",
+        "tests/unit/test_train_entry.py::TestBuildModel"
       ]
     },
     "kempnerforge/data/dataset.py": {
@@ -2677,10 +2678,10 @@
           "TestFloat8LocalShapes(4)",
           "TestFloat8AllGatherUnderTensorParallelism(2)",
           "TestFloat8TensorParallelTraining(1)",
-          "TestFloat8TensorParallelPipeline(2)",
+          "TestFloat8TensorParallelPipeline(3)",
           "TestFloat8TensorParallelVLM(1)"
         ],
-        "count": 46
+        "count": 47
       },
       "tests/unit/test_packing.py": {
         "classes": [

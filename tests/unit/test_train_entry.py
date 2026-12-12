@@ -3423,14 +3423,24 @@ class TestBuildModel:
         assert agreed == [((None, "Pipeline stage build"), {"device": runtime.device})]
 
     @pytest.mark.parametrize("dims", [("pp", "dp_shard"), ("pp", "tp")])
-    def test_pp_takes_a_failed_stage_build_to_the_agreement(self, monkeypatch, dims) -> None:
-        """A stage whose build raises still reaches the agreement, with its error, which the
-        agreement raises before any pipeline stage is made of it."""
+    @pytest.mark.parametrize(
+        ("step", "precision", "failure"),
+        [
+            ("apply_float8", "fp8", ValueError("Float8 converted 0 of 7 Linear layers")),
+            ("apply_fsdp2", "bf16", RuntimeError("CUDA out of memory")),
+        ],
+        ids=["fp8-refusal", "bf16-runtime-error"],
+    )
+    def test_pp_takes_a_failed_stage_build_to_the_agreement(
+        self, monkeypatch, dims, step, precision, failure
+    ) -> None:
+        """A stage whose build raises, an FP8 refusal or any other error, still reaches the
+        agreement, with its error, which the agreement raises before any pipeline stage is
+        made of it."""
         import kempnerforge.distributed.pipeline_parallel as pp
 
         stage, calls = FakeStageModule(), {}
         entry = _stub_pp(monkeypatch, stage, calls)
-        failure = ValueError("Float8 converted 0 of 7 Linear layers")
         agreed: list = []
 
         def refuse(*args: Any, **kwargs: Any) -> None:
@@ -3441,19 +3451,39 @@ class TestBuildModel:
             if error is not None:
                 raise error
 
-        monkeypatch.setattr(entry, "apply_float8", refuse)
+        monkeypatch.setattr(entry, step, refuse)
         monkeypatch.setattr(entry, "agree_across_ranks", agree)
         monkeypatch.setattr(
             pp, "build_pipeline_stage", lambda *a, **k: calls.setdefault("pipeline_stage", True)
         )
         config = make_config()
         config.distributed.pp = 2
-        config.train.compute_precision = "fp8"
-        with pytest.raises(ValueError) as raised:
+        config.train.compute_precision = precision
+        with pytest.raises(type(failure)) as raised:
             entry.build_model(config, _pp_runtime(FakeMesh(dims)), "LOSS")
         assert raised.value is failure
         assert agreed == [failure]
         assert "pipeline_stage" not in calls
+
+    @pytest.mark.parametrize(
+        ("dims", "initialized"), [(("pp", "dp_shard"), False), (("pp", "tp"), True)]
+    )
+    def test_pp_initializes_a_tp_stage_only_after_the_agreement(
+        self, monkeypatch, dims, initialized
+    ) -> None:
+        """A stage built on the meta device under TP gets its weights after every rank has
+        agreed on the build, since on a CUDA mesh DTensor's first random op broadcasts over the
+        default process group, which a rank whose build raised would not join. A stage without
+        TP is built with its weights."""
+        stage, calls = FakeStageModule(), {}
+        entry = _stub_pp(monkeypatch, stage, calls)
+        order: list = []
+        monkeypatch.setattr(entry, "agree_across_ranks", lambda *a, **k: order.append("agree"))
+        monkeypatch.setattr(stage, "init_weights_and_freqs", lambda: order.append("init"))
+        config = make_config()
+        config.distributed.pp = 2
+        entry.build_model(config, _pp_runtime(FakeMesh(dims)), "LOSS")
+        assert order == (["agree", "init"] if initialized else ["agree"])
 
     def test_non_pp_build_runs_no_agreement(self, monkeypatch) -> None:
         """Only a pipeline build adds the agreement's collective."""

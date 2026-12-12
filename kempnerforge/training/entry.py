@@ -98,8 +98,12 @@ def build_model(
     such collective. A stage whose build raises, such as one ``apply_float8`` refuses
     because it would convert no Linear, raises its error on its own ranks and a
     ``RuntimeError`` naming them on every other rank, which would otherwise wait for it in
-    the schedule. ``JobConfig.validate`` refuses that FP8 geometry before any process group
-    exists.
+    the schedule; a rank whose build raised also logs its error before the agreement.
+    ``JobConfig.validate`` refuses that FP8 geometry before any process group exists. Under
+    tensor parallelism the stage is built on the meta device and then given storage on the
+    device, and none of those steps communicates; its weights are initialized only after the
+    agreement, since on a CUDA mesh DTensor's first random op broadcasts rank 0's RNG state
+    over the default process group, which a rank whose build had raised would not join.
     """
     tc = config.train
     device = runtime.device
@@ -156,8 +160,6 @@ def build_model(
             apply_ac(stage_mod, tc.activation_checkpointing)
             apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
             stage_mod.to_empty(device=device)
-            stage_mod.init_weights_and_freqs()
-            stage_mod.to(dtype=tc.master_dtype)
         else:
             stage_mod = cast(
                 "Transformer",
@@ -171,8 +173,12 @@ def build_model(
             apply_fsdp2(stage_mod, device_mesh, mp_policy=mp_policy, reshard_after_forward=False)
     except Exception as exc:
         error = exc
+        logger.error(f"Pipeline stage {pp_rank} build failed on this rank: {exc!r}")
     agree_across_ranks(error, "Pipeline stage build", device=device)
     assert stage_mod is not None
+    if tp_enabled_pp:
+        stage_mod.init_weights_and_freqs()
+        stage_mod.to(dtype=tc.master_dtype)
 
     model: torch.nn.Module = stage_mod
     if tc.compile_model:
