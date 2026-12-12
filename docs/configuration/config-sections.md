@@ -60,7 +60,7 @@ Architecture hyperparameters and MoE knobs.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
-| `dim` | `int` | `4096` | hidden size; a multiple of 8 when the model has MoE layers and computes in bf16 (see [Validation rules](validation-rules.md#moe-width-in-bf16)) |
+| `dim` | `int` | `4096` | hidden size; a multiple of 8 when the model has `moe.type = "standard"` MoE layers and computes in bf16 (see [Validation rules](validation-rules.md#moe-width-in-bf16)); a `"latent"` model is not held to it, since its routed experts run at `moe.latent_dim`, already a multiple of 8 (see [LatentMoE](../moe/latent-moe.md#config-fields)) |
 | `n_layers` | `int` | `32` | number of transformer blocks |
 | `n_heads` | `int` | `32` | attention heads |
 | `n_kv_heads` | `int \| None` | `None` | GQA: `None` → MHA (= `n_heads`), `1` → MQA, else GQA |
@@ -92,7 +92,7 @@ The MoE fields are a table of their own, `ModelConfig.moe`: `[model.moe]` in TOM
 | `num_experts` | `int` | `0` | `0` → dense; `>0` → MoE |
 | `top_k` | `int` | `2` | experts selected per token |
 | `frequency` | `int` | `1` | MoE every N layers (1=all, 2=alternating) |
-| `router` | `str` | `"softmax_topk"` | `router` registry key |
+| `router` | `str` | `"softmax_topk"` | `router` registry key: core's `softmax_topk` or `sigmoid_topk`, or a router a plugin registered; on an MoE model a name nothing registers fails to load (see [Validation rules](validation-rules.md#moe-type-and-router)) |
 | `shared_experts` | `int` | `0` | shared experts that always process every token |
 | `aux_loss_weight` | `float` | `0.01` | coefficient in training loss |
 | `capacity_factor` | `float` | `0.0` | `0` → no drop; `>0` → cap the routes per expert across its top-`k` slots (typical `1.25`) |
@@ -102,6 +102,8 @@ The MoE fields are a table of their own, `ModelConfig.moe`: `[model.moe]` in TOM
 | `packed_experts` | `bool` | `False` | pack expert weights into one tensor per projection; initialized as unpacked experts are, so from one seed both layouts start with the same weights outside tensor-parallel builds (see [Model § Weight initialization](../architecture/model.md#weight-initialization)) |
 | `expert_ffn_multiplier` | `float` | `1.0` | expert FFN hidden width relative to dense (`0.5` → fine-grained) |
 | `router_z_loss_weight` | `float` | `0.0` | router-logit z-loss coefficient (`0` = off) |
+| `type` | `str` | `"standard"` | `moe` registry key: core's `MoEMLP`, core's `"latent"` layer (see [LatentMoE](../moe/latent-moe.md)), or an MoE layer a plugin registered (see [Registry § An MoE layer](registry.md#an-moe-layer)); on an MoE model a name nothing registers fails to load, and a MoMa run refuses any other name (see [Validation rules](validation-rules.md#moe-type-and-router)) |
+| `latent_dim` | `int` | `0` | width the routed experts of `type = "latent"` run at, a positive multiple of 8 up to `model.dim`; every other `type` leaves it at `0` (see [LatentMoE](../moe/latent-moe.md)) |
 
 `ModelConfig`'s computed properties: `is_moe` (`moe.num_experts > 0`),
 `head_dim`, `computed_ffn_hidden_dim`, `computed_expert_ffn_hidden_dim`,
@@ -117,7 +119,8 @@ ways, to different values, is refused. That includes
 `dataclasses.replace(config, num_experts=8)` whenever `config.moe.num_experts`
 differs, since `replace` passes the current `moe` along with the old keyword; write
 `dataclasses.replace(config, moe=dataclasses.replace(config.moe, num_experts=8))`
-instead. These names will be removed in a later release.
+instead. These names will be removed in a later release. `type` and
+`latent_dim` never had a flat key.
 
 ## `[train]`: `TrainConfig`
 

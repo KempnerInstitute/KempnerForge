@@ -14,12 +14,13 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from kempnerforge.config.model import LATENT_MOE_TYPE, ModelConfig, MoEConfig
 from kempnerforge.distributed.expert_parallel import (
     average_non_expert_grads_,
     ep_dispatch_and_compute,
     expert_parallel_params,
 )
-from kempnerforge.model.moe import _HAS_GROUPED_MM, MoEMLP, build_moe
+from kempnerforge.model.moe import _HAS_GROUPED_MM, MoEMLP, build_moe, build_moe_layer
 
 pytestmark = pytest.mark.skipif(not _HAS_GROUPED_MM, reason="torch._grouped_mm not available")
 
@@ -126,6 +127,38 @@ class TestSingleRankDispatch:
         torch.manual_seed(2)
         x = torch.randn(2, 16, DIM, dtype=DTYPE)
         assert torch.equal(moe(x), reference(x))
+
+    @pytest.mark.parametrize("packed", [False, True], ids=["unpacked", "packed"])
+    def test_a_latent_layer_dispatches_latent_rows(self, monkeypatch, packed):
+        """``LatentMoEMLP.forward`` sends the routed tokens' latent projections, not the
+        model-width tokens, through both all-to-alls, and returns what it does without EP."""
+        widths = []
+
+        def recording_all_to_all(output, input, *args, **kwargs):
+            if input.dim() == 2 and input.dtype == DTYPE:
+                widths.append(input.shape[-1])
+            output.copy_(input)
+
+        monkeypatch.setattr(dist, "all_to_all_single", recording_all_to_all)
+        experts = MoEConfig(
+            num_experts=NUM_EXPERTS,
+            top_k=TOP_K,
+            packed_experts=packed,
+            type=LATENT_MOE_TYPE,
+            latent_dim=16,
+        )
+        torch.manual_seed(0)
+        moe = build_moe_layer(ModelConfig(dim=DIM, n_layers=1, n_heads=4, moe=experts))
+        moe = moe.to(DTYPE).eval()
+        reference = copy.deepcopy(moe)
+        moe.ep_world_size = 2
+        moe.num_local_experts = NUM_EXPERTS
+        moe.local_expert_start = 0
+
+        torch.manual_seed(2)
+        x = torch.randn(2, 16, DIM, dtype=DTYPE)
+        assert torch.equal(moe(x), reference(x))
+        assert widths == [16, 16]
 
 
 class TestExpertParallelParams:

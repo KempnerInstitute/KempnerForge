@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field, fields
 
 from kempnerforge.config.adapter import AdapterConfig
@@ -10,7 +11,14 @@ from kempnerforge.config.data import DataConfig
 from kempnerforge.config.distributed import DistributedConfig
 from kempnerforge.config.eval import EvalConfig
 from kempnerforge.config.metrics import MetricsConfig
-from kempnerforge.config.model import CORE_MODEL_TYPE, FLEX_BLOCK_SIZE, ModelConfig
+from kempnerforge.config.model import (
+    CORE_MODEL_TYPE,
+    CORE_MOE_TYPE,
+    CORE_MOE_TYPES,
+    CORE_ROUTERS,
+    FLEX_BLOCK_SIZE,
+    ModelConfig,
+)
 from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.profiling import ProfilingConfig
 from kempnerforge.config.registry import registry
@@ -68,6 +76,29 @@ def _arch_of(vlm: VLMConfig) -> str:
     override that would need another class.
     """
     return type(vlm).declared_arch()
+
+
+def _refuse_unregistered(
+    setting: str, name: str, category: str, core: Collection[str], what: str
+) -> None:
+    """Refuse ``name``, the value of ``setting``, unless ``category`` registers it.
+
+    ``core`` holds the names core's own modules register under ``category``, which pass
+    whatever was imported. Any other name must be registered by the time the config is
+    built, as a plugin's is once ``load_config`` imports the modules listed in ``plugins``.
+    ``what`` names the component in the error, such as ``"model"``.
+
+    Raises:
+        ValueError: ``name`` is not registered; the message lists the names that are.
+    """
+    registered = sorted({*core, *registry.list(category)})
+    if name not in registered:
+        raise ValueError(
+            f"{setting} = {name!r} is not registered under {category!r}. Registered "
+            f"{category!r} names: {registered}. A plugin's {what} is registered once the "
+            "module that registers it is imported, as load_config does for the modules "
+            "listed in 'plugins'."
+        )
 
 
 @dataclass
@@ -218,6 +249,7 @@ class JobConfig:
             )
 
         self._check_model_type()
+        self._check_moe_names()
         self._check_sliding_window()
 
     def _check_sliding_window(self) -> None:
@@ -269,14 +301,9 @@ class JobConfig:
                 it is not ``CORE_MODEL_TYPE`` on a VLM or pipeline-parallel run (the message
                 names the setting, that run and the run that honors it).
         """
-        registered = sorted({CORE_MODEL_TYPE, *registry.list("model")})
-        if self.model.model_type not in registered:
-            raise ValueError(
-                f"model.model_type = {self.model.model_type!r} is not registered under 'model'. "
-                f"Registered 'model' names: {registered}. A plugin's model is registered once "
-                "the module that registers it is imported, as load_config does for the modules "
-                "listed in 'plugins'."
-            )
+        _refuse_unregistered(
+            "model.model_type", self.model.model_type, "model", (CORE_MODEL_TYPE,), "model"
+        )
         if self.model.model_type != CORE_MODEL_TYPE and (self.is_vlm or self.distributed.pp > 1):
             if self.is_vlm:
                 run = "[vlm]: a VLM run builds the built-in Transformer inside the VLM wrapper"
@@ -348,6 +375,38 @@ class JobConfig:
                 )
         finally:
             stage_logger.setLevel(level)
+
+    def _check_moe_names(self) -> None:
+        """Refuse a ``model.moe.type`` or ``model.moe.router`` the run could not build.
+
+        On an MoE model each name must be registered, ``type`` under ``moe`` and ``router``
+        under ``router``, as ``_check_model_type`` requires of ``model.model_type``: core's
+        ``CORE_MOE_TYPES`` and ``CORE_ROUTERS`` pass whatever was imported. ``latent_dim``
+        must fit ``type`` and ``model.dim`` (``MoEConfig.validate_latent_dim``). A dense model
+        (``model.moe.num_experts = 0``) checks none of these. A MoMa run builds its experts
+        without the ``moe`` registry, so it refuses any ``type`` but ``CORE_MOE_TYPE``.
+        ``__post_init__`` runs this, and ``validate`` again for a config changed after it was
+        built.
+
+        Raises:
+            ValueError: A name is not registered (the message lists those that are), a
+                MoMa run names another MoE type, or ``model.moe.latent_dim`` does not fit.
+        """
+        moe = self.model.moe
+        if isinstance(self.vlm, MoMaConfig) and moe.type != CORE_MOE_TYPE:
+            raise ValueError(
+                f"model.moe.type = {moe.type!r} is not supported with "
+                f"vlm.arch={_arch_of(self.vlm)!r}: MoMa builds its expert groups from "
+                "vlm.moma_experts_per_modality and never looks model.moe.type up, so it would "
+                "train other experts than the ones named. Set model.moe.type = "
+                f"{CORE_MOE_TYPE!r}, or train the named MoE layer under another vlm.arch with "
+                "model.moe.num_experts > 0."
+            )
+        if not self.model.is_moe:
+            return
+        _refuse_unregistered("model.moe.type", moe.type, "moe", CORE_MOE_TYPES, "MoE layer")
+        _refuse_unregistered("model.moe.router", moe.router, "router", CORE_ROUTERS, "router")
+        moe.validate_latent_dim(self.model.dim)
 
     @property
     def images_per_document(self) -> int:
@@ -452,6 +511,7 @@ class JobConfig:
         """
         self.distributed.validate_world_size(world_size)
         self._check_model_type()
+        self._check_moe_names()
         self._check_sliding_window()
 
         if self.train.seq_len > self.model.max_seq_len:

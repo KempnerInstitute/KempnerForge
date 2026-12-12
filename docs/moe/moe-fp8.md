@@ -1,13 +1,14 @@
 # MoE + FP8
 
 FP8 training (via `torchao.float8`) converts dense `nn.Linear` modules
-to `Float8Linear`. Four classes of Linear in an MoE model get
+to `Float8Linear`. Five classes of Linear in an MoE model get
 **excluded** from that conversion:
 
 1. Routed experts (`experts.*`)
 2. Shared expert (`shared_expert.*`)
 3. Router gate (`router.gate`)
-4. Any other Linear with a dimension not divisible by 16, which
+4. A latent MoE layer's projections (`latent_down`, `latent_up`)
+5. Any other Linear with a dimension not divisible by 16, which
    `torch._scaled_mm` rejects (see
    [FP8 § Exclusion rules](../distributed/fp8.md#exclusion-rules))
 
@@ -23,6 +24,8 @@ From
 # kempnerforge/distributed/parallel.py — apply_float8._filter_fn
 def _filter_fn(module, fqn):
     if "experts" in fqn or "shared_expert" in fqn or "router" in fqn:
+        return False
+    if "latent_down" in fqn or "latent_up" in fqn:
         return False
     return module.in_features % 16 == 0 and module.out_features % 16 == 0
 ```
@@ -79,9 +82,20 @@ so it *could* use `Float8Linear`. The decision to exclude it is
 conservative: keep the expert codepaths uniform, avoid a surprise if
 the shared expert is later routed through the grouped path.
 
+## Why a latent layer's projections are excluded
+
+A [latent MoE layer](latent-moe.md) projects each routed token from
+`dim` down to `moe.latent_dim` with `latent_down` before dispatch, and
+the weighted sum of its experts' outputs back up with `latent_up`. Both
+are plain `Linear` calls, but every input the routed experts see and
+every output they give passes through them, so they stay in the
+precision the experts run in: the filter matches them by name. Their
+weights are `dim x latent_dim`, and the matmuls run once per token, not
+once per routed expert.
+
 ## What stays FP8
 
-Everything not caught by the four filter rules:
+Everything not caught by the five filter rules:
 
 | Module | Converted | FQN pattern |
 |--------|:---------:|-------------|
@@ -92,6 +106,7 @@ Everything not caught by the four filter rules:
 | Router gate | no | `*.router.gate` |
 | Routed experts | no | `*.experts.*.{gate,up,down}_proj` |
 | Shared expert | no | `*.shared_expert.*` |
+| Latent MoE projections | no | `*.latent_down`, `*.latent_up` |
 | Embeddings | no | not `Linear` |
 | RMSNorm | no | not `Linear` |
 

@@ -1758,6 +1758,12 @@ class TestExpertParallelInit:
             ),
             pytest.param(("ep", "tp"), (2, 2), {}, id="ep2_tp2_without_fsdp"),
             pytest.param(("dp_shard", "ep"), (1, 2), {}, id="ep2_without_tp"),
+            pytest.param(
+                ("dp_shard", "ep", "tp"),
+                (1, 2, 2),
+                {"moe": {"type": "latent", "latent_dim": 32, "shared_experts": 1}},
+                id="ep2_tp2_latent_shared",
+            ),
         ],
     )
     def test_ep_ranks_start_with_the_experts_of_the_build_without_ep(self, names, sizes, overrides):
@@ -1765,6 +1771,72 @@ class TestExpertParallelInit:
 
     def test_the_vlm_build_under_tp_gives_each_ep_rank_its_own_experts(self):
         spawn(_check_ep_init, 4, ("dp_shard", "ep", "tp"), (1, 2, 2), {}, True)
+
+
+_LATENT = {"type": "latent", "latent_dim": 32}
+
+
+def _drawn_with_experts_after_the_layer(model: Transformer, seed: int) -> dict[str, torch.Tensor]:
+    """Each weight of the unpacked ``model`` drawn from ``seed`` without ``init_weights``.
+
+    In ``named_parameters`` order, except that each MoE layer's routed experts are drawn
+    after the layer's last parameter, one expert at a time, by the documented rules:
+    ``normal(0, init_std)``, and ``init_std / sqrt(2 * n_layers)`` for a name ending in
+    ``o_proj.weight``, ``down_proj.weight`` or ``latent_up.weight``.
+    """
+    config = model.config
+    residual = config.init_std / math.sqrt(2.0 * config.n_layers)
+    generator = torch.Generator().manual_seed(seed)
+    params = dict(model.named_parameters())
+    layers = {id(list(moe.parameters())[-1]): name for name, moe in _moe_layers(model)}
+    drawn = {}
+
+    def draw(name: str) -> None:
+        residual_name = name.endswith(("o_proj.weight", "down_proj.weight", "latent_up.weight"))
+        std = residual if residual_name else config.init_std
+        drawn[name] = torch.empty_like(params[name]).normal_(0.0, std, generator=generator)
+
+    for name, param in params.items():
+        if param.dim() >= 2 and ".experts." not in name:
+            draw(name)
+        layer = layers.get(id(param))
+        if layer is not None:
+            for expert_name in params:
+                if expert_name.startswith(f"{layer}.experts."):
+                    draw(expert_name)
+    return drawn
+
+
+class TestLatentMoEInit:
+    """A latent MoE layer draws ``latent_down`` at ``init_std`` and ``latent_up``, which
+    writes into the residual stream, at the residual std ``init_std / sqrt(2 * n_layers)``.
+    Its routed experts are drawn after both projections, in either layout."""
+
+    @pytest.mark.parametrize("meta", [False, True], ids=["eager", "meta"])
+    def test_latent_up_gets_the_residual_std(self, meta):
+        _, model = _both_layouts(meta=meta, moe=_LATENT)
+        config = model.config
+        residual = config.init_std / math.sqrt(2.0 * config.n_layers)
+        layers = [moe for _, moe in _moe_layers(model)]
+        assert len(layers) == config.n_layers
+        down = torch.stack([moe.latent_down.weight for moe in layers])
+        up = torch.stack([moe.latent_up.weight for moe in layers])
+        assert down.std().item() == pytest.approx(config.init_std, rel=0.03)
+        assert up.std().item() == pytest.approx(residual, rel=0.03)
+
+    @pytest.mark.parametrize("meta", [False, True], ids=["eager", "meta"])
+    def test_one_seed_gives_both_layouts_the_same_weights(self, meta):
+        _assert_same_weights(*_both_layouts(meta=meta, moe=_LATENT))
+
+    def test_the_experts_are_drawn_after_both_projections(self):
+        unpacked, _ = _both_layouts(moe={**_LATENT, "shared_experts": 1, "frequency": 2})
+        drawn = _drawn_with_experts_after_the_layer(unpacked, seed=1)
+        torch.manual_seed(1)
+        init_weights(unpacked, unpacked.config)
+        weights = {name: p for name, p in unpacked.named_parameters() if p.dim() >= 2}
+        assert weights.keys() == drawn.keys()
+        for name, param in weights.items():
+            assert torch.equal(param, drawn[name]), name
 
 
 def _decoupled_config(**kw) -> ModelConfig:

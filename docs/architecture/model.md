@@ -370,7 +370,11 @@ When `ModelConfig.is_moe` is True, layers where
 `(layer_idx + 1) % moe.frequency == 0` swap `SwiGLUMLP` for `MoEMLP` (see
 [`kempnerforge/model/moe.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/model/moe.py)).
 `moe.frequency=1` makes every layer MoE; `moe.frequency=2` interleaves
-dense and MoE layers, with layer 0 staying dense. See
+dense and MoE layers, with layer 0 staying dense. The block builds the
+layer with `build_moe_layer(config)`, which calls the builder registered
+under `moe` for `moe.type` and refuses anything but an `MoEMLP` (a
+subclass included) with a `TypeError`; core's `"standard"` is
+`build_moe` with the `[model.moe]` settings. See
 [`docs/moe/`](../moe/index.md) for the full MoE stack.
 
 ## RMSNorm
@@ -470,9 +474,12 @@ applies the GPT-2 / Llama convention:
 
 - 2-D parameters (`Linear` weights, `Embedding`) get
   `normal(0, config.init_std)` — default `0.02`.
-- Parameters whose name ends in `o_proj.weight` or `down_proj.weight` get
-  scaled by `1 / sqrt(2 * n_layers)`. Without this, the residual stream's
-  variance grows linearly with depth.
+- Parameters whose name ends in `o_proj.weight` or `down_proj.weight`, or
+  in `latent_up.weight` (a latent MoE layer's projection back to `dim`),
+  get scaled by `1 / sqrt(2 * n_layers)`. Without this, the residual
+  stream's variance grows linearly with depth. A latent layer's
+  `latent_down` keeps `init_std`, and its routed experts are drawn after
+  both projections (see [LatentMoE](../moe/latent-moe.md)).
 - Packed experts (`moe.packed_experts = true`) are drawn as the unpacked
   experts they stack: after the layer's router and shared expert, one
   expert at a time, each projection drawn in a linear layer's `(out, in)`
@@ -533,7 +540,8 @@ builder under the right category:
 | `"model"` | `"transformer"` | `model.model_type` | `@registry.register_model(...)` | `build_parallel_model` |
 | `"mlp"` | `"swiglu"`, `"standard_gelu"`, `"standard_relu"` | `model.activation` (mapped) | `registry.register("mlp", ...)` | `build_mlp` |
 | `"norm"` | `"rmsnorm"`, `"layernorm"` | `model.norm_type`, `adapter.pre_norm` | `registry.register("norm", ...)` | `build_norm` |
-| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `model.moe.router` | `registry.register("router", ...)` | `build_moe` |
+| `"moe"` | `"standard"` | `model.moe.type` | `registry.register("moe", ...)` | `build_moe_layer` |
+| `"router"` | `"softmax_topk"`, `"sigmoid_topk"` | `model.moe.router` | `registry.register("router", ...)` | `build_router` |
 | `"optimizer"` | `"adamw"`, `"lion"`, `"muon"`, `"schedule_free_adamw"` | `optimizer.name` | `@registry.register_optimizer(...)` | `build_optimizer` |
 | `"scheduler"` | `"cosine"`, `"linear"`, `"wsd"`, `"constant"`, `"rex"`, `"none"` | `scheduler.name` | `@registry.register_scheduler(...)` | `build_scheduler` |
 | `"loss"` | `"cross_entropy"`, `"chunked_cross_entropy"` | `train.loss_fn` | `@registry.register_loss(...)` | `build_loss_fn` |

@@ -29,7 +29,7 @@ from torch.nn.attention.flex_attention import BlockMask
 from kempnerforge.config.schema import ModelConfig
 from kempnerforge.model.masking import flex_attention_fn
 from kempnerforge.model.mlp import build_mlp
-from kempnerforge.model.moe import MoEMLP, build_moe
+from kempnerforge.model.moe import MoEMLP, build_moe_layer
 from kempnerforge.model.norm import RMSNorm, build_norm
 from kempnerforge.model.position import apply_rope
 
@@ -272,25 +272,7 @@ class MoTBlock(nn.Module):
 
         use_moe = config.is_moe and ((layer_idx + 1) % config.moe.frequency == 0)
         if use_moe:
-            self.mlp = nn.ModuleDict(
-                {
-                    m: build_moe(
-                        dim=config.dim,
-                        hidden_dim=config.computed_expert_ffn_hidden_dim,
-                        num_experts=config.moe.num_experts,
-                        top_k=config.moe.top_k,
-                        activation=config.activation,
-                        router_type=config.moe.router,
-                        shared_experts=config.moe.shared_experts,
-                        capacity_factor=config.moe.capacity_factor,
-                        gradient_scale=config.moe.gradient_scale,
-                        sequence_aux_loss_weight=config.moe.sequence_aux_loss_weight,
-                        bias_schedule=config.moe.bias_schedule,
-                        packed_experts=config.moe.packed_experts,
-                    )
-                    for m in self.modalities
-                }
-            )
+            self.mlp = nn.ModuleDict({m: build_moe_layer(config) for m in self.modalities})
         else:
             self.mlp = nn.ModuleDict(
                 {

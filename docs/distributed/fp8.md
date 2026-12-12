@@ -26,6 +26,8 @@ split = tp_shard_dims(model) if tp > 1 else {}   # weight dim TP splits, by Line
 def _filter_fn(module, fqn):
     if "experts" in fqn or "shared_expert" in fqn or "router" in fqn:
         return False
+    if "latent_down" in fqn or "latent_up" in fqn:
+        return False
     parts = [1, 1]                                 # (out_features, in_features)
     if fqn in split:
         parts[split[fqn]] = tp
@@ -48,6 +50,7 @@ So the converted set is:
 | MoE `experts.*.{gate,up,down}_proj` | **no** | Bypass — uses `torch._grouped_mm` |
 | `shared_expert.*` | **no** | By convention, to match the routed experts (a plain `Linear` call path) |
 | `router.gate` | **no** | Small output dim, not compute-bound |
+| A latent MoE layer's `latent_down`, `latent_up` | **no** | They carry the routed experts' inputs and outputs, kept in the experts' precision |
 | `token_embedding` | no | Not a `Linear` — `nn.Embedding` |
 | Norms (RMSNorm) | no | Not a `Linear` |
 | `output_head.proj` tied to the token embedding | **no** | Kept in high precision so that it stays tied (see below) |
@@ -71,6 +74,13 @@ to match the routed experts (see
 `Float8Linear`) requires output dim divisible by 16 and gives no
 speedup on such small matmuls. The router is also routing-decision
 logic, not a compute bottleneck.
+
+**`"latent_down"` or `"latent_up"` in fqn**: a latent MoE layer projects
+each routed token down to `moe.latent_dim` before dispatch and the
+combined expert output back up; the routed experts' inputs and outputs
+pass through these two, so they stay in the precision the experts run in
+(see
+[MoE FP8 § Why a latent layer's projections are excluded](../moe/moe-fp8.md#why-a-latent-layers-projections-are-excluded)).
 
 **A dimension not divisible by 16**: `torch._scaled_mm` needs both
 dimensions of an FP8 weight to be multiples of 16 and raises on CUDA

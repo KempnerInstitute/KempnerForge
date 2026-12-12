@@ -76,14 +76,17 @@ FLOPs. So `12*L*D*S` stays correct.
 # kempnerforge/metrics/mfu.py — _moe_flops_per_token
 mlp_params        = mlp_matrices * dim * computed_ffn_hidden_dim
 expert_mlp_params = mlp_matrices * dim * computed_expert_ffn_hidden_dim
+routed_dim        = moe.latent_dim or dim
+routed_expert_params = mlp_matrices * routed_dim * computed_expert_ffn_hidden_dim
+latent_projections   = 2 * dim * moe.latent_dim
 
 n_moe_layers = sum(1 for i in range(n_layers) if (i + 1) % moe.frequency == 0)
 n_dense_layers = n_layers - n_moe_layers
 
 dense_active = n_dense_layers * (attn_params + mlp_params)
-routed_mlp   = moe.top_k * expert_mlp_params
+routed_mlp   = moe.top_k * routed_expert_params
 shared_mlp   = moe.shared_experts * expert_mlp_params
-moe_active   = n_moe_layers * (attn_params + routed_mlp + shared_mlp)
+moe_active   = n_moe_layers * (attn_params + routed_mlp + latent_projections + shared_mlp)
 
 active_params = dense_active + moe_active + output_params
 ```
@@ -91,8 +94,14 @@ active_params = dense_active + moe_active + output_params
 Key moves:
 
 - **Active, not total, params.** Only `top_k` experts run per token, so
-  the routed contribution is `top_k * expert_mlp_params`, not
-  `num_experts * expert_mlp_params`.
+  the routed contribution is `top_k * routed_expert_params`, not
+  `num_experts * routed_expert_params`.
+- **Latent MoE layers.** With `moe.type = "latent"` the routed experts
+  take and return `moe.latent_dim` wide rows, so they are counted at that
+  width, and every token passes once through the layer's two
+  `dim x latent_dim` projections (see [LatentMoE](../moe/latent-moe.md)).
+  Every other type leaves `latent_dim` at 0, which counts the routed
+  experts at `dim` and no projections.
 - **Experts at their own width.** Routed and shared experts are built
   `computed_expert_ffn_hidden_dim` wide, which
   `moe.expert_ffn_multiplier` sets apart from the dense FFN, so they

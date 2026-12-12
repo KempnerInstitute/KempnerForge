@@ -464,3 +464,26 @@ class TestGenerateScriptGroupedGemmDims:
         with pytest.raises(_Loaded):
             script.main()
         assert seen == [torch.float32]
+
+    @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+    def test_a_latent_moe_model_loads_where_the_standard_type_is_refused(self, monkeypatch, dtype):
+        script = _generate_script()
+        seen = []
+
+        def _load_model(config, device, dtype):
+            seen.append((config.model.moe.type, dtype))
+            raise _Loaded
+
+        monkeypatch.setattr(script, "_load_model", _load_model)
+        config = str(ROOT / "configs" / "train" / "debug_moe.toml")
+        asked = [config, *self.MOE_DIM_36, "--dtype", dtype, "--device", "cpu"]
+        latent = ["--model.moe.type=latent", "--model.moe.latent_dim=32"]
+        monkeypatch.setattr(sys, "argv", ["generate.py", *asked, *latent])
+        with pytest.raises(_Loaded):
+            script.main()
+        assert seen == [("latent", getattr(torch, dtype))]
+        monkeypatch.setattr(sys, "argv", ["generate.py", *asked, "--model.moe.type=standard"])
+        message = rf"^model.dim \(36\) must be a multiple of 8 .*\(--dtype {dtype}\)"
+        with pytest.raises(ValueError, match=message):
+            script.main()
+        assert len(seen) == 1

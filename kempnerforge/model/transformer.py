@@ -29,7 +29,7 @@ from kempnerforge.model.init import init_weights
 from kempnerforge.model.masking import build_attention_mask, build_cached_attention_mask
 from kempnerforge.model.mlp import build_mlp
 from kempnerforge.model.modality import ModalityContext
-from kempnerforge.model.moe import MoEMLP, build_moe
+from kempnerforge.model.moe import MoEMLP, build_moe_layer
 from kempnerforge.model.moma import ExpertChoiceMoE, MoMaBlock, MoMaFFN
 from kempnerforge.model.mot import MoTBlock
 
@@ -64,20 +64,7 @@ class TransformerBlock(nn.Module):
 
         use_moe = config.is_moe and ((layer_idx + 1) % config.moe.frequency == 0)
         if use_moe:
-            self.mlp = build_moe(
-                dim=config.dim,
-                hidden_dim=config.computed_expert_ffn_hidden_dim,
-                num_experts=config.moe.num_experts,
-                top_k=config.moe.top_k,
-                activation=config.activation,
-                router_type=config.moe.router,
-                shared_experts=config.moe.shared_experts,
-                capacity_factor=config.moe.capacity_factor,
-                gradient_scale=config.moe.gradient_scale,
-                sequence_aux_loss_weight=config.moe.sequence_aux_loss_weight,
-                bias_schedule=config.moe.bias_schedule,
-                packed_experts=config.moe.packed_experts,
-            )
+            self.mlp = build_moe_layer(config)
         else:
             self.mlp = build_mlp(
                 dim=config.dim,

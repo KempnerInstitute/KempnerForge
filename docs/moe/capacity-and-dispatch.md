@@ -127,8 +127,12 @@ The kernel needs every row of a bf16 or fp16 operand to span a multiple of
 16 bytes, so each width the experts multiply at must be a multiple of 8.
 Their hidden width is a multiple of 16 by construction, and
 `JobConfig.validate` refuses a `model.dim` that is not a multiple of 8 for a
-model with MoE layers that computes in bf16 (see
+model with `type = "standard"` MoE layers that computes in bf16 (see
 [Validation rules § MoE width in bf16](../configuration/validation-rules.md#moe-width-in-bf16)).
+A `"latent"` layer's routed experts multiply at `latent_dim` instead, which
+must already be a multiple of 8 (see
+[LatentMoE § Config fields](latent-moe.md#config-fields)), so a latent
+model's `model.dim` is not checked.
 
 ### Path B: sequential loop (fp32)
 

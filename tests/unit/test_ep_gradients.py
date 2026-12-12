@@ -56,6 +56,17 @@ LAYOUTS = {
     "dp_shard2_ep2_shared": (("dp_shard", "ep"), (2, 2), {"moe": {"shared_experts": 1}}),
     "dp_replicate2_ep2": (("dp_replicate", "dp_shard", "ep"), (2, 1, 2), {}),
     "ep2_tp2": (("dp_shard", "ep", "tp"), (1, 2, 2), {}),
+    "ep2_latent": (("dp_shard", "ep"), (1, 2), {"moe": {"type": "latent", "latent_dim": 32}}),
+    "dp_shard2_ep2_latent_packed_shared": (
+        ("dp_shard", "ep"),
+        (2, 2),
+        {"moe": {"type": "latent", "latent_dim": 32, "packed_experts": True, "shared_experts": 1}},
+    ),
+    "ep2_tp2_latent": (
+        ("dp_shard", "ep", "tp"),
+        (1, 2, 2),
+        {"moe": {"type": "latent", "latent_dim": 32}},
+    ),
 }
 
 
