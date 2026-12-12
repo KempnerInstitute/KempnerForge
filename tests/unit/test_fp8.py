@@ -108,13 +108,12 @@ class TestFP8Config:
     )
     def test_fp8_with_pp_refuses_a_stage_that_converts_no_linear(self, overrides, world, kept):
         """With FP8 and PP, a stage none of whose Linears would convert is refused, naming the
-        stage and the shapes, before any process group exists: its ranks alone would fail at
-        build. The debug model at pp = 2 has two blocks a stage, and only the last stage holds
-        the output head, which converts. ``training=False`` builds the whole model, so it
-        passes."""
+        stage and the shapes, before any process group exists: at build, only its ranks would
+        get the reason. The debug model at pp = 2 has two blocks a stage, and only the last
+        stage holds the output head, which converts. ``training=False`` builds the whole model,
+        so it passes."""
         from kempnerforge.config.loader import load_config
 
-        path = Path(__file__).resolve().parents[2] / "configs" / "train" / "debug.toml"
         args = [
             "--train.compute_precision=fp8",
             "--distributed.pp=2",
@@ -123,7 +122,7 @@ class TestFP8Config:
             "--model.ffn_hidden_dim=40",
             *overrides,
         ]
-        config = load_config(path, cli_args=args)
+        config = load_config(DEBUG_TOML, cli_args=args)
         with pytest.raises(ValueError) as refused:
             config.validate(world_size=world)
         message = str(refused.value)
@@ -136,7 +135,6 @@ class TestFP8Config:
         every stage converts its MLP projections, and its attention stays in bf16."""
         from kempnerforge.config.loader import load_config
 
-        path = Path(__file__).resolve().parents[2] / "configs" / "train" / "debug.toml"
         args = [
             "--train.compute_precision=fp8",
             "--distributed.pp=2",
@@ -148,7 +146,7 @@ class TestFP8Config:
             "--model.n_kv_heads=6",
             "--model.ffn_hidden_dim=64",
         ]
-        load_config(path, cli_args=args).validate(world_size=4)
+        load_config(DEBUG_TOML, cli_args=args).validate(world_size=4)
 
     @pytest.mark.parametrize("precision", ["bf16", "fp32"])
     def test_only_fp8_checks_the_pipeline_stages(self, precision):
@@ -1038,7 +1036,7 @@ def _check_tp_matches_unsharded(rank: int, world: int, port: int, layout: str, n
 class TestFloat8TensorParallelTraining:
     """On gloo CPU ranks, a float8 model built with tensor parallelism, alone or under FSDP2,
     converts the Linears an unsharded float8 copy converts, splits each as the TP plan says,
-    keeps the float8 all-gather off, and trains as that copy does: the same loss at each of
+    keeps the float8 all-gather off, and trains as that copy does: within 1e-4 at each of
     three AdamW steps from the same weights and batches. Both train with oneDNN off, so the
     check compares the tensor parallel math with the unsharded math, independent of the CPU's
     float8 kernels. The dense model runs SequenceParallel, whose float8 all-gathers move their

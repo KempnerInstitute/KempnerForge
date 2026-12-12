@@ -211,6 +211,7 @@
             "validate(world_size)",
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
+            "_check_fp8_pipeline_stages() (validate calls it for a training run with FP8 and distributed.pp > 1: builds each stage on the meta device, runs apply_float8's filter on it with the TP degree, and refuses a stage that would convert no Linear, naming it)",
             "masks_frames_in_backend_attention() (whether frame masks reach self-attention under model.sdpa_backend: the arch picks the strategy, the class the attention)",
             "check_flash_attention_masks() (refuses sdpa_backend=flash for a training run whose batches carry a mask, a sliding window shorter than model.max_seq_len under attention_backend='sdpa' included; the training setup calls it on CUDA)"
           ]

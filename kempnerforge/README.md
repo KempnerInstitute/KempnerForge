@@ -173,12 +173,12 @@ The [documentation site](../docs/index.md) is the canonical reference. Key entry
 
 ## MoE engineering roadmap
 
-Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, and FSDP2 compatibility are complete and validated at multi-node scale. FP8 training is complete for FSDP runs and tested on one node; it also runs with tensor parallelism, and with tensor and pipeline parallelism together, which so far is checked on CPU only. Remaining work toward DeepSeek-V3 production quality:
+Core MoE, Expert Parallelism, DeepSeekMoE, grouped GEMM, and FSDP2 compatibility are complete and validated at multi-node scale. FP8 training is complete for FSDP runs and tested on one node; it also runs with tensor parallelism, and in dense models with tensor and pipeline parallelism together, which so far is checked on CPU only. Remaining work toward DeepSeek-V3 production quality:
 
 | Feature | Status | Impact |
 |---------|:------:|--------|
 | Router improvements (sequence aux loss, gradient scaling, adaptive bias) | **Done** | Training quality |
-| FP8 mixed precision (FSDP and TP, with or without PP) | **Done** | FP8 GEMM peak is 2x bf16 on H100/H200; end-to-end speedup not yet measured |
+| FP8 mixed precision (FSDP and TP) | **Done** | FP8 GEMM peak is 2x bf16 on H100/H200; end-to-end speedup not yet measured |
 | Pipeline parallelism for MoE (PP+EP+TP composition) | Blocked | Required for 100B+ |
 | Communication-computation overlap (async EP dispatch) | Planned | 15-30% throughput |
 | Node-limited expert routing (bounded cross-node traffic) | Planned | Scale to 64+ GPUs |

@@ -164,9 +164,14 @@ redistributed, so under SequenceParallel each projection's all-gather of
 its sequence-sharded input moves float8 values, half the bytes of bf16,
 and they cast the gradient of the projection's output in the backward.
 Each tensor is cast with one scale computed over the whole tensor, not
-per shard, so the sharded model trains as the unsharded float8 model
-does; the CPU tests compare their losses over three steps to within
-1e-4.
+per shard, as the unsharded float8 model casts it. A row-parallel
+projection still sums its partial products in another order than one
+GEMM, which can round a later float8 cast to its neighboring value, so
+the losses can drift apart over the steps, by an amount that depends on
+the seed and the CPU (see
+[FP8 § Under tensor parallelism](fp8.md#under-tensor-parallelism)). The
+CPU test of this build compares them over three steps, for one model
+seed, to within 1e-4.
 
 `torch._scaled_mm` needs both dimensions of each rank's shard to be
 multiples of 16. `apply_float8` reads which `Linear`s the plan splits, and
