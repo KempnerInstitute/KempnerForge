@@ -1103,6 +1103,7 @@ checkpoints aside (see
 ```toml
 # configs/train/bad.toml
 [model]
+dim = 1088           # 17 heads of 64 dimensions each
 n_heads = 17         # prime → TP divisibility will fail
 max_seq_len = 1024
 
@@ -1113,14 +1114,14 @@ seq_len = 2048       # exceeds max_seq_len
 tp = 4
 ```
 
-Loading works (no `__post_init__` failure since each field is valid in
-isolation), but `validate(world_size=4)` raises:
+The config loads because `dim` is divisible by `n_heads`. Calling
+`validate(world_size=4)` then raises:
 
 ```
 ValueError: train.seq_len (2048) exceeds model.max_seq_len (1024)
 ```
 
-Fix `seq_len`, re-run, and the next error is:
+Set `seq_len = 1024` and run validation again to see the next error:
 
 ```
 ValueError: n_heads (17) must be divisible by tp (4)
