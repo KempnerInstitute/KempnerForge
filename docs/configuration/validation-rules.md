@@ -1114,8 +1114,9 @@ seq_len = 2048       # exceeds max_seq_len
 tp = 4
 ```
 
-The config loads because `dim` is divisible by `n_heads`. Calling
-`validate(world_size=4)` then raises:
+The config loads because `dim` is divisible by `n_heads` and the
+resulting head dimension, 64, is even. Calling `validate(world_size=4)`
+then raises:
 
 ```
 ValueError: train.seq_len (2048) exceeds model.max_seq_len (1024)
