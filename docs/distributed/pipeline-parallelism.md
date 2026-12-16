@@ -76,6 +76,7 @@ apply_tensor_parallel(model, device_mesh)
 apply_ac(model, tc.activation_checkpointing)
 apply_fsdp2(model, device_mesh, mp_policy=mp_policy)
 model.to_empty(device=device)
+agree_across_ranks(error, "Pipeline stage build", device=device)
 model.init_weights_and_freqs()
 
 # PP without TP
@@ -85,12 +86,31 @@ if tc.is_fp8:
     apply_float8(model)
 apply_ac(model, tc.activation_checkpointing)
 apply_fsdp2(model, device_mesh, mp_policy=mp_policy)
+agree_across_ranks(error, "Pipeline stage build", device=device)
 ```
 
-`JobConfig.validate` refuses FP8 with TP on pipeline stages until that
-path is tested, so the first listing's FP8 branch does not run yet; FP8
-with PP alone does (see
-[Validation rules § FP8 + TP + PP](../configuration/validation-rules.md#fp8--tp--pp)).
+With FP8, a stage under TP converts to float8 before its TP plan, with
+the TP degree, so the plan gives its projections torchao's float8 styles
+and the FSDP2 float8 all-gather stays off; a stage without TP converts
+once it is on the device, with that all-gather on (see
+[FP8 § Under tensor parallelism](fp8.md#under-tensor-parallelism)).
+Every stage must convert some `Linear`, which config validation checks
+(see
+[Validation rules § FP8 pipeline stages](../configuration/validation-rules.md#fp8-pipeline-stages)).
+
+Every rank agrees on its stage's build before any goes on
+(`agree_across_ranks`): a stage whose build raises, on its own ranks,
+makes every other rank raise a `RuntimeError` naming them, instead of
+leaving them to wait for it in the schedule; a rank whose build raised
+logs its error before the agreement. The agreement is one all-reduce
+over the default process group, of a flag per rank on the rank's
+device, in every pipeline build, with or without FP8; a build without
+pipeline stages runs none. Under TP, no step of the stage build before
+the agreement communicates: the stage is built on the meta device and
+then given storage, and its weights are initialized only after the
+agreement, since on a CUDA mesh DTensor's first random op broadcasts
+rank 0's RNG state over the default process group, which a rank whose
+build had raised would not join.
 
 With `train.compile_model` (the default), `build_model` then compiles
 the stage in place with `model.compile()`, so it stays the FSDP2 module

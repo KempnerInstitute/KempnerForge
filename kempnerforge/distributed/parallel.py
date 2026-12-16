@@ -302,6 +302,84 @@ def _keep_tied_head(
     return lambda module, fqn: fqn != "output_head.proj" and filter_fn(module, fqn)
 
 
+def _float8_filter(
+    model: torch.nn.Module, tp: int
+) -> tuple[Callable[[torch.nn.Module, str], bool], dict[str, int], dict[str, int]]:
+    """The filter ``apply_float8`` converts ``model``'s Linears with, and the tallies it keeps.
+
+    ``convert_to_float8_training`` calls the filter on each Linear by name. It counts the
+    Linears it is called on (``"linear"``) and those it converts (``"converted"``), and
+    counts each Linear it keeps in high precision for its shape under the name pattern and
+    shape the warnings give it.
+    """
+    split: dict[str, int] = {}
+    if tp > 1:
+        from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+
+        split = tp_shard_dims(model)
+    unaligned: dict[str, int] = {}
+    counts = {"converted": 0, "linear": 0}
+
+    def _filter_fn(module: torch.nn.Module, fqn: str) -> bool:
+        """Skip modules that shouldn't use Float8.
+
+        Excluded:
+        - Routed expert Linears: use grouped GEMM (torch._grouped_mm), not Linear.forward()
+        - Shared expert: a plain Linear call, excluded with the routed experts by convention
+        - Router gate: small output dim (num_experts) often not divisible by 16,
+          which torch._scaled_mm requires. Also not compute-bound.
+        - A latent MoE layer's latent_down and latent_up: they carry the routed experts'
+          inputs and outputs, kept in the experts' precision.
+        - Any other Linear whose weight on a rank has a dimension not divisible by 16,
+          which torch._scaled_mm rejects in its first call. Each is recorded by name,
+          with layer indices collapsed to ``*``, and by shape, for the warning.
+        """
+        if not isinstance(module, torch.nn.Linear):
+            return False
+        counts["linear"] += 1
+        if "experts" in fqn or "shared_expert" in fqn or "router" in fqn:
+            return False
+        if "latent_down" in fqn or "latent_up" in fqn:
+            return False
+        shape = [module.out_features, module.in_features]
+        parts = [1, 1]
+        if fqn in split:
+            parts[split[fqn]] = tp
+        if any(size % (n * FP8_DIM_MULTIPLE) for size, n in zip(shape, parts, strict=True)):
+            pattern = ".".join("*" if part.isdigit() else part for part in fqn.split("."))
+            described = f"{shape[0]}x{shape[1]}"
+            if fqn in split and all(size % n == 0 for size, n in zip(shape, parts, strict=True)):
+                described += f", {shape[0] // parts[0]}x{shape[1] // parts[1]} per TP rank"
+            elif fqn in split:
+                described += f", split unevenly over {tp} TP ranks"
+            key = f"{pattern} ({described})"
+            unaligned[key] = unaligned.get(key, 0) + 1
+            return False
+        counts["converted"] += 1
+        return True
+
+    return _keep_tied_head(model, _filter_fn), counts, unaligned
+
+
+def _kept_in_high_precision(unaligned: dict[str, int]) -> str:
+    """The Linears ``_float8_filter`` kept in high precision for their shape, as listed."""
+    return ", ".join(f"{name} x{count}" for name, count in unaligned.items())
+
+
+def float8_linear_counts(model: torch.nn.Module, tp: int = 1) -> tuple[int, int, str]:
+    """How many of ``model``'s Linears ``apply_float8(model, tp=tp)`` would convert.
+
+    Runs ``apply_float8``'s filter on each module by name without converting any, so ``model``
+    may be on the meta device; the filter passes over a module that is not a Linear. Returns
+    the number it would convert, the number of Linears, and the Linears it would keep in high
+    precision for their shape, as its warning lists them (empty when there are none).
+    """
+    filter_fn, counts, unaligned = _float8_filter(model, tp)
+    for fqn, module in model.named_modules():
+        filter_fn(module, fqn)
+    return counts["converted"], counts["linear"], _kept_in_high_precision(unaligned)
+
+
 def apply_float8(
     model: Transformer, enable_fsdp_float8_all_gather: bool | None = None, *, tp: int = 1
 ) -> None:
@@ -371,57 +449,10 @@ def apply_float8(
         enable_fsdp_float8_all_gather=enable_fsdp_float8_all_gather,
     )
 
-    split: dict[str, int] = {}
-    if tp > 1:
-        from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+    filter_fn, counts, unaligned = _float8_filter(model, tp)
+    convert_to_float8_training(model, config=config, module_filter_fn=filter_fn)
 
-        split = tp_shard_dims(model)
-    unaligned: dict[str, int] = {}
-    counts = {"converted": 0, "linear": 0}
-
-    def _filter_fn(module: torch.nn.Module, fqn: str) -> bool:
-        """Skip modules that shouldn't use Float8.
-
-        Excluded:
-        - Routed expert Linears: use grouped GEMM (torch._grouped_mm), not Linear.forward()
-        - Shared expert: a plain Linear call, excluded with the routed experts by convention
-        - Router gate: small output dim (num_experts) often not divisible by 16,
-          which torch._scaled_mm requires. Also not compute-bound.
-        - A latent MoE layer's latent_down and latent_up: they carry the routed experts'
-          inputs and outputs, kept in the experts' precision.
-        - Any other Linear whose weight on a rank has a dimension not divisible by 16,
-          which torch._scaled_mm rejects in its first call. Each is recorded by name,
-          with layer indices collapsed to ``*``, and by shape, for the warning.
-        """
-        if not isinstance(module, torch.nn.Linear):
-            return False
-        counts["linear"] += 1
-        if "experts" in fqn or "shared_expert" in fqn or "router" in fqn:
-            return False
-        if "latent_down" in fqn or "latent_up" in fqn:
-            return False
-        shape = [module.out_features, module.in_features]
-        parts = [1, 1]
-        if fqn in split:
-            parts[split[fqn]] = tp
-        if any(size % (n * FP8_DIM_MULTIPLE) for size, n in zip(shape, parts, strict=True)):
-            pattern = ".".join("*" if part.isdigit() else part for part in fqn.split("."))
-            described = f"{shape[0]}x{shape[1]}"
-            if fqn in split and all(size % n == 0 for size, n in zip(shape, parts, strict=True)):
-                described += f", {shape[0] // parts[0]}x{shape[1] // parts[1]} per TP rank"
-            elif fqn in split:
-                described += f", split unevenly over {tp} TP ranks"
-            key = f"{pattern} ({described})"
-            unaligned[key] = unaligned.get(key, 0) + 1
-            return False
-        counts["converted"] += 1
-        return True
-
-    convert_to_float8_training(
-        model, config=config, module_filter_fn=_keep_tied_head(model, _filter_fn)
-    )
-
-    kept = ", ".join(f"{name} x{count}" for name, count in unaligned.items())
+    kept = _kept_in_high_precision(unaligned)
     if counts["linear"] and not counts["converted"]:
         raise ValueError(
             f"Float8 converted 0 of {counts['linear']} Linear layers, so "
