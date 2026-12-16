@@ -236,17 +236,6 @@ doesn't compose with static pipeline stages. No workaround in
 KempnerForge today. See
 [MoE experiments § Composition caveats](moe-experiments.md#composition-caveats).
 
-### FP8 + TP + PP
-
-FP8 composes with FSDP (that's the point), with EP (they're
-orthogonal), and with TP, where the build converts to float8 before the
-TP plan and keeps the FSDP2 float8 all-gather off (see
-[FP8 § Under tensor parallelism](../distributed/fp8.md#under-tensor-parallelism)).
-FP8 with TP on pipeline stages has not been tested, so validation
-rejects it at startup, and the presets with `tp = 4` and `pp > 1`
-(`13b_32gpu_tp4_pp2`, `29b_32gpu_tp4_pp2`, `70b_32gpu_tp4_pp4`) cannot
-switch to FP8 yet.
-
 ### Chasing MFU instead of tok/s
 
 MFU is a fraction; tok/s is the rate you actually care about. A 7B

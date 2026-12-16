@@ -34,7 +34,7 @@ fp8
   — the dataclass with `dp_replicate`, `dp_shard`, `tp`, `pp`, `cp`,
   `ep`, `pp_schedule`.
 - [Configuration § Validation rules](../configuration/validation-rules.md):
-  arithmetic checks, head divisibility, FP8 + TP + PP, MoE + PP,
+  arithmetic checks, head divisibility, FP8 geometry, MoE + PP,
   tie-embeddings + PP.
 - [Reference § Parallelism recipes](../reference/parallelism-recipes.md)
   — which combinations work at which scales.

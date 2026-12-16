@@ -141,6 +141,33 @@ class TestAgreeAcrossRanks:
         assert 'File "generated.py", line 3' in note
         assert note.endswith("\nSyntaxError: bad syntax")
 
+    @pytest.mark.parametrize(
+        ("kwargs", "device"),
+        [({}, "cpu"), ({"device": torch.device("cuda", 3)}, torch.device("cuda", 3))],
+        ids=["default", "gpu"],
+    )
+    def test_the_flags_are_made_on_the_given_device(self, monkeypatch, kwargs, device):
+        """The flags go to the all-reduce on ``device``, the CPU by default, and a rank
+        without an error raises naming the ranks whose flag came back set."""
+        zeros = torch.zeros
+        made: list = []
+
+        def zeros_on_cpu(*size, device, **rest):
+            made.append(device)
+            return zeros(*size, **rest)
+
+        def all_reduce(tensor, group=None):
+            tensor[0] = 1
+
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+        monkeypatch.setattr(dist, "get_rank", lambda group=None: 1)
+        monkeypatch.setattr(dist, "all_reduce", all_reduce)
+        monkeypatch.setattr(torch, "zeros", zeros_on_cpu)
+        with pytest.raises(RuntimeError, match=r"^Pipeline stage build failed on ranks \[0\]$"):
+            agree_across_ranks(None, "Pipeline stage build", **kwargs)
+        assert made == [device]
+
 
 class TestBuildBlockTPPlan:
     def test_plan_with_sequence_parallel(self):

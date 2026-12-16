@@ -16,7 +16,7 @@ page is the researcher-facing decision and workflow.
 | You're on A100 / V100 or older | no (`torch._scaled_mm` raises; FP8 does not run) |
 | Model is dense (no MoE) or MoE with heavy attention | yes |
 | Model is tiny (dim < ~1024) | marginal |
-| You need TP (`distributed.tp > 1`) | yes, without PP; see [Compatibility matrix](#compatibility-matrix) |
+| You need TP (`distributed.tp > 1`) | yes, with or without PP; see [Compatibility matrix](#compatibility-matrix) |
 | You need the absolute-best eval loss at small step counts | maybe not — see [Accuracy tradeoff](#accuracy-tradeoff) |
 
 Where the gain comes from on Hopper: without TP, the FSDP2 all-gather
@@ -78,17 +78,13 @@ activations OOM.
 | FP8 + TP | yes | Float8 runs before the TP plan, which gives converted projections torchao's float8 styles; the FSDP2 float8 all-gather stays off. See [FP8 § Under tensor parallelism](../distributed/fp8.md#under-tensor-parallelism). |
 | FP8 + EP | yes | Experts and the router are excluded from FP8 conversion; attention and dense blocks still use FP8. |
 | FP8 + `torch.compile` | yes | Recommended combination. |
-| FP8 + PP | yes | PP stages compose with FP8 the same way as bf16. |
-| FP8 + TP + PP | **no** | Config validation rejects this until it is tested; see [`JobConfig.validate`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/job.py). |
+| FP8 + PP | yes | PP stages compose with FP8 the same way as bf16. Each stage must convert some `Linear`, which config validation checks; see [Validation rules § FP8 pipeline stages](../configuration/validation-rules.md#fp8-pipeline-stages). |
+| FP8 + TP + PP | yes | Each stage converts to float8 before its TP plan, as a whole model does. A stage runs TP without SequenceParallel, so its output head stays whole and converts if its dimensions are multiples of 16. See [FP8 § Under tensor parallelism](../distributed/fp8.md#under-tensor-parallelism). |
 
-The TP + PP block is explicit:
-
-```
-train.compute_precision='fp8' with tensor parallelism is not supported with
-pipeline parallelism yet (distributed.tp=4, distributed.pp=2): torchao's
-float8 tensor-parallel styles have not been tested on pipeline stages. Set
-distributed.pp = 1 or distributed.tp = 1, or train in bf16.
-```
+The presets with `tp = 4` and `pp > 1` (`13b_32gpu_tp4_pp2`,
+`29b_32gpu_tp4_pp2` and `70b_32gpu_tp4_pp4`) take
+`--train.compute_precision=fp8`, and every `Linear` of each of their stages
+converts.
 
 ## Verify it's actually running
 
@@ -123,6 +119,14 @@ all-gather is off. For `configs/train/7b_12gpu_tp4.toml` with
 
 ```
 Applied Float8 training: recipe=TENSORWISE, fsdp_float8_all_gather=False, tp=4, converted 225 of 225 Linear layers
+```
+
+With pipeline parallelism as well, rank 0 reports its own stage. For
+`configs/train/13b_32gpu_tp4_pp2.toml` with `--train.compute_precision=fp8`,
+that stage holds 20 of the 40 blocks:
+
+```
+Applied Float8 training: recipe=TENSORWISE, fsdp_float8_all_gather=False, tp=4, converted 140 of 140 Linear layers
 ```
 
 For a deeper check, profile one step:
@@ -223,9 +227,14 @@ is either excluded by name or has a dimension that is not a multiple of
 layers the shape check kept; make those dimensions multiples of 16, or
 train in bf16.
 
-**`ValueError: train.compute_precision='fp8' with tensor parallelism is not supported with pipeline parallelism yet`.**
-FP8 with TP has not been tested on pipeline stages. Set
-`distributed.pp = 1` or `distributed.tp = 1`, or train in bf16.
+**`ValueError: train.compute_precision='fp8' with pipeline parallelism (...) needs every stage to run some Linear in FP8`.**
+Under pipeline parallelism each stage must convert some `Linear`, and
+only the last stage holds the output head, which at `pp = 1` can be the
+one `Linear` that converts. Config validation builds each stage on the
+meta device and names the first one whose projections would all stay
+in bf16, with each one's shape on a rank. Make those dimensions
+multiples of 16 (times `distributed.tp` for a dimension tensor
+parallelism splits), or train in bf16.
 
 **`RuntimeError: torch._scaled_mm is only supported on CUDA devices with compute capability >= 9.0 or 8.9` in the first step.**
 The GPU is older than FP8 support (an A100 or older). FP8 does not fall
@@ -257,8 +266,8 @@ slightly larger than bf16 matmul. Drop `batch_size` or switch to
   — how FSDP2 sees FP8 (as bf16 with attached scale tensors).
 - [Architecture § Parallelism order](../architecture/parallelism-order.md):
   why FP8 runs first, before TP.
-- [Configuration § Validation rules](../configuration/validation-rules.md#fp8--tp--pp):
-  the `FP8 + TP + PP` check.
+- [Configuration § Validation rules](../configuration/validation-rules.md#fp8-geometry):
+  the FP8 geometry checks.
 - [Debug training regressions](debug-training-regressions.md) — the
   profiler workflow to verify FP8 kernels are firing.
 - [`configs/train/7b_16gpu_fp8.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_fp8.toml)

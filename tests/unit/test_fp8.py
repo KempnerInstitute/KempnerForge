@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +16,10 @@ from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tenso
 from kempnerforge.config.model import MoEConfig
 from kempnerforge.config.schema import ModelConfig, TrainConfig
 from kempnerforge.model.transformer import Transformer
-from tests.gloo_ranks import gloo_group, spawn
+from kempnerforge.training.runtime import PipelineBundle, RuntimeContext
+from tests.gloo_ranks import gloo_group, mark, run_to_outcomes, spawn, write_outcome
+
+DEBUG_TOML = Path(__file__).resolve().parents[2] / "configs" / "train" / "debug.toml"
 
 
 class TestFP8Config:
@@ -57,23 +61,21 @@ class TestFP8Config:
             distributed=DistributedConfig(tp=2, dp_shard=2),
         ).validate(world_size=4)
 
-    def test_fp8_plus_tp_plus_pp_rejected(self):
-        """FP8 with TP on pipeline stages is untested, so validation still refuses it."""
-        from kempnerforge.config.schema import DistributedConfig, JobConfig, ModelConfig
+    @pytest.mark.parametrize(
+        "preset", ["13b_32gpu_tp4_pp2", "29b_32gpu_tp4_pp2", "70b_32gpu_tp4_pp4"]
+    )
+    def test_fp8_plus_tp_plus_pp_accepted(self, preset):
+        """The presets with tp = 4 and pp > 1 validate with FP8: a pipeline stage converts to
+        float8 before its TP plan, as a whole model does (#565)."""
+        from kempnerforge.config.loader import load_config
 
-        with pytest.raises(
-            ValueError,
-            match=r"fp8' with tensor parallelism is not supported with pipeline parallelism yet "
-            r"\(distributed.tp=2, distributed.pp=2\)",
-        ):
-            JobConfig(
-                model=ModelConfig(dim=256, n_layers=4, n_heads=4, vocab_size=32000),
-                train=TrainConfig(compute_precision="fp8"),
-                distributed=DistributedConfig(tp=2, pp=2),
-            ).validate(world_size=4)
+        path = Path(__file__).resolve().parents[2] / "configs" / "train" / f"{preset}.toml"
+        config = load_config(path, cli_args=["--train.compute_precision=fp8"])
+        assert config.train.is_fp8 and config.distributed.tp == 4 and config.distributed.pp > 1
+        config.validate(world_size=32)
 
     def test_fp8_plus_pp_without_tp_accepted(self):
-        """Only the TP + PP combination is refused; FP8 with PP alone still validates."""
+        """FP8 with PP alone validates too."""
         from kempnerforge.config.schema import DistributedConfig, JobConfig, ModelConfig
 
         JobConfig(
@@ -81,6 +83,227 @@ class TestFP8Config:
             train=TrainConfig(compute_precision="fp8"),
             distributed=DistributedConfig(pp=2, dp_shard=2),
         ).validate(world_size=4)
+
+    @pytest.mark.parametrize(
+        ("overrides", "world", "kept"),
+        [
+            pytest.param(
+                [
+                    "--distributed.tp=2",
+                    "--model.dim=48",
+                    "--model.n_heads=6",
+                    "--model.n_kv_heads=6",
+                ],
+                4,
+                "layers.*.attention.q_proj (48x48, 24x48 per TP rank) x2",
+                id="tp2",
+            ),
+            pytest.param(
+                ["--model.dim=64", "--model.n_heads=4", "--model.head_dim_override=10"],
+                2,
+                "layers.*.attention.q_proj (40x64) x2",
+                id="tp1",
+            ),
+        ],
+    )
+    def test_fp8_with_pp_refuses_a_stage_that_converts_no_linear(self, overrides, world, kept):
+        """With FP8 and PP, a stage none of whose Linears would convert is refused, naming the
+        stage and the shapes, before any process group exists: at build, only its ranks would
+        get the reason. The debug model at pp = 2 has two blocks a stage, and only the last
+        stage holds the output head, which converts. ``training=False`` builds the whole model,
+        so it passes."""
+        from kempnerforge.config.loader import load_config
+
+        args = [
+            "--train.compute_precision=fp8",
+            "--distributed.pp=2",
+            "--distributed.dp_shard=1",
+            "--train.grad_accum_steps=2",
+            "--model.ffn_hidden_dim=40",
+            *overrides,
+        ]
+        config = load_config(DEBUG_TOML, cli_args=args)
+        with pytest.raises(ValueError) as refused:
+            config.validate(world_size=world)
+        message = str(refused.value)
+        assert "but stage 0 (blocks 0 to 1) would keep all 14 of its Linear layers" in message
+        assert kept in message, message
+        config.validate(world_size=world, training=False)
+
+    def test_fp8_with_pp_accepts_stages_that_each_convert_a_linear(self):
+        """The refused tp = 2 geometry with an MLP that splits into multiples of 16 validates:
+        every stage converts its MLP projections, and its attention stays in bf16."""
+        from kempnerforge.config.loader import load_config
+
+        args = [
+            "--train.compute_precision=fp8",
+            "--distributed.pp=2",
+            "--distributed.tp=2",
+            "--distributed.dp_shard=1",
+            "--train.grad_accum_steps=2",
+            "--model.dim=48",
+            "--model.n_heads=6",
+            "--model.n_kv_heads=6",
+            "--model.ffn_hidden_dim=64",
+        ]
+        load_config(DEBUG_TOML, cli_args=args).validate(world_size=4)
+
+    @pytest.mark.parametrize("precision", ["bf16", "fp32"])
+    def test_only_fp8_checks_the_pipeline_stages(self, precision):
+        """The geometry FP8 refuses on a pipeline validates in bf16 and fp32, which convert
+        nothing."""
+        from kempnerforge.config.loader import load_config
+
+        args = [
+            f"--train.compute_precision={precision}",
+            "--distributed.pp=2",
+            "--distributed.tp=2",
+            "--distributed.dp_shard=1",
+            "--train.grad_accum_steps=2",
+            "--model.dim=48",
+            "--model.n_heads=6",
+            "--model.n_kv_heads=6",
+            "--model.ffn_hidden_dim=40",
+        ]
+        load_config(DEBUG_TOML, cli_args=args).validate(world_size=4)
+
+    @pytest.mark.parametrize(
+        ("pp", "tp", "geometry", "refused"),
+        [
+            pytest.param(2, 2, {"dim": 48, "n_heads": 6, "ffn_hidden_dim": 40}, True, id="tp2"),
+            pytest.param(
+                2, 2, {"dim": 48, "n_heads": 6, "ffn_hidden_dim": 64}, False, id="tp2-mlp"
+            ),
+            pytest.param(
+                2,
+                1,
+                {"dim": 64, "n_heads": 4, "head_dim_override": 10, "ffn_hidden_dim": 40},
+                True,
+                id="tp1",
+            ),
+            pytest.param(
+                2,
+                1,
+                {"dim": 64, "n_heads": 4, "head_dim_override": 10, "ffn_hidden_dim": 48},
+                False,
+                id="tp1-mlp",
+            ),
+            pytest.param(
+                3,
+                2,
+                {"dim": 64, "n_heads": 4, "ffn_hidden_dim": 48, "n_layers": 5},
+                False,
+                id="pp3-tp2-attention",
+            ),
+            pytest.param(
+                3,
+                1,
+                {
+                    "dim": 64,
+                    "n_heads": 4,
+                    "head_dim_override": 10,
+                    "ffn_hidden_dim": 40,
+                    "n_layers": 5,
+                    "vocab_size": 250,
+                },
+                True,
+                id="pp3-no-head",
+            ),
+            pytest.param(2, 4, {"dim": 64, "n_heads": 4}, False, id="tp4"),
+            pytest.param(2, 4, {"dim": 32, "n_heads": 4, "ffn_hidden_dim": 96}, True, id="tp4-8"),
+        ],
+    )
+    def test_fp8_with_pp_refuses_what_the_stage_build_would(self, pp, tp, geometry, refused):
+        """``validate`` refuses an FP8 pipeline exactly when ``apply_float8`` refuses one of
+        its stages, built as ``build_model`` builds it and converted with the TP degree, and
+        it names the first such stage."""
+        from kempnerforge.config.loader import load_config
+        from kempnerforge.distributed.parallel import apply_float8
+        from kempnerforge.distributed.pipeline_parallel import build_stage_module
+
+        model = {"vocab_size": 256, "n_kv_heads": geometry["n_heads"], **geometry}
+        args = [
+            "--train.compute_precision=fp8",
+            f"--distributed.pp={pp}",
+            f"--distributed.tp={tp}",
+            "--distributed.dp_shard=1",
+            f"--train.grad_accum_steps={pp}",
+            *(f"--model.{name}={value}" for name, value in model.items()),
+        ]
+        config = load_config(DEBUG_TOML, cli_args=args)
+        fails = []
+        for stage_id in range(pp):
+            try:
+                apply_float8(build_stage_module(config.model, stage_id, pp), tp=tp)
+            except ValueError as error:
+                assert str(error).startswith("Float8 converted 0 of "), error
+                fails.append(stage_id)
+        assert bool(fails) is refused, fails
+        if not fails:
+            config.validate(world_size=pp * tp)
+            return
+        with pytest.raises(ValueError, match=rf"but stage {fails[0]} \(blocks? "):
+            config.validate(world_size=pp * tp)
+
+    def test_fp8_stage_refusal_names_a_last_stage_of_one_block_with_its_head(self, monkeypatch):
+        """The refusal names a stage of one block as ``block N`` and the last stage with its
+        output head, and at ``tp = 1`` it gives the pipeline degree alone. Core's blocks share
+        one geometry, so the first stage is the one a real config is refused for; the counts
+        here stand for a model whose last stage alone converts nothing."""
+        import kempnerforge.distributed.parallel as parallel
+        from kempnerforge.config.loader import load_config
+
+        counts = iter([(7, 7, ""), (7, 7, ""), (0, 8, "output_head.proj (250x64) x1")])
+        monkeypatch.setattr(parallel, "float8_linear_counts", lambda stage, tp=1: next(counts))
+        args = [
+            "--train.compute_precision=fp8",
+            "--distributed.pp=3",
+            "--distributed.dp_shard=1",
+            "--train.grad_accum_steps=3",
+            "--model.n_layers=3",
+        ]
+        with pytest.raises(ValueError) as refused:
+            load_config(DEBUG_TOML, cli_args=args).validate(world_size=3)
+        message = str(refused.value)
+        assert "with pipeline parallelism (distributed.pp=3) needs every stage" in message
+        assert (
+            "but stage 2 (block 2 and the output head) would keep all 8 of its Linear layers"
+            in message
+        )
+        assert "and these are not: output_head.proj (250x64) x1. The build would" in message
+
+    def test_fp8_stage_check_logs_nothing_and_leaves_the_rng_alone(self, caplog, monkeypatch):
+        """``validate`` builds the stages without their info lines, on a config it accepts and
+        on one it refuses, restores the stage logger's level, and draws no random number."""
+        from kempnerforge.config.loader import load_config
+        from kempnerforge.distributed.pipeline_parallel import build_stage_module
+
+        name = "kempnerforge.distributed.pipeline_parallel"
+        fp8_pipeline = [
+            "--train.compute_precision=fp8",
+            "--distributed.pp=2",
+            "--distributed.dp_shard=1",
+            "--train.grad_accum_steps=2",
+        ]
+        accepted = load_config(DEBUG_TOML, cli_args=fp8_pipeline)
+        refused = load_config(
+            DEBUG_TOML,
+            cli_args=[*fp8_pipeline, "--model.head_dim_override=10", "--model.ffn_hidden_dim=40"],
+        )
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        with caplog.at_level(logging.INFO, logger=name):
+            with torch.device("meta"):
+                build_stage_module(accepted.model, 0, 2)
+            assert [r.name for r in caplog.records] == [name]
+            caplog.clear()
+            torch.manual_seed(0)
+            state = torch.get_rng_state()
+            accepted.validate(world_size=2)
+            with pytest.raises(ValueError, match="needs every stage to run some Linear in FP8"):
+                refused.validate(world_size=2)
+            assert caplog.records == []
+            assert logging.getLogger(name).level == logging.INFO
+            assert torch.equal(torch.get_rng_state(), state)
 
     def test_fp8_plus_fsdp_accepted(self):
         """FP8 + FSDP (no TP) should pass config validation."""
@@ -445,29 +668,56 @@ def _tp_placement(param: torch.Tensor):
     return param.placements[names.index("tp")]
 
 
+def _unwrapped_name(name: str) -> str:
+    """``name`` as the model without activation-checkpointing wrappers names it."""
+    return name.replace("._checkpoint_wrapped_module", "")
+
+
 def _load_full(model: torch.nn.Module, reference: torch.nn.Module) -> None:
-    """Copy ``reference``'s parameters into ``model``, sharded as ``model``'s are."""
+    """Copy ``reference``'s parameters into ``model``, sharded as ``model``'s are.
+
+    ``model`` may hold only some of them, as a pipeline stage does, and may wrap its blocks
+    for activation checkpointing.
+    """
     expected = dict(reference.named_parameters())
     with torch.no_grad():
         for name, param in model.named_parameters():
-            full = expected[name].detach()
+            full = expected[_unwrapped_name(name)].detach()
             if isinstance(param, DTensor):
                 full = distribute_tensor(full, param.device_mesh, param.placements)
             param.copy_(full)
 
 
-def _train(model: torch.nn.Module, steps: int = 3) -> list[float]:
-    """The cross-entropy loss of each of ``steps`` AdamW steps, on the same batches each call."""
+def _cross_entropy(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """The mean cross-entropy of ``logits`` against ``labels``, in fp32."""
+    return F.cross_entropy(logits.flatten(0, 1).float(), labels.flatten())
+
+
+def _train(
+    model: torch.nn.Module, steps: int = 3, micro_batches: int = 1, data_seed: int = 1
+) -> list[float]:
+    """The cross-entropy loss of each of ``steps`` AdamW steps, on the same batches each call.
+
+    With ``micro_batches``, each batch runs as that many micro-batches whose gradients are
+    averaged, as a pipeline schedule runs it, and the step's loss is their mean. The batches
+    are drawn from a generator seeded with ``data_seed``.
+    """
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
-    generator = torch.Generator().manual_seed(1)
+    generator = torch.Generator().manual_seed(data_seed)
     losses = []
     for _ in range(steps):
         tokens = torch.randint(0, 256, (2, 32), generator=generator)
-        loss = F.cross_entropy(model(tokens).flatten(0, 1).float(), tokens.flatten())
-        loss.backward()
+        parts = []
+        for rows in tokens.chunk(micro_batches):
+            loss = _cross_entropy(model(rows), rows)
+            loss.backward()
+            parts.append(loss.item())
+        if micro_batches > 1:
+            for param in model.parameters():
+                param.grad.div_(micro_batches)
         optimizer.step()
         optimizer.zero_grad()
-        losses.append(loss.item())
+        losses.append(sum(parts) / micro_batches)
     return losses
 
 
@@ -817,7 +1067,7 @@ def _check_tp_matches_unsharded(rank: int, world: int, port: int, layout: str, n
 class TestFloat8TensorParallelTraining:
     """On gloo CPU ranks, a float8 model built with tensor parallelism, alone or under FSDP2,
     converts the Linears an unsharded float8 copy converts, splits each as the TP plan says,
-    keeps the float8 all-gather off, and trains as that copy does: the same loss at each of
+    keeps the float8 all-gather off, and trains as that copy does: within 1e-4 at each of
     three AdamW steps from the same weights and batches. Both train with oneDNN off, so the
     check compares the tensor parallel math with the unsharded math, independent of the CPU's
     float8 kernels. The dense model runs SequenceParallel, whose float8 all-gathers move their
@@ -836,6 +1086,315 @@ class TestFloat8TensorParallelTraining:
     )
     def test_matches_the_unsharded_float8_model(self, layout, name):
         spawn(_check_tp_matches_unsharded, math.prod(TP_LAYOUTS[layout][0]), layout, name)
+
+
+PP_TP_LAYOUTS = {
+    "pp2_tp2": (2, 1, 2),
+    "pp2_dp_shard2_tp2": (2, 2, 2),
+}
+"""Gloo CPU meshes over ``("pp", "dp_shard", "tp")``, laid out as ``init_distributed`` lays
+them out: without data parallelism it still adds a ``dp_shard`` of size 1."""
+
+
+def _train_pipeline(
+    model: torch.nn.Module, pipeline: PipelineBundle, steps: int = 3, data_seed: int = 1
+) -> list[float]:
+    """``_train(..., micro_batches=2, data_seed=data_seed)`` through ``pipeline``'s schedule.
+
+    The schedule splits each batch into the stage's two micro-batches and averages their
+    gradients. The last stage returns the mean micro-batch loss of each step, the others an
+    empty list.
+    """
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    generator = torch.Generator().manual_seed(data_seed)
+    losses = []
+    for _ in range(steps):
+        tokens = torch.randint(0, 256, (2, 32), generator=generator)
+        parts: list[torch.Tensor] = []
+        if pipeline.rank == 0:
+            pipeline.schedule.step(tokens, target=tokens, losses=parts)
+        else:
+            pipeline.schedule.step(target=tokens, losses=parts)
+        optimizer.step()
+        optimizer.zero_grad()
+        if parts:
+            losses.append(sum(loss.item() for loss in parts) / len(parts))
+    return losses
+
+
+def _check_tp_pipeline(rank: int, world: int, port: int, layout: str, ac: str, seed: int) -> None:
+    from unittest import mock
+
+    from torchao.float8.float8_linear import Float8Linear
+    from torchao.float8.fsdp_utils import WeightWithDynamicFloat8CastTensor
+
+    from kempnerforge.config.schema import DistributedConfig, JobConfig
+    from kempnerforge.distributed.parallel import (
+        apply_float8,
+        build_parallel_model,
+        default_mp_policy,
+    )
+    from kempnerforge.distributed.pipeline_parallel import build_stage_module
+    from kempnerforge.distributed.tensor_parallel import tp_shard_dims
+    from kempnerforge.training.entry import build_model
+
+    pp, dp_shard, tp = PP_TP_LAYOUTS[layout]
+    config = JobConfig(
+        model=_tp_config(),
+        train=TrainConfig(
+            compute_precision="fp8",
+            batch_size=1,
+            seq_len=32,
+            grad_accum_steps=2,
+            compile_model=False,
+            activation_checkpointing=ac,
+        ),
+        distributed=DistributedConfig(pp=pp, dp_shard=dp_shard, tp=tp),
+    )
+    config.validate(world_size=world)
+    fp32 = mock.patch.object(
+        TrainConfig, "param_dtype", new_callable=mock.PropertyMock, return_value=torch.float32
+    )
+    sequence_parallel_off = mock.patch.object(
+        ModelConfig, "tp_sequence_parallel", new_callable=mock.PropertyMock, return_value=False
+    )
+    with gloo_group(rank, world, port), fp32:
+        mesh = init_device_mesh("cpu", (pp, dp_shard, tp), mesh_dim_names=("pp", "dp_shard", "tp"))
+        runtime = RuntimeContext(
+            rank=rank,
+            local_rank=rank,
+            world_size=world,
+            device=torch.device("cpu"),
+            device_mesh=mesh,
+        )
+        torch.manual_seed(seed)
+        reference = Transformer(config.model)
+        model, pipeline = build_model(config, runtime, _cross_entropy)
+        assert pipeline is not None
+        _load_full(model, reference)
+        with sequence_parallel_off:
+            twin = build_parallel_model(
+                config.model,
+                torch.device("cpu"),
+                mesh["dp_shard", "tp"],
+                ac_mode=ac,
+                mp_policy=default_mp_policy(torch.float32),
+                param_dtype=torch.float32,
+                fp8=True,
+            )
+        _load_full(twin, reference)
+        apply_float8(reference, enable_fsdp_float8_all_gather=False)
+
+        linears = {
+            _unwrapped_name(n): type(m)
+            for n, m in model.named_modules()
+            if isinstance(m, torch.nn.Linear)
+        }
+        assert set(linears.values()) == {Float8Linear}, linears
+        assert linears == {n: type(m) for n, m in reference.named_modules() if n in linears}
+        with torch.device("meta"):
+            split = tp_shard_dims(build_stage_module(config.model, pipeline.rank, pipeline.size))
+        for fqn, module in model.named_modules():
+            if isinstance(module, torch.nn.Linear):
+                fqn = _unwrapped_name(fqn)
+                expected = Shard(split[fqn]) if fqn in split else None
+                assert _tp_placement(module.weight) == expected, fqn
+        for param in model.parameters():
+            local = param.to_local() if isinstance(param, DTensor) else param
+            assert not isinstance(local, WeightWithDynamicFloat8CastTensor), type(local).__name__
+
+        onednn = torch.backends.mkldnn.enabled
+        torch.backends.mkldnn.enabled = False
+        try:
+            losses = _train_pipeline(model, pipeline, data_seed=seed + 1)
+            twin_losses = _train(twin, micro_batches=2, data_seed=seed + 1)
+        finally:
+            torch.backends.mkldnn.enabled = onednn
+        if pipeline.rank == pipeline.size - 1:
+            assert len(losses) == 3
+            torch.testing.assert_close(losses, twin_losses, rtol=0, atol=0)
+
+
+@pytest.mark.timeout(180)
+class TestFloat8TensorParallelPipeline:
+    """On gloo CPU ranks, ``build_model`` builds float8 pipeline stages under tensor
+    parallelism, alone and under FSDP2 with full activation checkpointing as the ``tp = 4``,
+    ``pp > 1`` presets run. The config validates; each stage converts the Linears an unsharded
+    float8 copy converts, splits each as ``tp_shard_dims`` says for a stage (no
+    SequenceParallel, the head whole), and keeps the float8 all-gather off.
+
+    The pipeline trains exactly as the same model built at ``pp = 1`` with tensor parallelism
+    and SequenceParallel off: the same loss at each of three AdamW steps of two 1F1B
+    micro-batches. Each stage block runs that model's TP math, on the same shards with the
+    same partial sums and float8 casts, so the two agree to the bit whatever the seed: in a
+    measurement over model seeds s = 0 to 39 with data seed s + 1, on AMD EPYC 9374F, Intel
+    Xeon 8480CL and Intel Xeon 8268 CPUs, both layouts agreed at every step, as they did
+    over seeds 0 to 9 with data seed 1 and over six steps.
+
+    No loss is compared with the unsharded float8 model's, since no tolerance fits. TP sums
+    each row-parallel projection's partial products in another order than one GEMM, which can
+    round a later float8 cast to its neighboring value. Over model seeds 0 to 299 on those
+    CPUs the first losses, before any update, are equal for about nine seeds in ten and up to
+    2.6e-4 apart for the others (2.3e-4 for seed 10), and AdamW and later casts grow the gap,
+    up to 1.6e-2 within three steps (seed 4 with data seed 1, on the AMD CPU). A stage
+    converted without its TP degree moves the first loss by as much (2.9e-4 for seed 0), which
+    the comparison with the ``pp = 1`` model catches. ``TestFloat8TensorParallelTraining``
+    compares the ``pp = 1`` build with the unsharded model.
+
+    Both models train with oneDNN off, as in ``TestFloat8TensorParallelTraining``, and compute
+    in fp32 (``TrainConfig.param_dtype`` is patched), so the check sees the parallel math, not
+    bf16 rounding. Each case trains the pipeline and the ``pp = 1`` model, about twice a
+    ``TestFloat8TensorParallelTraining`` case's work, hence the 180 s timeout."""
+
+    @pytest.mark.parametrize(
+        ("layout", "ac", "seed"),
+        [
+            pytest.param("pp2_tp2", "none", 0, id="pp2_tp2-seed0"),
+            pytest.param("pp2_tp2", "none", 1, id="pp2_tp2-seed1"),
+            pytest.param("pp2_dp_shard2_tp2", "full", 0, id="pp2_dp_shard2_tp2-full_ac-seed0"),
+        ],
+    )
+    def test_trains_as_the_same_model_without_pipeline_stages(self, layout, ac, seed):
+        spawn(_check_tp_pipeline, math.prod(PP_TP_LAYOUTS[layout]), layout, ac, seed)
+
+    @pytest.mark.timeout(370)
+    def test_a_stage_that_converts_no_linear_fails_the_build_on_every_rank(self, tmp_path):
+        """``build_model`` without ``JobConfig.validate``: stage 0's one block has no Linear
+        whose shard on a TP rank divides by 16, so ``apply_float8`` refuses it, while stage 1
+        converts its output head and builds. Every rank agrees on the stage build, so stage 1's
+        ranks raise too instead of waiting for stage 0 in the schedule. The ranks get 240 s to
+        start, 60 s to build and 60 s to exit; the 370 s timeout covers all three and the 5 s
+        grace period for stopping them."""
+        outcomes = run_to_outcomes(
+            _build_failing_pipeline_stages,
+            4,
+            (40, False, False),
+            tmp_path / "outcomes",
+            part="the pipeline stage build",
+            part_s=60,
+        )
+        for rank in (0, 1):
+            assert outcomes[rank].startswith("ValueError: Float8 converted 0 of 7 Linear layers"), (
+                outcomes[rank]
+            )
+        for rank in (2, 3):
+            assert outcomes[rank] == (
+                "RuntimeError: Pipeline stage build failed on ranks [0, 1]"
+            ), outcomes[rank]
+
+    @pytest.mark.timeout(370)
+    @pytest.mark.parametrize(
+        ("ffn_hidden_dim", "oom_last", "failed", "reason"),
+        [
+            pytest.param(
+                40,
+                False,
+                [0, 1],
+                "ValueError: Float8 converted 0 of 7 Linear layers",
+                id="first-stage-fp8-refusal",
+            ),
+            pytest.param(
+                64,
+                True,
+                [2, 3],
+                "OutOfMemoryError: the last stage ran out of memory",
+                id="last-stage-out-of-memory",
+            ),
+        ],
+    )
+    def test_a_failed_stage_build_is_agreed_on_before_the_weights_are_initialized(
+        self, tmp_path, ffn_hidden_dim, oom_last, failed, reason
+    ):
+        """As on a CUDA mesh, where DTensor's first random op broadcasts rank 0's RNG state
+        over the default group, initializing a stage's weights first broadcasts 16 bytes from
+        rank 0. One stage's build raises: stage 0's ``apply_float8`` refusal, or the last
+        stage running out of memory as it gets its storage. The other stage's ranks must reach
+        the agreement, not that broadcast, so every rank raises instead of waiting in a
+        collective the others never join. The ranks get 240 s to start, 60 s to build and
+        60 s to exit; the 370 s timeout covers all three and the 5 s grace period for stopping
+        them."""
+        outcomes = run_to_outcomes(
+            _build_failing_pipeline_stages,
+            4,
+            (ffn_hidden_dim, True, oom_last),
+            tmp_path / "outcomes",
+            part="the pipeline stage build",
+            part_s=60,
+        )
+        for rank in failed:
+            assert outcomes[rank].startswith(reason), outcomes[rank]
+        for rank in sorted(set(range(4)) - set(failed)):
+            assert outcomes[rank] == (
+                f"RuntimeError: Pipeline stage build failed on ranks {failed}"
+            ), outcomes[rank]
+
+
+def _build_failing_pipeline_stages(
+    rank: int,
+    world: int,
+    port: int,
+    ffn_hidden_dim: int,
+    rng_sync: bool,
+    oom_last: bool,
+    out_dir: str,
+) -> None:
+    """Build this rank's float8 stage of ``pp = 2 x tp = 2`` with ``build_model``, without
+    ``JobConfig.validate``, and write the outcome.
+
+    With ``rng_sync``, a stage's ``init_weights_and_freqs`` first broadcasts 16 bytes from
+    rank 0 over the default group, as DTensor's RNG tracker does on a CUDA mesh. With
+    ``oom_last``, the last stage raises ``torch.OutOfMemoryError`` as it gets its storage.
+    """
+    import torch.distributed as dist
+
+    from kempnerforge.config.schema import DistributedConfig, JobConfig
+    from kempnerforge.distributed.pipeline_parallel import PipelineStageModule
+    from kempnerforge.training.entry import build_model
+
+    if rng_sync:
+        initialize = PipelineStageModule.init_weights_and_freqs
+
+        def broadcast_then_initialize(self) -> None:
+            dist.broadcast(torch.zeros(16, dtype=torch.uint8), 0)
+            initialize(self)
+
+        PipelineStageModule.init_weights_and_freqs = broadcast_then_initialize
+    if oom_last:
+        to_empty = PipelineStageModule.to_empty
+
+        def to_empty_short_of_memory(self, *, device, recurse=True):
+            if self.is_last:
+                raise torch.OutOfMemoryError("the last stage ran out of memory")
+            return to_empty(self, device=device, recurse=recurse)
+
+        PipelineStageModule.to_empty = to_empty_short_of_memory
+    config = JobConfig(
+        model=_tp_config(dim=48, n_heads=6, n_kv_heads=6, ffn_hidden_dim=ffn_hidden_dim),
+        train=TrainConfig(
+            compute_precision="fp8",
+            batch_size=1,
+            seq_len=32,
+            grad_accum_steps=2,
+            compile_model=False,
+        ),
+        distributed=DistributedConfig(pp=2, dp_shard=1, tp=2),
+    )
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (2, 1, 2), mesh_dim_names=("pp", "dp_shard", "tp"))
+        runtime = RuntimeContext(
+            rank=rank,
+            local_rank=rank,
+            world_size=world,
+            device=torch.device("cpu"),
+            device_mesh=mesh,
+        )
+        mark(out_dir, rank)
+        try:
+            build_model(config, runtime, _cross_entropy)
+            outcome = "built"
+        except Exception as error:
+            outcome = f"{type(error).__name__}: {error}"
+        write_outcome(out_dir, rank, outcome)
 
 
 def _check_vlm_build(rank: int, world: int, port: int, arch: str) -> None:
