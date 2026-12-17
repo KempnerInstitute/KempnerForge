@@ -60,11 +60,11 @@ class AdapterConfig:
             by every built-in adapter: ``proj2`` of ``mlp_2layer`` and of the
             ``avgpool`` / ``concatpool`` MLP head, their single ``Linear``
             head otherwise, ``linear``'s ``proj`` and ``attentional_pool``'s
-            ``out_proj``. A positive value draws that weight from
-            N(0, ``out_init_std``) and zeros its bias, from the global torch
-            RNG at build time and again in ``reset_parameters``; ``0.0``
-            (default) keeps PyTorch's ``nn.Linear`` init. Must be finite and
-            non-negative.
+            ``out_proj``. A value draws that weight from N(0, ``out_init_std``)
+            (``0.0`` zeros it) and zeros its bias, from the global torch RNG
+            at build time and again in ``reset_parameters``; ``None``
+            (default) keeps PyTorch's ``nn.Linear`` init. When set, must be
+            finite and non-negative.
 
     A field the selected adapter does not use must keep its default, or
     construction raises ``ValueError`` naming the field and the adapter type.
@@ -81,7 +81,7 @@ class AdapterConfig:
     pre_norm: str = ""
     pool_window: int = 2
     pool_heads: int = 16
-    out_init_std: float = 0.0
+    out_init_std: float | None = None
 
     def __post_init__(self) -> None:
         import kempnerforge.model.adapter  # noqa: F401, PLC0415
@@ -110,10 +110,12 @@ class AdapterConfig:
             raise ValueError(f"adapter.pool_window must be positive (got {self.pool_window})")
         if self.pool_heads <= 0:
             raise ValueError(f"adapter.pool_heads must be positive (got {self.pool_heads})")
-        if not (math.isfinite(self.out_init_std) and self.out_init_std >= 0):
+        if self.out_init_std is not None and not (
+            math.isfinite(self.out_init_std) and self.out_init_std >= 0
+        ):
             raise ValueError(
                 "adapter.out_init_std must be a finite non-negative number "
-                f"(got {self.out_init_std}); 0.0 keeps PyTorch's default init"
+                f"(got {self.out_init_std}); leave it unset to keep PyTorch's default init"
             )
         self._reject_unused_fields()
 

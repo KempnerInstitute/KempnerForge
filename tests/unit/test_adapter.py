@@ -1435,7 +1435,7 @@ def _builder_naming_every_field(
     pool_window=2,
     pool_heads=16,
     norm_eps=1e-5,
-    out_init_std=0.0,
+    out_init_std=None,
 ):
     return MLP2LayerAdapter(
         in_dim,
@@ -1810,7 +1810,7 @@ def _final_linear(adapter: torch.nn.Module) -> torch.nn.Linear:
     return head.proj2 if isinstance(head, MLP2LayerAdapter) else head
 
 
-def _build_for_init(adapter_type, base, out_init_std=0.0, device=None):
+def _build_for_init(adapter_type, base, out_init_std=None, device=None):
     cfg = AdapterConfig(type=adapter_type, out_init_std=out_init_std, **base)
     if device is None:
         return build_adapter(cfg, in_dim=256, out_dim=1024)
@@ -1827,13 +1827,13 @@ def _assert_drawn_with_std(layer: torch.nn.Linear, std: float) -> None:
 
 
 class TestAdapterOutInitStd:
-    def test_default_is_zero(self):
-        assert AdapterConfig().out_init_std == 0.0
-        assert AdapterConfig().extra_kwargs()["out_init_std"] == 0.0
+    def test_default_is_none(self):
+        assert AdapterConfig().out_init_std is None
+        assert AdapterConfig().extra_kwargs()["out_init_std"] is None
 
     @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
     def test_default_keeps_the_pytorch_linear_init(self, adapter_type, base):
-        """At 0.0 the weight is kaiming-uniform (std ``1/sqrt(3*fan_in)``) and the
+        """Unset, the weight is kaiming-uniform (std ``1/sqrt(3*fan_in)``) and the
         bias nonzero, and the build draws the same RNG as before the option."""
         torch.manual_seed(0)
         adapter = _build_for_init(adapter_type, base)
@@ -1856,6 +1856,12 @@ class TestAdapterOutInitStd:
     def test_positive_std_draws_the_final_weight_and_zeros_its_bias(self, adapter_type, base, std):
         torch.manual_seed(0)
         _assert_drawn_with_std(_final_linear(_build_for_init(adapter_type, base, std)), std)
+
+    @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
+    def test_zero_std_zeros_the_final_projection(self, adapter_type, base):
+        layer = _final_linear(_build_for_init(adapter_type, base, 0.0))
+        assert torch.equal(layer.weight, torch.zeros_like(layer.weight))
+        assert torch.equal(layer.bias, torch.zeros_like(layer.bias))
 
     @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
     def test_only_the_final_projection_changes(self, adapter_type, base):
@@ -1959,6 +1965,11 @@ class TestAdapterOutInitStd:
         assert cfg.adapter is not None
         assert cfg.adapter.out_init_std == 0.0
         assert isinstance(cfg.adapter.out_init_std, float)
+        layer = _final_linear(build_adapter(cfg.adapter, in_dim=256, out_dim=1024))
+        assert torch.equal(layer.weight, torch.zeros_like(layer.weight))
+        cfg = load_config(path, cli_args=["--adapter.out_init_std=None"])
+        assert cfg.adapter is not None
+        assert cfg.adapter.out_init_std is None
 
     def test_cli_rejects_a_negative_std(self, tmp_path):
         path = tmp_path / "adapter.toml"
