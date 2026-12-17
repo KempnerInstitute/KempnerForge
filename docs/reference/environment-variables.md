@@ -77,6 +77,21 @@ never given back: worker memory then grows with every sample until the node runs
 reads the variables when a process starts, so they must be in the launch environment; loader
 workers are forked from the rank and inherit them. Setting them from Python is too late.
 
+## OpenMP threads (rank CPU ops)
+
+The same scripts export `OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"`, so a value set before launch wins:
+
+| Variable | Value | Purpose |
+|----------|-------|---------|
+| `OMP_NUM_THREADS` | `1` | Size the PyTorch intra-op (OpenMP) thread pool of each rank to one thread |
+
+Unset, each rank sizes its pool to every CPU it can see, so the ranks of a node oversubscribe
+the cores and any CPU tensor op on a rank (such as a `torch.stack` of image views) slows down
+by orders of magnitude while the other ranks wait for it in their next collective. In a
+4-node × 4-GPU run, a CPU `torch.stack` took 1.3 to 2.4 s per step instead of 10 to 50 ms,
+and setting `OMP_NUM_THREADS=1` took the median step time from 6.67 s to 2.05 s. torchrun sets
+the same default when the variable is unset; `srun` launches do not.
+
 ## SLURM metadata (resilience)
 
 Read by `get_slurm_info()`, `is_slurm_job()` and `is_slurm_requeue()` in
@@ -172,6 +187,7 @@ not by any Python module:
 | `scripts/slurm/_run_training.sh` | Exports `RANK`, `LOCAL_RANK`, `WORLD_SIZE`, `MASTER_ADDR`, `MASTER_PORT`, `NCCL_*`, `GLOO_*` before calling the trainer |
 | `scripts/slurm/multinode.sh`, `7b_requeue.sh`, `13b_validation.sh`, `singlenode.sh` | `KEMPNERFORGE_SHUTDOWN_LEAD_SEC`, the lead their ranks get after the shutdown signal |
 | `scripts/slurm/multinode.sh`, `7b_requeue.sh`, `13b_validation.sh`, `singlenode.sh`, `interactive.sh`, `_run_training.sh` | `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`, so loader workers return large frees to the OS |
+| `scripts/slurm/multinode.sh`, `7b_requeue.sh`, `13b_validation.sh`, `singlenode.sh`, `interactive.sh`, `_run_training.sh` | `OMP_NUM_THREADS` (1 unless already set), so the ranks of a node do not oversubscribe its CPUs |
 | `init_distributed()` | Fills missing `RANK`/`LOCAL_RANK`/`WORLD_SIZE` from `SLURM_*`, missing `MASTER_ADDR`/`MASTER_PORT`, and all four `NCCL_*`/`GLOO_*` defaults |
 | MLflow backend, eval publisher | `DATABRICKS_CONFIG_PROFILE` (from a `databricks://<profile>` URI) and `DATABRICKS_TOKEN` (from `DATABRICKS_API_TOKEN`) when unset or empty; the backend also fills the three `MLFLOW_*` HTTP defaults and `MLFLOW_DISABLE_TELEMETRY` above |
 

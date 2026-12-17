@@ -94,6 +94,13 @@ def test_training_launchers_export_the_malloc_thresholds(name):
     assert "export MALLOC_TRIM_THRESHOLD_=4194304" in lines
 
 
+@pytest.mark.parametrize("name", TRAINING_SCRIPTS)
+def test_training_launchers_default_omp_num_threads_to_one(name):
+    """Unset, each rank sizes its OpenMP pool to all visible CPUs and its CPU ops stall the step."""
+    lines = (SLURM / name).read_text().splitlines()
+    assert 'export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"' in lines
+
+
 LEAD_ENV = "KEMPNERFORGE_SHUTDOWN_LEAD_SEC"
 TORCHRUN_CLOSE_TIMEOUT_S = 30
 SIGNALED = (*SRUN_SCRIPTS, "singlenode.sh")
