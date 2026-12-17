@@ -3246,8 +3246,8 @@ class TestChecksReadTheMergedLayers:
                 '[adapter]\ntype = "avgpool"\n',
                 ["--adapter.pool_heads=8"],
                 "adapter.type = 'avgpool' does not use adapter.pool_heads = 8; with these "
-                "settings it uses hidden_dim, pool_window. Leave unused fields at their "
-                "defaults (pool_heads = 16).",
+                "settings it uses hidden_dim, out_init_std, pool_window. Leave unused fields "
+                "at their defaults (pool_heads = 16).",
                 id="adapter",
             ),
             pytest.param(

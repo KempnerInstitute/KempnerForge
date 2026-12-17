@@ -545,15 +545,15 @@ builder under the right category:
 | `"optimizer"` | `"adamw"`, `"lion"`, `"muon"`, `"schedule_free_adamw"` | `optimizer.name` | `@registry.register_optimizer(...)` | `build_optimizer` |
 | `"scheduler"` | `"cosine"`, `"linear"`, `"wsd"`, `"constant"`, `"rex"`, `"none"` | `scheduler.name` | `@registry.register_scheduler(...)` | `build_scheduler` |
 | `"loss"` | `"cross_entropy"`, `"chunked_cross_entropy"` | `train.loss_fn` | `@registry.register_loss(...)` | `build_loss_fn` |
-| `"adapter"` | `"mlp_2layer"`, `"linear"`, `"avgpool"`, `"attentional_pool"` | `adapter.type` | `@registry.register_adapter(...)` | `build_adapter` |
+| `"adapter"` | `"mlp_2layer"`, `"linear"`, `"avgpool"`, `"concatpool"`, `"attentional_pool"` | `adapter.type` | `@registry.register_adapter(...)` | `build_adapter` |
 | `"vision_encoder"` | `"random"`, `"siglip2"`, `"clip"` | `vision_encoder.type` | `@registry.register_vision_encoder(...)` | `build_vlm_wrapper`, and `_build_vlm` under `build_parallel_model` |
 | `"vlm_config"` | `"joint_decoder"`, `"cross_attention"`, `"mot"`, `"moma"` | `vlm.arch` | `@registry.register_vlm_config(...)` | the config loader (the `[vlm]` table), `VLMConfig.for_arch` |
 | `"modality_strategy"` | `"joint_decoder"`, `"cross_attention"`, `"mot"`, `"moma"` | `vlm.arch` | `@registry.register_modality_strategy(...)` | `build_modality_strategy` |
 | `"video_dataset"` | `"webvid"` | `video.dataset_type` | `@registry.register_video_dataset(...)` | `build_video_dataset` |
 | `"sampling_policy"` | `"uniform"` | `video.sampling_policy` | `@registry.register_sampling_policy(...)` | `decode_video_frames` |
 | `"dyn_ckpt_strategy"` | `"power2"` | `checkpoint.dyn_ckpt_window.strategy` | `@registry.register_dyn_ckpt_strategy(...)` | `DynamicCheckpointWindow.is_milestone` |
-| `"adapter_accepts"` | `"avgpool"` | `adapter.type` | `@registry.register_adapter(..., accepts=...)` | `AdapterConfig._fields_in_use` |
-| `"adapter_output_num_tokens"` | `"attentional_pool"`, `"avgpool"` | `adapter.type` | `@registry.register_adapter(..., output_num_tokens=...)` | `AdapterConfig.output_num_tokens` |
+| `"adapter_accepts"` | `"avgpool"`, `"concatpool"` | `adapter.type` | `@registry.register_adapter(..., accepts=...)` | `AdapterConfig._fields_in_use` |
+| `"adapter_output_num_tokens"` | `"attentional_pool"`, `"avgpool"`, `"concatpool"` | `adapter.type` | `@registry.register_adapter(..., output_num_tokens=...)` | `AdapterConfig.output_num_tokens` |
 
 The last two categories hold an adapter's declarations rather than a
 component: `register_adapter` files its `accepts` and

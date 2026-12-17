@@ -12,6 +12,7 @@ In TOML, ``[adapter]`` is a top-level section parallel to ``[model]``,
 from __future__ import annotations
 
 import inspect
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from typing import Any
@@ -31,24 +32,39 @@ class AdapterConfig:
     Fields:
         type: Registry key for the adapter builder. Projection adapters
             ``"mlp_2layer"`` (default) / ``"linear"`` keep the token count;
-            pooling adapters ``"avgpool"`` / ``"attentional_pool"`` reduce it.
+            pooling adapters ``"avgpool"`` / ``"concatpool"`` /
+            ``"attentional_pool"`` reduce it.
         hidden_dim: Hidden width of a 2-layer MLP. For ``mlp_2layer``, ``0``
-            means "match ``out_dim``". For ``avgpool``, a positive value
-            replaces the single ``Linear`` after the pool with a 2-layer MLP
-            head (``[pre_norm ->] Linear(in_dim, hidden_dim) -> activation ->
-            Linear(hidden_dim, out_dim)``), and ``0`` keeps the ``Linear``.
+            means "match ``out_dim``". For ``avgpool`` and ``concatpool``, a
+            positive value replaces the single ``Linear`` after the pool with a
+            2-layer MLP head (``[pre_norm ->] Linear(head_in, hidden_dim) ->
+            activation -> Linear(hidden_dim, out_dim)``, where ``head_in`` is
+            ``in_dim`` for ``avgpool`` and ``pool_window**2 * in_dim`` for
+            ``concatpool``), and ``0`` keeps the ``Linear``.
         activation: Activation between the two MLP projections. One of
             ``"gelu"`` (default), ``"silu"``, ``"relu"``. Used by
-            ``mlp_2layer``, and by ``avgpool`` when ``hidden_dim > 0``.
+            ``mlp_2layer``, and by ``avgpool`` / ``concatpool`` when
+            ``hidden_dim > 0``.
         pre_norm: Norm-registry key (``"rmsnorm"`` / ``"layernorm"``) for a norm
             ahead of the MLP's first projection (exposed as ``ln_q``); ``""``
             (default) builds none. Used by ``mlp_2layer`` over the vision
-            features, and by ``avgpool`` over the pooled features when
-            ``hidden_dim > 0``.
+            features, and by ``avgpool`` / ``concatpool`` over the pooled or
+            concatenated features when ``hidden_dim > 0``.
         pool_window: Pooling kernel side for the pooling adapters (e.g. ``2``
-            for image 2×2, ``3`` for video 3×3).
+            for image 2×2, ``3`` for video 3×3). ``concatpool`` concatenates
+            each window instead of pooling it, so its head width scales with
+            ``pool_window**2``.
         pool_heads: Number of attention heads for ``attentional_pool``; must
             divide the vision feature dim.
+        out_init_std: Init std of the adapter's final output projection, used
+            by every built-in adapter: ``proj2`` of ``mlp_2layer`` and of the
+            ``avgpool`` / ``concatpool`` MLP head, their single ``Linear``
+            head otherwise, ``linear``'s ``proj`` and ``attentional_pool``'s
+            ``out_proj``. A positive value draws that weight from
+            N(0, ``out_init_std``) and zeros its bias, from the global torch
+            RNG at build time and again in ``reset_parameters``; ``0.0``
+            (default) keeps PyTorch's ``nn.Linear`` init. Must be finite and
+            non-negative.
 
     A field the selected adapter does not use must keep its default, or
     construction raises ``ValueError`` naming the field and the adapter type.
@@ -65,6 +81,7 @@ class AdapterConfig:
     pre_norm: str = ""
     pool_window: int = 2
     pool_heads: int = 16
+    out_init_std: float = 0.0
 
     def __post_init__(self) -> None:
         import kempnerforge.model.adapter  # noqa: F401, PLC0415
@@ -93,6 +110,11 @@ class AdapterConfig:
             raise ValueError(f"adapter.pool_window must be positive (got {self.pool_window})")
         if self.pool_heads <= 0:
             raise ValueError(f"adapter.pool_heads must be positive (got {self.pool_heads})")
+        if not (math.isfinite(self.out_init_std) and self.out_init_std >= 0):
+            raise ValueError(
+                "adapter.out_init_std must be a finite non-negative number "
+                f"(got {self.out_init_std}); 0.0 keeps PyTorch's default init"
+            )
         self._reject_unused_fields()
 
     def _fields_in_use(self) -> frozenset[str] | None:
@@ -138,10 +160,10 @@ class AdapterConfig:
 
         ``hidden_dim=0`` maps to ``None``, which each adapter reads as its own
         default (``out_dim`` wide for ``MLP2LayerAdapter``, no MLP head for
-        ``AvgPoolAdapter``). Every field is passed; a builder takes the ones
-        it uses and swallows the rest via ``**_``, which construction has
-        checked are at their defaults unless the adapter accepts every field
-        (see the class docstring).
+        ``AvgPoolAdapter`` and ``ConcatPoolAdapter``). Every field is passed;
+        a builder takes the ones it uses and swallows the rest via ``**_``,
+        which construction has checked are at their defaults unless the
+        adapter accepts every field (see the class docstring).
         """
         return {
             "hidden_dim": self.hidden_dim or None,
@@ -149,6 +171,7 @@ class AdapterConfig:
             "pre_norm": self.pre_norm or None,
             "pool_window": self.pool_window,
             "pool_heads": self.pool_heads,
+            "out_init_std": self.out_init_std,
         }
 
     def output_num_tokens(self, num_input_tokens: int) -> int:

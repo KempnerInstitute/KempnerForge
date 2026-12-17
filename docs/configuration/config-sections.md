@@ -680,18 +680,19 @@ defaults.
 
 | Field | Type | Default | Used by | Purpose |
 |-------|------|---------|---------|---------|
-| `type` | `str` | `"mlp_2layer"` | all | adapter registry key: `mlp_2layer` and `linear` keep the token count, `avgpool` and `attentional_pool` pool it |
-| `hidden_dim` | `int` | `0` | `mlp_2layer`, `avgpool` | MLP hidden width. `mlp_2layer`: `0` means `out_dim`. `avgpool`: a positive width makes the head after the pool a 2-layer MLP, normed first when `pre_norm` is set; `0` keeps the single `Linear`. Must be non-negative |
-| `activation` | `str` | `"gelu"` | `mlp_2layer`; `avgpool` with `hidden_dim > 0` | `"gelu"`, `"silu"` or `"relu"` between the two MLP projections |
-| `pre_norm` | `str` | `""` | `mlp_2layer`; `avgpool` with `hidden_dim > 0` | norm-registry key for a norm ahead of the MLP, over the vision features (`mlp_2layer`) or the pooled features (`avgpool`); `""` builds none |
-| `pool_window` | `int` | `2` | `avgpool`, `attentional_pool` | pooling window side, e.g. `2` for 2×2; must be positive |
+| `type` | `str` | `"mlp_2layer"` | all | adapter registry key: `mlp_2layer` and `linear` keep the token count, `avgpool`, `concatpool` and `attentional_pool` pool it |
+| `hidden_dim` | `int` | `0` | `mlp_2layer`, `avgpool`, `concatpool` | MLP hidden width. `mlp_2layer`: `0` means `out_dim`. `avgpool`, `concatpool`: a positive width makes the head after the pool a 2-layer MLP, normed first when `pre_norm` is set; `0` keeps the single `Linear`. Must be non-negative |
+| `activation` | `str` | `"gelu"` | `mlp_2layer`; `avgpool`, `concatpool` with `hidden_dim > 0` | `"gelu"`, `"silu"` or `"relu"` between the two MLP projections |
+| `pre_norm` | `str` | `""` | `mlp_2layer`; `avgpool`, `concatpool` with `hidden_dim > 0` | norm-registry key for a norm ahead of the MLP, over the vision features (`mlp_2layer`), the pooled features (`avgpool`) or the concatenated window features (`concatpool`); `""` builds none |
+| `pool_window` | `int` | `2` | `avgpool`, `concatpool`, `attentional_pool` | pooling window side, e.g. `2` for 2×2; must be positive. `concatpool` fixes it at build time, since its head takes `pool_window**2 * in_dim` features |
 | `pool_heads` | `int` | `16` | `attentional_pool` | attention heads; must be positive, and divide the vision feature dim when the adapter is built |
+| `out_init_std` | `float` | `0.0` | all | init std of the adapter's final output projection (`proj2` of an MLP head, the single `Linear` head, `linear`'s `proj`, `attentional_pool`'s `out_proj`). A positive value draws its weight from N(0, `out_init_std`) and zeros its bias; `0.0` keeps PyTorch's `nn.Linear` init. Must be finite and non-negative |
 
 A field outside the selected adapter's "Used by" entries must keep its
 default, or the config fails to load with an error naming the field and the
 adapter type. The column follows each adapter's builder parameters, which
-`avgpool` narrows by `hidden_dim` with the `accepts` it registers; a plugin
-adapter's come from its own builder (see
+`avgpool` and `concatpool` narrow by `hidden_dim` with the `accepts` they
+register; a plugin adapter's come from its own builder (see
 [Registry](registry.md#adapters-declare-the-fields-they-use)).
 
 An `avgpool` connector with a 2×2 window and an RMSNorm + MLP head as wide as
@@ -714,6 +715,21 @@ the head it was saved with: the other head's load is refused before any
 tensor is read, naming the parameters of that head the checkpoint lacks. To
 resume a checkpoint saved with the single `Linear`, set `hidden_dim = 0` and
 leave `activation` and `pre_norm` at their defaults.
+
+`concatpool` takes the same fields and saves the same keys, but concatenates
+each window's patches instead of averaging them (space-to-depth), so the
+head's first layer, and `ln_q` when set, take `pool_window**2 * in_dim`
+features: 4608 for the 1152-wide encoder above at `pool_window = 2`. Patches
+an edge window lacks on a grid the window does not divide are zeros in the
+concatenation.
+
+`out_init_std` sets how the adapter's final projection is initialized when
+the model is built, on the meta-device path as well (through
+`reset_parameters`). A positive value gives a small output projection, for
+example `out_init_std = 1e-3` for weights drawn from N(0, 1e-3) with a zero
+bias. The draw comes from the same torch RNG as the rest of the build, so the
+run's seed fixes it. A run that loads a checkpoint takes the checkpoint's
+weights instead.
 
 A command-line override sets a value and never restores a default, so
 switching `adapter.type` on the command line keeps every other field the TOML

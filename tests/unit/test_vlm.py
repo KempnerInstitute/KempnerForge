@@ -917,12 +917,12 @@ def _build_pooled_mot_wrapper(pool_window: int = 2) -> VLMWrapper:
 
 
 class TestPoolingConnector:
-    @pytest.mark.parametrize("adapter_type", ["avgpool", "attentional_pool"])
+    @pytest.mark.parametrize("adapter_type", ["avgpool", "concatpool", "attentional_pool"])
     def test_num_image_tokens_is_pooled_count(self, adapter_type):
         wrapper = _build_pooled_jd_wrapper(adapter_type, pool_window=2)
         assert wrapper.num_image_tokens == 4
 
-    @pytest.mark.parametrize("adapter_type", ["avgpool", "attentional_pool"])
+    @pytest.mark.parametrize("adapter_type", ["avgpool", "concatpool", "attentional_pool"])
     def test_jd_prefix_length_is_pooled(self, adapter_type):
         wrapper = _build_pooled_jd_wrapper(adapter_type, pool_window=2)
         strategy = JointDecoderStrategy()
@@ -933,7 +933,7 @@ class TestPoolingConnector:
         assert ctx.prefix_embeds.shape == (2, 4, 64)
         assert ctx.output_slice == slice(4, None)
 
-    @pytest.mark.parametrize("adapter_type", ["avgpool", "attentional_pool"])
+    @pytest.mark.parametrize("adapter_type", ["avgpool", "concatpool", "attentional_pool"])
     def test_jd_forward_trims_pooled_prefix(self, adapter_type):
         wrapper = _build_pooled_jd_wrapper(adapter_type, pool_window=2).to(DEVICE).eval()
         pixels = torch.randn(2, 3, 16, 16, device=DEVICE)
@@ -977,6 +977,40 @@ class TestPoolingConnector:
         with torch.no_grad():
             logits, _ = wrapper(pixels, input_ids)
         assert logits.shape == (2, 20, 256)
+
+    @pytest.mark.parametrize("hidden_dim", [0, 48])
+    def test_concatpool_head_sizes_from_the_encoder_and_model_dims(self, hidden_dim):
+        """The head takes ``pool_window**2 * feature_dim`` features and emits ``model.dim``."""
+        mc = ModelConfig(dim=64, n_layers=2, n_heads=4, vocab_size=256, max_seq_len=64)
+        vc = VisionEncoderConfig(type="random", feature_dim=96, num_tokens=16)
+        ac = AdapterConfig(type="concatpool", pool_window=2, hidden_dim=hidden_dim)
+        wrapper = build_vlm_wrapper(mc, vc, ac, JointDecoderConfig(max_text_len=32))
+        first = wrapper.adapter.proj.proj1 if hidden_dim else wrapper.adapter.proj
+        assert first.in_features == 4 * 96
+        last = wrapper.adapter.proj.proj2 if hidden_dim else wrapper.adapter.proj
+        assert last.out_features == 64
+        assert wrapper.num_image_tokens == 4
+        wrapper = wrapper.to(DEVICE).eval()
+        with torch.no_grad():
+            logits, _ = wrapper(
+                torch.randn(2, 3, 16, 16, device=DEVICE),
+                torch.randint(0, 256, (2, 20), device=DEVICE),
+            )
+        assert logits.shape == (2, 20, 256)
+
+    @pytest.mark.parametrize("adapter_type", ["mlp_2layer", "avgpool", "concatpool"])
+    def test_out_init_std_reaches_the_built_adapter(self, adapter_type):
+        """``build_vlm_wrapper``, which the HF backbone converter also calls,
+        builds the adapter with the configured output-projection init."""
+        mc = ModelConfig(dim=1024, n_layers=1, n_heads=8, vocab_size=256, max_seq_len=64)
+        vc = VisionEncoderConfig(type="random", feature_dim=96, num_tokens=16)
+        ac = AdapterConfig(type=adapter_type, hidden_dim=256, out_init_std=1e-3)
+        torch.manual_seed(0)
+        wrapper = build_vlm_wrapper(mc, vc, ac, JointDecoderConfig(max_text_len=32))
+        head = wrapper.adapter if adapter_type == "mlp_2layer" else wrapper.adapter.proj
+        weight = head.proj2.weight.detach().double()
+        assert weight.std().item() == pytest.approx(1e-3, rel=0.02)
+        assert torch.equal(head.proj2.bias, torch.zeros_like(head.proj2.bias))
 
     def test_projection_adapter_keeps_token_count(self):
         """Regression: a non-pooling adapter must leave num_image_tokens ==
