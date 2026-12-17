@@ -49,6 +49,11 @@ grad_clip_norm = inf
 seed = 1
 compile_model = false
 activation_checkpointing = "none"
+compute_precision = "bf16"
+fp32_master_weights = true
+tf32 = true
+fp32_cross_entropy = true
+grad_reduce_dtype = "bf16"
 
 [distributed]
 dp_shard = 4
@@ -61,6 +66,7 @@ weight_decay = 0.01
 betas = [0.9, 0.999]
 eps = 1e-8
 weight_decay_scope = "all"
+fused = false
 lr_multipliers = { vision_encoder = 0.03 }
 
 [scheduler]

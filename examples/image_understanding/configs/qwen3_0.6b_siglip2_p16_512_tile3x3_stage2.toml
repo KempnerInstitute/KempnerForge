@@ -20,6 +20,7 @@ type = "siglip2"
 path = "google/siglip2-so400m-patch16-512"
 drop_pooling_head = true
 mixed_precision = "bf16"
+grad_reduce_dtype = "bf16"
 
 [adapter]
 type = "avgpool"
@@ -51,6 +52,11 @@ grad_clip_norm = inf
 seed = 1
 compile_model = false
 activation_checkpointing = "none"
+compute_precision = "bf16"
+fp32_master_weights = true
+tf32 = true
+fp32_cross_entropy = true
+grad_reduce_dtype = "bf16"
 
 [distributed]
 dp_shard = 4
@@ -63,6 +69,8 @@ weight_decay = 0.01
 betas = [0.9, 0.999]
 eps = 1e-8
 weight_decay_scope = "all"
+fused = false
+muon_ns_dtype = "bf16"
 muon_momentum = 0.95
 muon_ns_steps = 5
 muon_nesterov = true
