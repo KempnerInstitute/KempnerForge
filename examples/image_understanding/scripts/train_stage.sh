@@ -42,12 +42,13 @@ esac
 CONFIG="${CONFIG:-${DEFAULT_CONFIG}}"
 MIXTURE="${MIXTURE:-${DEFAULT_MIXTURE}}"
 
-MAX_STEPS=$(sed -n -E 's/^max_steps *= *([0-9]+).*$/\1/p' "${CONFIG}" | head -n 1)
+MAX_STEPS=$(sed -n -E 's/^max_steps *= *([0-9_]+).*$/\1/p' "${CONFIG}" | head -n 1)
 for override in "${OVERRIDES[@]}"; do
     case "${override}" in
         --train.max_steps=*) MAX_STEPS="${override#--train.max_steps=}" ;;
     esac
 done
+MAX_STEPS="${MAX_STEPS//_/}"
 
 LATEST_METADATA="${CHECKPOINT_DIR}/latest/metadata.json"
 if [ -n "${MAX_STEPS}" ] && [ -f "${LATEST_METADATA}" ]; then
@@ -60,10 +61,28 @@ fi
 
 if [ ! -e "${CHECKPOINT_DIR}/latest" ] && [ ! -f "${LOAD_PATH}/.metadata" ]; then
     echo "No checkpoint to resume in ${CHECKPOINT_DIR} and none to load at ${LOAD_PATH}" >&2
-    PENDING=$(squeue -h -u "${USER}" -t PENDING -n "${SLURM_JOB_NAME}" -o %i | tr '\n' ' ' || true)
-    if [ -n "${PENDING// /}" ]; then
-        echo "Cancelling the pending ${SLURM_JOB_NAME} jobs: ${PENDING}" >&2
-        scancel ${PENDING}
+    QUEUE=$(squeue -h -u "${USER}" -t PENDING -o "%i %E" || true)
+    CHAIN=" ${SLURM_JOB_ID} "
+    GREW=1
+    while [ "${GREW}" -eq 1 ]; do
+        GREW=0
+        while read -r JOB DEPENDENCY; do
+            if [ -z "${JOB}" ] || [ "${CHAIN}" != "${CHAIN/ ${JOB} /}" ]; then
+                continue
+            fi
+            for UPSTREAM in $(grep -oE '[0-9]+' <<< "${DEPENDENCY}" || true); do
+                if [ "${CHAIN}" != "${CHAIN/ ${UPSTREAM} /}" ]; then
+                    CHAIN+="${JOB} "
+                    GREW=1
+                    break
+                fi
+            done
+        done <<< "${QUEUE}"
+    done
+    DEPENDENTS="${CHAIN/ ${SLURM_JOB_ID} /}"
+    if [ -n "${DEPENDENTS// /}" ]; then
+        echo "Cancelling the pending jobs chained after ${SLURM_JOB_ID}: ${DEPENDENTS}" >&2
+        scancel ${DEPENDENTS}
     fi
     exit 1
 fi

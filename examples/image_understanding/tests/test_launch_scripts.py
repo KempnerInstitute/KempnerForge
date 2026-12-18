@@ -62,11 +62,11 @@ def run(
     environ = {
         key: value
         for key, value in os.environ.items()
-        if key not in ("OMP_NUM_THREADS", "EVAL_TASKS", "EVAL_EVERY", "CONFIG", "MIXTURE")
+        if not key.startswith("EVAL_") and key not in ("OMP_NUM_THREADS", "CONFIG", "MIXTURE")
     }
     environ.update(
         PATH=f"{bin_dir}:{os.environ['PATH']}",
-        SLURM_JOB_ID="1",
+        SLURM_JOB_ID="10",
         SLURM_NNODES="1",
         SLURM_JOB_NODELIST="node1",
         SLURM_JOB_NAME="iu-stage2",
@@ -193,8 +193,13 @@ def test_train_stage_passes_the_eval_hook_when_asked(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("saved", "overrides", "trains"),
-    [(50000, [], False), (49000, [], True), (49000, ["--train.max_steps=49000"], False)],
-    ids=["at-max", "below-max", "at-overridden-max"],
+    [
+        (50000, [], False),
+        (49000, [], True),
+        (49000, ["--train.max_steps=49000"], False),
+        (49000, ["--train.max_steps=49_000"], False),
+    ],
+    ids=["at-max", "below-max", "at-overridden-max", "at-underscored-override"],
 )
 def test_train_stage_exits_without_training_at_max_steps(
     tmp_path: Path, saved: int, overrides: list[str], trains: bool
@@ -209,6 +214,25 @@ def test_train_stage_exits_without_training_at_max_steps(
     assert (tmp_path / "srun.argv").exists() is trains
 
 
+@pytest.mark.parametrize(("saved", "trains"), [(90000, False), (89000, True)])
+def test_train_stage_reads_an_underscored_max_steps(
+    tmp_path: Path, saved: int, trains: bool
+) -> None:
+    """``max_steps = 90_000``, a TOML integer the loader reads as 90000, is 90000 here too."""
+    config = tmp_path / "stage.toml"
+    config.write_text("[train]\nmax_steps = 90_000\n")
+    run_dir = tmp_path / "run"
+    save(run_dir, saved)
+    result = run(
+        TRAIN_STAGE,
+        ["stage2", str(run_dir), str(tmp_path / "missing")],
+        tmp_path,
+        CONFIG=str(config),
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "srun.argv").exists() is trains
+
+
 def test_train_stage_resumes_without_a_load_path(tmp_path: Path) -> None:
     """A checkpoint to resume is enough when the load path is gone."""
     run_dir = tmp_path / "run"
@@ -218,21 +242,50 @@ def test_train_stage_resumes_without_a_load_path(tmp_path: Path) -> None:
     assert (tmp_path / "srun.argv").exists()
 
 
+QUEUE = [
+    "13 afterany:12(unfulfilled)",
+    "11 afterany:10(unfulfilled)",
+    "12 afterok:11(unfulfilled)",
+    "21 afterany:20(unfulfilled)",
+    "22 afterany:21(unfulfilled)",
+    "30 (null)",
+    "14 afterany:9(unfulfilled),afterany:13(unfulfilled)",
+]
+
+
+@pytest.mark.parametrize("load", ["missing", "not-dcp"])
 def test_train_stage_refuses_and_cancels_its_chain_with_nothing_to_start_from(
-    tmp_path: Path,
+    tmp_path: Path, load: str
 ) -> None:
-    """No checkpoint to resume or load: no srun, the job's pending namesakes are cancelled."""
-    squeue = f'#!/bin/sh\nprintf "%s\\0" "$@" > "{tmp_path}/squeue.argv"\necho 11\necho 12\n'
+    """No checkpoint to resume or DCP checkpoint to load: no srun, and only the
+    user's pending jobs chained after this one are cancelled."""
+    lines = "".join(f"echo '{line}'\n" for line in QUEUE)
+    squeue = f'#!/bin/sh\nprintf "%s\\0" "$@" > "{tmp_path}/squeue.argv"\n{lines}'
+    stub_bin(tmp_path, squeue=squeue)
+    load_path = tmp_path / load
+    if load == "not-dcp":
+        load_path.mkdir()
+        (load_path / "metadata.json").write_text("{}")
+    result = run(TRAIN_STAGE, ["stage2", str(tmp_path / "run"), str(load_path)], tmp_path)
+    assert result.returncode == 1
+    assert not (tmp_path / "srun.argv").exists()
+    query = argv(tmp_path / "squeue.argv")
+    assert query[query.index("-u") + 1] == "someone"
+    assert query[query.index("-t") + 1] == "PENDING"
+    assert query[query.index("-o") + 1] == "%i %E"
+    assert "-n" not in query
+    assert sorted(argv(tmp_path / "scancel.argv")) == ["11", "12", "13", "14"]
+
+
+def test_train_stage_refuses_without_cancelling_when_nothing_is_chained(tmp_path: Path) -> None:
+    """Pending jobs of other chains, or none at all, leave scancel uncalled."""
+    squeue = "#!/bin/sh\necho '21 afterany:20(unfulfilled)'\necho '30 (null)'\n"
     stub_bin(tmp_path, squeue=squeue)
     result = run(
         TRAIN_STAGE, ["stage2", str(tmp_path / "run"), str(tmp_path / "missing")], tmp_path
     )
     assert result.returncode == 1
-    assert not (tmp_path / "srun.argv").exists()
-    query = argv(tmp_path / "squeue.argv")
-    assert query[query.index("-n") + 1] == "iu-stage2"
-    assert query[query.index("-t") + 1] == "PENDING"
-    assert argv(tmp_path / "scancel.argv") == ["11", "12"]
+    assert not (tmp_path / "scancel.argv").exists()
 
 
 def test_train_stage_refuses_an_unknown_stage(tmp_path: Path) -> None:

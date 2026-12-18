@@ -473,8 +473,9 @@ done
 
 A job with no checkpoint to resume in its directory and no DCP checkpoint at its
 load path (a stage-2 job whose stage 1 has not reached `step_50000`, say) does not
-start training: it cancels the pending jobs of its own name, the rest of its chain,
-and fails.
+start training: it cancels the pending jobs that depend on it, directly or through
+another pending job (the rest of its chain), and fails. Other chains are left
+alone, whatever their job names.
 
 `EVAL_TASKS` and `EVAL_OUTPUT` turn on [evaluation during
 training](#evaluate-during-training), with `scripts/submit_eval.sh` as the
