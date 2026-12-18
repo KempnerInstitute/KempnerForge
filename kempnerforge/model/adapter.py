@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor, distribute_tensor
 
 from kempnerforge.config.registry import registry
 from kempnerforge.model.norm import build_norm
@@ -118,7 +119,7 @@ _OUT_INIT_SEED_SALT = 0x9E3779B97F4A7C15
 
 
 def _init_out_proj(layer: nn.Linear, std: float | None) -> None:
-    """Zero ``layer``'s bias and draw its weight from N(0, ``std``) off the global RNG."""
+    """Zero ``layer``'s bias and draw its weight from N(0, ``std``) on a generator of its own."""
     if std is None:
         return
     if not (math.isfinite(std) and std > 0):
@@ -128,8 +129,11 @@ def _init_out_proj(layer: nn.Linear, std: float | None) -> None:
         return
     generator = torch.Generator().manual_seed(torch.initial_seed() ^ _OUT_INIT_SEED_SALT)
     weight = torch.randn(layer.weight.shape, generator=generator) * std
+    target = layer.weight
+    if isinstance(target, DTensor):
+        weight = distribute_tensor(weight, target.device_mesh, target.placements)
     with torch.no_grad():
-        layer.weight.copy_(weight)
+        target.copy_(weight)
 
 
 def _build_pool_head(

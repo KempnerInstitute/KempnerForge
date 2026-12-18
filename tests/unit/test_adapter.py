@@ -11,6 +11,9 @@ import re
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor
 
 import kempnerforge.model.adapter
 from kempnerforge.config.adapter import AdapterConfig
@@ -33,6 +36,7 @@ from kempnerforge.model.adapter import (
     pooled_token_count,
 )
 from kempnerforge.model.norm import build_norm
+from tests.gloo_ranks import gloo_group, spawn
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -1826,6 +1830,27 @@ def _assert_drawn_with_std(layer: torch.nn.Linear, std: float) -> None:
     assert torch.equal(layer.bias, torch.zeros_like(layer.bias))
 
 
+def _check_sharded_reset(rank: int, world: int, port: int) -> None:
+    """Each rank resets an FSDP-sharded meta build and holds the plain build's draw."""
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        for adapter_type, base in _INIT_BASES:
+            torch.manual_seed(5)
+            plain = _final_linear(_build_for_init(adapter_type, base, 1e-3)).weight
+            adapter = _build_for_init(adapter_type, base, 1e-3, device="meta")
+            fully_shard(adapter, mesh=mesh)
+            adapter.to_empty(device=torch.device("cpu"))
+            torch.manual_seed(5 + rank)
+            adapter.reset_parameters()
+            layer = _final_linear(adapter)
+            weight = layer.weight
+            assert isinstance(weight, DTensor), adapter_type
+            assert torch.equal(weight.full_tensor(), plain), adapter_type
+            bias = layer.bias
+            assert isinstance(bias, DTensor), adapter_type
+            assert torch.equal(bias.full_tensor(), torch.zeros_like(plain[:, 0])), adapter_type
+
+
 class TestAdapterOutInitStd:
     def test_default_is_none(self):
         assert AdapterConfig().out_init_std is None
@@ -1878,7 +1903,7 @@ class TestAdapterOutInitStd:
 
     @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
     def test_only_the_final_projection_changes(self, adapter_type, base):
-        """The draw comes after every default init from the same RNG, so the
+        """The draw uses a generator of its own, after every default init, so the
         other parameters match a default build at the same seed."""
         torch.manual_seed(3)
         default = _build_for_init(adapter_type, base)
@@ -1923,6 +1948,11 @@ class TestAdapterOutInitStd:
         adapter.to_empty(device=torch.device("cpu"))
         adapter.reset_parameters()
         assert (_final_linear(adapter).bias != 0).any()
+
+    def test_reset_parameters_on_an_fsdp_sharded_build_applies_it(self):
+        """Tensor-parallel builds reset the adapter after FSDP has sharded it; every rank
+        gets rank 0's draw, which matches the plain build at that seed."""
+        spawn(_check_sharded_reset, 2)
 
     @pytest.mark.parametrize("value", [0.0, -1e-3, float("nan"), float("inf")])
     def test_config_rejects_a_non_positive_or_non_finite_std(self, value):
