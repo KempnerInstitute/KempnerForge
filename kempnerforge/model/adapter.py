@@ -11,9 +11,11 @@ Two families:
   ``linear`` (single ``nn.Linear``, an ablation baseline).
 - **Pooling adapters** reduce the token count by pooling the square patch grid
   before projecting: ``avgpool`` (window-average, the cheapest reducer, then a
-  single ``Linear`` or a 2-layer MLP head with an optional norm) and
-  ``attentional_pool`` (Molmo2-style per-window multi-head attention with the
-  window mean as query). Pooling is what makes many-frame video fit the
+  single ``Linear`` or a 2-layer MLP head with an optional norm),
+  ``concatpool`` (space-to-depth: each window's patches concatenated into one
+  ``window*window*in_dim`` vector, then the same head choices as ``avgpool``)
+  and ``attentional_pool`` (Molmo2-style per-window multi-head attention with
+  the window mean as query). Pooling is what makes many-frame video fit the
   sequence budget: a 27×27 SigLIP grid (729 tokens) pools to 81 tokens at a
   3×3 window.
 
@@ -21,11 +23,11 @@ Every adapter is a ``VisionAdapter`` exposing ``output_num_tokens(n_in)`` so the
 build path can size the residual stream (and MoT's positional split) without a
 dry-run forward. Adapters register themselves under the ``adapter`` registry
 category. The ``AdapterConfig`` fields a builder names as parameters are the
-ones it uses (``avgpool``, whose set depends on ``hidden_dim``, declares them
-with ``accepts``), so a setting the selected adapter would ignore fails at
-config time. The pooling adapters also register their ``output_num_tokens``,
-which ``AdapterConfig.output_num_tokens`` returns for the config-time
-sequence-length checks.
+ones it uses (``avgpool`` and ``concatpool``, whose sets depend on
+``hidden_dim``, declare them with ``accepts``), so a setting the selected
+adapter would ignore fails at config time. The pooling adapters also register
+their ``output_num_tokens``, which ``AdapterConfig.output_num_tokens`` returns
+for the config-time sequence-length checks.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor, distribute_tensor
 
 from kempnerforge.config.registry import registry
 from kempnerforge.model.norm import build_norm
@@ -112,6 +115,70 @@ def _pad_grid_to_windows(
     return x, per, valid
 
 
+_OUT_INIT_SEED_SALT = 0x9E3779B97F4A7C15
+
+
+def _init_out_proj(layer: nn.Linear, std: float | None) -> None:
+    """Zero ``layer``'s bias and draw its weight from N(0, ``std``) on a generator of its own."""
+    if std is None:
+        return
+    if not (math.isfinite(std) and std > 0):
+        raise ValueError(f"out_init_std must be a finite positive number (got {std})")
+    nn.init.zeros_(layer.bias)
+    if layer.weight.is_meta:
+        return
+    generator = torch.Generator().manual_seed(torch.initial_seed() ^ _OUT_INIT_SEED_SALT)
+    weight = torch.randn(layer.weight.shape, generator=generator) * std
+    target = layer.weight
+    if isinstance(target, DTensor):
+        weight = distribute_tensor(weight, target.device_mesh, target.placements)
+    with torch.no_grad():
+        target.copy_(weight)
+
+
+def _build_pool_head(
+    owner: str,
+    head_in: int,
+    out_dim: int,
+    hidden_dim: int | None,
+    activation: str,
+    pre_norm: str | None,
+    norm_eps: float,
+    out_init_std: float | None,
+) -> MLP2LayerAdapter | nn.Linear:
+    """A pooling adapter's head: a ``Linear``, or an MLP when ``hidden_dim > 0``."""
+    head_settings = []
+    if activation != "gelu":
+        head_settings.append(f"activation={activation!r}")
+    if pre_norm:
+        head_settings.append(f"pre_norm={pre_norm!r}")
+    if head_settings and (hidden_dim is None or hidden_dim <= 0):
+        raise ValueError(
+            f"{owner} got {', '.join(head_settings)} with hidden_dim={hidden_dim}: "
+            "activation and pre_norm configure the MLP head, which needs a positive hidden_dim"
+        )
+    if hidden_dim:
+        return MLP2LayerAdapter(
+            head_in,
+            out_dim,
+            hidden_dim=hidden_dim,
+            activation=activation,
+            pre_norm=pre_norm,
+            norm_eps=norm_eps,
+            out_init_std=out_init_std,
+        )
+    head = nn.Linear(head_in, out_dim, bias=True)
+    _init_out_proj(head, out_init_std)
+    return head
+
+
+def _reset_pool_head(head: MLP2LayerAdapter | nn.Linear, out_init_std: float | None) -> None:
+    """Re-init a head from ``_build_pool_head`` as its construction did."""
+    head.reset_parameters()
+    if isinstance(head, nn.Linear):
+        _init_out_proj(head, out_init_std)
+
+
 class VisionAdapter(nn.Module):
     """Base class for vision→LLM adapters (the connector).
 
@@ -150,7 +217,10 @@ class MLP2LayerAdapter(VisionAdapter):
     Linear(hidden, out_dim)``. ``hidden_dim`` ``None`` or ``0`` defaults to
     ``out_dim``, and a negative one raises ``ValueError``; ``pre_norm`` (a
     norm-registry key) adds ``ln_q`` (built with ``norm_eps``) over the vision
-    features and ``None`` builds none. Keeps the token count.
+    features and ``None`` builds none. An ``out_init_std`` draws
+    ``proj2``'s weight from N(0, ``out_init_std``) and zeros its bias, in
+    ``__init__`` and ``reset_parameters`` alike; ``None`` keeps PyTorch's default.
+    Keeps the token count.
 
     ``reset_parameters`` is provided so callers that materialize adapters
     from meta can re-initialize weights with the standard defaults.
@@ -164,6 +234,7 @@ class MLP2LayerAdapter(VisionAdapter):
         activation: str = "gelu",
         pre_norm: str | None = None,
         norm_eps: float = 1e-5,
+        out_init_std: float | None = None,
     ) -> None:
         super().__init__()
         if in_dim <= 0 or out_dim <= 0:
@@ -179,6 +250,8 @@ class MLP2LayerAdapter(VisionAdapter):
         self.proj1 = nn.Linear(in_dim, hidden, bias=True)
         self.act = _ADAPTER_ACTIVATIONS[activation]()
         self.proj2 = nn.Linear(hidden, out_dim, bias=True)
+        self.out_init_std = out_init_std
+        _init_out_proj(self.proj2, out_init_std)
 
     def reset_parameters(self) -> None:
         """Re-init the projections and the pre-norm, if any.
@@ -189,6 +262,7 @@ class MLP2LayerAdapter(VisionAdapter):
             self.ln_q.reset_parameters()  # type: ignore[reportCallIssue]
         self.proj1.reset_parameters()
         self.proj2.reset_parameters()
+        _init_out_proj(self.proj2, self.out_init_std)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.ln_q is not None:
@@ -200,17 +274,22 @@ class LinearAdapter(VisionAdapter):
     """Single ``nn.Linear`` from image-feature dim to LLM embedding dim.
 
     No activation, no hidden layer. Keeps the token count. Useful as an
-    ablation baseline against ``MLP2LayerAdapter``.
+    ablation baseline against ``MLP2LayerAdapter``. An ``out_init_std``
+    draws the weight from N(0, ``out_init_std``) and zeros the bias;
+    ``None`` keeps PyTorch's default.
     """
 
-    def __init__(self, in_dim: int, out_dim: int) -> None:
+    def __init__(self, in_dim: int, out_dim: int, out_init_std: float | None = None) -> None:
         super().__init__()
         if in_dim <= 0 or out_dim <= 0:
             raise ValueError("LinearAdapter in_dim and out_dim must be positive")
         self.proj = nn.Linear(in_dim, out_dim, bias=True)
+        self.out_init_std = out_init_std
+        _init_out_proj(self.proj, out_init_std)
 
     def reset_parameters(self) -> None:
         self.proj.reset_parameters()
+        _init_out_proj(self.proj, self.out_init_std)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.proj(x)
@@ -232,7 +311,9 @@ class AvgPoolAdapter(VisionAdapter):
     norm (built with ``norm_eps``). ``activation``, ``pre_norm`` and
     ``norm_eps`` configure only that MLP head, so ``activation`` or
     ``pre_norm`` set away from its default without a positive ``hidden_dim``
-    raises ``ValueError``, as does a negative ``hidden_dim``.
+    raises ``ValueError``, as does a negative ``hidden_dim``. An
+    ``out_init_std`` draws the head's last ``Linear`` weight from
+    N(0, ``out_init_std``) and zeros its bias; ``None`` keeps PyTorch's default.
 
     The cheapest token-count reducer (LLaVA-NeXT / sibling-repo style). ``window``
     is overridable per ``forward`` call so one connector can pool images (e.g.
@@ -248,40 +329,30 @@ class AvgPoolAdapter(VisionAdapter):
         activation: str = "gelu",
         pre_norm: str | None = None,
         norm_eps: float = 1e-5,
+        out_init_std: float | None = None,
     ) -> None:
         super().__init__()
         if in_dim <= 0 or out_dim <= 0:
             raise ValueError("AvgPoolAdapter in_dim and out_dim must be positive")
         if pool_window <= 0:
             raise ValueError(f"AvgPoolAdapter pool_window must be positive (got {pool_window})")
-        head_settings = []
-        if activation != "gelu":
-            head_settings.append(f"activation={activation!r}")
-        if pre_norm:
-            head_settings.append(f"pre_norm={pre_norm!r}")
-        if head_settings and (hidden_dim is None or hidden_dim <= 0):
-            raise ValueError(
-                f"AvgPoolAdapter got {', '.join(head_settings)} with hidden_dim={hidden_dim}: "
-                "activation and pre_norm configure the MLP head, which needs a positive hidden_dim"
-            )
         self.in_dim = in_dim
         self.out_dim = out_dim
         self.pool_window = pool_window
-        self.proj = (
-            MLP2LayerAdapter(
-                in_dim,
-                out_dim,
-                hidden_dim=hidden_dim,
-                activation=activation,
-                pre_norm=pre_norm,
-                norm_eps=norm_eps,
-            )
-            if hidden_dim
-            else nn.Linear(in_dim, out_dim, bias=True)
+        self.out_init_std = out_init_std
+        self.proj = _build_pool_head(
+            "AvgPoolAdapter",
+            in_dim,
+            out_dim,
+            hidden_dim,
+            activation,
+            pre_norm,
+            norm_eps,
+            out_init_std,
         )
 
     def reset_parameters(self) -> None:
-        self.proj.reset_parameters()
+        _reset_pool_head(self.proj, self.out_init_std)
 
     def output_num_tokens(self, num_input_tokens: int) -> int:
         return pooled_token_count(num_input_tokens, self.pool_window)
@@ -302,6 +373,87 @@ class AvgPoolAdapter(VisionAdapter):
         return self.proj(pooled)
 
 
+class ConcatPoolAdapter(VisionAdapter):
+    """Concatenate each window of a square patch grid (space-to-depth), then project.
+
+    ``(B, N, in_dim)`` patch tokens (``N == grid**2``) are grouped into
+    ``window × window`` spatial windows (ceil edges) and each window's patches
+    are concatenated into one vector, giving ``(B, M, window*window*in_dim)``
+    with ``M == ceil(grid/window)**2``. Windows are ordered row-major over the
+    grid; within a window the patches follow row-major ``(dy, dx)`` order with
+    each patch's ``in_dim`` channels contiguous, so feature
+    ``(dy*window + dx)*in_dim + ch`` of a window is channel ``ch`` of the
+    patch at ``(dy, dx)`` inside it. When ``window`` does not divide the grid,
+    the bottom/right edge windows are padded and their missing patches are
+    zeros in the concatenation.
+
+    The head ``proj`` maps ``window*window*in_dim -> out_dim`` with the same
+    choices as ``AvgPoolAdapter``: a single ``Linear`` unless ``hidden_dim`` is
+    positive, which makes it an ``MLP2LayerAdapter`` over the concatenated
+    features (``pre_norm``, built with ``norm_eps``, normalizes all
+    ``window*window*in_dim`` of them). ``activation`` or ``pre_norm`` set away
+    from its default without a positive ``hidden_dim`` raises ``ValueError``,
+    as does a negative ``hidden_dim``, and ``out_init_std`` inits the head's
+    last ``Linear`` as it does for ``AvgPoolAdapter``.
+
+    The head's input width depends on ``window``, so unlike ``avgpool`` the
+    window is fixed at construction: ``forward`` accepts ``pool_window`` only
+    as ``None`` or the construction value.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        pool_window: int = 2,
+        hidden_dim: int | None = None,
+        activation: str = "gelu",
+        pre_norm: str | None = None,
+        norm_eps: float = 1e-5,
+        out_init_std: float | None = None,
+    ) -> None:
+        super().__init__()
+        if in_dim <= 0 or out_dim <= 0:
+            raise ValueError("ConcatPoolAdapter in_dim and out_dim must be positive")
+        if pool_window <= 0:
+            raise ValueError(f"ConcatPoolAdapter pool_window must be positive (got {pool_window})")
+        self.in_dim = in_dim
+        self.out_dim = out_dim
+        self.pool_window = pool_window
+        self.out_init_std = out_init_std
+        self.proj = _build_pool_head(
+            "ConcatPoolAdapter",
+            pool_window * pool_window * in_dim,
+            out_dim,
+            hidden_dim,
+            activation,
+            pre_norm,
+            norm_eps,
+            out_init_std,
+        )
+
+    def reset_parameters(self) -> None:
+        _reset_pool_head(self.proj, self.out_init_std)
+
+    def output_num_tokens(self, num_input_tokens: int) -> int:
+        return pooled_token_count(num_input_tokens, self.pool_window)
+
+    def forward(self, x: torch.Tensor, pool_window: int | None = None) -> torch.Tensor:
+        if pool_window is not None and pool_window != self.pool_window:
+            raise ValueError(
+                f"ConcatPoolAdapter was built for pool_window={self.pool_window} and its head "
+                f"takes window*window*in_dim features, so pool_window={pool_window} cannot "
+                "override it"
+            )
+        w = self.pool_window
+        x, per, _ = _pad_grid_to_windows(x, w)
+        b, _, _, c = x.shape
+        windows = (
+            x.view(b, per, w, per, w, c).permute(0, 1, 3, 2, 4, 5).reshape(b, per * per, w * w * c)
+        )
+        return self.proj(windows)
+
+
 class AttentionalPoolAdapter(VisionAdapter):
     """Attentional pooling connector (Molmo2 §3.1).
 
@@ -313,11 +465,18 @@ class AttentionalPoolAdapter(VisionAdapter):
     ``window`` is overridable per ``forward`` call (shared params across image
     2×2 and video 3×3 pooling, per the paper). Ragged grids are supported: a
     partial edge window pools only its real patches (the padded patches are
-    masked out of the window's K/V), matching ``avgpool`` and Molmo2 §A.
+    masked out of the window's K/V), matching ``avgpool`` and Molmo2 §A. An
+    ``out_init_std`` draws ``out_proj``'s weight from
+    N(0, ``out_init_std``) and zeros its bias; ``None`` keeps PyTorch's default.
     """
 
     def __init__(
-        self, in_dim: int, out_dim: int, pool_window: int = 2, pool_heads: int = 16
+        self,
+        in_dim: int,
+        out_dim: int,
+        pool_window: int = 2,
+        pool_heads: int = 16,
+        out_init_std: float | None = None,
     ) -> None:
         super().__init__()
         if in_dim <= 0 or out_dim <= 0:
@@ -345,10 +504,13 @@ class AttentionalPoolAdapter(VisionAdapter):
         self.v_proj = nn.Linear(in_dim, in_dim, bias=True)
         self.o_proj = nn.Linear(in_dim, in_dim, bias=True)
         self.out_proj = nn.Linear(in_dim, out_dim, bias=True)
+        self.out_init_std = out_init_std
+        _init_out_proj(self.out_proj, out_init_std)
 
     def reset_parameters(self) -> None:
         for layer in (self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.out_proj):
             layer.reset_parameters()
+        _init_out_proj(self.out_proj, self.out_init_std)
 
     def output_num_tokens(self, num_input_tokens: int) -> int:
         return pooled_token_count(num_input_tokens, self.pool_window)
@@ -413,6 +575,7 @@ def _build_mlp_2layer(
     activation: str = "gelu",
     pre_norm: str | None = None,
     norm_eps: float = 1e-5,
+    out_init_std: float | None = None,
     **_: Any,
 ) -> VisionAdapter:
     return MLP2LayerAdapter(
@@ -422,6 +585,7 @@ def _build_mlp_2layer(
         activation=activation,
         pre_norm=pre_norm,
         norm_eps=norm_eps,
+        out_init_std=out_init_std,
     )
 
 
@@ -429,15 +593,17 @@ def _build_mlp_2layer(
 def _build_linear(
     in_dim: int,
     out_dim: int,
+    out_init_std: float | None = None,
     **_: Any,
 ) -> VisionAdapter:
-    return LinearAdapter(in_dim=in_dim, out_dim=out_dim)
+    return LinearAdapter(in_dim=in_dim, out_dim=out_dim, out_init_std=out_init_std)
 
 
-def _avgpool_accepts(config: AdapterConfig) -> tuple[str, ...]:
+def _pool_head_accepts(config: AdapterConfig) -> tuple[str, ...]:
+    """The fields ``avgpool`` and ``concatpool`` use, the MLP head's once ``hidden_dim > 0``."""
     if config.hidden_dim > 0:
-        return ("pool_window", "hidden_dim", "activation", "pre_norm")
-    return ("pool_window", "hidden_dim")
+        return ("pool_window", "hidden_dim", "activation", "pre_norm", "out_init_std")
+    return ("pool_window", "hidden_dim", "out_init_std")
 
 
 def _pooled_output_num_tokens(config: AdapterConfig, num_input_tokens: int) -> int:
@@ -446,7 +612,7 @@ def _pooled_output_num_tokens(config: AdapterConfig, num_input_tokens: int) -> i
 
 
 @registry.register_adapter(
-    "avgpool", accepts=_avgpool_accepts, output_num_tokens=_pooled_output_num_tokens
+    "avgpool", accepts=_pool_head_accepts, output_num_tokens=_pooled_output_num_tokens
 )
 def _build_avgpool(
     in_dim: int,
@@ -456,6 +622,7 @@ def _build_avgpool(
     activation: str = "gelu",
     pre_norm: str | None = None,
     norm_eps: float = 1e-5,
+    out_init_std: float | None = None,
     **_: Any,
 ) -> VisionAdapter:
     return AvgPoolAdapter(
@@ -466,6 +633,33 @@ def _build_avgpool(
         activation=activation,
         pre_norm=pre_norm,
         norm_eps=norm_eps,
+        out_init_std=out_init_std,
+    )
+
+
+@registry.register_adapter(
+    "concatpool", accepts=_pool_head_accepts, output_num_tokens=_pooled_output_num_tokens
+)
+def _build_concatpool(
+    in_dim: int,
+    out_dim: int,
+    pool_window: int = 2,
+    hidden_dim: int | None = None,
+    activation: str = "gelu",
+    pre_norm: str | None = None,
+    norm_eps: float = 1e-5,
+    out_init_std: float | None = None,
+    **_: Any,
+) -> VisionAdapter:
+    return ConcatPoolAdapter(
+        in_dim=in_dim,
+        out_dim=out_dim,
+        pool_window=pool_window,
+        hidden_dim=hidden_dim,
+        activation=activation,
+        pre_norm=pre_norm,
+        norm_eps=norm_eps,
+        out_init_std=out_init_std,
     )
 
 
@@ -475,10 +669,15 @@ def _build_attentional_pool(
     out_dim: int,
     pool_window: int = 2,
     pool_heads: int = 16,
+    out_init_std: float | None = None,
     **_: Any,
 ) -> VisionAdapter:
     return AttentionalPoolAdapter(
-        in_dim=in_dim, out_dim=out_dim, pool_window=pool_window, pool_heads=pool_heads
+        in_dim=in_dim,
+        out_dim=out_dim,
+        pool_window=pool_window,
+        pool_heads=pool_heads,
+        out_init_std=out_init_std,
     )
 
 

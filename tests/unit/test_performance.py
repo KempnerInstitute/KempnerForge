@@ -411,6 +411,18 @@ class TestVisionFlops:
         params = sum(p.numel() for p in adapter.parameters())
         assert adapter.forward_flops(16) == 2 * params * 4
 
+    @pytest.mark.parametrize("hidden_dim", [None, 24])
+    def test_a_concat_pool_projects_its_wider_windows_once_per_output_token(self, hidden_dim):
+        """The head's first layer takes ``window**2 * in_dim`` features and runs
+        once per pooled token."""
+        from kempnerforge.model.adapter import ConcatPoolAdapter
+
+        adapter = ConcatPoolAdapter(in_dim=16, out_dim=8, pool_window=2, hidden_dim=hidden_dim)
+        head = 4 * 16 * 8 + 8 if hidden_dim is None else (4 * 16 * 24 + 24) + (24 * 8 + 8)
+        assert sum(p.numel() for p in adapter.parameters()) == head
+        assert adapter.forward_flops(16) == 2 * head * 4
+        assert adapter.forward_flops(25) == 2 * head * 9
+
     def test_an_attentional_pool_projects_keys_and_values_over_every_window_input(self):
         from kempnerforge.model.adapter import AttentionalPoolAdapter
 

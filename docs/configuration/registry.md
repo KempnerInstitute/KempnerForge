@@ -40,15 +40,15 @@ with it).
 | `moe` | `standard`, `latent` | `model.moe.type` | none |
 | `router` | `softmax_topk`, `sigmoid_topk` | `model.moe.router` | none |
 | `mlp` | `swiglu`, `standard_gelu`, `standard_relu` | `model.activation` (mapped) | none |
-| `adapter` | `mlp_2layer`, `linear`, `avgpool`, `attentional_pool` | `adapter.type` | `register_adapter` |
+| `adapter` | `mlp_2layer`, `linear`, `avgpool`, `concatpool`, `attentional_pool` | `adapter.type` | `register_adapter` |
 | `vision_encoder` | `random`, `siglip2`, `clip` | `vision_encoder.type` | `register_vision_encoder` |
 | `vlm_config` | `joint_decoder`, `cross_attention`, `mot`, `moma` | `vlm.arch` | `register_vlm_config` |
 | `modality_strategy` | `joint_decoder`, `cross_attention`, `mot`, `moma` | `vlm.arch` | `register_modality_strategy` |
 | `video_dataset` | `webvid` | `video.dataset_type` | `register_video_dataset` |
 | `sampling_policy` | `uniform` | `video.sampling_policy` | `register_sampling_policy` |
 | `dyn_ckpt_strategy` | `power2` | `checkpoint.dyn_ckpt_window.strategy` | `register_dyn_ckpt_strategy` |
-| `adapter_accepts` | `avgpool` | `adapter.type` | none: the `accepts` argument of `register_adapter` |
-| `adapter_output_num_tokens` | `attentional_pool`, `avgpool` | `adapter.type` | none: the `output_num_tokens` argument of `register_adapter` |
+| `adapter_accepts` | `avgpool`, `concatpool` | `adapter.type` | none: the `accepts` argument of `register_adapter` |
+| `adapter_output_num_tokens` | `attentional_pool`, `avgpool`, `concatpool` | `adapter.type` | none: the `output_num_tokens` argument of `register_adapter` |
 
 `vlm.arch` names an entry in two categories: the loader builds the
 `[vlm]` section as the `vlm_config` class registered under that name,
@@ -236,8 +236,8 @@ Pass `accepts` to `register_adapter` when the signature does not tell the
 whole story. When the fields in use depend on other fields, `accepts` is a
 callable that takes the `AdapterConfig` and returns them as a collection of
 names, never a bare string (that fails when the config loads). The built-in
-`avgpool` works this way: it uses `activation` and `pre_norm` only once
-`hidden_dim > 0` builds its MLP head.
+`avgpool` and `concatpool` work this way: they use `activation` and `pre_norm`
+only once `hidden_dim > 0` builds their MLP head.
 
 ```python
 def _my_head_accepts(config):
@@ -268,7 +268,7 @@ returns the count that declaration returns. The declaration is a callable that
 takes the `AdapterConfig` and the encoder's tokens per image and returns the
 tokens the adapter emits. An adapter that registers none keeps the count, as
 the projection adapters do, so an adapter that pools declares its count. The
-built-in `avgpool` and `attentional_pool` declare theirs with
+built-in `avgpool`, `concatpool` and `attentional_pool` declare theirs with
 `pooled_token_count`, which a plugin that pools a square patch grid the same
 way can use too:
 

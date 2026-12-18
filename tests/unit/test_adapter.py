@@ -11,6 +11,9 @@ import re
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor
 
 import kempnerforge.model.adapter
 from kempnerforge.config.adapter import AdapterConfig
@@ -24,6 +27,7 @@ from kempnerforge.config.vlm import VLMConfig
 from kempnerforge.model.adapter import (
     AttentionalPoolAdapter,
     AvgPoolAdapter,
+    ConcatPoolAdapter,
     LinearAdapter,
     MLP2LayerAdapter,
     VisionAdapter,
@@ -32,6 +36,7 @@ from kempnerforge.model.adapter import (
     pooled_token_count,
 )
 from kempnerforge.model.norm import build_norm
+from tests.gloo_ranks import gloo_group, spawn
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -613,6 +618,11 @@ class TestPoolingAdapterRegistry:
         adapter = registry.get_adapter("avgpool")(in_dim=8, out_dim=4, pool_window=2)
         assert isinstance(adapter, AvgPoolAdapter)
 
+    def test_concatpool_registered(self):
+        adapter = registry.get_adapter("concatpool")(in_dim=8, out_dim=4, pool_window=2)
+        assert isinstance(adapter, ConcatPoolAdapter)
+        assert "concatpool" in registry.list_adapters()
+
     def test_attentional_pool_registered(self):
         adapter = registry.get_adapter("attentional_pool")(in_dim=8, out_dim=4, pool_heads=2)
         assert isinstance(adapter, AttentionalPoolAdapter)
@@ -620,7 +630,7 @@ class TestPoolingAdapterRegistry:
     def test_only_the_pooling_adapters_declare_a_token_count(self):
         """``AdapterConfig.output_num_tokens`` reads these declarations; the
         projection adapters declare none and keep the count."""
-        for name in ("avgpool", "attentional_pool"):
+        for name in ("avgpool", "concatpool", "attentional_pool"):
             assert callable(registry.get_adapter_output_num_tokens(name)), name
         for name in ("mlp_2layer", "linear"):
             assert registry.get_adapter_output_num_tokens(name) is None, name
@@ -661,6 +671,10 @@ class TestAdapterConfigPooling:
     def test_avgpool_output_num_tokens_allows_ragged(self):
         assert AdapterConfig(type="avgpool", pool_window=3).output_num_tokens(196) == 25
 
+    def test_concatpool_output_num_tokens_allows_ragged(self):
+        assert AdapterConfig(type="concatpool", pool_window=2).output_num_tokens(1024) == 256
+        assert AdapterConfig(type="concatpool", pool_window=3).output_num_tokens(196) == 25
+
     def test_output_num_tokens_passthrough_on_sentinel(self):
         assert AdapterConfig(type="avgpool").output_num_tokens(0) == 0
 
@@ -671,9 +685,19 @@ class TestAdapterConfigPooling:
             ("linear", {}),
             ("avgpool", {}),
             ("avgpool", {"hidden_dim": 24, "pre_norm": "rmsnorm"}),
+            ("concatpool", {}),
+            ("concatpool", {"hidden_dim": 24, "pre_norm": "rmsnorm"}),
             ("attentional_pool", {"pool_heads": 4}),
         ],
-        ids=["mlp_2layer", "linear", "avgpool", "avgpool-mlp-head", "attentional_pool"],
+        ids=[
+            "mlp_2layer",
+            "linear",
+            "avgpool",
+            "avgpool-mlp-head",
+            "concatpool",
+            "concatpool-mlp-head",
+            "attentional_pool",
+        ],
     )
     def test_config_count_matches_module_count(self, adapter_type, fields):
         """Config-time estimate must equal the built module's count so the
@@ -768,6 +792,13 @@ class TestBuildAdapterPooling:
         adapter = build_adapter(cfg, in_dim=32, out_dim=16)
         assert isinstance(adapter, AttentionalPoolAdapter)
         assert adapter.pool_heads == 8
+
+    def test_dispatches_to_concatpool_with_window(self):
+        cfg = AdapterConfig(type="concatpool", pool_window=2)
+        adapter = build_adapter(cfg, in_dim=32, out_dim=16)
+        assert isinstance(adapter, ConcatPoolAdapter)
+        assert adapter.pool_window == 2
+        assert adapter(torch.randn(1, 16, 32)).shape == (1, 4, 16)
 
 
 _REGISTERED_NORMS = sorted(registry.list("norm"))
@@ -908,17 +939,19 @@ class TestAdapterConfigPreNorm:
         adapter = build_adapter(AdapterConfig(pre_norm=plugin_norm), in_dim=32, out_dim=16)
         assert type(adapter.ln_q) is _PluginNorm
 
-    @pytest.mark.parametrize("adapter_type", ["mlp_2layer", "avgpool"])
+    @pytest.mark.parametrize("adapter_type", ["mlp_2layer", "avgpool", "concatpool"])
     def test_unknown_norm_is_rejected_naming_the_registered_ones(self, adapter_type):
         with pytest.raises(ValueError, match=r"Unknown adapter\.pre_norm: 'nope'") as info:
             AdapterConfig(type=adapter_type, pre_norm="nope")
         for norm in _REGISTERED_NORMS:
             assert norm in str(info.value)
 
-    @pytest.mark.parametrize("adapter_type", ["linear", "avgpool", "attentional_pool"])
+    @pytest.mark.parametrize(
+        "adapter_type", ["linear", "avgpool", "concatpool", "attentional_pool"]
+    )
     def test_adapters_without_a_norm_reject_it(self, adapter_type):
         """An adapter that builds no norm rejects pre_norm instead of training
-        without it; avgpool builds one only for its MLP head."""
+        without it; avgpool and concatpool build one only for their MLP head."""
         with pytest.raises(
             ValueError,
             match=rf"adapter\.type = '{adapter_type}' does not use adapter\.pre_norm = 'rmsnorm'",
@@ -1093,7 +1126,292 @@ class TestAvgPoolNormMLPHead:
         assert head.ln_q.eps == 1e-3
 
 
-_BUILTIN_ADAPTERS = ("mlp_2layer", "linear", "avgpool", "attentional_pool")
+def _reference_concat_pool(x: torch.Tensor, window: int) -> torch.Tensor:
+    """Each window's patches concatenated in row-major ``(dy, dx)`` order, zeros
+    for the patches a ragged edge window lacks, built independently of the module."""
+    b, n, c = x.shape
+    grid = math.isqrt(n)
+    per = math.ceil(grid / window)
+    out = torch.zeros(b, per * per, window * window * c, dtype=x.dtype)
+    for i in range(per):
+        for j in range(per):
+            for dy in range(window):
+                for dx in range(window):
+                    r, col = i * window + dy, j * window + dx
+                    if r < grid and col < grid:
+                        k = dy * window + dx
+                        out[:, i * per + j, k * c : (k + 1) * c] = x[:, r * grid + col]
+    return out
+
+
+def _identity_concat_pool(in_dim: int, window: int) -> ConcatPoolAdapter:
+    """A ``ConcatPoolAdapter`` whose Linear head passes the concatenation through."""
+    width = window * window * in_dim
+    adapter = ConcatPoolAdapter(in_dim=in_dim, out_dim=width, pool_window=window)
+    with torch.no_grad():
+        adapter.proj.weight.copy_(torch.eye(width))
+        adapter.proj.bias.zero_()
+    return adapter
+
+
+class TestConcatPoolAdapter:
+    def test_forward_shape_divisible(self):
+        adapter = ConcatPoolAdapter(in_dim=96, out_dim=64, pool_window=2).to(DEVICE)
+        assert adapter(torch.randn(2, 16, 96, device=DEVICE)).shape == (2, 4, 64)
+
+    def test_forward_shape_ragged(self):
+        adapter = ConcatPoolAdapter(in_dim=96, out_dim=64, pool_window=3).to(DEVICE)
+        assert adapter(torch.randn(2, 16, 96, device=DEVICE)).shape == (2, 4, 64)
+
+    def test_is_vision_adapter(self):
+        assert isinstance(ConcatPoolAdapter(in_dim=8, out_dim=4), VisionAdapter)
+
+    @pytest.mark.parametrize(
+        ("n_in", "window"), [(16, 2), (16, 3), (256, 2), (729, 3), (100, 3), (1024, 2)]
+    )
+    def test_output_num_tokens_matches_forward(self, n_in, window):
+        adapter = ConcatPoolAdapter(in_dim=8, out_dim=4, pool_window=window)
+        assert adapter(torch.randn(1, n_in, 8)).shape[1] == adapter.output_num_tokens(n_in)
+
+    @pytest.mark.parametrize("window", [1, 2, 3])
+    @pytest.mark.parametrize("hidden_dim", [0, 24, 160])
+    @pytest.mark.parametrize(("in_dim", "out_dim"), [(8, 16), (48, 32), (96, 64)])
+    def test_head_shapes_follow_window_in_dim_hidden_dim_and_out_dim(
+        self, in_dim, out_dim, hidden_dim, window
+    ):
+        """The head takes ``window**2 * in_dim`` features, is a ``Linear`` at
+        ``hidden_dim = 0`` and a ``hidden_dim``-wide MLP otherwise, and emits
+        ``out_dim``; a 6x6 grid gives ``ceil(6/window)**2`` tokens."""
+        head_in = window * window * in_dim
+        cfg = AdapterConfig(type="concatpool", pool_window=window, hidden_dim=hidden_dim)
+        adapter = build_adapter(cfg, in_dim=in_dim, out_dim=out_dim)
+        if hidden_dim:
+            assert (adapter.proj.proj1.in_features, adapter.proj.proj1.out_features) == (
+                head_in,
+                hidden_dim,
+            )
+            assert (adapter.proj.proj2.in_features, adapter.proj.proj2.out_features) == (
+                hidden_dim,
+                out_dim,
+            )
+        else:
+            assert type(adapter.proj) is torch.nn.Linear
+            assert (adapter.proj.in_features, adapter.proj.out_features) == (head_in, out_dim)
+        tokens = math.ceil(6 / window) ** 2
+        assert adapter.output_num_tokens(36) == cfg.output_num_tokens(36) == tokens
+        assert adapter(torch.randn(2, 36, in_dim)).shape == (2, tokens, out_dim)
+
+    def test_concat_order_on_a_hand_built_grid(self):
+        """Patch ``(r, c)`` channel ``ch`` holds ``100*r + 10*c + ch``; window
+        ``(i, j)`` lists ``(dy, dx)`` row-major with each patch's channels together."""
+        grid, window, c = 4, 2, 2
+        x = torch.tensor(
+            [
+                [100.0 * r + 10.0 * col + ch for ch in range(c)]
+                for r in range(grid)
+                for col in range(grid)
+            ]
+        ).unsqueeze(0)
+        out = _identity_concat_pool(c, window)(x)
+        assert out.shape == (1, 4, 8)
+        assert out[0, 0].tolist() == [0, 1, 10, 11, 100, 101, 110, 111]
+        assert out[0, 1].tolist() == [20, 21, 30, 31, 120, 121, 130, 131]
+        assert out[0, 2].tolist() == [200, 201, 210, 211, 300, 301, 310, 311]
+        assert out[0, 3].tolist() == [220, 221, 230, 231, 320, 321, 330, 331]
+
+    @pytest.mark.parametrize(("n_in", "window"), [(16, 2), (36, 3), (64, 2)])
+    def test_matches_the_reference_concatenation(self, n_in, window):
+        torch.manual_seed(0)
+        x = torch.randn(2, n_in, 3)
+        with torch.no_grad():
+            out = _identity_concat_pool(3, window)(x)
+        assert torch.equal(out, _reference_concat_pool(x, window))
+
+    @pytest.mark.parametrize(("n_in", "window"), [(9, 2), (16, 3), (49, 3), (25, 2)])
+    def test_ragged_edge_windows_are_zero_padded(self, n_in, window):
+        torch.manual_seed(0)
+        x = torch.randn(2, n_in, 3) + 5.0
+        with torch.no_grad():
+            out = _identity_concat_pool(3, window)(x)
+        assert torch.equal(out, _reference_concat_pool(x, window))
+        assert (out == 0).any()
+
+    def test_a_3x3_grid_at_window_2_keeps_one_patch_in_the_corner_window(self):
+        x = torch.arange(1.0, 10.0).view(1, 9, 1)
+        out = _identity_concat_pool(1, 2)(x)
+        assert out[0, 3].tolist() == [9.0, 0.0, 0.0, 0.0]
+        assert out[0, 1].tolist() == [3.0, 0.0, 6.0, 0.0]
+
+    @pytest.mark.parametrize("hidden_dim", [None, 0])
+    def test_default_head_is_a_single_linear_over_the_concatenation(self, hidden_dim):
+        adapter = ConcatPoolAdapter(in_dim=32, out_dim=16, pool_window=3, hidden_dim=hidden_dim)
+        assert type(adapter.proj) is torch.nn.Linear
+        assert (adapter.proj.in_features, adapter.proj.out_features) == (9 * 32, 16)
+        assert list(adapter.state_dict()) == ["proj.weight", "proj.bias"]
+
+    @pytest.mark.parametrize("activation", sorted(_ACTIVATION_MODULES))
+    @pytest.mark.parametrize("pre_norm", [None, *_REGISTERED_NORMS])
+    def test_positive_hidden_dim_builds_the_mlp_head(self, pre_norm, activation):
+        adapter = ConcatPoolAdapter(
+            in_dim=32,
+            out_dim=16,
+            pool_window=2,
+            hidden_dim=24,
+            activation=activation,
+            pre_norm=pre_norm,
+            norm_eps=1e-3,
+        )
+        head = adapter.proj
+        assert isinstance(head, MLP2LayerAdapter)
+        assert (head.proj1.in_features, head.proj1.out_features) == (128, 24)
+        assert (head.proj2.in_features, head.proj2.out_features) == (24, 16)
+        assert isinstance(head.act, _ACTIVATION_MODULES[activation])
+        if pre_norm is None:
+            assert head.ln_q is None
+        else:
+            assert head.ln_q.eps == 1e-3
+            assert all(p.shape == (128,) for p in head.ln_q.parameters())
+
+    def test_head_state_dict_keys_match_avgpool(self):
+        adapter = ConcatPoolAdapter(in_dim=32, out_dim=16, hidden_dim=24, pre_norm="rmsnorm")
+        assert set(adapter.state_dict()) == _HEAD_KEYS
+
+    @pytest.mark.parametrize("norm", _REGISTERED_NORMS)
+    @pytest.mark.parametrize(("n_in", "window"), [(16, 2), (25, 2), (49, 3)])
+    def test_forward_is_concat_then_norm_then_mlp(self, n_in, window, norm):
+        torch.manual_seed(0)
+        adapter = ConcatPoolAdapter(
+            in_dim=8, out_dim=16, pool_window=window, hidden_dim=24, pre_norm=norm
+        )
+        head = adapter.proj
+        x = torch.randn(2, n_in, 8) * 10.0
+        with torch.no_grad():
+            expected = head.proj2(
+                head.act(head.proj1(head.ln_q(_reference_concat_pool(x, window))))
+            )
+            out = adapter(x)
+        assert out.shape == (2, adapter.output_num_tokens(n_in), 16)
+        assert torch.allclose(out, expected, atol=1e-5, rtol=1e-5)
+
+    def test_parameter_counts_follow_the_layer_shapes(self):
+        """At 1152 -> 1024 with a 2x2 window the head sees 4 * 1152 = 4608
+        features: the bare head is 4608 * 1024 + 1024; an RMSNorm + MLP head of
+        width 1152 is 4608 + (4608 * 1152 + 1152) + (1152 * 1024 + 1024)."""
+        with torch.device("meta"):
+            bare = ConcatPoolAdapter(in_dim=1152, out_dim=1024)
+            head = ConcatPoolAdapter(in_dim=1152, out_dim=1024, hidden_dim=1152, pre_norm="rmsnorm")
+        assert sum(p.numel() for p in bare.parameters()) == 4_719_616
+        assert sum(p.numel() for p in head.parameters()) == 6_494_848
+
+    def test_head_settings_need_a_positive_hidden_dim(self):
+        with pytest.raises(
+            ValueError,
+            match=r"ConcatPoolAdapter got activation='silu', pre_norm='rmsnorm' with "
+            r"hidden_dim=None: activation and pre_norm configure the MLP head, which needs a "
+            r"positive hidden_dim",
+        ):
+            ConcatPoolAdapter(in_dim=32, out_dim=16, activation="silu", pre_norm="rmsnorm")
+
+    @pytest.mark.parametrize(
+        ("settings", "hidden_dim"), [({"pre_norm": "rmsnorm"}, 0), ({"activation": "relu"}, -4)]
+    )
+    def test_each_head_setting_without_a_head_is_rejected(self, settings, hidden_dim):
+        with pytest.raises(ValueError, match="ConcatPoolAdapter got"):
+            ConcatPoolAdapter(in_dim=32, out_dim=16, hidden_dim=hidden_dim, **settings)
+
+    def test_rejects_negative_hidden_dim(self):
+        with pytest.raises(ValueError, match="hidden_dim must be non-negative"):
+            ConcatPoolAdapter(in_dim=8, out_dim=4, hidden_dim=-1)
+
+    def test_rejects_unknown_activation(self):
+        with pytest.raises(ValueError, match="Unknown adapter activation"):
+            ConcatPoolAdapter(in_dim=8, out_dim=4, hidden_dim=8, activation="tanh")
+
+    def test_rejects_zero_dim(self):
+        with pytest.raises(
+            ValueError, match="ConcatPoolAdapter in_dim and out_dim must be positive"
+        ):
+            ConcatPoolAdapter(in_dim=0, out_dim=8)
+
+    def test_rejects_zero_window(self):
+        with pytest.raises(ValueError, match="ConcatPoolAdapter pool_window must be positive"):
+            ConcatPoolAdapter(in_dim=8, out_dim=8, pool_window=0)
+
+    def test_non_square_input_raises(self):
+        with pytest.raises(ValueError, match="square patch grid"):
+            ConcatPoolAdapter(in_dim=8, out_dim=4)(torch.randn(1, 8, 8))
+
+    @pytest.mark.parametrize("pool_window", [None, 2])
+    def test_forward_accepts_no_override_or_the_build_window(self, pool_window):
+        adapter = ConcatPoolAdapter(in_dim=8, out_dim=4, pool_window=2)
+        x = torch.randn(1, 16, 8)
+        with torch.no_grad():
+            assert torch.equal(adapter(x, pool_window=pool_window), adapter(x))
+
+    @pytest.mark.parametrize("pool_window", [0, 1, 3, 4])
+    def test_forward_rejects_a_different_window(self, pool_window):
+        adapter = ConcatPoolAdapter(in_dim=8, out_dim=4, pool_window=2)
+        with pytest.raises(
+            ValueError,
+            match=rf"ConcatPoolAdapter was built for pool_window=2 .* pool_window={pool_window} "
+            "cannot override it",
+        ):
+            adapter(torch.randn(1, 16, 8), pool_window=pool_window)
+
+    def test_every_parameter_receives_gradient(self):
+        adapter = ConcatPoolAdapter(
+            in_dim=8, out_dim=16, pool_window=2, hidden_dim=24, pre_norm="rmsnorm"
+        ).to(DEVICE)
+        adapter(torch.randn(2, 25, 8, device=DEVICE)).sum().backward()
+        for name, p in adapter.named_parameters():
+            assert p.grad is not None and torch.isfinite(p.grad).all(), name
+            assert (p.grad != 0).any(), name
+
+    @pytest.mark.parametrize("hidden_dim", [None, 24])
+    def test_reset_parameters_restores_the_head_after_a_meta_build(self, hidden_dim):
+        pre_norm = "rmsnorm" if hidden_dim else None
+        with torch.device("meta"):
+            adapter = ConcatPoolAdapter(
+                in_dim=8, out_dim=16, hidden_dim=hidden_dim, pre_norm=pre_norm
+            )
+        adapter.to_empty(device=torch.device("cpu"))
+        with torch.no_grad():
+            for p in adapter.parameters():
+                p.fill_(float("nan"))
+        adapter.reset_parameters()
+        assert all(torch.isfinite(p).all() for p in adapter.parameters())
+
+    def test_config_builds_the_head(self):
+        cfg = AdapterConfig(
+            type="concatpool", pool_window=3, hidden_dim=24, activation="silu", pre_norm="layernorm"
+        )
+        adapter = build_adapter(cfg, in_dim=32, out_dim=16, norm_eps=1e-3)
+        assert isinstance(adapter, ConcatPoolAdapter)
+        assert adapter.pool_window == 3
+        head = adapter.proj
+        assert isinstance(head, MLP2LayerAdapter)
+        assert head.proj1.in_features == 9 * 32
+        assert head.proj1.out_features == 24
+        assert isinstance(head.act, torch.nn.SiLU)
+        assert isinstance(head.ln_q, torch.nn.LayerNorm)
+        assert head.ln_q.eps == 1e-3
+
+    def test_load_config_builds_it(self, tmp_path):
+        path = tmp_path / "adapter.toml"
+        path.write_text(
+            '[adapter]\ntype = "concatpool"\npool_window = 2\nhidden_dim = 1152\n'
+            'pre_norm = "rmsnorm"\n'
+        )
+        cfg = load_config(path, cli_args=[])
+        assert cfg.adapter is not None
+        assert (cfg.adapter.type, cfg.adapter.pool_window, cfg.adapter.hidden_dim) == (
+            "concatpool",
+            2,
+            1152,
+        )
+
+
+_BUILTIN_ADAPTERS = ("mlp_2layer", "linear", "avgpool", "concatpool", "attentional_pool")
 _CONFIG_FIELDS = frozenset(f.name for f in dataclasses.fields(AdapterConfig)) - {"type"}
 
 
@@ -1121,6 +1439,7 @@ def _builder_naming_every_field(
     pool_window=2,
     pool_heads=16,
     norm_eps=1e-5,
+    out_init_std=None,
 ):
     return MLP2LayerAdapter(
         in_dim,
@@ -1129,6 +1448,7 @@ def _builder_naming_every_field(
         activation=activation,
         pre_norm=pre_norm,
         norm_eps=norm_eps,
+        out_init_std=out_init_std,
     )
 
 
@@ -1173,21 +1493,24 @@ def plugin_adapter():
 
 
 class TestAdapterAccepts:
-    def test_only_avgpool_declares_its_fields(self):
+    def test_only_the_pooling_adapters_with_a_head_choice_declare_their_fields(self):
         """The other built-ins are checked from their builder signatures; the
-        fields avgpool uses depend on ``hidden_dim``, so it declares them."""
-        assert callable(registry.get_adapter_accepts("avgpool"))
+        fields avgpool and concatpool use depend on ``hidden_dim``, so they
+        declare them."""
+        for name in ("avgpool", "concatpool"):
+            assert callable(registry.get_adapter_accepts(name)), name
         for name in ("mlp_2layer", "linear", "attentional_pool"):
             assert registry.get_adapter_accepts(name) is None, name
 
+    @pytest.mark.parametrize("adapter_type", ["avgpool", "concatpool"])
     @pytest.mark.parametrize("hidden_dim", [0, 8])
-    def test_avgpool_declares_its_builder_parameters(self, hidden_dim):
-        """With the MLP head on, avgpool uses every field its builder takes; with
-        it off, all of them but the head's ``activation`` and ``pre_norm``."""
-        declared = registry.get_adapter_accepts("avgpool")
+    def test_pooling_head_adapters_declare_their_builder_parameters(self, hidden_dim, adapter_type):
+        """With the MLP head on, the adapter uses every field its builder takes;
+        with it off, all of them but the head's ``activation`` and ``pre_norm``."""
+        declared = registry.get_adapter_accepts(adapter_type)
         assert callable(declared)
-        used = set(declared(AdapterConfig(type="avgpool", hidden_dim=hidden_dim)))
-        named = _keyword_fields(registry.get_adapter("avgpool"))
+        used = set(declared(AdapterConfig(type=adapter_type, hidden_dim=hidden_dim)))
+        named = _keyword_fields(registry.get_adapter(adapter_type))
         assert used == (named if hidden_dim else named - {"activation", "pre_norm"})
 
     def test_a_builder_ending_in_underscore_kwargs_is_checked_from_its_signature(
@@ -1287,6 +1610,7 @@ class TestAdapterAccepts:
             "pre_norm": "rmsnorm",
             "pool_window": 3,
             "pool_heads": 8,
+            "out_init_std": 0.02,
         }
         build_adapter(AdapterConfig(type=name, **settings), in_dim=8, out_dim=4)
         assert seen == {**settings, "norm_eps": 1e-5}
@@ -1299,12 +1623,15 @@ class TestAdapterAccepts:
             AdapterConfig(type=name)
 
 
+_HEAD_FIELDS = {"pool_window", "hidden_dim", "activation", "pre_norm", "out_init_std"}
 _BUILTIN_USES = [
-    ("mlp_2layer", {}, {"hidden_dim", "activation", "pre_norm"}),
-    ("linear", {}, set()),
-    ("avgpool", {}, {"pool_window", "hidden_dim"}),
-    ("avgpool", {"hidden_dim": 8}, {"pool_window", "hidden_dim", "activation", "pre_norm"}),
-    ("attentional_pool", {}, {"pool_window", "pool_heads"}),
+    ("mlp_2layer", {}, {"hidden_dim", "activation", "pre_norm", "out_init_std"}),
+    ("linear", {}, {"out_init_std"}),
+    ("avgpool", {}, {"pool_window", "hidden_dim", "out_init_std"}),
+    ("avgpool", {"hidden_dim": 8}, _HEAD_FIELDS),
+    ("concatpool", {}, {"pool_window", "hidden_dim", "out_init_std"}),
+    ("concatpool", {"hidden_dim": 8}, _HEAD_FIELDS),
+    ("attentional_pool", {}, {"pool_window", "pool_heads", "out_init_std"}),
 ]
 _NON_DEFAULT = {
     "hidden_dim": 16,
@@ -1312,6 +1639,7 @@ _NON_DEFAULT = {
     "pre_norm": "rmsnorm",
     "pool_window": 3,
     "pool_heads": 8,
+    "out_init_std": 0.02,
 }
 
 
@@ -1320,7 +1648,15 @@ class TestAdapterConfigRejectsUnusedFields:
     @pytest.mark.parametrize(
         ("adapter_type", "base", "uses"),
         _BUILTIN_USES,
-        ids=["mlp_2layer", "linear", "avgpool", "avgpool-mlp-head", "attentional_pool"],
+        ids=[
+            "mlp_2layer",
+            "linear",
+            "avgpool",
+            "avgpool-mlp-head",
+            "concatpool",
+            "concatpool-mlp-head",
+            "attentional_pool",
+        ],
     )
     def test_builtin_adapters_use_exactly_the_documented_fields(
         self, adapter_type, base, uses, field
@@ -1355,9 +1691,21 @@ class TestAdapterConfigRejectsUnusedFields:
                 "avgpool",
                 {"pool_window": 3, "hidden_dim": 8, "activation": "silu", "pre_norm": "rmsnorm"},
             ),
+            ("concatpool", {"pool_window": 3}),
+            (
+                "concatpool",
+                {"pool_window": 3, "hidden_dim": 8, "activation": "silu", "pre_norm": "rmsnorm"},
+            ),
             ("attentional_pool", {"pool_window": 3, "pool_heads": 8}),
         ],
-        ids=["mlp_2layer", "avgpool", "avgpool-mlp-head", "attentional_pool"],
+        ids=[
+            "mlp_2layer",
+            "avgpool",
+            "avgpool-mlp-head",
+            "concatpool",
+            "concatpool-mlp-head",
+            "attentional_pool",
+        ],
     )
     def test_fields_the_adapter_uses_are_accepted(self, adapter_type, settings):
         cfg = AdapterConfig(type=adapter_type, **settings)
@@ -1368,12 +1716,26 @@ class TestAdapterConfigRejectsUnusedFields:
             AdapterConfig(type="linear", hidden_dim=8, pool_heads=8)
         message = str(info.value)
         assert "adapter.hidden_dim = 8, adapter.pool_heads = 8" in message
-        assert "it uses no adapter fields" in message
+        assert "it uses out_init_std" in message
         assert "(hidden_dim = 0, pool_heads = 16)" in message
 
     def test_avgpool_lists_hidden_dim_among_the_fields_it_uses(self):
-        with pytest.raises(ValueError, match="with these settings it uses hidden_dim, pool_window"):
+        with pytest.raises(
+            ValueError, match="with these settings it uses hidden_dim, out_init_std, pool_window"
+        ):
             AdapterConfig(type="avgpool", pre_norm="rmsnorm")
+
+    def test_concatpool_lists_hidden_dim_among_the_fields_it_uses(self):
+        with pytest.raises(
+            ValueError, match="with these settings it uses hidden_dim, out_init_std, pool_window"
+        ):
+            AdapterConfig(type="concatpool", pre_norm="rmsnorm")
+
+    def test_concatpool_rejects_pool_heads(self):
+        with pytest.raises(
+            ValueError, match=r"adapter\.type = 'concatpool' does not use adapter\.pool_heads = 8"
+        ):
+            AdapterConfig(type="concatpool", pool_heads=8)
 
     def test_load_config_rejects_it(self, tmp_path):
         path = tmp_path / "adapter.toml"
@@ -1418,3 +1780,243 @@ class TestAdapterConfigRejectsUnusedFields:
             ValueError, match=r"adapter\.type = 'mlp_2layer' does not use adapter\.pool_window = 3"
         ):
             load_config(path, cli_args=["--adapter.pool_window=3"])
+
+
+_INIT_BASES = [
+    ("mlp_2layer", {}),
+    ("mlp_2layer", {"hidden_dim": 96, "pre_norm": "rmsnorm"}),
+    ("linear", {}),
+    ("avgpool", {}),
+    ("avgpool", {"hidden_dim": 96, "pre_norm": "rmsnorm"}),
+    ("concatpool", {}),
+    ("concatpool", {"hidden_dim": 96, "pre_norm": "rmsnorm"}),
+    ("attentional_pool", {}),
+]
+_INIT_IDS = [
+    "mlp_2layer",
+    "mlp_2layer-wide-normed",
+    "linear",
+    "avgpool",
+    "avgpool-mlp-head",
+    "concatpool",
+    "concatpool-mlp-head",
+    "attentional_pool",
+]
+
+
+def _final_linear(adapter: torch.nn.Module) -> torch.nn.Linear:
+    """The output projection ``out_init_std`` initializes."""
+    if isinstance(adapter, MLP2LayerAdapter):
+        return adapter.proj2
+    if isinstance(adapter, AttentionalPoolAdapter):
+        return adapter.out_proj
+    head = adapter.proj
+    return head.proj2 if isinstance(head, MLP2LayerAdapter) else head
+
+
+def _build_for_init(adapter_type, base, out_init_std=None, device=None):
+    cfg = AdapterConfig(type=adapter_type, out_init_std=out_init_std, **base)
+    if device is None:
+        return build_adapter(cfg, in_dim=256, out_dim=1024)
+    with torch.device(device):
+        return build_adapter(cfg, in_dim=256, out_dim=1024)
+
+
+def _assert_drawn_with_std(layer: torch.nn.Linear, std: float) -> None:
+    weight = layer.weight.detach().double()
+    assert weight.numel() >= 96 * 1024
+    assert abs(weight.mean().item()) < 0.05 * std
+    assert weight.std().item() == pytest.approx(std, rel=0.02)
+    assert torch.equal(layer.bias, torch.zeros_like(layer.bias))
+
+
+def _check_sharded_reset(rank: int, world: int, port: int) -> None:
+    """Each rank resets an FSDP-sharded meta build and holds the plain build's draw."""
+    with gloo_group(rank, world, port):
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        for adapter_type, base in _INIT_BASES:
+            torch.manual_seed(5)
+            plain = _final_linear(_build_for_init(adapter_type, base, 1e-3)).weight
+            adapter = _build_for_init(adapter_type, base, 1e-3, device="meta")
+            fully_shard(adapter, mesh=mesh)
+            adapter.to_empty(device=torch.device("cpu"))
+            torch.manual_seed(5 + rank)
+            adapter.reset_parameters()
+            layer = _final_linear(adapter)
+            weight = layer.weight
+            assert isinstance(weight, DTensor), adapter_type
+            assert torch.equal(weight.full_tensor(), plain), adapter_type
+            bias = layer.bias
+            assert isinstance(bias, DTensor), adapter_type
+            assert torch.equal(bias.full_tensor(), torch.zeros_like(plain[:, 0])), adapter_type
+
+
+class TestAdapterOutInitStd:
+    def test_default_is_none(self):
+        assert AdapterConfig().out_init_std is None
+        assert AdapterConfig().extra_kwargs()["out_init_std"] is None
+
+    @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
+    def test_default_keeps_the_pytorch_linear_init(self, adapter_type, base):
+        """Unset, the weight is kaiming-uniform (std ``1/sqrt(3*fan_in)``) and the
+        bias nonzero, and the build draws the same RNG as before the option."""
+        torch.manual_seed(0)
+        adapter = _build_for_init(adapter_type, base)
+        layer = _final_linear(adapter)
+        fan_in = layer.in_features
+        assert layer.weight.std().item() == pytest.approx(1 / math.sqrt(3 * fan_in), rel=0.05)
+        assert (layer.bias != 0).any()
+        torch.manual_seed(0)
+        builder = registry.get_adapter(adapter_type)
+        kwargs = AdapterConfig(type=adapter_type, **base).extra_kwargs()
+        kwargs.pop("out_init_std")
+        reference = builder(in_dim=256, out_dim=1024, **kwargs)
+        for (name, value), (_, ref) in zip(
+            adapter.state_dict().items(), reference.state_dict().items(), strict=True
+        ):
+            assert torch.equal(value, ref), name
+
+    @pytest.mark.parametrize("std", [1e-3, 0.02])
+    @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
+    def test_positive_std_draws_the_final_weight_and_zeros_its_bias(self, adapter_type, base, std):
+        torch.manual_seed(0)
+        _assert_drawn_with_std(_final_linear(_build_for_init(adapter_type, base, std)), std)
+
+    @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
+    def test_the_draw_leaves_the_global_rng_untouched(self, adapter_type, base):
+        torch.manual_seed(4)
+        _build_for_init(adapter_type, base)
+        default_state = torch.get_rng_state()
+        torch.manual_seed(4)
+        _build_for_init(adapter_type, base, 1e-3)
+        assert torch.equal(torch.get_rng_state(), default_state)
+
+    @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
+    def test_meta_reset_draws_what_the_plain_build_draws(self, adapter_type, base):
+        torch.manual_seed(6)
+        plain = _final_linear(_build_for_init(adapter_type, base, 1e-3))
+        adapter = _build_for_init(adapter_type, base, 1e-3, device="meta")
+        adapter.to_empty(device=torch.device("cpu"))
+        torch.manual_seed(6)
+        adapter.reset_parameters()
+        assert torch.equal(_final_linear(adapter).weight, plain.weight)
+
+    @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
+    def test_only_the_final_projection_changes(self, adapter_type, base):
+        """The draw uses a generator of its own, after every default init, so the
+        other parameters match a default build at the same seed."""
+        torch.manual_seed(3)
+        default = _build_for_init(adapter_type, base)
+        torch.manual_seed(3)
+        small = _build_for_init(adapter_type, base, 1e-3)
+        final = {id(p) for p in _final_linear(small).parameters()}
+        changed = []
+        for (name, p), q in zip(small.named_parameters(), default.parameters(), strict=True):
+            if id(p) in final:
+                continue
+            if not torch.equal(p, q):
+                changed.append(name)
+        assert changed == []
+
+    def test_the_seed_fixes_the_draw(self):
+        torch.manual_seed(11)
+        a = _final_linear(_build_for_init("concatpool", {}, 1e-3))
+        torch.manual_seed(11)
+        b = _final_linear(_build_for_init("concatpool", {}, 1e-3))
+        torch.manual_seed(12)
+        c = _final_linear(_build_for_init("concatpool", {}, 1e-3))
+        assert torch.equal(a.weight, b.weight)
+        assert not torch.equal(a.weight, c.weight)
+
+    @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
+    def test_reset_parameters_after_a_meta_build_applies_it(self, adapter_type, base):
+        """The tensor-parallel VLM build materializes the adapter from meta with
+        ``to_empty`` + ``reset_parameters``."""
+        adapter = _build_for_init(adapter_type, base, 1e-3, device="meta")
+        adapter.to_empty(device=torch.device("cpu"))
+        with torch.no_grad():
+            for p in adapter.parameters():
+                p.fill_(float("nan"))
+        torch.manual_seed(0)
+        adapter.reset_parameters()
+        assert all(torch.isfinite(p).all() for p in adapter.parameters())
+        _assert_drawn_with_std(_final_linear(adapter), 1e-3)
+
+    @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
+    def test_reset_parameters_at_the_default_keeps_the_pytorch_init(self, adapter_type, base):
+        adapter = _build_for_init(adapter_type, base, device="meta")
+        adapter.to_empty(device=torch.device("cpu"))
+        adapter.reset_parameters()
+        assert (_final_linear(adapter).bias != 0).any()
+
+    def test_reset_parameters_on_an_fsdp_sharded_build_applies_it(self):
+        """Tensor-parallel builds reset the adapter after FSDP has sharded it; every rank
+        gets rank 0's draw, which matches the plain build at that seed."""
+        spawn(_check_sharded_reset, 2)
+
+    @pytest.mark.parametrize("value", [0.0, -1e-3, float("nan"), float("inf")])
+    def test_config_rejects_a_non_positive_or_non_finite_std(self, value):
+        with pytest.raises(
+            ValueError, match=r"adapter\.out_init_std must be a finite positive number"
+        ):
+            AdapterConfig(out_init_std=value)
+
+    @pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda v: MLP2LayerAdapter(8, 4, out_init_std=v),
+            lambda v: LinearAdapter(8, 4, out_init_std=v),
+            lambda v: AvgPoolAdapter(8, 4, out_init_std=v),
+            lambda v: AvgPoolAdapter(8, 4, hidden_dim=8, out_init_std=v),
+            lambda v: ConcatPoolAdapter(8, 4, out_init_std=v),
+            lambda v: ConcatPoolAdapter(8, 4, hidden_dim=8, out_init_std=v),
+            lambda v: AttentionalPoolAdapter(8, 4, pool_heads=2, out_init_std=v),
+        ],
+        ids=[
+            "mlp_2layer",
+            "linear",
+            "avgpool",
+            "avgpool-mlp-head",
+            "concatpool",
+            "concatpool-mlp-head",
+            "attentional_pool",
+        ],
+    )
+    def test_modules_reject_a_non_positive_or_non_finite_std(self, make, value):
+        with pytest.raises(ValueError, match="out_init_std must be a finite positive number"):
+            make(value)
+
+    @pytest.mark.parametrize("adapter_type", _BUILTIN_ADAPTERS)
+    def test_every_builtin_accepts_it(self, adapter_type):
+        assert AdapterConfig(type=adapter_type, out_init_std=1e-3).out_init_std == 1e-3
+
+    def test_toml_and_cli_round_trip(self, tmp_path):
+        path = tmp_path / "adapter.toml"
+        path.write_text('[adapter]\ntype = "concatpool"\nhidden_dim = 96\nout_init_std = 1e-3\n')
+        cfg = load_config(path, cli_args=[])
+        assert cfg.adapter is not None
+        assert cfg.adapter.out_init_std == 1e-3
+        assert cfg.adapter.extra_kwargs()["out_init_std"] == 1e-3
+        torch.manual_seed(0)
+        _assert_drawn_with_std(
+            _final_linear(build_adapter(cfg.adapter, in_dim=256, out_dim=1024)), 1e-3
+        )
+        cfg = load_config(path, cli_args=["--adapter.out_init_std=0.02"])
+        assert cfg.adapter is not None
+        assert cfg.adapter.out_init_std == 0.02
+        cfg = load_config(path, cli_args=["--adapter.out_init_std=1"])
+        assert cfg.adapter is not None
+        assert cfg.adapter.out_init_std == 1.0
+        assert isinstance(cfg.adapter.out_init_std, float)
+        cfg = load_config(path, cli_args=["--adapter.out_init_std=None"])
+        assert cfg.adapter is not None
+        assert cfg.adapter.out_init_std is None
+
+    def test_cli_rejects_a_negative_std(self, tmp_path):
+        path = tmp_path / "adapter.toml"
+        path.write_text('[adapter]\ntype = "linear"\n')
+        with pytest.raises(ValueError, match=r"adapter\.out_init_std must be a finite"):
+            load_config(path, cli_args=["--adapter.out_init_std=-0.1"])
+        with pytest.raises(ValueError, match=r"adapter\.out_init_std must be a finite"):
+            load_config(path, cli_args=["--adapter.out_init_std=0"])

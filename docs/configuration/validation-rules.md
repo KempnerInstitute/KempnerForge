@@ -315,6 +315,7 @@ File:
 - `activation ∈ {"gelu", "silu", "relu"}`.
 - `pre_norm` is `""` or a registered norm; the error lists them.
 - `pool_window > 0` and `pool_heads > 0`.
+- `out_init_std`, when set, is finite and `> 0`.
 - Every other field must be one the selected adapter uses, or stay at its
   default. The fields an adapter uses come from its builder's parameters, or
   from the `accepts` it registers with (see
@@ -324,10 +325,11 @@ File:
 
   | `type` | Uses |
   |--------|------|
-  | `mlp_2layer` | `hidden_dim`, `activation`, `pre_norm` |
-  | `linear` | none |
-  | `avgpool` | `pool_window`, `hidden_dim`; `activation` and `pre_norm` once `hidden_dim > 0` |
-  | `attentional_pool` | `pool_window`, `pool_heads` |
+  | `mlp_2layer` | `hidden_dim`, `activation`, `pre_norm`, `out_init_std` |
+  | `linear` | `out_init_std` |
+  | `avgpool` | `pool_window`, `hidden_dim`, `out_init_std`; `activation` and `pre_norm` once `hidden_dim > 0` |
+  | `concatpool` | `pool_window`, `hidden_dim`, `out_init_std`; `activation` and `pre_norm` once `hidden_dim > 0` |
+  | `attentional_pool` | `pool_window`, `pool_heads`, `out_init_std` |
 
   A plugin adapter whose builder reads a `**kwargs` and registers no
   `accepts` accepts every field.
