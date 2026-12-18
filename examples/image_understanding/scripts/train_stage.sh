@@ -67,11 +67,12 @@ if [ ! -e "${CHECKPOINT_DIR}/latest" ] && [ ! -f "${LOAD_PATH}/.metadata" ]; the
     while [ "${GREW}" -eq 1 ]; do
         GREW=0
         while read -r JOB DEPENDENCY; do
-            if [ -z "${JOB}" ] || [ "${CHAIN}" != "${CHAIN/ ${JOB} /}" ]; then
+            JOB="${JOB%%_*}"
+            if [[ ! "${JOB}" =~ ^[0-9]+$ ]] || [[ "${CHAIN}" == *" ${JOB} "* ]]; then
                 continue
             fi
             for UPSTREAM in $(grep -oE '[0-9]+' <<< "${DEPENDENCY}" || true); do
-                if [ "${CHAIN}" != "${CHAIN/ ${UPSTREAM} /}" ]; then
+                if [[ "${CHAIN}" == *" ${UPSTREAM} "* ]]; then
                     CHAIN+="${JOB} "
                     GREW=1
                     break

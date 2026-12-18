@@ -250,6 +250,9 @@ QUEUE = [
     "22 afterany:21(unfulfilled)",
     "30 (null)",
     "14 afterany:9(unfulfilled),afterany:13(unfulfilled)",
+    "40_[1-2] afterany:12(unfulfilled)",
+    "41 afterany:40_*(unfulfilled)",
+    "50_[1-3] afterany:20(unfulfilled)",
 ]
 
 
@@ -274,7 +277,7 @@ def test_train_stage_refuses_and_cancels_its_chain_with_nothing_to_start_from(
     assert query[query.index("-t") + 1] == "PENDING"
     assert query[query.index("-o") + 1] == "%i %E"
     assert "-n" not in query
-    assert sorted(argv(tmp_path / "scancel.argv")) == ["11", "12", "13", "14"]
+    assert sorted(argv(tmp_path / "scancel.argv")) == ["11", "12", "13", "14", "40", "41"]
 
 
 def test_train_stage_refuses_without_cancelling_when_nothing_is_chained(tmp_path: Path) -> None:

@@ -455,8 +455,7 @@ A stage outlasts one job's time limit, so submit a chain of jobs, each starting
 once the one before it ends, whatever its exit status. Every job resumes from the
 latest checkpoint in the stage's directory, and one that finds the stage already
 at `max_steps` exits at once without training, so a chain may be longer than it
-needs to be (the job counts below are an example). Give each chain its own job
-name:
+needs to be (the job counts below are an example):
 
 ```bash
 S=examples/image_understanding/scripts/train_stage.sh
