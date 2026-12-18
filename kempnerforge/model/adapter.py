@@ -114,18 +114,22 @@ def _pad_grid_to_windows(
     return x, per, valid
 
 
+_OUT_INIT_SEED_SALT = 0x9E3779B97F4A7C15
+
+
 def _init_out_proj(layer: nn.Linear, std: float | None) -> None:
-    """Draw ``layer``'s weight from N(0, ``std``) and zero its bias unless ``std`` is None."""
+    """Zero ``layer``'s bias and draw its weight from N(0, ``std``) off the global RNG."""
     if std is None:
         return
-    if not (math.isfinite(std) and std >= 0):
-        raise ValueError(f"out_init_std must be a finite non-negative number (got {std})")
-    if std > 0:
-        nn.init.normal_(layer.weight, mean=0.0, std=std)
-    else:
-        nn.init.zeros_(layer.weight)
-    if layer.bias is not None:
-        nn.init.zeros_(layer.bias)
+    if not (math.isfinite(std) and std > 0):
+        raise ValueError(f"out_init_std must be a finite positive number (got {std})")
+    nn.init.zeros_(layer.bias)
+    if layer.weight.is_meta:
+        return
+    generator = torch.Generator().manual_seed(torch.initial_seed() ^ _OUT_INIT_SEED_SALT)
+    weight = torch.randn(layer.weight.shape, generator=generator) * std
+    with torch.no_grad():
+        layer.weight.copy_(weight)
 
 
 def _build_pool_head(

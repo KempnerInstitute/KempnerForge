@@ -61,10 +61,13 @@ class AdapterConfig:
             ``avgpool`` / ``concatpool`` MLP head, their single ``Linear``
             head otherwise, ``linear``'s ``proj`` and ``attentional_pool``'s
             ``out_proj``. A value draws that weight from N(0, ``out_init_std``)
-            (``0.0`` zeros it) and zeros its bias, from the global torch RNG
-            at build time and again in ``reset_parameters``; ``None``
+            and zeros its bias, at build time and again in
+            ``reset_parameters``. The draw uses its own generator seeded from
+            ``torch.initial_seed()``, so the seed fixes it and every other
+            parameter of the model inits as in a default build. ``None``
             (default) keeps PyTorch's ``nn.Linear`` init. When set, must be
-            finite and non-negative.
+            finite and positive: a zero projection feeds the decoder all-zero
+            image tokens, whose RMSNorm gradients blow up.
 
     A field the selected adapter does not use must keep its default, or
     construction raises ``ValueError`` naming the field and the adapter type.
@@ -111,11 +114,13 @@ class AdapterConfig:
         if self.pool_heads <= 0:
             raise ValueError(f"adapter.pool_heads must be positive (got {self.pool_heads})")
         if self.out_init_std is not None and not (
-            math.isfinite(self.out_init_std) and self.out_init_std >= 0
+            math.isfinite(self.out_init_std) and self.out_init_std > 0
         ):
             raise ValueError(
-                "adapter.out_init_std must be a finite non-negative number "
-                f"(got {self.out_init_std}); leave it unset to keep PyTorch's default init"
+                "adapter.out_init_std must be a finite positive number "
+                f"(got {self.out_init_std}): a zero projection feeds the decoder all-zero "
+                "image tokens, whose RMSNorm gradients blow up. Leave it unset to keep "
+                "PyTorch's default init"
             )
         self._reject_unused_fields()
 

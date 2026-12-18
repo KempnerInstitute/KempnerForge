@@ -1858,10 +1858,23 @@ class TestAdapterOutInitStd:
         _assert_drawn_with_std(_final_linear(_build_for_init(adapter_type, base, std)), std)
 
     @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
-    def test_zero_std_zeros_the_final_projection(self, adapter_type, base):
-        layer = _final_linear(_build_for_init(adapter_type, base, 0.0))
-        assert torch.equal(layer.weight, torch.zeros_like(layer.weight))
-        assert torch.equal(layer.bias, torch.zeros_like(layer.bias))
+    def test_the_draw_leaves_the_global_rng_untouched(self, adapter_type, base):
+        torch.manual_seed(4)
+        _build_for_init(adapter_type, base)
+        default_state = torch.get_rng_state()
+        torch.manual_seed(4)
+        _build_for_init(adapter_type, base, 1e-3)
+        assert torch.equal(torch.get_rng_state(), default_state)
+
+    @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
+    def test_meta_reset_draws_what_the_plain_build_draws(self, adapter_type, base):
+        torch.manual_seed(6)
+        plain = _final_linear(_build_for_init(adapter_type, base, 1e-3))
+        adapter = _build_for_init(adapter_type, base, 1e-3, device="meta")
+        adapter.to_empty(device=torch.device("cpu"))
+        torch.manual_seed(6)
+        adapter.reset_parameters()
+        assert torch.equal(_final_linear(adapter).weight, plain.weight)
 
     @pytest.mark.parametrize(("adapter_type", "base"), _INIT_BASES, ids=_INIT_IDS)
     def test_only_the_final_projection_changes(self, adapter_type, base):
@@ -1911,23 +1924,24 @@ class TestAdapterOutInitStd:
         adapter.reset_parameters()
         assert (_final_linear(adapter).bias != 0).any()
 
-    @pytest.mark.parametrize("value", [-1e-3, float("nan"), float("inf")])
-    def test_config_rejects_a_negative_or_non_finite_std(self, value):
+    @pytest.mark.parametrize("value", [0.0, -1e-3, float("nan"), float("inf")])
+    def test_config_rejects_a_non_positive_or_non_finite_std(self, value):
         with pytest.raises(
-            ValueError, match=r"adapter\.out_init_std must be a finite non-negative number"
+            ValueError, match=r"adapter\.out_init_std must be a finite positive number"
         ):
             AdapterConfig(out_init_std=value)
 
+    @pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
     @pytest.mark.parametrize(
         "make",
         [
-            lambda: MLP2LayerAdapter(8, 4, out_init_std=-1.0),
-            lambda: LinearAdapter(8, 4, out_init_std=-1.0),
-            lambda: AvgPoolAdapter(8, 4, out_init_std=-1.0),
-            lambda: AvgPoolAdapter(8, 4, hidden_dim=8, out_init_std=-1.0),
-            lambda: ConcatPoolAdapter(8, 4, out_init_std=-1.0),
-            lambda: ConcatPoolAdapter(8, 4, hidden_dim=8, out_init_std=-1.0),
-            lambda: AttentionalPoolAdapter(8, 4, pool_heads=2, out_init_std=-1.0),
+            lambda v: MLP2LayerAdapter(8, 4, out_init_std=v),
+            lambda v: LinearAdapter(8, 4, out_init_std=v),
+            lambda v: AvgPoolAdapter(8, 4, out_init_std=v),
+            lambda v: AvgPoolAdapter(8, 4, hidden_dim=8, out_init_std=v),
+            lambda v: ConcatPoolAdapter(8, 4, out_init_std=v),
+            lambda v: ConcatPoolAdapter(8, 4, hidden_dim=8, out_init_std=v),
+            lambda v: AttentionalPoolAdapter(8, 4, pool_heads=2, out_init_std=v),
         ],
         ids=[
             "mlp_2layer",
@@ -1939,9 +1953,9 @@ class TestAdapterOutInitStd:
             "attentional_pool",
         ],
     )
-    def test_modules_reject_a_negative_std(self, make):
-        with pytest.raises(ValueError, match="out_init_std must be a finite non-negative number"):
-            make()
+    def test_modules_reject_a_non_positive_or_non_finite_std(self, make, value):
+        with pytest.raises(ValueError, match="out_init_std must be a finite positive number"):
+            make(value)
 
     @pytest.mark.parametrize("adapter_type", _BUILTIN_ADAPTERS)
     def test_every_builtin_accepts_it(self, adapter_type):
@@ -1961,12 +1975,10 @@ class TestAdapterOutInitStd:
         cfg = load_config(path, cli_args=["--adapter.out_init_std=0.02"])
         assert cfg.adapter is not None
         assert cfg.adapter.out_init_std == 0.02
-        cfg = load_config(path, cli_args=["--adapter.out_init_std=0"])
+        cfg = load_config(path, cli_args=["--adapter.out_init_std=1"])
         assert cfg.adapter is not None
-        assert cfg.adapter.out_init_std == 0.0
+        assert cfg.adapter.out_init_std == 1.0
         assert isinstance(cfg.adapter.out_init_std, float)
-        layer = _final_linear(build_adapter(cfg.adapter, in_dim=256, out_dim=1024))
-        assert torch.equal(layer.weight, torch.zeros_like(layer.weight))
         cfg = load_config(path, cli_args=["--adapter.out_init_std=None"])
         assert cfg.adapter is not None
         assert cfg.adapter.out_init_std is None
@@ -1976,3 +1988,5 @@ class TestAdapterOutInitStd:
         path.write_text('[adapter]\ntype = "linear"\n')
         with pytest.raises(ValueError, match=r"adapter\.out_init_std must be a finite"):
             load_config(path, cli_args=["--adapter.out_init_std=-0.1"])
+        with pytest.raises(ValueError, match=r"adapter\.out_init_std must be a finite"):
+            load_config(path, cli_args=["--adapter.out_init_std=0"])

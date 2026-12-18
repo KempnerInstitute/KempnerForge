@@ -315,7 +315,7 @@ File:
 - `activation ∈ {"gelu", "silu", "relu"}`.
 - `pre_norm` is `""` or a registered norm; the error lists them.
 - `pool_window > 0` and `pool_heads > 0`.
-- `out_init_std`, when set, is finite and `>= 0`.
+- `out_init_std`, when set, is finite and `> 0`.
 - Every other field must be one the selected adapter uses, or stay at its
   default. The fields an adapter uses come from its builder's parameters, or
   from the `accepts` it registers with (see

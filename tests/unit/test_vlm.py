@@ -1012,6 +1012,20 @@ class TestPoolingConnector:
         assert weight.std().item() == pytest.approx(1e-3, rel=0.02)
         assert torch.equal(head.proj2.bias, torch.zeros_like(head.proj2.bias))
 
+    @pytest.mark.parametrize("adapter_type", ["mlp_2layer", "avgpool", "concatpool"])
+    def test_out_init_std_leaves_the_transformer_init_alone(self, adapter_type):
+        """The adapter is built before the transformer, whose init must not shift."""
+        mc = ModelConfig(dim=1024, n_layers=1, n_heads=8, vocab_size=256, max_seq_len=64)
+        vc = VisionEncoderConfig(type="random", feature_dim=96, num_tokens=16)
+        jd = JointDecoderConfig(max_text_len=32)
+        built = []
+        for std in (None, 1e-3):
+            torch.manual_seed(0)
+            ac = AdapterConfig(type=adapter_type, hidden_dim=256, out_init_std=std)
+            built.append(build_vlm_wrapper(mc, vc, ac, jd).transformer.state_dict())
+        for name, value in built[0].items():
+            assert torch.equal(value, built[1][name]), name
+
     def test_projection_adapter_keeps_token_count(self):
         """Regression: a non-pooling adapter must leave num_image_tokens ==
         encoder.num_tokens (the image path stays bit-for-bit unchanged)."""
