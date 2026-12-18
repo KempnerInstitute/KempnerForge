@@ -27,10 +27,14 @@ examples/image_understanding/
 ├── image_text/           # image-text dataset readers and chat renderer (below)
 ├── scripts/
 │   ├── convert_finevision_to_arrow.py  # FineVision parquet -> memory-mappable Arrow
-│   └── convert_pt_checkpoint.py        # a .pt joint-decoder checkpoint -> DCP
+│   ├── convert_pt_checkpoint.py        # a .pt joint-decoder checkpoint -> DCP
+│   ├── train_stage.sh                  # SLURM job script for either stage (below)
+│   └── submit_eval.sh                  # --eval-command that train_stage.sh passes
 └── tests/
     ├── test_image_understanding_entry.py   # the entry point loads a config and hands it off
     ├── test_convert_pt_checkpoint.py       # the .pt checkpoint converter
+    ├── test_stage_presets.py               # the stage presets load with their precision settings
+    ├── test_launch_scripts.py              # the SLURM scripts above, with stub srun and sbatch
     ├── evaluation/       # evaluator, periodic evaluation, task-file and scorer tests (CPU)
     └── image_text/       # reader and renderer tests (CPU)
 ```
@@ -340,7 +344,10 @@ positions, one micro-batch per step, on 16 GPUs (`dp_replicate = 4` ×
 `dp_shard = 4`), for 50,000 steps. The optimizer is AdamW (betas 0.9 and 0.999,
 weight decay 0.01 on every parameter) at 2e-4 for the connector and 6e-6 for the
 encoder, which runs in float32, with 5000 warmup steps from 5e-4 of it, then
-cosine to a tenth; gradients are not clipped. `mixtures/stage1_datacomp.toml`
+cosine to a tenth; gradients are not clipped. The rest computes in bf16 over
+float32 master weights (`fp32_master_weights`), with TF32 matmuls, the
+cross-entropy in float32 (`fp32_cross_entropy`) and the gradients reduced in
+bf16 (`train.grad_reduce_dtype`); AdamW runs its unfused kernel (`fused = false`). `mixtures/stage1_datacomp.toml`
 streams the shards (replace `path-to-datacomp-1b` with the root holding
 `raw/webdataset`), asks "Provide a short caption for the image." after a space,
 and trains every text token of the conversation (`answer_only = false`). A
@@ -357,15 +364,12 @@ uv run python examples/vlm/scripts/convert_hf_backbone.py \
     --out /your/backbone/checkpoint
 ```
 
-The run takes 4 nodes of 4 GPUs. Launch it the way `scripts/slurm/multinode.sh`
-does, with one task per GPU and that script's `MASTER_ADDR`, `MASTER_PORT`,
-NCCL and glibc malloc settings, running the example's entry point:
+The run takes 4 nodes of 4 GPUs; `scripts/train_stage.sh` launches it (see
+[Launch the stages on SLURM](#launch-the-stages-on-slurm)):
 
 ```bash
-srun --kill-on-bad-exit=1 uv run python examples/image_understanding/train.py \
-    examples/image_understanding/configs/qwen3_0.6b_siglip2_p16_512_stage1.toml \
-    --mixture=examples/image_understanding/mixtures/stage1_datacomp.toml \
-    --checkpoint.load_path=/your/backbone/checkpoint --checkpoint.dir=/your/stage1/dir
+sbatch --job-name=iu-stage1 examples/image_understanding/scripts/train_stage.sh \
+    stage1 /your/stage1/dir /your/backbone/checkpoint
 ```
 
 ## Stage 2 on the packed mixture
@@ -382,7 +386,9 @@ over whole matrices (`exact`), AdamW for the embeddings, the output head and the
 other non-matrix parameters, weight decay 0.01 on every parameter, a learning
 rate of 5e-5 for the backbone and 1e-5 for the encoder and the connector,
 6000 warmup steps from 5e-4 of it, then cosine to a tenth. Gradients are not
-clipped (`grad_clip_norm = inf`).
+clipped (`grad_clip_norm = inf`). Precision is stage 1's, with the encoder in
+bf16 too and its gradients reduced in bf16 (`vision_encoder.grad_reduce_dtype`),
+and Muon's Newton-Schulz iterations run in bf16 (`muon_ns_dtype`).
 
 `mixtures/stage2_testbed_finevision_pixmo_text.toml` lists its sources: COCO
 captions, VQAv2, ChartQA (human and augmented), DocVQA and TextVQA ten times
@@ -417,13 +423,11 @@ The run takes 4 nodes of 4 GPUs, launched as stage 1 is. From the last stage-1
 checkpoint:
 
 ```bash
-srun --kill-on-bad-exit=1 uv run python examples/image_understanding/train.py \
-    examples/image_understanding/configs/qwen3_0.6b_siglip2_p16_512_tile3x3_stage2.toml \
-    --mixture=examples/image_understanding/mixtures/stage2_testbed_finevision_pixmo_text.toml \
-    --checkpoint.load_path=/your/stage1/dir/step_50000 --checkpoint.dir=/your/stage2/dir
+sbatch --job-name=iu-stage2 examples/image_understanding/scripts/train_stage.sh \
+    stage2 /your/stage2/dir /your/stage1/dir/step_50000
 ```
 
-From a converted `.pt`, pass `--checkpoint.load_path=/your/init/checkpoint` instead.
+From a converted `.pt`, pass `/your/init/checkpoint` as the load path instead.
 
 Keep the launch scripts' malloc settings (`MALLOC_MMAP_THRESHOLD_=1048576`,
 `MALLOC_TRIM_THRESHOLD_=4194304`) in this run's environment: without them each loader
@@ -434,6 +438,73 @@ until the node runs out of host memory hours into the run
 The mixture file and the run's settings for it (`[vlm]`, `data.pack_sequences`,
 `train.batch_size = 1`) are checked before training starts. The run saves every
 1000 steps and keeps the last three checkpoints.
+
+## Launch the stages on SLURM
+
+`scripts/train_stage.sh` is the job script of both stages: 4 whole nodes of 4
+GPUs with 1400 GB of host memory each, one task per GPU, the stage's preset and
+mixture, and `scripts/slurm/multinode.sh`'s rendezvous, NCCL and glibc malloc
+settings. Fill in its `<partition>` and `<account>` (or pass `--partition` and
+`--account` to `sbatch`), set `--mem` to what your nodes hold, edit the
+mixture's placeholder paths, and submit from the repository root with the stage,
+the directory it saves to and the checkpoint it starts from; any further arguments
+are `--section.key=value` overrides. `CONFIG` and `MIXTURE` replace the stage's
+preset and mixture.
+
+A stage outlasts one job's time limit, so submit a chain of jobs, each starting
+once the one before it ends, whatever its exit status. Every job resumes from the
+latest checkpoint in the stage's directory, and one that finds the stage already
+at `max_steps` exits at once without training, so a chain may be longer than it
+needs to be (the job counts below are an example):
+
+```bash
+S=examples/image_understanding/scripts/train_stage.sh
+prev=$(sbatch --parsable --job-name=iu-stage1 $S stage1 /your/stage1/dir /your/backbone/checkpoint)
+for i in 1 2 3; do
+    prev=$(sbatch --parsable --job-name=iu-stage1 --dependency=afterany:$prev \
+        $S stage1 /your/stage1/dir /your/backbone/checkpoint)
+done
+for i in 1 2 3 4 5 6; do
+    prev=$(sbatch --parsable --job-name=iu-stage2 --dependency=afterany:$prev \
+        $S stage2 /your/stage2/dir /your/stage1/dir/step_50000)
+done
+```
+
+A job with no checkpoint to resume in its directory and no DCP checkpoint at its
+load path (a stage-2 job whose stage 1 has not reached `step_50000`, say) does not
+start training: it cancels the pending jobs that depend on it, directly or through
+another pending job (the rest of its chain), and fails. Other chains are left
+alone, whatever their job names.
+
+`EVAL_TASKS` and `EVAL_OUTPUT` turn on [evaluation during
+training](#evaluate-during-training), with `scripts/submit_eval.sh` as the
+`--eval-command`:
+
+```bash
+EVAL_TASKS=/your/tasks.toml EVAL_OUTPUT=/your/stage2/evals EVAL_EVERY=5000 \
+    sbatch --job-name=iu-stage2 examples/image_understanding/scripts/train_stage.sh \
+    stage2 /your/stage2/dir /your/stage1/dir/step_50000
+```
+
+`submit_eval.sh` passes over every saved step that is not a multiple of
+`EVAL_EVERY` (5000 unless set), so pick a multiple of `checkpoint.interval`. For
+the others it hard-links the step directory into `EVAL_SNAPSHOT_DIR` (by default
+the stage's directory with `-eval-snapshots` appended, which must be on the same
+filesystem) and submits `EVAL_JOB_SCRIPT` (by default
+`configs/evaluate_checkpoint.sbatch`, which needs its placeholders filled in) on
+the snapshot, so `checkpoint.keep_last_n` cannot remove a checkpoint while its
+evaluation waits in the queue. The snapshots are kept; remove them once their
+evaluations are done.
+
+The job script sets `OMP_NUM_THREADS=1` unless it is already set, and leaves CPU
+binding to SLURM's default. With neither (`srun --cpu-bind=none` and no
+`OMP_NUM_THREADS`), each rank's OpenMP pool spans the whole node, the four ranks
+of a node contend for its cores, and the CPU `torch.stack` of a packed row's image
+views in the training process took 1.3 to 2.4 s instead of under 50 ms while the
+other ranks waited in FSDP all-gathers. In stage 2, one-node probes took 5.3 to
+5.8 s a step with neither, 2.4 to 2.9 s with CPU binding alone, and 1.83 to
+2.15 s with `OMP_NUM_THREADS=1`; on 4 nodes the median step went from 6.67 s to
+2.05 s with `OMP_NUM_THREADS=1`, and binding on top of it changed nothing (2.04 s).
 
 ## Evaluate a checkpoint
 

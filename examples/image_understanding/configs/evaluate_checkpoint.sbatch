@@ -19,6 +19,7 @@ shift 4
 
 cd <repository root>
 source <environment activation>
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
 python examples/image_understanding/evaluate_checkpoint.py "$CONFIG" \
     --checkpoint "$CHECKPOINT" --tasks "$TASKS" --output "$OUTPUT" "$@"
