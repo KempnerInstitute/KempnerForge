@@ -443,6 +443,45 @@ class TestAResumeKeepsTheGlobalBatch:
         assert warm.train.global_batch_size is None
 
 
+class TestARunWithoutTheSettingOnAnotherLayout:
+    def test_the_manager_multiplies_by_its_data_parallel_size_not_the_world_size(
+        self, tmp_path, monkeypatch
+    ):
+        """4 ranks of dp_shard 2 x tp 2 with 4 x 32 sequences train on 2 x 4 x 32 = 256, the
+        record's global batch; with 16 micro-steps they train on 128, which is refused."""
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.save(step=1, extra={"global_batch": RECORD})
+        path = tmp_path / "step_1"
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr._world_size = 4
+        mgr._dp_info = (0, 2)
+        metadata = mgr._broadcast_metadata(path)
+        assert mgr._check_global_batch(metadata, path, _expected(None, 4, 32)) == 256
+        with pytest.raises(ValueError, match="but this run's is 128 sequences"):
+            mgr._check_global_batch(metadata, path, _expected(None, 4, 16))
+
+
+class TestOnlyRankZeroWarns:
+    @pytest.mark.parametrize("record", [256, "unreadable"], ids=["not-a-record", "unreadable"])
+    def test_another_rank_skips_an_invalid_record_quietly(self, tmp_path, monkeypatch, record):
+        """Rank 0 warns once that the global batch is not compared; every other rank decides
+        from the same record without a warning of its own."""
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.save(step=1, extra={"global_batch": RECORD if record == "unreadable" else record})
+        path = tmp_path / "step_1"
+        if record == "unreadable":
+            (path / "metadata.json").write_text("{")
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr._rank = 1
+        accepted, quiet = _manager_warnings(
+            lambda: mgr._check_global_batch(
+                mgr._broadcast_metadata(path), path, _expected(512, 4, 128)
+            )
+        )
+        assert accepted is None
+        assert quiet == []
+
+
 RESIZE_STEP = 3
 RESIZE_TOKENS = RESIZE_STEP * 16 * SEQ
 RESIZE_PHASES: list[tuple[str, int, int | None, int]] = [
