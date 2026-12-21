@@ -197,24 +197,42 @@ def _adopting_orphans(tree: dict[str, tuple[int, ...]]) -> Iterator[None]:
         prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
 
 
-def _listing_fails(monkeypatch: pytest.MonkeyPatch, gone: Callable[[int], bool]) -> None:
-    """Make each listing of ``/proc/<pid>/task`` raise ``ProcessLookupError`` once ``gone(pid)``.
+def _listing_fails(
+    monkeypatch: pytest.MonkeyPatch, fails: Callable[[int], bool], error: int = errno.ESRCH
+) -> None:
+    """Make each listing of ``/proc/<pid>/task`` fail with ``error`` once ``fails(pid)``.
 
-    The kernel's listing fails so when the process is reaped during it. Python lists the
-    directory through ``os.stat``, ``os.scandir`` or ``os.listdir``, by version and call.
+    ``ESRCH`` raises ``ProcessLookupError``, as the kernel's listing does when the process is
+    reaped during it. Python lists the directory through ``os.stat``, ``os.scandir`` or
+    ``os.listdir``, by version and call.
     """
 
     def failing(listing: Callable) -> Callable:
         def listed(path=".", *args, **kwargs):
             match = re.fullmatch(r"/proc/(\d+)/task/?", str(path))
-            if match and gone(int(match.group(1))):
-                raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH), str(path))
+            if match and fails(int(match.group(1))):
+                raise OSError(error, os.strerror(error), str(path))
             return listing(path, *args, **kwargs)
 
         return listed
 
     for name in ("stat", "scandir", "listdir"):
         monkeypatch.setattr(os, name, failing(getattr(os, name)))
+
+
+def _reads_fail(monkeypatch: pytest.MonkeyPatch, error: int) -> None:
+    """Make each read of a file under ``/proc`` raise the ``OSError`` for ``error``."""
+
+    def failing(read: Callable) -> Callable:
+        def read_or_fail(path: Path, *args, **kwargs):
+            if str(path).startswith("/proc/"):
+                raise OSError(error, os.strerror(error), str(path))
+            return read(path, *args, **kwargs)
+
+        return read_or_fail
+
+    for name in ("read_text", "read_bytes"):
+        monkeypatch.setattr(Path, name, failing(getattr(Path, name)))
 
 
 def _reaped_as_listed(
@@ -265,6 +283,24 @@ class TestDescendants:
         finally:
             process_tree.kill_tree(launcher)
         assert sorted(below) == sorted(_below(tree) - {tree["worker0"][0]})
+
+    def test_a_read_that_the_reaping_of_its_process_interrupts_counts_as_gone(self, monkeypatch):
+        """A read of a ``/proc`` file fails with ``ProcessLookupError`` once its process is reaped.
+
+        ``_stat`` then finds no process, and ``_children`` no child.
+        """
+        _reads_fail(monkeypatch, errno.ESRCH)
+        assert process_tree._stat(Path(f"/proc/{os.getpid()}/stat")) is None
+        assert process_tree._children(os.getpid()) == []
+
+    def test_a_read_that_fails_for_another_reason_raises(self, monkeypatch):
+        """A ``/proc`` read that fails with ``EMFILE`` is not taken for a process that is gone."""
+        _reads_fail(monkeypatch, errno.EMFILE)
+        with pytest.raises(OSError) as stat:
+            process_tree._stat(Path(f"/proc/{os.getpid()}/stat"))
+        with pytest.raises(OSError) as children:
+            process_tree._children(os.getpid())
+        assert (stat.value.errno, children.value.errno) == (errno.EMFILE, errno.EMFILE)
 
 
 class TestKillTree:
@@ -429,6 +465,37 @@ class TestRun:
         assert [stat is not None and stat[19].isdigit() for stat in fields] == [True, True]
         assert raised.value.__notes__ == ["Output of the run:\nlauncher stdout\nlauncher stderr\n"]
         assert running == []
+
+    def test_a_timeout_names_a_proc_listing_that_failed_while_its_process_ran(
+        self, tmp_path, monkeypatch
+    ):
+        """A listing that fails with ``EMFILE`` is not taken for that of a process that is gone.
+
+        The kill stops there, so the error becomes a note after the output's, and the run
+        still raises its timeout. The processes the kill did not reach hold the pipes open,
+        so the output is read for ``EXIT_WAIT_S`` seconds; the test then kills them.
+        """
+        cmd, out = _launcher(tmp_path)
+        tree: dict[str, tuple[int, ...]] = {}
+        _time_out_once(monkeypatch, lambda: tree.update(_tree(out)))
+
+        def rank0(pid: int) -> bool:
+            return "rank0" in tree and pid == tree["rank0"][0]
+
+        _listing_fails(monkeypatch, rank0, errno.EMFILE)
+        monkeypatch.setattr(process_tree, "EXIT_WAIT_S", 1.0)
+        try:
+            with pytest.raises(subprocess.TimeoutExpired) as raised:
+                process_tree.run(cmd, timeout=1)
+        finally:
+            for pid, _ in tree.values():
+                if _running(pid):
+                    os.kill(pid, signal.SIGKILL)
+        listing = f"/proc/{tree['rank0'][0]}/task"
+        assert raised.value.__notes__ == [
+            "Output of the run:\nlauncher stdout\nlauncher stderr\n",
+            f"[Errno {errno.EMFILE}] {os.strerror(errno.EMFILE)}: '{listing}'",
+        ]
 
     def test_a_timeout_raises_while_a_process_outside_the_tree_holds_the_output(
         self, tmp_path, monkeypatch

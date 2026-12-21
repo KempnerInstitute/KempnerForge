@@ -28,10 +28,11 @@ def _stat(path: Path) -> list[str] | None:
     The command name is the name of the process or thread as raw bytes, which need not be UTF-8:
     ``prctl(PR_SET_NAME)`` takes any bytes, and Python 3.14 names threads after
     ``threading.Thread.name``, cut at 15 bytes. Only the fields after it, all ASCII, are decoded.
+    A read that fails for another reason than the process being gone, such as ``EMFILE``, raises.
     """
     try:
         return path.read_bytes().rsplit(b")", 1)[1].decode().split()
-    except OSError:
+    except (FileNotFoundError, ProcessLookupError):
         return None
 
 
@@ -39,13 +40,14 @@ def _tasks(pid: int) -> list[Path]:
     """The ``/proc`` directories of the threads of ``pid``, or none once ``pid`` is gone.
 
     A listing that the reaping of ``pid`` interrupts fails with ``ProcessLookupError`` rather
-    than ``FileNotFoundError``, and Python 3.12's ``Path.glob`` lets that error through. Any
-    ``OSError`` counts as ``pid`` being gone here, as it does in ``_stat``.
+    than ``FileNotFoundError``, and Python 3.12's ``Path.glob`` lets that error through. Both
+    count as ``pid`` being gone, as in ``_stat``; any other ``OSError``, such as ``EMFILE``,
+    raises, so that a listing that fails is reported rather than taken for an empty one.
     """
     tasks = Path(f"/proc/{pid}/task")
     try:
         return [tasks / tid for tid in os.listdir(tasks)]
-    except OSError:
+    except (FileNotFoundError, ProcessLookupError):
         return []
 
 
@@ -53,7 +55,7 @@ def _children(pid: int) -> list[int]:
     """The processes whose parent is ``pid``, read from ``/proc``."""
     found: list[int] = []
     for task in _tasks(pid):
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
             found += map(int, (task / "children").read_text().split())
     return found
 
@@ -120,7 +122,9 @@ def kill_tree(process: subprocess.Popen) -> None:
     fails. A process below it has ended once each of its threads has exited, before its new
     parent reaps it. Nothing is signaled once ``process`` has been reaped, as its PID may then
     belong to another process. Raises ``RuntimeError`` naming the processes still running
-    ``EXIT_WAIT_S`` seconds after the kill.
+    ``EXIT_WAIT_S`` seconds after the kill. An ``OSError`` from ``/proc`` other than a process
+    being gone, such as ``EMFILE``, is raised once the processes stopped by then and
+    ``process`` are killed; processes not yet listed may then still be running.
     """
     if process.returncode is not None:
         return
@@ -150,12 +154,13 @@ def kill_tree(process: subprocess.Popen) -> None:
 def end_tree(process: subprocess.Popen) -> str:
     """End ``process`` and every process below it with ``kill_tree``, without raising its error.
 
-    Returns the error, which names the processes still running after the kill, or "" once every
-    process has ended, so the caller can report it beside its own failure, not in its place.
+    Returns the error as text, or "" once every process has ended, so the caller can report it
+    beside its own failure, not in its place. The error is ``kill_tree``'s, naming the
+    processes still running after the kill, or an ``OSError`` from reading ``/proc``.
     """
     try:
         kill_tree(process)
-    except RuntimeError as error:
+    except (RuntimeError, OSError) as error:
         return str(error)
     return ""
 
@@ -195,9 +200,9 @@ def run(
     ``subprocess.run`` kills only ``cmd`` when ``timeout`` runs out. Here a timeout, or anything
     else that interrupts the run, such as a test timeout, ends ``cmd`` and every process below
     it with ``end_tree`` before it propagates, with a note naming any process still running
-    after the kill. The ``subprocess.TimeoutExpired`` raised on timeout carries the run's output
-    as text, any bytes that do not decode replaced, and its first note is an excerpt of that
-    output for the report.
+    after the kill, or the ``/proc`` error that cut the kill short. The
+    ``subprocess.TimeoutExpired`` raised on timeout carries the run's output as text, any bytes
+    that do not decode replaced, and its first note is an excerpt of that output for the report.
     """
     with subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd
