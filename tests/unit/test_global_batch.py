@@ -329,7 +329,10 @@ class TestAResumeKeepsTheGlobalBatch:
             "train.grad_accum_steps 16" in message
         )
         assert current in message
-        assert "set train.global_batch_size = 256" in message
+        assert (
+            "set train.global_batch_size = 256 with train.grad_accum_steps unset or 1, so that "
+            "it is derived for this run's data-parallel size" in message
+        )
         mgr_mod.dcp.FileSystemReader.assert_not_called()
         mgr_mod.dcp.load.assert_not_called()
 

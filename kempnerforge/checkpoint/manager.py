@@ -3521,10 +3521,11 @@ class CheckpointManager:
         raise ValueError(
             f"{ckpt_dir} was saved with a global batch of {saved} sequences "
             f"({_global_batch_text(record, saved)}), but this run's is {current} sequences "
-            f"({run}). A resume keeps the global batch: set train.global_batch_size = {saved}, "
-            "and train.grad_accum_steps is derived for this run's data-parallel size. To train "
-            "on with another global batch, start a new run from the checkpoint: set "
-            "checkpoint.load_path to it and checkpoint.dir to a new, empty directory."
+            f"({run}). A resume keeps the global batch: set train.global_batch_size = {saved} "
+            "with train.grad_accum_steps unset or 1, so that it is derived for this run's "
+            "data-parallel size. To train on with another global batch, start a new run from "
+            "the checkpoint: set checkpoint.load_path to it and checkpoint.dir to a new, empty "
+            "directory."
         )
 
     def _check_vlm_freeze(
