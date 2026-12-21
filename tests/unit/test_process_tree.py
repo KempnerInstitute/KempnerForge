@@ -171,16 +171,21 @@ def _adopting_orphans(tree: dict[str, tuple[int, ...]]) -> Iterator[None]:
     """Make this process the subreaper of the processes orphaned below it, while inside.
 
     A process of ``tree`` that the test kills then stays a zombie until this process reaps it,
-    where init would reap it at once. At the end, any of them still a zombie is reaped.
+    where init would reap it at once. At the end, each process below the launcher that is still
+    a child of this process is killed and reaped, ranks before workers, so that a run that left
+    them running fails the test at once and leaves none behind.
     """
     prctl = ctypes.CDLL(None, use_errno=True).prctl
     assert prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0, os.strerror(ctypes.get_errno())
     try:
         yield
     finally:
+        for pid in (tree[name][0] for name in NAMES[1:] if name in tree):
+            with contextlib.suppress(ChildProcessError):
+                if os.waitpid(pid, os.WNOHANG) == (0, 0):
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
         prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
-        for pid in _below(tree):
-            _reaped(pid)
 
 
 def _listing_fails(monkeypatch: pytest.MonkeyPatch, gone: Callable[[int], bool]) -> None:
