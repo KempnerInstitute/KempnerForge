@@ -60,6 +60,18 @@ class OptimizerConfig:
     lr_multipliers: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        self.check()
+        self.lr_multipliers = checked_lr_multipliers(self.lr_multipliers)
+
+    def check(self) -> None:
+        """Refuse a setting the optimizer cannot be built with; set nothing.
+
+        ``__post_init__`` runs it before it turns each of ``lr_multipliers`` into a float,
+        and ``JobConfig.validate`` runs it again for a value assigned after construction.
+
+        Raises:
+            ValueError: A setting is out of range or names an unknown mode.
+        """
         if self.lr <= 0:
             raise ValueError("lr must be positive")
         if self.weight_decay < 0:
@@ -90,8 +102,8 @@ class OptimizerConfig:
             )
         if self.schedule_free_warmup_steps < 0:
             raise ValueError("schedule_free_warmup_steps must be non-negative")
-        self.lr_multipliers = checked_lr_multipliers(self.lr_multipliers)
-        nested = sorted(module for module in self.lr_multipliers if "/" in module)
+        multipliers = checked_lr_multipliers(self.lr_multipliers)
+        nested = sorted(module for module in multipliers if "/" in module)
         if nested:
             raise ValueError(
                 f"lr_multipliers names modules {nested} with '/', which would log one module's "

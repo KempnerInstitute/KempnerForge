@@ -487,8 +487,8 @@ otherwise fail after the newer checkpoints were moved aside. A factor of
 
 ### Settings a rollback refuses
 
-A config refuses, when it loads (and `JobConfig.validate` again, for
-the last two):
+A config refuses, when it loads (and `JobConfig.validate` again, for a
+config changed after it was built):
 
 - `nan_max_rollbacks` above 0 with `nan_action = "raise"`, which raises
   at the first NaN step, before any rollback;

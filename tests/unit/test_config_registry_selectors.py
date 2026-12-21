@@ -334,7 +334,8 @@ class TestPluginMlpInMoE:
             "do not support (moe.num_experts=2)"
         )
 
-    def test_rejected_with_moe_when_the_config_is_built_directly(self):
+    def test_rejected_with_moe_when_the_config_is_built_directly(self, isolated_registry):
+        isolated_registry.register("mlp", "kf250_direct", object())
         with pytest.raises(ValueError, match="^activation='kf250_direct' selects a plugin"):
             ModelConfig(
                 **TINY_MODEL, activation="kf250_direct", moe=MoEConfig(num_experts=2, top_k=1)
