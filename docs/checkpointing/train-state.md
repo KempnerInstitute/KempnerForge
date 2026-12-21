@@ -325,6 +325,9 @@ can be threaded through `extra`:
 # training/loop.py::checkpoint_extra
 extra = {"phase_idx": phases.next_idx} if phases.phases else {}
 extra["plugins"] = list(config.plugins)
+global_batch = global_batch_record(config.train)
+if global_batch is not None:
+    extra["global_batch"] = global_batch
 if config.metrics.wandb_run_id:
     extra["wandb_run_id"] = config.metrics.wandb_run_id
 if config.metrics.mlflow_run_id:
@@ -370,6 +373,15 @@ KempnerForge uses this for:
   checkpoint saved with another list, unless
   `checkpoint.ignore_plugins_mismatch` is set (see
   [Registry § The plugins config key](../configuration/registry.md#the-plugins-config-key)).
+- `global_batch`: saved only by a run that sets `train.global_batch_size`,
+  as `{"global_batch_size": 256, "dp_size": 4, "batch_size": 4,
+  "grad_accum_steps": 16}`: the requested global batch in sequences, the
+  accumulation the run derived from it, and the data-parallel size and
+  `batch_size` it divided by. The save also records it in
+  `metadata.json`. An auto-resume compares its own global batch with
+  `global_batch_size` there before reading any state, and refuses another
+  one, whatever its data-parallel size (see
+  [Auto-resume](auto-resume.md#where-its-called)).
 - `wandb_run_id`: so an auto-resumed run appends to the same W&B run
   rather than starting a new one. A `checkpoint.load_path` warm start
   does not restore it, since it is a new run with runs of its own.

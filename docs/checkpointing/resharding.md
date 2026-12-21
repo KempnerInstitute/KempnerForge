@@ -359,9 +359,21 @@ decay of `7b.toml` now runs to step 20000. Step 5001 trains at about
 2.82e-4, where the 5000-step schedule had decayed to its floor of 3.0e-5,
 and rank 0 warns with both LRs.
 
-The other thing that changes is the effective batch size: 4× the DP
-ranks means 4× the batch per step. Adjust `grad_accum_steps` downward
-if you need to keep the global batch size constant.
+The other thing that changes is the global batch: `7b.toml` sets
+`grad_accum_steps = 4`, so 4× the data-parallel ranks train on 4× the
+sequences per step, 2048 instead of 512. To keep it, set
+`train.global_batch_size` on both commands and let the training setup
+derive `grad_accum_steps` from the data-parallel size: with
+`--train.global_batch_size=512 --train.grad_accum_steps=1`, where the 1
+replaces the TOML's 4 and counts as unset, the 16-GPU run takes 4
+micro-steps of 8 sequences per rank and the 64-GPU run 1, so both train
+on 512 sequences per step. The resume compares the 512 the checkpoint
+records with its own global batch before reading any state, and refuses
+one that differs, such as a 64-GPU resume started without the setting
+(see [Auto-resume](auto-resume.md#where-its-called)). A data-parallel
+size that does not divide the global batch into whole micro-steps fails
+at startup, naming the operands (see
+[Validation rules § Global batch size at setup](../configuration/validation-rules.md#global-batch-size-at-setup)).
 
 ## See also
 

@@ -115,7 +115,7 @@
       ],
       "classes": {
         "TrainConfig": {
-          "purpose": "Training hyperparameters (steps, batch, seq_len, compute_precision, the precision training runs in, whose deprecated old name mixed_precision the loader still reads, loss, grad accum, NaN detector action and threshold, automatic NaN rollbacks (nan_max_rollbacks, nan_rollback_depth, nan_rollback_lr_factor; 0 rollbacks by default, refused with nan_action='raise'), forced-exit timeout, unset to fit the launch script's signal lead)",
+          "purpose": "Training hyperparameters (steps, batch, seq_len, compute_precision, the precision training runs in, whose deprecated old name mixed_precision the loader still reads, loss, grad accum, global_batch_size, the sequences per optimizer step over all data-parallel ranks (unset by default; set, a positive multiple of batch_size from which the training setup derives grad_accum_steps), NaN detector action and threshold, automatic NaN rollbacks (nan_max_rollbacks, nan_rollback_depth, nan_rollback_lr_factor; 0 rollbacks by default, refused with nan_action='raise'), forced-exit timeout, unset to fit the launch script's signal lead)",
           "properties": [
             "param_dtype",
             "is_fp8",
@@ -128,7 +128,8 @@
         "tests/unit/test_config.py::TestTrainConfig",
         "tests/unit/test_compute_precision.py::TestComputePrecision",
         "tests/unit/test_compute_precision.py::TestTheOldNameInPython",
-        "tests/unit/test_compute_precision.py::TestShippedFilesUseTheNewName"
+        "tests/unit/test_compute_precision.py::TestShippedFilesUseTheNewName",
+        "tests/unit/test_global_batch.py::TestTheSetting"
       ]
     },
     "kempnerforge/config/optimizer.py": {
@@ -234,7 +235,7 @@
           "purpose": "Top-level config aggregating all sub-configs, cross-section validation",
           "methods": [
             "validate(world_size) (first runs each section's own checks again, and those of the dataclasses it holds: check() where the class has one, else __post_init__; then check())",
-            "check() (the cross-section rules __post_init__ runs once a VLM run has its default adapter; sets nothing, so validate runs it again)",
+            "check() (the cross-section rules __post_init__ runs once a VLM run has its default adapter, train.global_batch_size refused with distributed.pp > 1 among them; sets nothing, so validate runs it again)",
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
             "_check_moe_names() (on an MoE model, refuses a model.moe.type or model.moe.router nothing registers under moe or router, core's CORE_MOE_TYPES and CORE_ROUTERS passing; checks model.moe.latent_dim with MoEConfig.validate_latent_dim; refuses any model.moe.type but CORE_MOE_TYPE with MoMa; runs in __post_init__ and again in validate)",
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
@@ -286,7 +287,8 @@
         "tests/unit/test_video_config.py::TestJobConfigVideoWiring",
         "tests/unit/test_config.py::TestCrossAttentionUnderTensorParallelism",
         "tests/unit/test_config.py::TestMoMaUnderTensorParallelism",
-        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn"
+        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn",
+        "tests/unit/test_global_batch.py::TestTheSetting"
       ]
     },
     "kempnerforge/config/vlm.py": {
@@ -1172,13 +1174,17 @@
         }
       },
       "functions": [
-        "setup_distributed(config) -> RuntimeContext (validates the config, refuses sdpa_backend=flash with masks on CUDA and activates model.flash_attention_impl, all before the process group starts)",
+        "setup_distributed(config) -> RuntimeContext (validates the config, refuses sdpa_backend=flash with masks on CUDA and activates model.flash_attention_impl, all before the process group starts; once the mesh exists, resolve_global_batch derives train.grad_accum_steps from train.global_batch_size when it is set)",
+        "resolve_grad_accum_steps(global_batch_size, dp_size, batch_size) -> int (global_batch_size / (dp_size * batch_size); refuses a non-positive operand and a quotient below 1 or not whole, naming every operand and what to change)",
+        "resolve_global_batch(config, device_mesh) -> int | None (None, changing nothing, with train.global_batch_size unset; otherwise sets train.grad_accum_steps for the data-parallel size get_dp_info gives, never the world size, refuses a grad_accum_steps other than 1 or the derived value, and logs the resolution for rank 0)",
+        "global_batch_record(train) -> dict | None (what a checkpoint records as global_batch: the requested global_batch_size, the derived grad_accum_steps, batch_size and the data-parallel size; None when global_batch_size is unset)",
         "apply_flash_attention_impl(model, device) (None does nothing; otherwise refuses with RuntimeError a process without CUDA, a name PyTorch does not list, a GPU the kernels do not support and a missing module, naming how to install it, then activates it with torch.nn.attention.activate_flash_attention_impl once per process; training, scripts/eval.py and scripts/generate.py call it)",
         "pp_group(runtime) -> ProcessGroup"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py",
-        "tests/unit/test_flash_attention_impl.py"
+        "tests/unit/test_flash_attention_impl.py",
+        "tests/unit/test_global_batch.py"
       ]
     },
     "kempnerforge/training/data_pipeline.py": {
@@ -1225,7 +1231,7 @@
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",
         "pipeline_step(session, step) -> StepResult",
-        "checkpoint_extra(config, step, phases, documents_seen, consecutive_nans, nan_rollbacks) -> dict",
+        "checkpoint_extra(config, step, phases, documents_seen, consecutive_nans, nan_rollbacks) -> dict (with train.global_batch_size set, global_batch_record as global_batch)",
         "_apply_stage_specs(model, specs, pattern_map) -> dict (one FreezeStage: refreshes the FSDP2 dtypes of what it unfreezes and resets a compiled model when it unfreezes parameters)",
         "_schedule_rates(scheduler) -> list[float | Tensor] | None (a LambdaLR's rate for each param group at its step, base rate times lambda at last_epoch; None for another scheduler, a LambdaLR subclass with its own get_lr included)",
         "_start_lr_schedule(session, step) (every param group starts at the rate this run's schedule gives the scheduler's step times the active lr_scale, restored optimizer or not, so a resume that changes train.max_steps, a scheduler setting or a phase lr_scale runs its first step on it; warns with the step and both rates when that differs from the checkpoint's, unless it starts at or past max_steps; with a scheduler _schedule_rates gives no rate for, a restored optimizer keeps its rate and any other starts at the scheduler's last rate times lr_scale)",
@@ -1269,7 +1275,8 @@
         "tests/unit/test_train_entry.py::TestResumeFromStepZero",
         "tests/unit/test_nan_rollback.py::TestRollbacksOffByDefault",
         "tests/unit/test_nan_rollback.py::TestRollBack",
-        "tests/unit/test_shutdown_agreement.py::TestRollbackOnEveryRank"
+        "tests/unit/test_shutdown_agreement.py::TestRollbackOnEveryRank",
+        "tests/unit/test_global_batch.py::TestTheRecordACheckpointKeeps"
       ]
     },
     "kempnerforge/training/entry.py": {
@@ -1278,7 +1285,7 @@
         "run_training(config, step_fn=None, hooks=None)",
         "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
-        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int]",
+        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (an auto-resume passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected; a load_path warm start passes none)",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
         "_apply_effective_freeze(model, vlm_cfg, step) (vlm.freeze and every FreezeStage up to step, at a fresh start and on a resume)",
         "_agreed_data_pipeline(config, runtime, data_fn, tokens_per_image, agree) -> DataPipeline (every rank reports its data build, partition check and check_phase_weights to the checkpoint manager's agreement before any rank goes on)"
@@ -1300,7 +1307,10 @@
         "tests/unit/test_train_entry.py::TestADataPipelineErrorFailsEveryRank",
         "tests/unit/test_nan_rollback.py::TestRollBack",
         "tests/unit/test_fp8.py::TestFloat8TensorParallelPipeline",
-        "tests/unit/test_train_entry.py::TestBuildModel"
+        "tests/unit/test_train_entry.py::TestBuildModel",
+        "tests/unit/test_global_batch.py::TestAResumeKeepsTheGlobalBatch",
+        "tests/unit/test_global_batch.py::TestAResumeAcrossAResize",
+        "tests/unit/test_global_batch.py::TestTheTrainingLoopRunsTheDerivedMicroSteps"
       ]
     },
     "kempnerforge/data/dataset.py": {
@@ -1737,7 +1747,7 @@
             "wait()",
             "flush_pending_save()",
             "peek_saved_step(path) -> int | None (this rank's read of a candidate's metadata.json step; None when absent, unreadable, not a JSON object or not a non-negative integer; load does not use it)",
-            "load(path, scheduler, dataloader, exclude_keys, vlm_freeze_expected, fresh_if_unheld, warm_start, exact_resume, plugins_expected)",
+            "load(path, scheduler, dataloader, exclude_keys, vlm_freeze_expected, fresh_if_unheld, warm_start, exact_resume, plugins_expected, global_batch_expected)",
             "_per_rank_view(train_state) -> (view, carried) (on an exact resume, this rank's own envelope entry over the single-copy keys; a mismatch refuses unless ignore_rank_state_mismatch, and a checkpoint with no envelope restores rank 0's copy unless that flag is set)",
             "_resume_past_mismatch(view, envelope, error) -> (view, carried) (with ignore_rank_state_mismatch: a changed topology keeps the saved data position if the envelope is sound where it was saved, rank 0's or for a stream on the saved data-parallel size its own data-parallel rank's, else drops it; never restores RNG)",
             "_resume_without_rank_state(train_state) -> (view, carried) (with ignore_rank_state_mismatch, a checkpoint with no per-rank state resumes as if the topology changed: rank 0's data position kept, its RNG dropped)",
@@ -1746,6 +1756,7 @@
             "_agreed_dcp_keys(dcp_dir) -> dict (this rank's DCP keys, read under one all-reduce on the gloo group, so a rank whose read fails raises on every rank; the derived-buffer read of a load without optimizer state)",
             "_broadcast_metadata(ckpt_dir, read) -> (meta, error) (rank 0 shares the read _agreed_load_dir made, or reads metadata.json, and broadcasts the object or why it could not; the layout, scope, multipliers and group-layout checks all decide from one read per load)",
             "_check_plugins(metadata, ckpt_dir, expected) (every rank refuses another plugins list before any state is read, unless checkpoint.ignore_plugins_mismatch)",
+            "_check_global_batch(metadata, ckpt_dir, expected) (every rank refuses, before any state is read, a checkpoint whose metadata.json global_batch differs from the run's global batch: global_batch_size when set, else batch_size x grad_accum_steps x the manager's data-parallel size; a checkpoint with no record is not compared, an unreadable or invalid one with a warning on rank 0)",
             "_check_vlm_freeze(metadata, ckpt_dir, expected) (every rank compares the recorded VLM freeze with the expectation, a function of the step taking the recorded step, from rank 0's read; refuses a mismatch unless checkpoint.ignore_freeze_mismatch; an absent or unreadable record, or one without a step, is not compared, with a rank-0 warning)",
             "_broadcast_train_state(path) -> dict (rank 0 reads train_state.pt and broadcasts the state or why it could not; rank 0 re-raises its error, every other rank raises a RuntimeError naming it)",
             "_check_weight_decay_scope(metadata, ckpt_dir) (every rank refuses a mismatch, an unreadable record or a checkpoint without metadata.json, which is never taken for the legacy scope)",
@@ -1845,7 +1856,8 @@
         "tests/unit/test_checkpoint_resharding.py",
         "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished",
         "tests/unit/test_checkpoint.py::TestResumedStep",
-        "tests/unit/test_nan_rollback.py::TestRewind"
+        "tests/unit/test_nan_rollback.py::TestRewind",
+        "tests/unit/test_global_batch.py::TestAResumeKeepsTheGlobalBatch"
       ]
     },
     "kempnerforge/checkpoint/layout.py": {
@@ -3083,6 +3095,19 @@
           "TestRewind(13)"
         ],
         "count": 34
+      },
+      "tests/unit/test_global_batch.py": {
+        "classes": [
+          "TestResolveGradAccumSteps(9)",
+          "TestTheSetting(7)",
+          "TestResolveGlobalBatch(6)",
+          "TestEveryRankAgrees(2)",
+          "TestTheRecordACheckpointKeeps(3)",
+          "TestAResumeKeepsTheGlobalBatch(10)",
+          "TestAResumeAcrossAResize(1)",
+          "TestTheTrainingLoopRunsTheDerivedMicroSteps(1)"
+        ],
+        "count": 39
       }
     },
     "integration": {

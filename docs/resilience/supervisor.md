@@ -127,11 +127,23 @@ node must be divisible by `dp_replicate × tp × pp × cp × ep`, with
 `distributed.dp_shard` left at -1. A worker whose size does not fit fails at
 startup, which stops the supervisor.
 
-A smaller job also has a smaller data-parallel size, so each step trains
-on `train.batch_size × train.grad_accum_steps × data-parallel size`
-samples, fewer than before, while the learning-rate schedule still counts
-steps. The supervisor does not change `train.grad_accum_steps` to keep the
-global batch size.
+A smaller job also has a smaller data-parallel size. With
+`train.global_batch_size` unset, each step trains on `train.batch_size ×
+train.grad_accum_steps × data-parallel size` samples, fewer than before,
+while the learning-rate schedule still counts steps: the supervisor
+resubmits the same overrides and does not change `train.grad_accum_steps`.
+Set `train.global_batch_size` to keep the global batch through a
+step-down: each worker derives `train.grad_accum_steps` from its own
+data-parallel size, so a job on half the nodes takes twice the
+micro-steps per step and trains on the same number of samples (see
+[Validation rules § Global batch size at setup](../configuration/validation-rules.md#global-batch-size-at-setup)).
+Leave `train.grad_accum_steps` out of the config, or at 1, since a fixed
+value fits one size only. Every node count must then also give a
+data-parallel size that divides `global_batch_size` into whole micro-steps
+of `train.batch_size`: a worker whose size does not fails at startup,
+naming the operands, which stops the supervisor. Each resume compares its
+global batch with the one the checkpoint records, and refuses another
+(see [Auto-resume](../checkpointing/auto-resume.md#where-its-called)).
 
 ### Runs that keep their size
 

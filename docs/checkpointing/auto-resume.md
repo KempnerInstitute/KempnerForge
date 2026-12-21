@@ -233,6 +233,23 @@ over where the loader can place it on the new layout, and the RNG
 streams restart. See
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size).
 
+A run that sets `train.global_batch_size` records it in each checkpoint's
+`metadata.json` and `train_state.pt`, as `global_batch`, with the
+`grad_accum_steps` it derived (see
+[Train state § The `extra` dict](train-state.md#the-extra-dict)). An
+auto-resume of such a checkpoint compares its own global batch in
+sequences with the record before reading any state: the configured
+`global_batch_size` when it is set, otherwise `batch_size ×
+grad_accum_steps ×` its data-parallel size. Equal, it resumes, and a run
+that sets `global_batch_size` does so on any data-parallel size that
+divides it into whole micro-steps, with `grad_accum_steps` derived for
+that size; different, every rank refuses, naming both global batches
+and the settings that give each. A `load_path` warm start
+is a new run and is not compared, so to train on with another global
+batch, start one from the checkpoint with `load_path` and a new, empty
+`dir`. A checkpoint saved without `global_batch_size` records nothing,
+and its resume compares nothing.
+
 A training checkpoint also holds `train_state.pt`, and `load_path` restores
 it: the step, token count, LR schedule, dataloader position and RNG state
 continue from the saved run, and the freeze the checkpoint records is compared

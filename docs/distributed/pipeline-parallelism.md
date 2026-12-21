@@ -152,7 +152,9 @@ list manually. 1F1B is the default for shipped configs.
 `build_pipeline_schedule` takes `n_microbatches=tc.grad_accum_steps`
 — gradient accumulation and PP microbatches are the same number.
 Every value in a step's `grad_accum_steps` corresponds to one
-microbatch entering the pipeline.
+microbatch entering the pipeline. That is why `train.global_batch_size`,
+which derives `grad_accum_steps` from the data-parallel size, is
+refused with `pp > 1`: set `grad_accum_steps` itself.
 
 **Constraint**: `n_microbatches >= pp_size` for 1F1B to fill the
 pipeline. With `n_microbatches = pp_size`, there is no steady-state

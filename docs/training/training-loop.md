@@ -45,6 +45,11 @@ Key mechanics:
   data-parallel ranks when logged.
 - **Loss scaling** — `loss / grad_accum_steps` keeps the effective
   learning rate invariant to the accumulation factor.
+- **The accumulation factor**: `grad_accum_steps` as the config sets it,
+  or, with `train.global_batch_size` set, the value the training setup
+  derived from it for the run's data-parallel size before the loop was
+  built (see
+  [Validation rules § Global batch size at setup](../configuration/validation-rules.md#global-batch-size-at-setup)).
 - **Attention ids**: a packed batch's `doc_ids` reach the model, and so
   do its `attention_group_ids` when a collator emits them. A batch
   without group ids calls the model without that argument, as before.
@@ -338,7 +343,9 @@ in order, then hands a `TrainingSession` to `run_training_loop`:
 2. `setup_distributed(config)` — `JobConfig.validate(world_size)`, then
    the activation of `model.flash_attention_impl` when it is set (see
    [Model § Flash-attention implementations](../architecture/model.md#flash-attention-implementations)),
-   `dist.init_process_group`, `DeviceMesh` and seeded RNG; returns a
+   `dist.init_process_group`, `DeviceMesh` and seeded RNG, then, with
+   `train.global_batch_size` set, `train.grad_accum_steps` derived from
+   the mesh's data-parallel size (`resolve_global_batch`); returns a
    `RuntimeContext`. Several processes need a GPU each. One process gets
    no process group or mesh, and runs on CPU where there is no GPU.
 3. `build_loss_fn(tc)` — loss registry lookup with optional z-loss wrap

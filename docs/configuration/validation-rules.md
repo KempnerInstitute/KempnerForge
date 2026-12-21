@@ -124,6 +124,11 @@ File:
 [`kempnerforge/config/training.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/training.py).
 
 - `batch_size`, `seq_len`, `max_steps`, `grad_accum_steps`, `nan_max_consecutive` all positive.
+- `global_batch_size`, when set, is positive and a multiple of `batch_size`: every
+  data-parallel rank runs whole micro-batches of `batch_size` sequences, so a global batch
+  that `batch_size` does not divide fits no data-parallel size. The error names both values
+  and the nearest multiples. The division by the data-parallel size waits for the device
+  mesh (see [Global batch size at setup](#global-batch-size-at-setup)).
 - `grad_clip_norm > 0`.
 - `nan_action ∈ {"warn", "skip", "raise"}`; the TOML and CLI loader rejects any other value
   first, through the field's `Literal`.
@@ -421,6 +426,9 @@ built, after the per-dataclass checks, and `JobConfig.validate` runs again:
   [`OptimizerConfig`](#optimizerconfig)).
 - `attention_backend = "flex"` needs `train.seq_len ≥ 128` (see
   [`ModelConfig`](#modelconfig)).
+- `train.global_batch_size` is refused with `distributed.pp > 1`: under pipeline
+  parallelism `train.grad_accum_steps` is the schedule's microbatch count, so it is not
+  derived from the global batch.
 - `model.model_type` must name a registered model, and the built-in one
   on a VLM or pipeline-parallel run (see [Model type](#model-type)).
 - On an MoE model, `model.moe.type` and `model.moe.router` must name a
@@ -1125,6 +1133,38 @@ does not depend on it (see
 [Model § Flash-attention implementations](../architecture/model.md#flash-attention-implementations)).
 Otherwise the implementation is activated once per process; with
 `None` nothing is checked or activated.
+
+### Global batch size at setup
+
+```
+train.global_batch_size is not None && (
+    train.global_batch_size / (data-parallel size × train.batch_size) is below 1
+    || ... is not a whole number
+    || train.grad_accum_steps ∉ {1, that quotient}
+)  →  ValueError
+```
+
+Checked by `kempnerforge.training.runtime.resolve_global_batch`, which
+`setup_distributed` calls once the process group and the device mesh
+exist and before any build phase, since only the mesh gives the
+data-parallel size: `get_dp_info` multiplies `dp_replicate` by
+`dp_shard`, so ranks that differ only in `tp`, `ep` or `pp` count once,
+and the world size is never used. Each error names
+`train.global_batch_size`, the data-parallel size and `train.batch_size`,
+and says what to change; every rank reads the same config and mesh, so
+every rank raises it. Otherwise `train.grad_accum_steps` becomes the
+quotient, which rank 0 logs as
+`train.global_batch_size 256 = data-parallel size 4 x train.batch_size 4 x train.grad_accum_steps 16`.
+A `grad_accum_steps` of 1, its default, counts as unset, since the
+config cannot tell it from one never written; any other value must
+equal the quotient, so the two settings never disagree silently. To use
+`global_batch_size` with a TOML that sets `grad_accum_steps`, remove it
+from the TOML or pass `--train.grad_accum_steps=1`.
+
+A resume, but not a `checkpoint.load_path` warm start, refuses a
+checkpoint saved with `global_batch_size` set when this run's global
+batch in sequences differs, before any state is read, naming both (see
+[Auto-resume](../checkpointing/auto-resume.md)).
 
 ### A rollback cut without scheduler base rates
 

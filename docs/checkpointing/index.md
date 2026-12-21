@@ -84,12 +84,15 @@ It holds `step` and `tokens_seen`, plus the run's `optimizer.weight_decay_scope`
 (VLM runs add `vlm_freeze`, and `lr_multipliers` with the `lr_module_patterns` of its
 modules and the module of each optimizer param group, `lr_group_modules`, when
 `optimizer.lr_multipliers` lists any), the run's `plugins` list as `plugins` (see
-[Train state](train-state.md)), and under pipeline parallelism the degree as `pp` (see
+[Train state](train-state.md)), with `train.global_batch_size` set the global batch and
+the accumulation derived from it as `global_batch` (see
+[Train state § The `extra` dict](train-state.md#the-extra-dict)), and under pipeline
+parallelism the degree as `pp` (see
 [Resharding § PP](resharding.md#pp-the-one-special-case)). A load reads it on rank 0,
 once, for the checks of those records and the checkpoint's layout. A checkpoint without the
-file records none of them: the `plugins` and VLM freeze comparisons are skipped with a
-warning, and the training entry refuses to restore its optimizer state, since the
-weight-decay scope it was saved under is unknown (see
+file records none of them: the `plugins`, global batch and VLM freeze comparisons are
+skipped with a warning, and the training entry refuses to restore its optimizer state,
+since the weight-decay scope it was saved under is unknown (see
 [Optimizers](../training/optimizers.md)). When a logging backend
 has a live run at save time it also holds a `tracking` list, one entry per backend:
 
