@@ -57,7 +57,10 @@ record(role, os.getpid())
 time.sleep(60)
 """
 NAMES = ("launcher", "rank0", "rank1", "worker0", "worker1")
-ORPHANING = 'echo before; (sleep 60 & echo $! > "$1.part" && mv "$1.part" "$1"); exec sleep 60'
+ORPHANING = (
+    "printf 'before\\351\\n'; "
+    '(sleep 60 & echo $! > "$1.part" && mv "$1.part" "$1"); exec sleep 60'
+)
 MAIN_THREAD_EXITS = """
 import ctypes
 import threading
@@ -503,7 +506,7 @@ class TestRun:
         """A process orphaned before the timeout is outside the tree but holds the pipes open.
 
         The run reads the output for ``EXIT_WAIT_S`` seconds after the kill, then raises with what
-        it has read, instead of waiting for that process to exit.
+        it has read, any bytes that do not decode replaced, instead of waiting for that process.
         """
         path = tmp_path / "orphan"
         _time_out_once(monkeypatch, lambda: _wait_for(path))
@@ -518,7 +521,7 @@ class TestRun:
             os.kill(orphan, signal.SIGKILL)
         assert held_on
         assert took < 20
-        assert (raised.value.stdout, raised.value.stderr) == ("before\n", "")
+        assert (raised.value.stdout, raised.value.stderr) == ("before\ufffd\n", "")
 
     @pytest.mark.parametrize(
         ("printed", "read"),
