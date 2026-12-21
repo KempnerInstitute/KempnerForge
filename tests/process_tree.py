@@ -23,9 +23,14 @@ EXIT_WAIT_S = 60.0
 
 
 def _stat(path: Path) -> list[str] | None:
-    """The fields of a ``/proc`` stat file after the command name, or None once it is gone."""
+    """The fields of a ``/proc`` stat file after the command name, or None once it is gone.
+
+    The command name is the name of the process or thread as raw bytes, which need not be UTF-8:
+    ``prctl(PR_SET_NAME)`` takes any bytes, and Python 3.14 names threads after
+    ``threading.Thread.name``, cut at 15 bytes. Only the fields after it, all ASCII, are decoded.
+    """
     try:
-        return path.read_text().rsplit(")", 1)[1].split()
+        return path.read_bytes().rsplit(b")", 1)[1].decode().split()
     except OSError:
         return None
 

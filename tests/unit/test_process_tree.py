@@ -26,13 +26,15 @@ from tests import process_tree
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
 
 TREE = """
+import ctypes
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-role, out = sys.argv[1], Path(sys.argv[2])
+PR_SET_NAME = 15
+role, out, rename = sys.argv[1], Path(sys.argv[2]), sys.argv[3:]
 
 
 def record(name, pid):
@@ -44,9 +46,11 @@ if role == "launcher":
     print("launcher stdout", flush=True)
     print("launcher stderr", file=sys.stderr, flush=True)
     for rank in range(2):
-        command = [sys.executable, __file__, f"rank{rank}", str(out)]
+        command = [sys.executable, __file__, f"rank{rank}", str(out), *rename]
         subprocess.Popen(command, start_new_session=True)
 else:
+    if rename:
+        ctypes.CDLL(None).prctl(PR_SET_NAME, bytes.fromhex(rename[0]), 0, 0, 0)
     worker = subprocess.Popen(["sleep", "60"])
     record(f"worker{role[4:]}", worker.pid)
 record(role, os.getpid())
@@ -81,12 +85,16 @@ class _Interrupt(BaseException):
     """Stands in for a test timeout that interrupts the run."""
 
 
-def _launcher(tmp_path: Path) -> tuple[list[str], Path]:
-    """The command that starts the tree, and the directory where its processes record themselves."""
+def _launcher(tmp_path: Path, name: bytes = b"") -> tuple[list[str], Path]:
+    """The command that starts the tree, and the directory where its processes record themselves.
+
+    With ``name``, each rank gives itself that name with ``prctl(PR_SET_NAME)`` as it starts.
+    """
     script, out = tmp_path / "tree.py", tmp_path / "out"
     script.write_text(TREE)
     out.mkdir()
-    return [sys.executable, str(script), "launcher", str(out)], out
+    rename = [name.hex()] if name else []
+    return [sys.executable, str(script), "launcher", str(out), *rename], out
 
 
 def _wait_for(*paths: Path) -> None:
@@ -134,12 +142,13 @@ def _running(pid: int) -> bool:
     """Whether ``pid`` is a process that has not exited.
 
     A zombie (``Z``) has exited, and so has a process that its new parent is reaping (``X``).
+    The stat file is read as bytes, as the name of a process need not be UTF-8.
     """
     try:
-        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        state = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[0]
     except OSError:
         return False
-    return state not in ("Z", "X")
+    return state not in (b"Z", b"X")
 
 
 def _named(message: str) -> set[int]:
@@ -386,6 +395,40 @@ class TestRun:
         assert sorted(reaped) == sorted(_below(tree))
         assert [name for name, (pid, _) in tree.items() if _running(pid)] == []
         assert not hasattr(raised.value, "__notes__")
+
+    def test_a_timeout_ends_a_tree_whose_ranks_have_names_that_are_not_utf_8(
+        self, tmp_path, monkeypatch
+    ):
+        """``/proc`` shows the name of a process as raw bytes, which need not decode as text.
+
+        Each rank names itself ``r`` and the byte 0xFF with ``prctl(PR_SET_NAME)``. ``_stat``
+        still reads its fields, and the run raises its timeout with only the output note.
+        """
+        cmd, out = _launcher(tmp_path, name=b"r\xff")
+        tree: dict[str, tuple[int, ...]] = {}
+        names: list[bytes] = []
+        fields: list[list[str] | None] = []
+
+        def started() -> None:
+            if tree:
+                return
+            tree.update(_tree(out))
+            for rank in ("rank0", "rank1"):
+                names.append(Path(f"/proc/{tree[rank][0]}/comm").read_bytes())
+                fields.append(process_tree._stat(Path(f"/proc/{tree[rank][0]}/stat")))
+
+        _time_out_once(monkeypatch, started)
+        try:
+            with pytest.raises(subprocess.TimeoutExpired) as raised:
+                process_tree.run(cmd, timeout=1)
+        finally:
+            running = [name for name, (pid, _) in tree.items() if _running(pid)]
+            for name in running:
+                os.kill(tree[name][0], signal.SIGKILL)
+        assert names == [b"r\xff\n", b"r\xff\n"]
+        assert [stat is not None and stat[19].isdigit() for stat in fields] == [True, True]
+        assert raised.value.__notes__ == ["Output of the run:\nlauncher stdout\nlauncher stderr\n"]
+        assert running == []
 
     def test_a_timeout_raises_while_a_process_outside_the_tree_holds_the_output(
         self, tmp_path, monkeypatch
