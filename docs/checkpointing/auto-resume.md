@@ -136,6 +136,15 @@ if resume_path or config.checkpoint.load_path:
         (config.checkpoint.exclude_from_loading or None) if resume_path is None else None
     )
     vlm_freeze_expected = partial(freeze_meta_at_step, config=config.vlm)  # VLM, not weights-only
+    global_batch_expected = (
+        {
+            "global_batch_size": config.train.global_batch_size,
+            "batch_size": config.train.batch_size,
+            "grad_accum_steps": config.train.grad_accum_steps,
+        }
+        if resume_path is not None
+        else None
+    )
     with _trainable_for_the_run(model, config) as unfrozen_later:
         step, tokens_seen, ckpt_extra_loaded = ckpt_mgr.load(
             path=str(resume_path) if resume_path else None,
@@ -145,12 +154,16 @@ if resume_path or config.checkpoint.load_path:
             vlm_freeze_expected=vlm_freeze_expected,
             fresh_if_unheld=unfrozen_later,
             exact_resume=resume_path is not None,
+            plugins_expected=list(config.plugins),
+            global_batch_expected=global_batch_expected,
         )
     if resume_path:
         if ckpt_extra_loaded.get("wandb_run_id"):
             config.metrics.wandb_run_id = ckpt_extra_loaded["wandb_run_id"]
         if ckpt_extra_loaded.get("mlflow_run_id"):
             config.metrics.mlflow_run_id = ckpt_extra_loaded["mlflow_run_id"]
+        if ckpt_mgr.accepted_global_batch is not None and config.train.global_batch_size is None:
+            config.train.global_batch_size = ckpt_mgr.accepted_global_batch
     elif rank_zero:
         _tag_warm_start_run(config, ckpt_extra_loaded)
 ```
@@ -243,12 +256,16 @@ sequences with the record before reading any state: the configured
 grad_accum_steps ×` its data-parallel size. Equal, it resumes, and a run
 that sets `global_batch_size` does so on any data-parallel size that
 divides it into whole micro-steps, with `grad_accum_steps` derived for
-that size; different, every rank refuses, naming both global batches
-and the settings that give each. A `load_path` warm start
-is a new run and is not compared, so to train on with another global
-batch, start one from the checkpoint with `load_path` and a new, empty
-`dir`. A checkpoint saved without `global_batch_size` records nothing,
-and its resume compares nothing.
+that size (and `checkpoint.ignore_rank_state_mismatch`, as any resume on
+another topology needs); different, every rank refuses, naming both
+global batches and the settings that give each. A run that leaves
+`global_batch_size` unset takes the recorded value on when its resume is
+accepted, so its own checkpoints record it too and a later resume of them
+is compared as well. A `load_path` warm start is a new run and is not
+compared, so to train on with another global batch, start one from the
+checkpoint with `load_path` and a new, empty `dir`. A checkpoint saved
+without `global_batch_size` records nothing, and its resume compares
+nothing.
 
 A training checkpoint also holds `train_state.pt`, and `load_path` restores
 it: the step, token count, LR schedule, dataloader position and RNG state

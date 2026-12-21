@@ -1164,7 +1164,16 @@ from the TOML or pass `--train.grad_accum_steps=1`.
 A resume, but not a `checkpoint.load_path` warm start, refuses a
 checkpoint saved with `global_batch_size` set when this run's global
 batch in sequences differs, before any state is read, naming both (see
-[Auto-resume](../checkpointing/auto-resume.md)).
+[Auto-resume](../checkpointing/auto-resume.md)). A run that leaves the
+setting unset takes the recorded value on when its resume is accepted.
+
+`run_training_loop` checks the same equation before its first step, and
+raises `ValueError`, naming `resolve_global_batch`, when
+`train.global_batch_size` is set and differs from the data-parallel size
+× `train.batch_size` × `train.grad_accum_steps`: a run assembled without
+`setup_distributed` would otherwise train on the configured
+accumulation, and its checkpoints would record a global batch it never
+trained on.
 
 ### A rollback cut without scheduler base rates
 

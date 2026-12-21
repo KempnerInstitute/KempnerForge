@@ -68,8 +68,9 @@ def start_runtime(config: JobConfig) -> RuntimeContext:
     stops every rank alike, and every later phase builds on the device and mesh this returns,
     the model's initial weights drawn from the RNGs seeded with ``train.seed``. With
     ``train.global_batch_size`` set, ``train.grad_accum_steps`` is derived from the mesh's
-    data-parallel size here, before any phase reads it. One process runs on CPU on a machine
-    without a GPU; several processes need a GPU each.
+    data-parallel size here, before any phase reads it, and ``run_training_loop`` refuses a
+    run in which it was not. One process runs on CPU on a machine without a GPU; several
+    processes need a GPU each.
     """
     return setup_distributed(config)
 

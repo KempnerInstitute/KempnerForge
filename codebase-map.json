@@ -1226,12 +1226,13 @@
         }
       },
       "functions": [
-        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended; with train.nan_max_rollbacks the ranks first agree on rollback_recommended over the control group, and while a rollback is left the loop rolls back instead of stopping; before the first step it raises ValueError when a rollback could cut the rate through a scheduler without base_lrs)",
+        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended; with train.nan_max_rollbacks the ranks first agree on rollback_recommended over the control group, and while a rollback is left the loop rolls back instead of stopping; before the first step it raises ValueError when a rollback could cut the rate through a scheduler without base_lrs; and when train.global_batch_size is set but data-parallel size x batch_size x grad_accum_steps differs from it, naming resolve_global_batch)",
         "select_step_fn(config) -> StepFn",
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",
         "pipeline_step(session, step) -> StepResult",
         "checkpoint_extra(config, step, phases, documents_seen, consecutive_nans, nan_rollbacks) -> dict (with train.global_batch_size set, global_batch_record as global_batch)",
+        "_check_the_global_batch(session) (run_training_loop's refusal of a global_batch_size the accumulation does not give, as in a run assembled without setup_distributed)",
         "_apply_stage_specs(model, specs, pattern_map) -> dict (one FreezeStage: refreshes the FSDP2 dtypes of what it unfreezes and resets a compiled model when it unfreezes parameters)",
         "_schedule_rates(scheduler) -> list[float | Tensor] | None (a LambdaLR's rate for each param group at its step, base rate times lambda at last_epoch; None for another scheduler, a LambdaLR subclass with its own get_lr included)",
         "_start_lr_schedule(session, step) (every param group starts at the rate this run's schedule gives the scheduler's step times the active lr_scale, restored optimizer or not, so a resume that changes train.max_steps, a scheduler setting or a phase lr_scale runs its first step on it; warns with the step and both rates when that differs from the checkpoint's, unless it starts at or past max_steps; with a scheduler _schedule_rates gives no rate for, a restored optimizer keeps its rate and any other starts at the scheduler's last rate times lr_scale)",
@@ -1276,7 +1277,8 @@
         "tests/unit/test_nan_rollback.py::TestRollbacksOffByDefault",
         "tests/unit/test_nan_rollback.py::TestRollBack",
         "tests/unit/test_shutdown_agreement.py::TestRollbackOnEveryRank",
-        "tests/unit/test_global_batch.py::TestTheRecordACheckpointKeeps"
+        "tests/unit/test_global_batch.py::TestTheRecordACheckpointKeeps",
+        "tests/unit/test_global_batch.py::TestTheLoopChecksTheResolution"
       ]
     },
     "kempnerforge/training/entry.py": {
@@ -1285,7 +1287,7 @@
         "run_training(config, step_fn=None, hooks=None)",
         "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
-        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (an auto-resume passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected; a load_path warm start passes none)",
+        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (an auto-resume passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected; a load_path warm start passes none; a resume that leaves train.global_batch_size unset takes the accepted_global_batch, so its checkpoints record it)",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
         "_apply_effective_freeze(model, vlm_cfg, step) (vlm.freeze and every FreezeStage up to step, at a fresh start and on a resume)",
         "_agreed_data_pipeline(config, runtime, data_fn, tokens_per_image, agree) -> DataPipeline (every rank reports its data build, partition check and check_phase_weights to the checkpoint manager's agreement before any rank goes on)"
@@ -1748,6 +1750,7 @@
             "flush_pending_save()",
             "peek_saved_step(path) -> int | None (this rank's read of a candidate's metadata.json step; None when absent, unreadable, not a JSON object or not a non-negative integer; load does not use it)",
             "load(path, scheduler, dataloader, exclude_keys, vlm_freeze_expected, fresh_if_unheld, warm_start, exact_resume, plugins_expected, global_batch_expected)",
+            "accepted_global_batch (property: the global batch the last load compared and accepted, None when it compared none; restore_checkpoint gives it to a resume that leaves train.global_batch_size unset)",
             "_per_rank_view(train_state) -> (view, carried) (on an exact resume, this rank's own envelope entry over the single-copy keys; a mismatch refuses unless ignore_rank_state_mismatch, and a checkpoint with no envelope restores rank 0's copy unless that flag is set)",
             "_resume_past_mismatch(view, envelope, error) -> (view, carried) (with ignore_rank_state_mismatch: a changed topology keeps the saved data position if the envelope is sound where it was saved, rank 0's or for a stream on the saved data-parallel size its own data-parallel rank's, else drops it; never restores RNG)",
             "_resume_without_rank_state(train_state) -> (view, carried) (with ignore_rank_state_mismatch, a checkpoint with no per-rank state resumes as if the topology changed: rank 0's data position kept, its RNG dropped)",
@@ -1756,7 +1759,7 @@
             "_agreed_dcp_keys(dcp_dir) -> dict (this rank's DCP keys, read under one all-reduce on the gloo group, so a rank whose read fails raises on every rank; the derived-buffer read of a load without optimizer state)",
             "_broadcast_metadata(ckpt_dir, read) -> (meta, error) (rank 0 shares the read _agreed_load_dir made, or reads metadata.json, and broadcasts the object or why it could not; the layout, scope, multipliers and group-layout checks all decide from one read per load)",
             "_check_plugins(metadata, ckpt_dir, expected) (every rank refuses another plugins list before any state is read, unless checkpoint.ignore_plugins_mismatch)",
-            "_check_global_batch(metadata, ckpt_dir, expected) (every rank refuses, before any state is read, a checkpoint whose metadata.json global_batch differs from the run's global batch: global_batch_size when set, else batch_size x grad_accum_steps x the manager's data-parallel size; a checkpoint with no record is not compared, an unreadable or invalid one with a warning on rank 0)",
+            "_check_global_batch(metadata, ckpt_dir, expected) (every rank refuses, before any state is read, a checkpoint whose metadata.json global_batch differs from the run's global batch: global_batch_size when set, else batch_size x grad_accum_steps x the manager's data-parallel size; a checkpoint with no record is not compared, an unreadable or invalid one with a warning on rank 0; returns the recorded value it accepted, which load keeps as accepted_global_batch)",
             "_check_vlm_freeze(metadata, ckpt_dir, expected) (every rank compares the recorded VLM freeze with the expectation, a function of the step taking the recorded step, from rank 0's read; refuses a mismatch unless checkpoint.ignore_freeze_mismatch; an absent or unreadable record, or one without a step, is not compared, with a rank-0 warning)",
             "_broadcast_train_state(path) -> dict (rank 0 reads train_state.pt and broadcasts the state or why it could not; rank 0 re-raises its error, every other rank raises a RuntimeError naming it)",
             "_check_weight_decay_scope(metadata, ckpt_dir) (every rank refuses a mismatch, an unreadable record or a checkpoint without metadata.json, which is never taken for the legacy scope)",
@@ -1857,7 +1860,9 @@
         "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished",
         "tests/unit/test_checkpoint.py::TestResumedStep",
         "tests/unit/test_nan_rollback.py::TestRewind",
-        "tests/unit/test_global_batch.py::TestAResumeKeepsTheGlobalBatch"
+        "tests/unit/test_global_batch.py::TestAResumeKeepsTheGlobalBatch",
+        "tests/unit/test_global_batch.py::TestARunWithoutTheSettingOnAnotherLayout",
+        "tests/unit/test_global_batch.py::TestOnlyRankZeroWarns"
       ]
     },
     "kempnerforge/checkpoint/layout.py": {
@@ -3103,11 +3108,14 @@
           "TestResolveGlobalBatch(6)",
           "TestEveryRankAgrees(2)",
           "TestTheRecordACheckpointKeeps(3)",
-          "TestAResumeKeepsTheGlobalBatch(10)",
+          "TestAResumeKeepsTheGlobalBatch(11)",
+          "TestARunWithoutTheSettingOnAnotherLayout(1)",
+          "TestOnlyRankZeroWarns(2)",
           "TestAResumeAcrossAResize(1)",
-          "TestTheTrainingLoopRunsTheDerivedMicroSteps(1)"
+          "TestTheLoopChecksTheResolution(2)",
+          "TestTheTrainingLoopRunsTheDerivedMicroSteps(2)"
         ],
-        "count": 39
+        "count": 46
       }
     },
     "integration": {

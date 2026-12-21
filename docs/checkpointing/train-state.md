@@ -374,7 +374,8 @@ KempnerForge uses this for:
   `checkpoint.ignore_plugins_mismatch` is set (see
   [Registry § The plugins config key](../configuration/registry.md#the-plugins-config-key)).
 - `global_batch`: saved only by a run that sets `train.global_batch_size`,
-  as `{"global_batch_size": 256, "dp_size": 4, "batch_size": 4,
+  or that resumed a checkpoint recording it and so took the recorded value
+  on, as `{"global_batch_size": 256, "dp_size": 4, "batch_size": 4,
   "grad_accum_steps": 16}`: the requested global batch in sequences, the
   accumulation the run derived from it, and the data-parallel size and
   `batch_size` it divided by. The save also records it in

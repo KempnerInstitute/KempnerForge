@@ -84,7 +84,8 @@ code; the names after it are the core pieces it orders.
    process group starts, and the model is built on the runtime's device and
    mesh, its initial weights drawn from the RNGs seeded with `train.seed`.
    With `train.global_batch_size` set, `train.grad_accum_steps` is derived
-   from the mesh's data-parallel size here, before any phase reads it.
+   from the mesh's data-parallel size here, before any phase reads it, and
+   `run_training_loop` refuses a run in which it was not.
 3. **The shutdown handler before the first build phase, and retired last**
    (`train`; `ShutdownHandler`). A `SIGTERM` or `SIGUSR1` during the build does
    not kill the process: the loop saves the emergency checkpoint at its first

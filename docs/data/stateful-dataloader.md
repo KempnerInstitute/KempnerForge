@@ -99,10 +99,10 @@ and the position:
 It also keeps the dataset length and `batches_yielded`, the position in
 whole batches of this loader's size, for versions that predate the
 position: this rank's batches in the epoch in a run that never changed
-size, and the position divided by the global batch, rounded down, after a
-resize. And it keeps `base_seed_rng_state`, the CPU generator state the
-loader's iterator drew its workers' base seed from (see
-[Worker RNG](#worker-rng)).
+size, and the position divided by `batch_size × num_replicas`, one
+micro-batch on every data-parallel rank, rounded down, after a resize.
+And it keeps `base_seed_rng_state`, the CPU generator state the loader's
+iterator drew its workers' base seed from (see [Worker RNG](#worker-rng)).
 
 `load_state_dict` first closes the loader, so workers started before the
 load stop and the next `__iter__` starts new ones from the loaded state.

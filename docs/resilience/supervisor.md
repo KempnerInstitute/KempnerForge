@@ -140,10 +140,11 @@ micro-steps per step and trains on the same number of samples (see
 Leave `train.grad_accum_steps` out of the config, or at 1, since a fixed
 value fits one size only. Every node count must then also give a
 data-parallel size that divides `global_batch_size` into whole micro-steps
-of `train.batch_size`: a worker whose size does not fails at startup,
-naming the operands, which stops the supervisor. Each resume compares its
-global batch with the one the checkpoint records, and refuses another
-(see [Auto-resume](../checkpointing/auto-resume.md#where-its-called)).
+of `train.batch_size`: a worker whose data-parallel size does not divide
+it fails at startup, naming the operands, which stops the supervisor.
+Each resume compares its global batch with the one the checkpoint
+records, and refuses another (see
+[Auto-resume](../checkpointing/auto-resume.md#where-its-called)).
 
 ### Runs that keep their size
 
