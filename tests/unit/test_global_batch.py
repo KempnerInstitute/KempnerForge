@@ -343,6 +343,7 @@ class TestAResumeKeepsTheGlobalBatch:
         )
         assert step == 1
         assert extra["global_batch"] == RECORD
+        assert mgr.accepted_global_batch == 256
         assert not any("global batch" in w for w in warnings)
 
     def test_a_checkpoint_without_a_record_is_not_compared(self, tmp_path, monkeypatch):
@@ -353,6 +354,7 @@ class TestAResumeKeepsTheGlobalBatch:
             lambda: mgr.load(path=str(path), global_batch_expected=_expected(512, 4, 128))
         )
         assert step == 1
+        assert mgr.accepted_global_batch is None
         assert not any("global batch" in w for w in warnings)
 
     @pytest.mark.parametrize(
@@ -379,6 +381,7 @@ class TestAResumeKeepsTheGlobalBatch:
             lambda: mgr.load(path=str(path), global_batch_expected=_expected(512, 4, 128))
         )
         assert step == 1
+        assert mgr.accepted_global_batch is None
         skipped = [w for w in warnings if w.startswith("The global batch is not compared")]
         assert len(skipped) == 1 and reason in skipped[0]
 
@@ -391,6 +394,7 @@ class TestAResumeKeepsTheGlobalBatch:
             global_batch_expected=_expected(512, 4, 128),
         )
         assert step == 0
+        assert mgr.accepted_global_batch is None
 
     def test_a_resume_passes_the_runs_settings_and_a_warm_start_passes_none(
         self, tmp_path, monkeypatch
@@ -407,6 +411,28 @@ class TestAResumeKeepsTheGlobalBatch:
         warm = FakeResumeManager()
         restore_checkpoint(config, model, None, warm)
         assert warm.load_kwargs["global_batch_expected"] is None
+
+    def test_a_resume_without_the_setting_takes_on_the_accepted_global_batch(
+        self, tmp_path, monkeypatch
+    ):
+        """So its own checkpoints record it. A warm start, which compares nothing, takes
+        nothing."""
+        model = torch.nn.Linear(2, 2)
+        manager = FakeResumeManager()
+        manager.accepted_global_batch = 256
+        resumed = _config(batch_size=4, grad_accum_steps=64)
+        resumed.checkpoint.dir = str(tmp_path)
+        monkeypatch.setattr(entry, "resolve_resume_path", lambda _d, _n=None: tmp_path / "step_7")
+        restore_checkpoint(resumed, model, None, manager)
+        assert resumed.train.global_batch_size == 256
+        taken = {**RECORD, "dp_size": 1, "grad_accum_steps": 64}
+        assert global_batch_record(resumed.train) == taken
+        warm = _config(batch_size=4, grad_accum_steps=64)
+        warm.checkpoint.dir = str(tmp_path)
+        warm.checkpoint.load_path = str(tmp_path / "elsewhere")
+        monkeypatch.setattr(entry, "resolve_resume_path", lambda _d, _n=None: None)
+        restore_checkpoint(warm, model, None, manager)
+        assert warm.train.global_batch_size is None
 
 
 RESIZE_STEP = 3
@@ -528,7 +554,13 @@ class _TokenCount(TrainingHook):
 
 class TestTheTrainingLoopRunsTheDerivedMicroSteps:
     @staticmethod
-    def _run(tmp_path: Path, monkeypatch, global_batch_size: int, max_steps: int):
+    def _run(
+        tmp_path: Path,
+        monkeypatch,
+        global_batch_size: int | None,
+        max_steps: int,
+        grad_accum_steps: int = 1,
+    ):
         """``run_training`` on token shards with a tiny model; return the forward passes the
         model ran and the tokens seen after each step."""
         data_dir = tmp_path / "data"
@@ -541,6 +573,7 @@ class TestTheTrainingLoopRunsTheDerivedMicroSteps:
                 batch_size=2,
                 seq_len=SEQ,
                 max_steps=max_steps,
+                grad_accum_steps=grad_accum_steps,
                 global_batch_size=global_batch_size,
                 compile_model=False,
                 compute_precision="fp32",
@@ -588,3 +621,27 @@ class TestTheTrainingLoopRunsTheDerivedMicroSteps:
         )
         with pytest.raises(ValueError, match=expected):
             self._run(tmp_path, monkeypatch, 4, max_steps=4)
+
+    def test_a_resume_without_the_setting_keeps_the_record_for_the_next_resume(
+        self, tmp_path, monkeypatch
+    ):
+        """A resume that leaves the setting unset and takes 3 micro-steps of 2, the 6 sequences
+        recorded, takes the record on, so its checkpoint records 6 too and a second resume
+        with 2 micro-steps is refused."""
+        self._run(tmp_path, monkeypatch, 6, max_steps=2)
+        config, forwards, _ = self._run(
+            tmp_path, monkeypatch, None, max_steps=3, grad_accum_steps=3
+        )
+        assert config.train.global_batch_size == 6
+        assert forwards == 3
+        record = {"global_batch_size": 6, "dp_size": 1, "batch_size": 2, "grad_accum_steps": 3}
+        saved = tmp_path / "ckpt" / "step_3"
+        assert json.loads((saved / "metadata.json").read_text())["global_batch"] == record
+
+        expected = (
+            r"was saved with a global batch of 6 sequences .* but this run's is 4 sequences "
+            r"\(train.global_batch_size unset: 4 = data-parallel size 1 x train.batch_size 2 x "
+            r"train.grad_accum_steps 2\)"
+        )
+        with pytest.raises(ValueError, match=expected):
+            self._run(tmp_path, monkeypatch, None, max_steps=4, grad_accum_steps=2)

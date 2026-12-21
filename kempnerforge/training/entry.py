@@ -494,8 +494,11 @@ def restore_checkpoint(
     A resume keeps the global batch of a checkpoint saved with ``train.global_batch_size``:
     one whose recorded global batch differs from this run's, in sequences, is refused
     before any state is read, whether this run sets ``global_batch_size`` or not (see
-    ``CheckpointManager.load``'s ``global_batch_expected``). A ``load_path`` warm start is a
-    new run and is not compared.
+    ``CheckpointManager.load``'s ``global_batch_expected``). A resume that leaves the setting
+    unset and matches the record takes the recorded value as its ``global_batch_size``
+    (``CheckpointManager.accepted_global_batch``), so its own checkpoints record it too and
+    a later resume of them is compared as well. A ``load_path`` warm start is a new run and
+    is not compared.
     """
     num_stages = config.distributed.pp if config.distributed.pp > 1 else None
     if dist.is_initialized():
@@ -552,6 +555,15 @@ def restore_checkpoint(
             config.metrics.wandb_run_id = ckpt_extra_loaded["wandb_run_id"]
         if ckpt_extra_loaded.get("mlflow_run_id"):
             config.metrics.mlflow_run_id = ckpt_extra_loaded["mlflow_run_id"]
+        accepted = ckpt_mgr.accepted_global_batch
+        if accepted is not None and train.global_batch_size is None:
+            train.global_batch_size = accepted
+            if rank_zero:
+                logger.info(
+                    f"train.global_batch_size = {accepted}, from {resume_path}: this run "
+                    "trains on the global batch the checkpoint records, and its own "
+                    "checkpoints record it"
+                )
     elif rank_zero:
         _tag_warm_start_run(config, ckpt_extra_loaded)
 

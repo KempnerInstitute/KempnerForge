@@ -1706,6 +1706,7 @@ class CheckpointManager:
         self._restored_extra: dict[str, Any] = {}
         self._restored_optimizer = False
         self._resumed_step: int | None = None
+        self._accepted_global_batch: int | None = None
         self._pending_finalize: tuple[int, Path] | None = None
         self._inflight_dir: Path | None = None
         self._tracking_source: TrackingSource | None = None
@@ -2924,7 +2925,8 @@ class CheckpointManager:
                 compared with the global batch the checkpoint's ``metadata.json`` records
                 before any state is read (see ``_check_global_batch``). Every rank must pass
                 the same value. A weights-only warm start, which reads no train state, is
-                not compared.
+                not compared. A global batch the comparison accepts is kept as
+                ``accepted_global_batch``.
 
         Returns:
             Tuple of (step, tokens_seen, extra) where extra contains any
@@ -2995,6 +2997,7 @@ class CheckpointManager:
         """
         self._restored_optimizer = False
         self._resumed_step = None
+        self._accepted_global_batch = None
         self._pending_dataloader_state = None
         self._pending_dataloader_warm_start = False
         self._pending_dataloader_carried = False
@@ -3048,7 +3051,9 @@ class CheckpointManager:
         if global_batch_expected is not None and load_train_state:
             if metadata is None:
                 metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
-            self._check_global_batch(metadata, ckpt_dir, global_batch_expected)
+            self._accepted_global_batch = self._check_global_batch(
+                metadata, ckpt_dir, global_batch_expected
+            )
 
         load_model = exclude_keys is None or "model" not in exclude_keys
         optimizer_requested = exclude_keys is None or "optimizer" not in exclude_keys
@@ -3468,7 +3473,7 @@ class CheckpointManager:
 
     def _check_global_batch(
         self, metadata: _MetadataOutcome, ckpt_dir: Path, expected: Mapping[str, Any]
-    ) -> None:
+    ) -> int | None:
         """Refuse a checkpoint saved with another global batch than the run's.
 
         A run that sets ``train.global_batch_size`` records it in ``metadata.json`` as
@@ -3482,6 +3487,10 @@ class CheckpointManager:
         whose ``metadata.json`` cannot be read, or whose record holds no positive
         ``global_batch_size``, is not compared either, with a warning.
 
+        Returns:
+            The recorded global batch, in sequences, when it equals the run's; None when
+            nothing was compared.
+
         Raises:
             ValueError: The global batches differ; the message names both, with the
                 settings that give each.
@@ -3490,10 +3499,10 @@ class CheckpointManager:
         if meta is None:
             if self._rank == 0:
                 logger.warning(f"The global batch is not compared with {ckpt_dir}: {error}")
-            return
+            return None
         record = meta.get("global_batch")
         if record is None:
-            return
+            return None
         saved = record.get("global_batch_size") if isinstance(record, dict) else None
         if isinstance(saved, bool) or not isinstance(saved, int) or saved <= 0:
             if self._rank == 0:
@@ -3501,13 +3510,13 @@ class CheckpointManager:
                     f"The global batch is not compared with {ckpt_dir}: its "
                     f"{_METADATA_FILE} records global_batch = {record!r}"
                 )
-            return
+            return None
         dp_size = self._dp_info[1] if self._dp_info is not None else self._world_size
         current = expected.get("global_batch_size")
         if current is None:
             current = dp_size * expected["batch_size"] * expected["grad_accum_steps"]
         if saved == current:
-            return
+            return saved
         run = _global_batch_text({**expected, "dp_size": dp_size}, current)
         raise ValueError(
             f"{ckpt_dir} was saved with a global batch of {saved} sequences "
@@ -3684,6 +3693,18 @@ class CheckpointManager:
         state in the checkpoint, as one saved before the first update holds none.
         """
         return self._restored_optimizer
+
+    @property
+    def accepted_global_batch(self) -> int | None:
+        """The global batch, in sequences, that the last ``load()`` compared and accepted.
+
+        It is the one the checkpoint's ``metadata.json`` records, equal to the run's (see
+        ``_check_global_batch``). None before a load, and after a load that compared none: one
+        without ``global_batch_expected``, a weights-only load, and a load of a checkpoint that
+        records no global batch or whose record could not be read. Every rank reads the same
+        value, since every rank decides from rank 0's read of ``metadata.json``.
+        """
+        return self._accepted_global_batch
 
     @property
     def resumed_step(self) -> int | None:
