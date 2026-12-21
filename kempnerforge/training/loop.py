@@ -59,7 +59,12 @@ from kempnerforge.training.freeze import apply_freeze_specs, freeze_meta_at_step
 from kempnerforge.training.grad import maybe_no_sync
 from kempnerforge.training.hooks import HookRunner, NaNStepContext, StepContext
 from kempnerforge.training.optimizer import evaluation_point, module_learning_rates
-from kempnerforge.training.runtime import PipelineBundle, RuntimeContext, pp_group
+from kempnerforge.training.runtime import (
+    PipelineBundle,
+    RuntimeContext,
+    global_batch_record,
+    pp_group,
+)
 
 if TYPE_CHECKING:
     from kempnerforge.model.transformer import Transformer
@@ -739,9 +744,15 @@ def checkpoint_extra(
     step the uninterrupted run stops at; a checkpoint without it resumes at zero.
     ``nan_rollbacks``, the rollbacks the run has made, is saved the same way, so a
     resumed run makes no more than ``train.nan_max_rollbacks`` in all.
+    ``global_batch``, saved when ``train.global_batch_size`` is set, records it with the
+    accumulation the run derived from it (see ``global_batch_record``), which a resume
+    compares with its own global batch (see ``restore_checkpoint``).
     """
     extra: dict = {"phase_idx": phases.next_idx} if phases.phases else {}
     extra["plugins"] = list(config.plugins)
+    global_batch = global_batch_record(config.train)
+    if global_batch is not None:
+        extra["global_batch"] = global_batch
     if documents_seen is not None:
         extra["documents_seen"] = documents_seen
     if consecutive_nans:

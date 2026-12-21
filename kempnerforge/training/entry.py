@@ -490,6 +490,12 @@ def restore_checkpoint(
     from the weights alone, compares the freeze the checkpoint records with its own at the step
     the checkpoint records, for the checkpoint ``load`` settles on (see its
     ``vlm_freeze_expected``).
+
+    A resume keeps the global batch of a checkpoint saved with ``train.global_batch_size``:
+    one whose recorded global batch differs from this run's, in sequences, is refused
+    before any state is read, whether this run sets ``global_batch_size`` or not (see
+    ``CheckpointManager.load``'s ``global_batch_expected``). A ``load_path`` warm start is a
+    new run and is not compared.
     """
     num_stages = config.distributed.pp if config.distributed.pp > 1 else None
     if dist.is_initialized():
@@ -518,6 +524,16 @@ def restore_checkpoint(
     if config.is_vlm and not weights_only:
         assert vlm_cfg is not None
         vlm_freeze_expected = partial(freeze_meta_at_step, config=vlm_cfg)
+    train = config.train
+    global_batch_expected = (
+        {
+            "global_batch_size": train.global_batch_size,
+            "batch_size": train.batch_size,
+            "grad_accum_steps": train.grad_accum_steps,
+        }
+        if resume_path is not None
+        else None
+    )
 
     with _trainable_for_the_run(model, config) as unfrozen_later:
         step, tokens_seen, ckpt_extra_loaded = ckpt_mgr.load(
@@ -529,6 +545,7 @@ def restore_checkpoint(
             fresh_if_unheld=unfrozen_later,
             exact_resume=resume_path is not None,
             plugins_expected=list(config.plugins),
+            global_batch_expected=global_batch_expected,
         )
     if resume_path is not None:
         if ckpt_extra_loaded.get("wandb_run_id"):

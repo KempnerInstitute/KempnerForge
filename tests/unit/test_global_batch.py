@@ -2,7 +2,9 @@
 
 The division and its refusals; the config's own checks; the resolution on a run's mesh, which
 takes the data-parallel size and not the world size, and on which every rank of a gloo group
-agrees; and the training loop, which runs the derived number of micro-steps.
+agrees; the record a checkpoint keeps and the refusal of a resume with another global batch,
+on the size that saved it and after a resize; and the training loop, which runs the derived
+number of micro-steps.
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import MixedPrecisionPolicy
+from torch.distributed.tensor import DTensor
 
 import kempnerforge.training.entry as entry
 import kempnerforge.training.runtime as runtime
@@ -26,18 +30,29 @@ from kempnerforge.config.distributed import DistributedConfig
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import load_config
 from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.training import TrainConfig
+from kempnerforge.distributed.parallel import build_parallel_model
+from kempnerforge.training.data_pipeline import PhaseState
+from kempnerforge.training.entry import build_checkpoint_manager, restore_checkpoint
 from kempnerforge.training.hooks import HookRunner, StepContext, TrainingHook
+from kempnerforge.training.loop import checkpoint_extra
+from kempnerforge.training.optimizer import build_optimizer
 from kempnerforge.training.runtime import (
+    RuntimeContext,
+    global_batch_record,
     resolve_global_batch,
     resolve_grad_accum_steps,
     setup_distributed,
 )
 from tests.gloo_ranks import gloo_group, spawn
-from tests.unit.test_train_entry import FakeShutdownHandler
+from tests.unit.test_checkpoint import _make_mock_mgr, _manager_warnings
+from tests.unit.test_train_entry import FakeResumeManager, FakeShutdownHandler
 
 MODEL = ModelConfig(dim=16, n_layers=1, n_heads=2, vocab_size=32, max_seq_len=16)
+FP32 = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
 SEQ = 8
+RECORD = {"global_batch_size": 256, "dp_size": 4, "batch_size": 4, "grad_accum_steps": 16}
 
 
 def _config(**train: Any) -> JobConfig:
@@ -249,6 +264,260 @@ class TestEveryRankAgrees:
         assert everyone == [expected] * world
 
 
+class TestTheRecordACheckpointKeeps:
+    def test_a_run_with_the_setting_records_the_requested_and_derived_values(self):
+        config = _config(batch_size=4, global_batch_size=256)
+        config.train.grad_accum_steps = 16
+        assert global_batch_record(config.train) == RECORD
+        assert checkpoint_extra(config, 5, PhaseState())["global_batch"] == RECORD
+
+    def test_a_run_without_it_records_nothing(self):
+        assert global_batch_record(TrainConfig()) is None
+        assert "global_batch" not in checkpoint_extra(_config(), 5, PhaseState())
+
+    def test_the_save_writes_it_to_metadata_json(self, tmp_path, monkeypatch):
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.save(step=1, extra={"global_batch": RECORD})
+        metadata = json.loads((tmp_path / "step_1" / "metadata.json").read_text())
+        assert metadata["global_batch"] == RECORD
+
+
+def _expected(global_batch_size: int | None, batch_size: int, grad_accum_steps: int) -> dict:
+    return {
+        "global_batch_size": global_batch_size,
+        "batch_size": batch_size,
+        "grad_accum_steps": grad_accum_steps,
+    }
+
+
+class TestAResumeKeepsTheGlobalBatch:
+    """The manager compares the run's global batch with the checkpoint's record before any state
+    is read; this manager has one data-parallel rank."""
+
+    @staticmethod
+    def _saved(tmp_path, monkeypatch, record: Any = RECORD) -> Path:
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        mgr.save(step=1, extra=None if record is None else {"global_batch": record})
+        return tmp_path / "step_1"
+
+    @pytest.mark.parametrize(
+        ("expected", "current"),
+        [
+            (_expected(512, 4, 128), "train.global_batch_size 512 = data-parallel size 1"),
+            (_expected(None, 4, 16), "train.global_batch_size unset: 64 = data-parallel size 1"),
+        ],
+        ids=["set", "unset"],
+    )
+    def test_another_global_batch_is_refused_before_any_state_is_read(
+        self, tmp_path, monkeypatch, expected, current
+    ):
+        from kempnerforge.checkpoint import manager as mgr_mod
+
+        path = self._saved(tmp_path, monkeypatch)
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        with pytest.raises(ValueError) as refused:
+            mgr.load(path=str(path), global_batch_expected=expected)
+        message = str(refused.value)
+        assert "was saved with a global batch of 256 sequences" in message
+        assert (
+            "train.global_batch_size 256 = data-parallel size 4 x train.batch_size 4 x "
+            "train.grad_accum_steps 16" in message
+        )
+        assert current in message
+        assert "set train.global_batch_size = 256" in message
+        mgr_mod.dcp.FileSystemReader.assert_not_called()
+        mgr_mod.dcp.load.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "expected",
+        [_expected(256, 4, 64), _expected(None, 4, 64)],
+        ids=["set", "unset-with-the-same-product"],
+    )
+    def test_the_same_global_batch_on_another_data_parallel_size_loads(
+        self, tmp_path, monkeypatch, expected
+    ):
+        path = self._saved(tmp_path, monkeypatch)
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        (step, _, extra), warnings = _manager_warnings(
+            lambda: mgr.load(path=str(path), global_batch_expected=expected)
+        )
+        assert step == 1
+        assert extra["global_batch"] == RECORD
+        assert not any("global batch" in w for w in warnings)
+
+    def test_a_checkpoint_without_a_record_is_not_compared(self, tmp_path, monkeypatch):
+        """A checkpoint saved without the setting keeps today's resume on any global batch."""
+        path = self._saved(tmp_path, monkeypatch, record=None)
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        (step, _, _), warnings = _manager_warnings(
+            lambda: mgr.load(path=str(path), global_batch_expected=_expected(512, 4, 128))
+        )
+        assert step == 1
+        assert not any("global batch" in w for w in warnings)
+
+    @pytest.mark.parametrize(
+        ("record", "reason"),
+        [
+            ("unreadable", "cannot read"),
+            ({"global_batch_size": 0}, "records global_batch = {'global_batch_size': 0}"),
+            (256, "records global_batch = 256"),
+        ],
+        ids=["unreadable", "not-positive", "not-a-record"],
+    )
+    def test_a_record_that_cannot_be_read_loads_with_one_warning(
+        self, tmp_path, monkeypatch, record, reason
+    ):
+        path = self._saved(tmp_path, monkeypatch)
+        meta_path = path / "metadata.json"
+        if record == "unreadable":
+            meta_path.write_text("{")
+        else:
+            meta = json.loads(meta_path.read_text())
+            meta_path.write_text(json.dumps({**meta, "global_batch": record}))
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        (step, _, _), warnings = _manager_warnings(
+            lambda: mgr.load(path=str(path), global_batch_expected=_expected(512, 4, 128))
+        )
+        assert step == 1
+        skipped = [w for w in warnings if w.startswith("The global batch is not compared")]
+        assert len(skipped) == 1 and reason in skipped[0]
+
+    def test_a_weights_only_warm_start_is_not_compared(self, tmp_path, monkeypatch):
+        path = self._saved(tmp_path, monkeypatch)
+        mgr = _make_mock_mgr(tmp_path, monkeypatch)
+        step, _, _ = mgr.load(
+            path=str(path),
+            exclude_keys=["optimizer", "train_state"],
+            global_batch_expected=_expected(512, 4, 128),
+        )
+        assert step == 0
+
+    def test_a_resume_passes_the_runs_settings_and_a_warm_start_passes_none(
+        self, tmp_path, monkeypatch
+    ):
+        config = _config(batch_size=4, grad_accum_steps=16, global_batch_size=256)
+        config.checkpoint.dir = str(tmp_path)
+        config.checkpoint.load_path = str(tmp_path / "elsewhere")
+        model = torch.nn.Linear(2, 2)
+        monkeypatch.setattr(entry, "resolve_resume_path", lambda _d, _n=None: tmp_path / "step_7")
+        resume = FakeResumeManager()
+        restore_checkpoint(config, model, None, resume)
+        assert resume.load_kwargs["global_batch_expected"] == _expected(256, 4, 16)
+        monkeypatch.setattr(entry, "resolve_resume_path", lambda _d, _n=None: None)
+        warm = FakeResumeManager()
+        restore_checkpoint(config, model, None, warm)
+        assert warm.load_kwargs["global_batch_expected"] is None
+
+
+RESIZE_STEP = 3
+RESIZE_TOKENS = RESIZE_STEP * 16 * SEQ
+RESIZE_PHASES: list[tuple[str, int, int | None, int]] = [
+    ("save", 2, 16, 1),
+    ("same", 2, 16, 1),
+    ("grown", 4, 16, 1),
+    ("changed", 4, 32, 1),
+    ("unset", 4, None, 2),
+]
+"""Each phase's name, data-parallel size, ``global_batch_size`` and ``grad_accum_steps``."""
+
+
+def _weights(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {
+        name: param.full_tensor() if isinstance(param, DTensor) else param.detach().clone()
+        for name, param in model.named_parameters()
+    }
+
+
+def _phase(rank: int, dp: int, root: str, global_batch_size: int | None, accum: int) -> tuple:
+    """A run on ``dp`` ranks of ``dp_shard``, its accumulation resolved as the setup does."""
+    mesh = init_device_mesh("cpu", (dp,), mesh_dim_names=("dp_shard",))
+    config = JobConfig(
+        model=MODEL,
+        train=TrainConfig(
+            batch_size=2,
+            seq_len=SEQ,
+            grad_accum_steps=accum,
+            global_batch_size=global_batch_size,
+            compile_model=False,
+            compute_precision="fp32",
+        ),
+        optimizer=OptimizerConfig(lr=1e-2, fused=False),
+        checkpoint=CheckpointConfig(dir=f"{root}/ckpt", ignore_rank_state_mismatch=True),
+    )
+    resolve_global_batch(config, mesh)
+    runtime = RuntimeContext(
+        rank=rank, local_rank=rank, world_size=dp, device=torch.device("cpu"), device_mesh=mesh
+    )
+    torch.manual_seed(0)
+    model = build_parallel_model(
+        MODEL, torch.device("cpu"), mesh, mp_policy=FP32, param_dtype=torch.float32
+    )
+    optimizer = build_optimizer(model, config.optimizer)
+    manager = build_checkpoint_manager(config, runtime, model, optimizer, None)
+    return config, model, optimizer, manager
+
+
+def _save_then_resume(rank: int, world: int, port: int, root: str) -> None:
+    """Save on 2 ranks with 16 sequences a step, then resume on 2 and 4 ranks as auto-resume
+    does, each phase in a group of its own; each rank records each phase's outcome."""
+    for name, dp, global_batch_size, accum in RESIZE_PHASES:
+        if rank >= dp:
+            continue
+        with gloo_group(rank, dp, port, name=name):
+            config, model, optimizer, manager = _phase(rank, dp, root, global_batch_size, accum)
+            outcome: dict[str, Any] = {"grad_accum_steps": config.train.grad_accum_steps}
+            if name == "save":
+                ids = torch.randint(0, MODEL.vocab_size, (2, SEQ))
+                model(ids).float().mean().backward()
+                optimizer.step()
+                extra = checkpoint_extra(config, RESIZE_STEP, PhaseState())
+                manager.save(RESIZE_STEP, tokens_seen=RESIZE_TOKENS, extra=extra)
+            else:
+                before = _weights(model)
+                try:
+                    outcome["restored"] = list(restore_checkpoint(config, model, None, manager))
+                except ValueError as error:
+                    outcome["refused"] = str(error)
+                    after = _weights(model)
+                    outcome["untouched"] = all(torch.equal(after[k], v) for k, v in before.items())
+            Path(root, f"{name}.rank{rank}.json").write_text(json.dumps(outcome))
+
+
+class TestAResumeAcrossAResize:
+    @pytest.mark.timeout(240)
+    def test_the_global_batch_is_kept_or_the_resume_is_refused_on_every_rank(self, tmp_path):
+        """Saved with 16 sequences a step on 2 ranks (4 micro-steps of 2), the run resumes on
+        2 ranks, and on 4 ranks with 2 micro-steps derived; 32 sequences on 4 ranks is
+        refused on every rank before any weight is read; and a run without the setting
+        resumes when its own product is 16."""
+        spawn(_save_then_resume, 4, str(tmp_path))
+
+        def outcomes(name: str, dp: int) -> list[dict]:
+            return [json.loads((tmp_path / f"{name}.rank{r}.json").read_text()) for r in range(dp)]
+
+        metadata = json.loads((tmp_path / "ckpt" / "step_3" / "metadata.json").read_text())
+        assert metadata["global_batch"] == {
+            "global_batch_size": 16,
+            "dp_size": 2,
+            "batch_size": 2,
+            "grad_accum_steps": 4,
+        }
+        resumed = {"restored": [RESIZE_STEP, RESIZE_TOKENS]}
+        assert outcomes("save", 2) == [{"grad_accum_steps": 4}] * 2
+        assert outcomes("same", 2) == [{"grad_accum_steps": 4, **resumed}] * 2
+        assert outcomes("grown", 4) == [{"grad_accum_steps": 2, **resumed}] * 4
+        assert outcomes("unset", 4) == [{"grad_accum_steps": 2, **resumed}] * 4
+        changed = outcomes("changed", 4)
+        assert [o["grad_accum_steps"] for o in changed] == [4] * 4
+        assert all(o["untouched"] for o in changed)
+        for outcome in changed:
+            message = outcome["refused"]
+            assert "was saved with a global batch of 16 sequences" in message
+            assert "data-parallel size 2 x train.batch_size 2 x train.grad_accum_steps 4" in message
+            assert "but this run's is 32 sequences" in message
+            assert "data-parallel size 4 x train.batch_size 2 x train.grad_accum_steps 4" in message
+
+
 class _TokenCount(TrainingHook):
     def __init__(self) -> None:
         self.tokens_seen: list[int] = []
@@ -294,9 +563,28 @@ class TestTheTrainingLoopRunsTheDerivedMicroSteps:
         entry.run_training(config, hooks=HookRunner([hook]))
         return config, len(forwards), hook.tokens_seen
 
-    def test_each_step_runs_the_derived_micro_steps(self, tmp_path, monkeypatch):
-        """6 sequences of 2 on one rank take 3 micro-steps a step."""
+    def test_each_step_runs_the_derived_micro_steps_and_a_resume_keeps_the_global_batch(
+        self, tmp_path, monkeypatch
+    ):
+        """6 sequences of 2 on one rank take 3 micro-steps a step; the resume with 6 runs on,
+        and one with 4 is refused."""
         config, forwards, tokens = self._run(tmp_path, monkeypatch, 6, max_steps=2)
         assert config.train.grad_accum_steps == 3
         assert forwards == 2 * 3
         assert tokens == [3 * 2 * SEQ, 2 * 3 * 2 * SEQ]
+        saved = tmp_path / "ckpt" / "step_2"
+        record = {"global_batch_size": 6, "dp_size": 1, "batch_size": 2, "grad_accum_steps": 3}
+        assert json.loads((saved / "metadata.json").read_text())["global_batch"] == record
+        assert torch.load(saved / "train_state.pt", weights_only=False)["global_batch"] == record
+
+        _, forwards, tokens = self._run(tmp_path, monkeypatch, 6, max_steps=3)
+        assert forwards == 3
+        assert tokens == [3 * 3 * 2 * SEQ]
+
+        expected = (
+            r"was saved with a global batch of 6 sequences .* but this run's is 4 sequences "
+            r"\(train.global_batch_size 4 = data-parallel size 1 x train.batch_size 2 x "
+            r"train.grad_accum_steps 2\)"
+        )
+        with pytest.raises(ValueError, match=expected):
+            self._run(tmp_path, monkeypatch, 4, max_steps=4)

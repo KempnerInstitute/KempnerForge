@@ -189,6 +189,24 @@ def resolve_grad_accum_steps(global_batch_size: int, dp_size: int, batch_size: i
     return accum
 
 
+def global_batch_record(train: TrainConfig) -> dict[str, int] | None:
+    """What a checkpoint records of the global batch; None with ``global_batch_size`` unset.
+
+    The requested ``global_batch_size`` and the ``grad_accum_steps`` that
+    ``resolve_global_batch`` derived from it, with ``batch_size`` and the data-parallel size
+    whose product with them is the global batch. A resume compares the record with its own
+    global batch (see ``CheckpointManager.load``'s ``global_batch_expected``).
+    """
+    if train.global_batch_size is None:
+        return None
+    return {
+        "global_batch_size": train.global_batch_size,
+        "dp_size": train.global_batch_size // (train.batch_size * train.grad_accum_steps),
+        "batch_size": train.batch_size,
+        "grad_accum_steps": train.grad_accum_steps,
+    }
+
+
 def resolve_global_batch(config: JobConfig, device_mesh: DeviceMesh | None) -> int | None:
     """Set ``train.grad_accum_steps`` from ``train.global_batch_size`` for this run's mesh.
 

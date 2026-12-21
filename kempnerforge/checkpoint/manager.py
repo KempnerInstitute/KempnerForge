@@ -624,6 +624,20 @@ def _recorded_step(meta: Mapping[str, Any]) -> int | None:
     return step
 
 
+def _global_batch_text(record: Mapping[str, Any], sequences: int) -> str:
+    """A global batch of ``sequences`` as the settings ``record`` gives it with, for an error."""
+    requested = record.get("global_batch_size")
+    lead = (
+        f"train.global_batch_size unset: {sequences}"
+        if requested is None
+        else f"train.global_batch_size {requested}"
+    )
+    return (
+        f"{lead} = data-parallel size {record.get('dp_size')} x train.batch_size "
+        f"{record.get('batch_size')} x train.grad_accum_steps {record.get('grad_accum_steps')}"
+    )
+
+
 def _fresh_optimizer_route(ckpt_dir: Path) -> str:
     """How to continue from ``ckpt_dir`` with a fresh optimizer, as a refusal names it."""
     return (
@@ -2715,8 +2729,9 @@ class CheckpointManager:
 
         ``extra["vlm_freeze"]``, when present, is recorded in ``metadata.json`` as given:
         ``canonical_freeze_meta`` has already sorted and deduplicated it, so the comparison
-        on load does not depend on order. ``extra["plugins"]``, when present, is recorded
-        there too, for ``load`` to compare before reading any state.
+        on load does not depend on order. ``extra["plugins"]`` and ``extra["global_batch"]``,
+        when present, are recorded there too, for ``load`` to compare before reading any
+        state.
 
         ``per_rank`` is the envelope ``save()`` gathered from every rank; omitting it writes
         a legacy train state carrying rank 0's loader/RNG state only.
@@ -2731,7 +2746,7 @@ class CheckpointManager:
         )
         _replace_file(ckpt_dir / _TRAIN_STATE_FILE, partial(torch.save, train_state))
         meta: dict[str, Any] = {"step": step, "tokens_seen": tokens_seen}
-        for key in ("vlm_freeze", "plugins"):
+        for key in ("vlm_freeze", "plugins", "global_batch"):
             if extra is not None and key in extra:
                 meta[key] = extra[key]
         text = self._sidecar_text(meta)
@@ -2825,6 +2840,7 @@ class CheckpointManager:
         warm_start: bool = False,
         exact_resume: bool = False,
         plugins_expected: list[str] | None = None,
+        global_batch_expected: Mapping[str, Any] | None = None,
     ) -> tuple[int, int, dict[str, Any]]:
         """Load a checkpoint and restore all state.
 
@@ -2901,6 +2917,14 @@ class CheckpointManager:
                 checkpoint's ``metadata.json`` records before any state is read (see
                 ``_check_plugins``). Every rank must pass the same value. A weights-only
                 warm start, which reads no train state, is not compared.
+            global_batch_expected: The run's ``train.global_batch_size`` (None when unset),
+                ``batch_size`` and ``grad_accum_steps``, under those names, which a resume
+                passes. The run's global batch, ``global_batch_size`` when it is set and
+                otherwise the product of the other two with the data-parallel size, is
+                compared with the global batch the checkpoint's ``metadata.json`` records
+                before any state is read (see ``_check_global_batch``). Every rank must pass
+                the same value. A weights-only warm start, which reads no train state, is
+                not compared.
 
         Returns:
             Tuple of (step, tokens_seen, extra) where extra contains any
@@ -2914,8 +2938,9 @@ class CheckpointManager:
                 ``"train_state"`` outside ``["optimizer", "train_state"]``, or is that
                 pair with ``exact_resume``, raised before the path is resolved; the
                 checkpoint was saved under another weight-decay scope, LR multipliers or
-                patterns of their modules (see ``__init__``), or with another ``plugins``
-                list (see ``plugins_expected``); or, on an exact resume, its per-rank state
+                patterns of their modules (see ``__init__``), with another ``plugins``
+                list (see ``plugins_expected``), or with another global batch than
+                ``global_batch_expected`` gives; or, on an exact resume, its per-rank state
                 does not fit this run's topology and
                 ``checkpoint.ignore_rank_state_mismatch`` is off (see ``exact_resume``).
                 Also, for a load that reads DCP shards, before any is read: the checkpoint
@@ -3020,6 +3045,10 @@ class CheckpointManager:
             if metadata is None:
                 metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
             self._check_plugins(metadata, ckpt_dir, plugins_expected)
+        if global_batch_expected is not None and load_train_state:
+            if metadata is None:
+                metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
+            self._check_global_batch(metadata, ckpt_dir, global_batch_expected)
 
         load_model = exclude_keys is None or "model" not in exclude_keys
         optimizer_requested = exclude_keys is None or "optimizer" not in exclude_keys
@@ -3435,6 +3464,58 @@ class CheckpointManager:
         raise ValueError(
             f"{message} Set plugins as the checkpoint has them, or, if the plugins that differ "
             "build no part of the model, set checkpoint.ignore_plugins_mismatch = true."
+        )
+
+    def _check_global_batch(
+        self, metadata: _MetadataOutcome, ckpt_dir: Path, expected: Mapping[str, Any]
+    ) -> None:
+        """Refuse a checkpoint saved with another global batch than the run's.
+
+        A run that sets ``train.global_batch_size`` records it in ``metadata.json`` as
+        ``global_batch``, with the accumulation it derived (see ``checkpoint_extra``). The
+        run's global batch is ``expected``'s ``global_batch_size`` when it is set, and
+        otherwise the product of its ``batch_size`` and ``grad_accum_steps`` with the
+        data-parallel size, ``dp_info``'s, or the world size for a manager built without it.
+        ``metadata`` is what ``_broadcast_metadata`` returned on every rank, so every rank
+        raises or goes on together, and rank 0 alone warns. A checkpoint that records no
+        global batch, as one saved without ``train.global_batch_size``, is not compared; one
+        whose ``metadata.json`` cannot be read, or whose record holds no positive
+        ``global_batch_size``, is not compared either, with a warning.
+
+        Raises:
+            ValueError: The global batches differ; the message names both, with the
+                settings that give each.
+        """
+        meta, error = metadata
+        if meta is None:
+            if self._rank == 0:
+                logger.warning(f"The global batch is not compared with {ckpt_dir}: {error}")
+            return
+        record = meta.get("global_batch")
+        if record is None:
+            return
+        saved = record.get("global_batch_size") if isinstance(record, dict) else None
+        if isinstance(saved, bool) or not isinstance(saved, int) or saved <= 0:
+            if self._rank == 0:
+                logger.warning(
+                    f"The global batch is not compared with {ckpt_dir}: its "
+                    f"{_METADATA_FILE} records global_batch = {record!r}"
+                )
+            return
+        dp_size = self._dp_info[1] if self._dp_info is not None else self._world_size
+        current = expected.get("global_batch_size")
+        if current is None:
+            current = dp_size * expected["batch_size"] * expected["grad_accum_steps"]
+        if saved == current:
+            return
+        run = _global_batch_text({**expected, "dp_size": dp_size}, current)
+        raise ValueError(
+            f"{ckpt_dir} was saved with a global batch of {saved} sequences "
+            f"({_global_batch_text(record, saved)}), but this run's is {current} sequences "
+            f"({run}). A resume keeps the global batch: set train.global_batch_size = {saved}, "
+            "and train.grad_accum_steps is derived for this run's data-parallel size. To train "
+            "on with another global batch, start a new run from the checkpoint: set "
+            "checkpoint.load_path to it and checkpoint.dir to a new, empty directory."
         )
 
     def _check_vlm_freeze(
