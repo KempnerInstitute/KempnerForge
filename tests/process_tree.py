@@ -9,6 +9,7 @@ instead, so they need Linux.
 from __future__ import annotations
 
 import contextlib
+import io
 import os
 import signal
 import subprocess
@@ -154,17 +155,27 @@ def end_tree(process: subprocess.Popen) -> str:
     return ""
 
 
+def _text(output: bytes, errors: str) -> str:
+    """Decode ``output`` as ``text=True`` does, with ``errors`` for the bytes that do not decode.
+
+    ``text=True`` decodes with the ``io.TextIOWrapper`` defaults: the locale's encoding, and
+    universal newlines.
+    """
+    return io.TextIOWrapper(io.BytesIO(output), errors=errors).read()
+
+
 def _rest_of_output(process: subprocess.Popen) -> tuple[str, str]:
     """Read the rest of the output of the killed ``process``, for ``EXIT_WAIT_S`` seconds at most.
 
     A process outside the killed tree, such as one orphaned before the kill, can hold the pipes
-    open; the output read by then is returned.
+    open; the output read by then is returned. Bytes that do not decode, such as a character
+    that the kill cut short, are replaced, so that the run still raises its timeout.
     """
     try:
-        return process.communicate(timeout=EXIT_WAIT_S)
+        stdout, stderr = process.communicate(timeout=EXIT_WAIT_S)
     except subprocess.TimeoutExpired as held:
         stdout, stderr = held.output or b"", held.stderr or b""
-        return stdout.decode(errors="replace"), stderr.decode(errors="replace")
+    return _text(stdout, "replace"), _text(stderr, "replace")
 
 
 def run(
@@ -180,10 +191,11 @@ def run(
     else that interrupts the run, such as a test timeout, ends ``cmd`` and every process below
     it with ``end_tree`` before it propagates, with a note naming any process still running
     after the kill. The ``subprocess.TimeoutExpired`` raised on timeout carries the run's output
-    as text, and its first note is an excerpt of that output for the report.
+    as text, any bytes that do not decode replaced, and its first note is an excerpt of that
+    output for the report.
     """
     with subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=cwd
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd
     ) as process:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
@@ -199,4 +211,6 @@ def run(
             if unended := end_tree(process):
                 error.add_note(unended)
             raise
-    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+    return subprocess.CompletedProcess(
+        cmd, process.returncode, _text(stdout, "strict"), _text(stderr, "strict")
+    )

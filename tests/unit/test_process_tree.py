@@ -62,6 +62,18 @@ import time
 threading.Thread(target=time.sleep, args=(60,), daemon=True).start()
 ctypes.CDLL(None).pthread_exit(None)
 """
+PRINTS = """
+import sys
+import time
+from pathlib import Path
+
+for stream in (sys.stdout, sys.stderr):
+    stream.buffer.write(bytes.fromhex(sys.argv[1]))
+    stream.flush()
+if sys.argv[2:]:
+    Path(sys.argv[2]).touch()
+    time.sleep(60)
+"""
 PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -393,6 +405,23 @@ class TestRun:
         assert took < 20
         assert (raised.value.stdout, raised.value.stderr) == ("before\n", "")
 
+    @pytest.mark.parametrize(
+        ("printed", "read"),
+        [(b"caf\xe9\n", "caf\ufffd\n"), (b"caf\xc3", "caf\ufffd")],
+        ids=["not-utf-8", "cut-character"],
+    )
+    def test_a_timeout_raises_whatever_bytes_the_run_printed(
+        self, tmp_path, monkeypatch, printed, read
+    ):
+        """Bytes that do not decode, such as a character the kill cut short, read as U+FFFD."""
+        path = tmp_path / "printed"
+        _time_out_once(monkeypatch, lambda: _wait_for(path))
+        with pytest.raises(subprocess.TimeoutExpired) as raised:
+            process_tree.run([sys.executable, "-c", PRINTS, printed.hex(), str(path)], timeout=1)
+        error = raised.value
+        assert (error.stdout, error.stderr) == (read, read)
+        assert error.__notes__ == [f"Output of the run:\n{read}{read}"]
+
     def test_a_timeout_names_the_processes_the_kill_left_running_and_keeps_the_output(
         self, tmp_path, monkeypatch
     ):
@@ -462,3 +491,11 @@ class TestRun:
         )
         assert result.returncode == 3
         assert (result.stdout, result.stderr) == ("in cwd set\n", "to stderr\n")
+
+    def test_a_run_that_ends_decodes_its_output_as_subprocess_run_does(self):
+        """With universal newlines, and ``UnicodeDecodeError`` for bytes that do not decode."""
+        printed = b"caf\xc3\xa9\r\nx\r".hex()
+        result = process_tree.run([sys.executable, "-c", PRINTS, printed], timeout=60)
+        assert (result.stdout, result.stderr) == ("café\nx\n", "café\nx\n")
+        with pytest.raises(UnicodeDecodeError):
+            process_tree.run([sys.executable, "-c", PRINTS, b"caf\xe9\n".hex()], timeout=60)
