@@ -7,6 +7,8 @@ loader does.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import errno
 import os
 import re
@@ -14,7 +16,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -60,6 +62,7 @@ import time
 threading.Thread(target=time.sleep, args=(60,), daemon=True).start()
 ctypes.CDLL(None).pthread_exit(None)
 """
+PR_SET_CHILD_SUBREAPER = 36
 
 
 class _Interrupt(BaseException):
@@ -134,6 +137,80 @@ def _named(message: str) -> set[int]:
     return {int(pid) for pid in match.group(1).split(", ")}
 
 
+def _reaped(pid: int) -> bool:
+    """Wait until ``pid``, if it is a child of this process, has exited, then reap it.
+
+    Returns whether it was reaped: a process that is not a child, or has not exited within
+    30 s, is not.
+    """
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return True
+        except ChildProcessError:
+            return False
+        time.sleep(0.01)
+    return False
+
+
+@contextlib.contextmanager
+def _adopting_orphans(tree: dict[str, tuple[int, ...]]) -> Iterator[None]:
+    """Make this process the subreaper of the processes orphaned below it, while inside.
+
+    A process of ``tree`` that the test kills then stays a zombie until this process reaps it,
+    where init would reap it at once. At the end, any of them still a zombie is reaped.
+    """
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    assert prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0, os.strerror(ctypes.get_errno())
+    try:
+        yield
+    finally:
+        prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
+        for pid in _below(tree):
+            _reaped(pid)
+
+
+def _listing_fails(monkeypatch: pytest.MonkeyPatch, gone: Callable[[int], bool]) -> None:
+    """Make each listing of ``/proc/<pid>/task`` raise ``ProcessLookupError`` once ``gone(pid)``.
+
+    The kernel's listing fails so when the process is reaped during it. Python lists the
+    directory through ``os.stat``, ``os.scandir`` or ``os.listdir``, by version and call.
+    """
+
+    def failing(listing: Callable) -> Callable:
+        def listed(path=".", *args, **kwargs):
+            match = re.fullmatch(r"/proc/(\d+)/task/?", str(path))
+            if match and gone(int(match.group(1))):
+                raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH), str(path))
+            return listing(path, *args, **kwargs)
+
+        return listed
+
+    for name in ("stat", "scandir", "listdir"):
+        monkeypatch.setattr(os, name, failing(getattr(os, name)))
+
+
+def _reaped_as_listed(
+    monkeypatch: pytest.MonkeyPatch, tree: dict[str, tuple[int, ...]]
+) -> list[int]:
+    """Reap each process below the launcher of ``tree`` during a listing of its threads.
+
+    That listing then fails, as ``_listing_fails`` makes it. ``tree`` is filled in once the
+    tree has started. Returns the PIDs reaped so, in order.
+    """
+    reaped: list[int] = []
+
+    def gone(pid: int) -> bool:
+        if pid in _below(tree) and _reaped(pid):
+            reaped.append(pid)
+            return True
+        return False
+
+    _listing_fails(monkeypatch, gone)
+    return reaped
+
+
 class TestDescendants:
     def test_finds_ranks_in_sessions_of_their_own_and_their_workers(self, tmp_path):
         launcher, tree = _start_tree(tmp_path, start_new_session=True)
@@ -146,6 +223,22 @@ class TestDescendants:
             assert tree[rank][1] == tree[rank][0] == tree[worker][1] != tree["launcher"][1]
         assert launcher.returncode is not None
         assert [name for name, (pid, _) in tree.items() if _running(pid)] == []
+
+    def test_a_process_reaped_as_its_threads_are_listed_has_none_below_it(
+        self, tmp_path, monkeypatch
+    ):
+        """A rank that its parent lists, but whose own listing fails as on Python 3.12.
+
+        Its worker is not reached; a rank that is really reaped has no worker left below it.
+        """
+        launcher, tree = _start_tree(tmp_path, start_new_session=True)
+        try:
+            with monkeypatch.context() as patched:
+                _listing_fails(patched, lambda pid: pid == tree["rank0"][0])
+                below = process_tree.descendants(launcher.pid)
+        finally:
+            process_tree.kill_tree(launcher)
+        assert sorted(below) == sorted(_below(tree) - {tree["worker0"][0]})
 
 
 class TestKillTree:
@@ -240,6 +333,42 @@ class TestRun:
         with pytest.raises(_Interrupt):
             process_tree.run(cmd, timeout=60)
         assert [name for name, (pid, _) in _tree(out).items() if _running(pid)] == []
+
+    def test_a_timeout_raises_when_a_killed_process_is_reaped_as_its_threads_are_listed(
+        self, tmp_path, monkeypatch
+    ):
+        """The wait after the kill counts a process reaped during a listing of it as ended.
+
+        This process adopts the processes the kill orphans, so each stays a zombie until a
+        listing of its threads reaps it and fails, as a listing did now and then on Python 3.12.
+        """
+        cmd, out = _launcher(tmp_path)
+        tree: dict[str, tuple[int, ...]] = {}
+        _time_out_once(monkeypatch, lambda: tree.update(_tree(out)))
+        reaped = _reaped_as_listed(monkeypatch, tree)
+        with _adopting_orphans(tree), pytest.raises(subprocess.TimeoutExpired) as raised:
+            process_tree.run(cmd, timeout=1)
+        assert sorted(reaped) == sorted(_below(tree))
+        assert [name for name, (pid, _) in tree.items() if _running(pid)] == []
+        assert raised.value.__notes__ == ["Output of the run:\nlauncher stdout\nlauncher stderr\n"]
+
+    def test_an_interrupt_propagates_when_a_killed_process_is_reaped_as_its_threads_are_listed(
+        self, tmp_path, monkeypatch
+    ):
+        cmd, out = _launcher(tmp_path)
+        tree: dict[str, tuple[int, ...]] = {}
+
+        def interrupted(self, *args, **kwargs):
+            tree.update(_tree(out))
+            raise _Interrupt
+
+        monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+        reaped = _reaped_as_listed(monkeypatch, tree)
+        with _adopting_orphans(tree), pytest.raises(_Interrupt) as raised:
+            process_tree.run(cmd, timeout=60)
+        assert sorted(reaped) == sorted(_below(tree))
+        assert [name for name, (pid, _) in tree.items() if _running(pid)] == []
+        assert not hasattr(raised.value, "__notes__")
 
     def test_a_timeout_raises_while_a_process_outside_the_tree_holds_the_output(
         self, tmp_path, monkeypatch

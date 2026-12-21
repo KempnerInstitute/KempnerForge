@@ -29,10 +29,24 @@ def _stat(path: Path) -> list[str] | None:
         return None
 
 
+def _tasks(pid: int) -> list[Path]:
+    """The ``/proc`` directories of the threads of ``pid``, or none once ``pid`` is gone.
+
+    A listing that the reaping of ``pid`` interrupts fails with ``ProcessLookupError`` rather
+    than ``FileNotFoundError``, and Python 3.12's ``Path.glob`` lets that error through. Any
+    ``OSError`` counts as ``pid`` being gone here, as it does in ``_stat``.
+    """
+    tasks = Path(f"/proc/{pid}/task")
+    try:
+        return [tasks / tid for tid in os.listdir(tasks)]
+    except OSError:
+        return []
+
+
 def _children(pid: int) -> list[int]:
     """The processes whose parent is ``pid``, read from ``/proc``."""
     found: list[int] = []
-    for task in Path(f"/proc/{pid}/task").glob("*"):
+    for task in _tasks(pid):
         with contextlib.suppress(OSError):
             found += map(int, (task / "children").read_text().split())
     return found
@@ -48,7 +62,7 @@ def descendants(pid: int) -> list[int]:
 
 def _threads_in(pid: int, states: tuple[str, ...]) -> bool:
     """Whether each thread of ``pid`` that ``/proc`` still lists is in one of ``states``."""
-    for task in Path(f"/proc/{pid}/task").glob("*"):
+    for task in _tasks(pid):
         fields = _stat(task / "stat")
         if fields is not None and fields[0] not in states:
             return False
