@@ -38,6 +38,7 @@ from kempnerforge.distributed.utils import (
     data_parallel_groups,
     dp_all_reduce_,
     dp_mean,
+    get_dp_info,
     new_control_group,
 )
 from kempnerforge.metrics.logger import get_logger
@@ -1266,6 +1267,34 @@ def _roll_back(session: TrainingSession, step: int) -> tuple[int, int] | None:
     return resumed, tokens_seen
 
 
+def _check_the_global_batch(session: TrainingSession) -> None:
+    """Refuse a run whose accumulation does not give the ``train.global_batch_size`` it sets.
+
+    ``setup_distributed`` derives ``train.grad_accum_steps`` from it once the mesh exists (see
+    ``resolve_global_batch``). A run assembled without that step would train on another global
+    batch, and its checkpoints would record one it never trained on. Every rank reads the same
+    config and mesh, so every rank raises or none does.
+
+    Raises:
+        ValueError: ``global_batch_size`` is set and is not the data-parallel size times
+            ``batch_size`` times ``grad_accum_steps``.
+    """
+    tc = session.config.train
+    if tc.global_batch_size is None:
+        return
+    _, dp_size = get_dp_info(session.runtime.device_mesh)
+    trained = dp_size * tc.batch_size * tc.grad_accum_steps
+    if trained != tc.global_batch_size:
+        raise ValueError(
+            f"train.global_batch_size = {tc.global_batch_size}, but this run trains on "
+            f"{trained} sequences per step (data-parallel size {dp_size} x train.batch_size "
+            f"{tc.batch_size} x train.grad_accum_steps {tc.grad_accum_steps}): its "
+            "grad_accum_steps was not derived from the global batch. Call "
+            "kempnerforge.training.runtime.resolve_global_batch(config, device_mesh) once the "
+            "device mesh exists and before any build phase, as setup_distributed does."
+        )
+
+
 def run_training_loop(
     session: TrainingSession, *, step: int = 0, tokens_seen: int = 0
 ) -> tuple[int, int]:
@@ -1311,7 +1340,10 @@ def run_training_loop(
     exists on every rank or on none, pipeline stages included, so every rank
     raises together. Next it raises ``ValueError`` when a rollback could cut
     the learning rate through a scheduler without ``base_lrs`` (see
-    ``_check_the_cut_applies``), which every rank builds alike.
+    ``_check_the_cut_applies``), which every rank builds alike, and when
+    ``train.global_batch_size`` is set but the accumulation does not give it, as
+    in a run assembled without ``setup_distributed`` (see
+    ``_check_the_global_batch``).
 
     A run that starts at step 0 inside a ``dyn_ckpt_window`` that starts at 0
     saves step 0 before its first step, unless ``session.checkpointer``
@@ -1342,6 +1374,7 @@ def run_training_loop(
             "manager after load() and before the loader's first batch, as run_training does."
         )
     _check_the_cut_applies(session)
+    _check_the_global_batch(session)
 
     logger.info(
         f"Starting training: step={step}, max_steps={tc.max_steps}, "

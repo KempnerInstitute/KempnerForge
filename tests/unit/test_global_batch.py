@@ -36,7 +36,7 @@ from kempnerforge.distributed.parallel import build_parallel_model
 from kempnerforge.training.data_pipeline import PhaseState
 from kempnerforge.training.entry import build_checkpoint_manager, restore_checkpoint
 from kempnerforge.training.hooks import HookRunner, StepContext, TrainingHook
-from kempnerforge.training.loop import checkpoint_extra
+from kempnerforge.training.loop import checkpoint_extra, run_training_loop
 from kempnerforge.training.optimizer import build_optimizer
 from kempnerforge.training.runtime import (
     RuntimeContext,
@@ -47,7 +47,12 @@ from kempnerforge.training.runtime import (
 )
 from tests.gloo_ranks import gloo_group, spawn
 from tests.unit.test_checkpoint import _make_mock_mgr, _manager_warnings
-from tests.unit.test_train_entry import FakeResumeManager, FakeShutdownHandler
+from tests.unit.test_train_entry import (
+    FakeResumeManager,
+    FakeShutdownHandler,
+    make_config,
+    make_session,
+)
 
 MODEL = ModelConfig(dim=16, n_layers=1, n_heads=2, vocab_size=32, max_seq_len=16)
 FP32 = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
@@ -542,6 +547,31 @@ class TestAResumeAcrossAResize:
             assert "data-parallel size 2 x train.batch_size 2 x train.grad_accum_steps 4" in message
             assert "but this run's is 32 sequences" in message
             assert "data-parallel size 4 x train.batch_size 2 x train.grad_accum_steps 4" in message
+
+
+class TestTheLoopChecksTheResolution:
+    @pytest.mark.parametrize(
+        ("grad_accum_steps", "refused"), [(1, True), (3, False)], ids=["skipped", "resolved"]
+    )
+    def test_a_run_whose_accumulation_does_not_give_its_global_batch_is_refused(
+        self, grad_accum_steps, refused
+    ):
+        """A run assembled without ``setup_distributed`` keeps the configured accumulation;
+        the loop refuses it before the first step instead of training, and recording, 6
+        sequences a step while it trains on 2."""
+        config = make_config(global_batch_size=6, grad_accum_steps=grad_accum_steps)
+        session = make_session(config)
+        if not refused:
+            assert run_training_loop(session)[0] == config.train.max_steps
+            return
+        expected = (
+            r"train.global_batch_size = 6, but this run trains on 2 sequences per step "
+            r"\(data-parallel size 1 x train.batch_size 2 x train.grad_accum_steps 1\).*"
+            r"resolve_global_batch"
+        )
+        with pytest.raises(ValueError, match=expected):
+            run_training_loop(session)
+        assert session.checkpointer.saves == []
 
 
 class _TokenCount(TrainingHook):
