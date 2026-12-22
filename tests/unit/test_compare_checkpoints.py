@@ -1,0 +1,498 @@
+"""``scripts/compare_checkpoints.py`` and ``kempnerforge.checkpoint.compare``.
+
+Checkpoints written in this process: two saves of one state match; a changed element is
+reported with its key and largest absolute difference; an optimizer entry, a tensor in one
+checkpoint only, a shape and a dtype; tolerances; the train state and ``metadata.json``
+compared without the fields that describe the layout; the exit codes, ``--json`` and digests.
+On gloo, the same state saved on 2 and on 4 ranks compares equal, and one changed element of
+a model tensor or of an optimizer moment, or a changed step, is reported with exit 1.
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import io
+import json
+import subprocess
+import sys
+import warnings
+from collections.abc import Callable
+from contextlib import redirect_stdout
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed.checkpoint as dcp
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import MixedPrecisionPolicy
+from torch.utils.data import TensorDataset
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+
+from compare_checkpoints import main
+
+from kempnerforge.checkpoint.compare import (
+    CheckpointCompareError,
+    compare_checkpoints,
+    tensor_difference,
+)
+from kempnerforge.config.checkpoint import CheckpointConfig
+from kempnerforge.config.data import DataConfig
+from kempnerforge.config.job import JobConfig
+from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.optimizer import OptimizerConfig
+from kempnerforge.config.training import TrainConfig
+from kempnerforge.data.dataloader import StatefulDataLoader
+from kempnerforge.data.sampler import DistributedSampler
+from kempnerforge.distributed.parallel import build_parallel_model
+from kempnerforge.training.data_pipeline import PhaseState
+from kempnerforge.training.entry import build_checkpoint_manager
+from kempnerforge.training.loop import checkpoint_extra
+from kempnerforge.training.optimizer import build_optimizer
+from kempnerforge.training.runtime import RuntimeContext, resolve_global_batch
+from kempnerforge.training.scheduler import build_scheduler
+from tests.gloo_ranks import gloo_group, spawn
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "compare_checkpoints.py"
+Change = Callable[[dict, dict, dict, dict], None]
+RECORD = {"global_batch_size": 8, "dp_size": 2, "batch_size": 2, "grad_accum_steps": 2}
+
+
+def _state() -> tuple[dict, dict, dict, dict]:
+    """The model, optimizer state, train state and metadata of one small checkpoint."""
+    generator = torch.Generator().manual_seed(0)
+    weight = torch.randn(4, 8, generator=generator)
+    weight[1, 2] = 1.0
+    model = {"w": weight, "b": torch.randn(8, generator=generator)}
+    optimizer = {
+        "state": {
+            "w": {"exp_avg": torch.randn(4, 8, generator=generator), "step": torch.tensor(3.0)}
+        },
+        "param_groups": [{"lr": 0.01, "betas": (0.9, 0.95), "params": ["w", "b"]}],
+    }
+    train_state = {
+        "step": 3,
+        "tokens_seen": 96,
+        "scheduler": {"base_lrs": [0.01], "last_epoch": 3, "_last_lr": [0.005]},
+        "dataloader": {
+            "epoch": 0,
+            "batch_size": 2,
+            "dataset_length": 40,
+            "sampler": {"epoch": 0, "seed": 0, "num_replicas": 2, "rank": 0},
+            "global_position": 24,
+            "batches_yielded": 6,
+            "base_seed_rng_state": None,
+        },
+        "rng": {"torch_cpu": torch.random.get_rng_state()},
+        "plugins": [],
+        "global_batch": dict(RECORD),
+    }
+    metadata = {"step": 3, "tokens_seen": 96, "plugins": [], "global_batch": dict(RECORD)}
+    return model, optimizer, train_state, metadata
+
+
+def _checkpoint(path: Path, change: Change | None = None, *, train_state: bool = True) -> Path:
+    """Write ``_state()``, changed by ``change``, as a checkpoint step directory in one process."""
+    model, optimizer, state, metadata = copy.deepcopy(_state())
+    if change is not None:
+        change(model, optimizer, state, metadata)
+    path.mkdir(parents=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        dcp.save({"model": model, "optimizer": optimizer}, checkpoint_id=str(path), no_dist=True)
+    if train_state:
+        torch.save(state, path / "train_state.pt")
+    (path / "metadata.json").write_text(json.dumps(metadata))
+    return path
+
+
+def _run(*argv: str) -> tuple[int, str]:
+    """``main`` on ``argv``: its exit code, an argument error's included, and what it printed."""
+    out = io.StringIO()
+    with redirect_stdout(out):
+        try:
+            code = main(list(argv))
+        except SystemExit as exit_:
+            code = exit_.code
+    return int(code or 0), out.getvalue()
+
+
+def _keys(result) -> list[str]:
+    return [difference["key"] for difference in result.differences]
+
+
+class TestOneProcess:
+    def test_two_saves_of_one_state_match(self, tmp_path):
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b")
+        result = compare_checkpoints(a, b)
+        assert result.match
+        assert result.differences == []
+        assert result.compared == {
+            "model": 2,
+            "optimizer": 5,
+            "other": 0,
+            "train_state": 12,
+            "metadata": 4,
+        }
+        code, out = _run(str(a), str(b))
+        assert code == 0
+        assert out.splitlines()[-1] == "The checkpoints match."
+
+    def test_a_changed_element_is_reported_with_its_key_and_largest_difference(self, tmp_path):
+        def change(model, *_):
+            model["w"][1, 2] = 1.5
+
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
+        result = compare_checkpoints(a, b)
+        assert result.differences == [
+            {"key": "model.w", "kind": "value", "numel": 32, "differing": 1, "max_abs_diff": 0.5}
+        ]
+        code, out = _run(str(a), str(b))
+        assert code == 1
+        assert "model.w: 1 of 32 values differ, largest absolute difference 0.5" in out
+        assert out.splitlines()[-2:] == [
+            "Compared 2 model tensors, 5 optimizer entries, 0 other entries, 12 train state "
+            "fields and 4 metadata.json fields: 1 differ, 0 only in A, 0 only in B.",
+            "The checkpoints differ.",
+        ]
+
+    def test_an_optimizer_moment_and_a_param_group_setting_are_compared(self, tmp_path):
+        def change(_model, optimizer, *_):
+            optimizer["state"]["w"]["exp_avg"][0, 0] += 2.0
+            optimizer["param_groups"][0]["lr"] = 0.02
+
+        result = compare_checkpoints(
+            _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
+        )
+        assert _keys(result) == ["optimizer.param_groups.0.lr", "optimizer.state.w.exp_avg"]
+        assert result.differences[0] == {
+            "key": "optimizer.param_groups.0.lr",
+            "kind": "value",
+            "a": 0.01,
+            "b": 0.02,
+        }
+        assert result.differences[1]["differing"] == 1
+
+    def test_a_tensor_in_one_checkpoint_only_is_reported(self, tmp_path):
+        def extra(model, *_):
+            model["extra"] = torch.zeros(3)
+
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", extra)
+        result = compare_checkpoints(a, b)
+        assert result.differences == [
+            {"key": "model.extra", "kind": "only_in_b", "what": "float32 [3]"}
+        ]
+        assert compare_checkpoints(b, a).differences[0]["kind"] == "only_in_a"
+        code, out = _run(str(a), str(b))
+        assert code == 1
+        assert "model.extra: only in B (float32 [3])" in out
+        assert "0 differ, 0 only in A, 1 only in B." in out
+
+    def test_a_shape_or_dtype_that_differs_is_reported_without_the_values(self, tmp_path):
+        def change(model, *_):
+            model["b"] = torch.zeros(9)
+            model["w"] = model["w"].double()
+
+        result = compare_checkpoints(
+            _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
+        )
+        assert result.differences == [
+            {"key": "model.b", "kind": "shape", "a": [8], "b": [9]},
+            {"key": "model.w", "kind": "dtype", "a": "float32", "b": "float64"},
+        ]
+
+    def test_a_missing_train_state_is_reported(self, tmp_path):
+        a = _checkpoint(tmp_path / "a")
+        b = _checkpoint(tmp_path / "b", train_state=False)
+        assert compare_checkpoints(a, b).differences == [
+            {"key": "train_state.pt", "kind": "only_in_a"}
+        ]
+
+
+class TestTolerances:
+    def test_bitwise_by_default_and_within_a_tolerance_when_given(self):
+        x = torch.tensor([1.0, 2.0, 0.0])
+        y = torch.tensor([1.0, 2.0 + 2**-20, -0.0])
+        assert tensor_difference(x, y) == {"numel": 3, "differing": 2, "max_abs_diff": 2**-20}
+        assert tensor_difference(x, y, atol=1e-5) is None
+        assert tensor_difference(x, y, rtol=1e-5) is None
+        assert tensor_difference(x, y, rtol=1e-9)["differing"] == 1
+
+    def test_nan_matches_nan_and_differs_from_a_number(self):
+        nan = torch.tensor([float("nan"), 1.0])
+        assert tensor_difference(nan, nan.clone()) is None
+        assert tensor_difference(nan, torch.tensor([0.0, 1.0])) == {
+            "numel": 2,
+            "differing": 1,
+            "max_abs_diff": float("inf"),
+        }
+
+    def test_a_tolerance_applies_to_the_checkpoints_tensors(self, tmp_path):
+        def nudge(model, *_):
+            model["w"][1, 2] = 1.0 + 1e-6
+
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", nudge)
+        assert _run(str(a), str(b))[0] == 1
+        assert _run(str(a), str(b), "--atol", "1e-5")[0] == 0
+        assert _run(str(a), str(b), "--rtol", "1e-5")[0] == 0
+
+
+class TestTheTrainStateAndMetadata:
+    def test_the_fields_that_describe_the_layout_are_listed_and_not_compared(self, tmp_path):
+        """A resume on 4 ranks of 2 sequences saves another replica count, batch count, RNG
+        state and global batch layout, at the same position of the same global batch."""
+
+        def four_ranks(_model, _optimizer, state, metadata):
+            state["dataloader"]["sampler"].update(num_replicas=4)
+            state["dataloader"]["batches_yielded"] = 3
+            state["rng"] = {"torch_cpu": torch.zeros(5, dtype=torch.uint8)}
+            layout = {"dp_size": 4, "grad_accum_steps": 1}
+            state["global_batch"].update(layout)
+            metadata["global_batch"].update(layout)
+            metadata["tracking"] = [{"backend": "tensorboard", "log_dir": "tb_logs"}]
+
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", four_ranks)
+        result = compare_checkpoints(a, b)
+        assert result.match
+        differ = [entry["key"] for entry in result.not_compared if entry["differs"]]
+        assert differ == [
+            "train_state.dataloader.batches_yielded",
+            "train_state.dataloader.sampler.num_replicas",
+            "train_state.global_batch.dp_size",
+            "train_state.global_batch.grad_accum_steps",
+            "train_state.rng",
+            "metadata.global_batch.dp_size",
+            "metadata.global_batch.grad_accum_steps",
+            "metadata.tracking",
+        ]
+        code, out = _run(str(a), str(b))
+        assert code == 0
+        assert "Not compared, as they describe the layout or the saving run, and differ:" in out
+
+    def test_the_data_position_step_and_global_batch_are_compared(self, tmp_path):
+        def change(_model, _optimizer, state, metadata):
+            state["dataloader"]["global_position"] = 26
+            state["step"] = metadata["step"] = 4
+            state["global_batch"]["global_batch_size"] = 16
+
+        result = compare_checkpoints(
+            _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
+        )
+        assert _keys(result) == [
+            "train_state.dataloader.global_position",
+            "train_state.global_batch.global_batch_size",
+            "train_state.step",
+            "metadata.step",
+        ]
+        assert result.differences[0] == {
+            "key": "train_state.dataloader.global_position",
+            "kind": "value",
+            "a": 24,
+            "b": 26,
+        }
+
+
+class TestTheScript:
+    def test_json_holds_the_verdict_the_counts_and_each_difference(self, tmp_path):
+        def change(model, *_):
+            model["w"][1, 2] = 1.5
+
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
+        code, out = _run(str(a), str(b), "--json")
+        report = json.loads(out)
+        assert code == 1
+        assert report["match"] is False
+        assert (report["a"], report["b"]) == (str(a.resolve()), str(b.resolve()))
+        assert report["compared"]["model"] == 2
+        assert report["differences"] == [
+            {"key": "model.w", "kind": "value", "numel": 32, "differing": 1, "max_abs_diff": 0.5}
+        ]
+        assert json.loads(_run(str(a), str(a), "--json")[1])["match"] is True
+
+    def test_the_script_exits_0_when_they_match_and_1_when_they_differ(self, tmp_path):
+        def change(_model, _optimizer, state, _metadata):
+            state["tokens_seen"] = 97
+
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
+        for other, code in ((a, 0), (b, 1)):
+            done = subprocess.run(
+                [sys.executable, str(SCRIPT), str(a), str(other)], capture_output=True, text=True
+            )
+            assert done.returncode == code, done.stderr
+        assert "train_state.tokens_seen: 96 in A, 97 in B" in done.stdout
+
+    @pytest.mark.parametrize(
+        ("argv", "message"),
+        [
+            (("{missing}", "{a}"), "does not exist"),
+            (("{empty}", "{a}"), "holds no DCP index"),
+            (("{text}", "{a}"), "is neither a checkpoint step directory nor a digest"),
+            (("{a}",), "give two checkpoints to compare, or one with --digest"),
+            (("--digest", "{a}", "{a}"), "--digest takes one checkpoint and no tolerance"),
+            (("{a}", "{a}", "--atol", "-1"), "atol must be a number >= 0, got -1.0"),
+            (("{a}", "{a}", "--rtol", "x"), "argument --rtol: invalid float value"),
+        ],
+        ids=[
+            "missing",
+            "not-a-checkpoint",
+            "not-a-digest",
+            "one-path",
+            "digest-and-b",
+            "negative",
+            "not-a-number",
+        ],
+    )
+    def test_a_usage_error_exits_2(self, tmp_path, capsys, argv, message):
+        a = _checkpoint(tmp_path / "a")
+        (tmp_path / "empty").mkdir()
+        (tmp_path / "text").write_text("not JSON")
+        paths = {"a": a, "missing": tmp_path / "missing", "empty": tmp_path / "empty"}
+        paths["text"] = tmp_path / "text"
+        code, _ = _run(*(arg.format(**paths) for arg in argv))
+        assert code == 2
+        assert message in capsys.readouterr().err
+
+    def test_a_digest_recorded_once_compares_with_the_checkpoint_later(self, tmp_path, capsys):
+        def change(model, *_):
+            model["w"][1, 2] = 1.5
+
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
+        code, out = _run("--digest", str(a))
+        assert code == 0
+        digest = tmp_path / "a_digest.json"
+        digest.write_text(out)
+        assert json.loads(out)["entries"]["model.w"]["dtype"] == "float32"
+        assert _run(str(digest), str(a))[0] == 0
+        assert _run(str(digest), str(digest))[0] == 0
+        assert _run(str(a), str(digest))[0] == 0
+        code, out = _run(str(digest), str(b), "--json")
+        assert code == 1
+        assert [(d["key"], d["kind"]) for d in json.loads(out)["differences"]] == [
+            ("model.w", "digest")
+        ]
+        assert _run(str(digest), str(b), "--atol", "1")[0] == 2
+        assert "a digest does not hold" in capsys.readouterr().err
+        with pytest.raises(CheckpointCompareError, match="a digest does not hold"):
+            compare_checkpoints(digest, b, rtol=0.1)
+
+
+MODEL = ModelConfig(dim=16, n_layers=1, n_heads=2, vocab_size=32, max_seq_len=16)
+FP32 = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
+EMBEDDING = "token_embedding.embedding.weight"
+SAVES = ("same", "model", "moment", "stepped")
+
+
+def _build(rank: int, dp: int, root: str, seed: int) -> tuple:
+    """A tiny FSDP2 model of ``dp`` ranks with its optimizer, scheduler and loader, its
+    accumulation derived from 8 sequences a step."""
+    mesh = init_device_mesh("cpu", (dp,), mesh_dim_names=("dp_shard",))
+    config = JobConfig(
+        model=MODEL,
+        train=TrainConfig(
+            batch_size=2,
+            seq_len=8,
+            global_batch_size=8,
+            compile_model=False,
+            compute_precision="fp32",
+        ),
+        optimizer=OptimizerConfig(lr=1e-2, fused=False),
+        checkpoint=CheckpointConfig(dir=f"{root}/a", ignore_rank_state_mismatch=True),
+    )
+    resolve_global_batch(config, mesh)
+    runtime = RuntimeContext(rank, rank, dp, torch.device("cpu"), mesh)
+    torch.manual_seed(seed)
+    model = build_parallel_model(
+        MODEL, torch.device("cpu"), mesh, mp_policy=FP32, param_dtype=torch.float32
+    )
+    optimizer = build_optimizer(model, config.optimizer)
+    scheduler = build_scheduler(optimizer, config.scheduler, max_steps=10)
+    dataset = TensorDataset(torch.arange(40))
+    sampler = DistributedSampler(dataset, num_replicas=dp, rank=rank, seed=0)
+    loader = StatefulDataLoader(
+        dataset, batch_size=2, sampler=sampler, config=DataConfig(num_workers=0, pin_memory=False)
+    )
+    return config, runtime, model, optimizer, scheduler, loader
+
+
+def _manager(config: JobConfig, runtime, model, optimizer, directory: str):
+    checkpoint = dataclasses.replace(config.checkpoint, dir=directory)
+    return build_checkpoint_manager(
+        dataclasses.replace(config, checkpoint=checkpoint), runtime, model, optimizer, None
+    )
+
+
+def _save_on_two_then_four(rank: int, world: int, port: int, root: str) -> None:
+    """Train one step on 2 ranks and save it; load it on 4 ranks and save it again as it is,
+    with one element of the embedding or of its first moment changed, and as step 2."""
+    if rank < 2:
+        with gloo_group(rank, 2, port, name="two"):
+            config, runtime, model, optimizer, scheduler, loader = _build(rank, 2, root, seed=0)
+            next(iter(loader))
+            ids = torch.randint(0, MODEL.vocab_size, (2, 8))
+            model(ids).float().mean().backward()
+            optimizer.step()
+            scheduler.step()
+            manager = _manager(config, runtime, model, optimizer, f"{root}/a")
+            extra = checkpoint_extra(config, 1, PhaseState())
+            manager.save(1, tokens_seen=64, scheduler=scheduler, dataloader=loader, extra=extra)
+            manager.wait()
+    with gloo_group(rank, 4, port, name="four"):
+        config, runtime, model, optimizer, scheduler, loader = _build(rank, 4, root, seed=1)
+        loading = _manager(config, runtime, model, optimizer, f"{root}/a")
+        step, tokens_seen, _ = loading.load(
+            path=f"{root}/a/step_1", scheduler=scheduler, exact_resume=True
+        )
+        loading.apply_dataloader_state(loader)
+        weight = dict(model.named_parameters())[EMBEDDING]
+        moment = optimizer.state[weight]["exp_avg"]
+        for name in SAVES:
+            changed = {"model": weight, "moment": moment}.get(name)
+            kept = None
+            if changed is not None and rank == 0:
+                with torch.no_grad():
+                    local = changed.to_local()
+                    kept = local[0, 0].clone()
+                    local[0, 0] = kept + 1.0
+            saved_step = 2 if name == "stepped" else step
+            manager = _manager(config, runtime, model, optimizer, f"{root}/{name}")
+            extra = checkpoint_extra(config, saved_step, PhaseState())
+            manager.save(
+                saved_step,
+                tokens_seen=tokens_seen,
+                scheduler=scheduler,
+                dataloader=loader,
+                extra=extra,
+            )
+            manager.wait()
+            if changed is not None and kept is not None:
+                with torch.no_grad():
+                    changed.to_local()[0, 0] = kept
+
+
+class TestAcrossRanks:
+    @pytest.mark.timeout(240)
+    def test_one_state_saved_on_two_and_four_ranks_compares_equal_and_a_change_is_reported(
+        self, tmp_path
+    ):
+        spawn(_save_on_two_then_four, 4, str(tmp_path))
+        saved = tmp_path / "a" / "step_1"
+        same = compare_checkpoints(saved, tmp_path / "same" / "step_1")
+        assert same.match, same.report()
+        assert same.compared["model"] == 12
+        assert same.compared["optimizer"] > 12
+        differ = {entry["key"] for entry in same.not_compared if entry["differs"]}
+        assert {"train_state.dataloader.sampler.num_replicas", "train_state.per_rank"} <= differ
+        assert "metadata.global_batch.dp_size" in differ
+        assert _run(str(saved), str(tmp_path / "same" / "step_1"))[0] == 0
+
+        model = compare_checkpoints(saved, tmp_path / "model" / "step_1")
+        assert _keys(model) == [f"model.{EMBEDDING}"]
+        assert model.differences[0]["differing"] == 1
+        assert model.differences[0]["max_abs_diff"] == pytest.approx(1.0, abs=1e-5)
+        moment = compare_checkpoints(saved, tmp_path / "moment" / "step_1")
+        assert _keys(moment) == [f"optimizer.state.{EMBEDDING}.exp_avg"]
+        stepped = compare_checkpoints(saved, tmp_path / "stepped" / "step_2")
+        assert _keys(stepped) == ["train_state.step", "metadata.step"]
+        for name, step in (("model", 1), ("moment", 1), ("stepped", 2)):
+            assert _run(str(saved), str(tmp_path / name / f"step_{step}"))[0] == 1
