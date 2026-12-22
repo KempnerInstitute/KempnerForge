@@ -3,8 +3,8 @@
 Checkpoints written in this process: two saves of one state match; a changed element is
 reported with its key and largest absolute difference; an optimizer entry, a tensor in one
 checkpoint only, a shape and a dtype; tolerances; the train state and ``metadata.json``
-compared without the fields that describe the layout or the saving run; the exit codes,
-``--json`` and digests.
+compared without the fields that describe the layout or the saving run, and a streamed
+dataset's position rank by rank; the exit codes, ``--json`` and digests.
 On gloo, the same state saved on 2 and on 4 ranks compares equal, and one changed element of
 a model tensor or of an optimizer moment, or a changed step, is reported with exit 1.
 """
@@ -38,6 +38,7 @@ from kempnerforge.checkpoint.compare import (
     compare_checkpoints,
     tensor_difference,
 )
+from kempnerforge.checkpoint.state import PER_RANK_KEY, build_per_rank_envelope
 from kempnerforge.config.checkpoint import CheckpointConfig
 from kempnerforge.config.data import DataConfig
 from kempnerforge.config.job import JobConfig
@@ -68,13 +69,18 @@ def _state() -> tuple[dict, dict, dict, dict]:
     model = {"w": weight, "b": torch.randn(8, generator=generator)}
     optimizer = {
         "state": {
-            "w": {"exp_avg": torch.randn(4, 8, generator=generator), "step": torch.tensor(3.0)}
+            "w": {
+                "exp_avg": torch.randn(4, 8, generator=generator),
+                "exp_avg_sq": torch.rand(4, 8, generator=generator),
+                "step": torch.tensor(3.0),
+            }
         },
         "param_groups": [{"lr": 0.01, "betas": (0.9, 0.95), "params": ["w", "b"]}],
     }
     train_state = {
         "step": 3,
         "tokens_seen": 96,
+        "phase_idx": 0,
         "scheduler": {"base_lrs": [0.01], "last_epoch": 3, "_last_lr": [0.005]},
         "dataloader": {
             "epoch": 0,
@@ -108,6 +114,36 @@ def _checkpoint(path: Path, change: Change | None = None, *, train_state: bool =
     return path
 
 
+def _streamed(counts: tuple[int, int]) -> Change:
+    """A change to a streamed dataset's position on 2 data-parallel ranks, rank ``r`` having
+    drawn ``counts[r]`` batches, saved as the training entry saves a ``StreamingDataLoader``:
+    rank 0's state as ``dataloader``, every rank's in the per-rank envelope."""
+
+    def change(_model, _optimizer, state, _metadata):
+        stream = {"source": {"name": "web"}, "data_parallel_size": 2, "seed": 0, "batch_size": 2}
+        loaders = [
+            {
+                "epoch": 0,
+                "batches_yielded": count,
+                "stream": stream,
+                "data_parallel_rank": rank,
+                "base_seed_rng_state": None,
+            }
+            for rank, count in enumerate(counts)
+        ]
+        state["dataloader"] = loaders[0]
+        state[PER_RANK_KEY] = build_per_rank_envelope(
+            {
+                rank: {"rng": state["rng"], "dataloader": loader}
+                for rank, loader in enumerate(loaders)
+            },
+            world_size=2,
+            data_parallel={0: (0, 2), 1: (1, 2)},
+        )
+
+    return change
+
+
 def _run(*argv: str) -> tuple[int, str]:
     """``main`` on ``argv``: its exit code, an argument error's included, and what it printed."""
     out = io.StringIO()
@@ -131,9 +167,9 @@ class TestOneProcess:
         assert result.differences == []
         assert result.compared == {
             "model": 2,
-            "optimizer": 5,
+            "optimizer": 6,
             "other": 0,
-            "train_state": 12,
+            "train_state": 13,
             "metadata": 4,
         }
         code, out = _run(str(a), str(b))
@@ -153,27 +189,35 @@ class TestOneProcess:
         assert code == 1
         assert "model.w: 1 of 32 values differ, largest absolute difference 0.5" in out
         assert out.splitlines()[-2:] == [
-            "Compared 2 model tensors, 5 optimizer entries, 0 other entries, 12 train state "
+            "Compared 2 model tensors, 6 optimizer entries, 0 other entries, 13 train state "
             "fields and 4 metadata.json fields: 1 differ, 0 only in A, 0 only in B.",
             "The checkpoints differ.",
         ]
 
     def test_an_optimizer_moment_and_a_param_group_setting_are_compared(self, tmp_path):
+        """Each of Adam's two moments, and a param group's learning rate."""
+
         def change(_model, optimizer, *_):
             optimizer["state"]["w"]["exp_avg"][0, 0] += 2.0
+            optimizer["state"]["w"]["exp_avg_sq"][1, 3] += 0.5
             optimizer["param_groups"][0]["lr"] = 0.02
 
         result = compare_checkpoints(
             _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
         )
-        assert _keys(result) == ["optimizer.param_groups.0.lr", "optimizer.state.w.exp_avg"]
+        assert _keys(result) == [
+            "optimizer.param_groups.0.lr",
+            "optimizer.state.w.exp_avg",
+            "optimizer.state.w.exp_avg_sq",
+        ]
         assert result.differences[0] == {
             "key": "optimizer.param_groups.0.lr",
             "kind": "value",
             "a": 0.01,
             "b": 0.02,
         }
-        assert result.differences[1]["differing"] == 1
+        assert [d["differing"] for d in result.differences[1:]] == [1, 1]
+        assert result.differences[2]["max_abs_diff"] == pytest.approx(0.5)
 
     def test_a_tensor_in_one_checkpoint_only_is_reported(self, tmp_path):
         def extra(model, *_):
@@ -277,10 +321,13 @@ class TestTheTrainStateAndMetadata:
         assert "Not compared, as they describe the layout or the saving run, and differ:" in out
 
     def test_the_data_position_step_and_global_batch_are_compared(self, tmp_path):
+        """And the run's other records, such as the data phase it is in."""
+
         def change(_model, _optimizer, state, metadata):
             state["dataloader"]["global_position"] = 26
             state["step"] = metadata["step"] = 4
             state["global_batch"]["global_batch_size"] = 16
+            state["phase_idx"] = 1
 
         result = compare_checkpoints(
             _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
@@ -288,6 +335,7 @@ class TestTheTrainStateAndMetadata:
         assert _keys(result) == [
             "train_state.dataloader.global_position",
             "train_state.global_batch.global_batch_size",
+            "train_state.phase_idx",
             "train_state.step",
             "metadata.step",
         ]
@@ -297,6 +345,22 @@ class TestTheTrainStateAndMetadata:
             "a": 24,
             "b": 26,
         }
+
+    def test_a_stream_position_is_compared_rank_by_rank(self, tmp_path):
+        """A streamed dataset's position is each data-parallel rank's epoch and batch count,
+        from the per-rank state, so a count that differs on rank 1 alone is reported."""
+        a = _checkpoint(tmp_path / "a", _streamed((3, 3)))
+        same = _checkpoint(tmp_path / "same", _streamed((3, 3)))
+        b = _checkpoint(tmp_path / "b", _streamed((3, 4)))
+        assert compare_checkpoints(a, same).match
+        assert compare_checkpoints(a, b).differences == [
+            {
+                "key": "train_state.dataloader.data_parallel_ranks.1",
+                "kind": "value",
+                "a": [0, 3],
+                "b": [0, 4],
+            }
+        ]
 
 
 class TestTheScript:

@@ -3251,11 +3251,11 @@
         "classes": [
           "TestOneProcess(6)",
           "TestTolerances(3)",
-          "TestTheTrainStateAndMetadata(2)",
+          "TestTheTrainStateAndMetadata(3)",
           "TestTheScript(10)",
           "TestAcrossRanks(1)"
         ],
-        "count": 22
+        "count": 23
       }
     },
     "integration": {
