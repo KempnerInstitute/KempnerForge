@@ -375,22 +375,28 @@ def _step_dir_in(run_dir: Path) -> Path | None:
 
 
 def _resume_source_refusal(
-    config: JobConfig, source: Path, own_checkpoint: Path | None, num_stages: int | None
+    config: JobConfig,
+    source: Path,
+    own_checkpoint: Path | None,
+    num_stages: int | None,
+    nesting_only: bool = False,
 ) -> str | None:
     """Why ``checkpoint.resume_path``, ``source`` with links followed, cannot start this run.
 
     None when it can. Run on rank 0 alone, before any state is read. The source and
     ``checkpoint.dir`` must not lie inside one another: retention and the ``latest`` link of
     this run act on ``checkpoint.dir`` alone, which then holds nothing of the source, and a
-    checkpoint already in ``checkpoint.dir`` is this run's own, which auto-resume loads. When
-    ``checkpoint.dir`` holds a checkpoint (``own_checkpoint``) the run resumes that one, and
-    the load checks that it records ``source`` (see ``CheckpointManager.load``'s
-    ``resumed_from``). Otherwise ``source`` must be a complete save, by the rule of
-    ``is_complete_checkpoint``, with the ``train_state.pt`` an exact resume restores, named by
-    its own step directory: not by a run's ``latest`` link, which moves to each new
-    checkpoint of that run, nor by the run's directory. Its step, as its ``metadata.json``
-    records it, must be below ``train.max_steps``: a run that starts at or past it trains no
-    step and saves no checkpoint. A step the file does not record is not compared.
+    checkpoint already in ``checkpoint.dir`` is this run's own, which auto-resume loads. With
+    ``nesting_only`` that is all it checks, as ``check_resume_path_nesting`` does before the run
+    claims ``checkpoint.dir``. When ``checkpoint.dir`` holds a checkpoint (``own_checkpoint``)
+    the run resumes that one, and the load checks that it records ``source`` (see
+    ``CheckpointManager.load``'s ``resumed_from``). Otherwise ``source`` must be a complete
+    save, by the rule of ``is_complete_checkpoint``, with the ``train_state.pt`` an exact
+    resume restores, named by its own step directory: not by a run's ``latest`` link, which
+    moves to each new checkpoint of that run, nor by the run's directory. Its step, as its
+    ``metadata.json`` records it, must be below ``train.max_steps``: a run that starts at or
+    past it trains no step and saves no checkpoint. A step the file does not record is not
+    compared.
     """
     ckpt = config.checkpoint
     named = str(ckpt.resume_path)
@@ -409,7 +415,7 @@ def _resume_source_refusal(
             f"checkpoints into the one it starts from. Set checkpoint.dir to a new, empty "
             f"directory outside {source}."
         )
-    if own_checkpoint is not None:
+    if own_checkpoint is not None or nesting_only:
         return None
     if not source.exists():
         return (
@@ -453,13 +459,17 @@ def _resume_source_refusal(
 
 
 def _resume_source(
-    config: JobConfig, own_checkpoint: Path | None, num_stages: int | None
+    config: JobConfig,
+    own_checkpoint: Path | None,
+    num_stages: int | None,
+    nesting_only: bool = False,
 ) -> str | None:
     """The checkpoint ``checkpoint.resume_path`` names, links followed, as rank 0 checked it.
 
     None when the setting is unset. Only rank 0 looks at the filesystem (see
-    ``_resume_source_refusal``) and broadcasts what it found, so every rank goes on with the
-    same path or raises the same error, before any state is read.
+    ``_resume_source_refusal``, which ``nesting_only`` is passed to) and broadcasts what it
+    found, so every rank goes on with the same path or raises the same error, before any state
+    is read.
 
     Raises:
         ValueError: On every rank, the refusal of a path that cannot start this run, naming
@@ -474,7 +484,9 @@ def _resume_source(
     if not dist.is_initialized() or dist.get_rank() == 0:
         try:
             source = Path(str(config.checkpoint.resume_path)).resolve()
-            refusal = _resume_source_refusal(config, source, own_checkpoint, num_stages)
+            refusal = _resume_source_refusal(
+                config, source, own_checkpoint, num_stages, nesting_only
+            )
             outcome = [{"source": str(source), "refusal": refusal, "error": None}]
         except Exception as e:
             error = e
@@ -488,6 +500,26 @@ def _resume_source(
     if outcome[0]["refusal"] is not None:
         raise ValueError(outcome[0]["refusal"])
     return outcome[0]["source"]
+
+
+def check_resume_path_nesting(config: JobConfig) -> None:
+    """Refuse, on every rank, a ``checkpoint.resume_path`` and a ``checkpoint.dir`` that lie
+    inside one another.
+
+    Call it before ``CheckpointManager.claim_dir``, which creates ``checkpoint.dir``, writes its
+    owner record and removes the temp files of killed saves there, so a start this refuses
+    writes nothing into the run it would start from. ``restore_checkpoint`` makes the same
+    check, with the others on the path. Rank 0 looks at the paths, links followed, and
+    broadcasts what it found (see ``_resume_source``), so every rank raises the same error.
+    Does nothing when ``checkpoint.resume_path`` is unset.
+
+    Raises:
+        ValueError: On every rank, when either lies inside the other, naming both and what
+            to change.
+        Exception: On rank 0, what resolving the paths raised; every other rank raises
+            ``RuntimeError`` naming it.
+    """
+    _resume_source(config, None, None, nesting_only=True)
 
 
 def _unused_load_path_message(config: JobConfig, resume_path: Path) -> str:
@@ -641,7 +673,9 @@ def restore_checkpoint(
     topology the per-rank state was saved on (unless ``checkpoint.ignore_rank_state_mismatch``),
     the global batch, and the model, optimizer, scheduler and train state. Rank 0 first checks
     the path (see ``_resume_source_refusal``), and every rank refuses one that cannot start the
-    run before any state is read. The new run's checkpoints record the source and its step as
+    run before any state is read; ``run_training`` refuses a source and a ``checkpoint.dir``
+    that lie inside one another earlier, before it claims ``checkpoint.dir``
+    (``check_resume_path_nesting``). The new run's checkpoints record the source and its step as
     ``resumed_from`` (``CheckpointManager.resumed_from``), and while ``resume_path`` stays set,
     each later start refuses a checkpoint in ``checkpoint.dir`` that records another source or
     none (see ``CheckpointManager.load``'s ``resumed_from``). Nothing writes to the source.
@@ -775,7 +809,10 @@ def run_training(
     run on every rank, the others with an error naming it. A custom
     ``step_fn`` must run its forward and loss under ``session.autocast()``, which
     casts fp32 master weights to the compute dtype when no FSDP2 wrap does (one
-    GPU, a pp-only mesh).
+    GPU, a pp-only mesh). A ``checkpoint.resume_path`` and a ``checkpoint.dir``
+    that lie inside one another are refused on every rank before the run claims
+    ``checkpoint.dir`` (``check_resume_path_nesting``), so a refused start writes
+    nothing into the run it would start from.
 
     The shutdown handler stays registered, and its forced-exit timer armed,
     until the process group is destroyed, so a second signal cannot cut the
@@ -819,6 +856,7 @@ def run_training(
         scheduler = build_scheduler(optimizer, config.scheduler, max_steps=config.train.max_steps)
 
         ckpt_mgr = build_checkpoint_manager(config, runtime, model, optimizer, pipeline)
+        check_resume_path_nesting(config)
         ckpt_mgr.claim_dir()
         step, tokens_seen = restore_checkpoint(config, model, scheduler, ckpt_mgr)
 

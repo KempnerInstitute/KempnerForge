@@ -1326,8 +1326,9 @@
         "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
         "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (the first of: auto-resume of a checkpoint in checkpoint.dir, an exact resume of checkpoint.resume_path, a load_path warm start, a fresh start; an exact resume, either of the first two, passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected, and a load_path warm start passes none; a resume that leaves train.global_batch_size unset takes the accepted_global_batch, so its checkpoints record it; only an auto-resume restores the tracking run ids; with resume_path set it passes the source as resumed_from; rank 0 tags the MLflow run of a resume_path start or a warm start with its source through _tag_new_run)",
-        "_resume_source(config, own_checkpoint, num_stages) -> str | None (checkpoint.resume_path with links followed, None when unset; rank 0 checks it and broadcasts the outcome, so every rank raises the same ValueError for a path that cannot start the run, before any state is read)",
-        "_resume_source_refusal(config, source, own_checkpoint, num_stages) -> str | None (rank 0's refusal: a source inside checkpoint.dir or checkpoint.dir inside it; while checkpoint.dir holds no checkpoint, one that does not exist, a latest link, a run's directory, one is_complete_checkpoint rejects, or one without train_state.pt, or one whose metadata.json records a step at or past train.max_steps)",
+        "check_resume_path_nesting(config) (a checkpoint.resume_path and a checkpoint.dir that lie inside one another refused on every rank, through _resume_source with nesting_only; run_training and examples/assembled_run call it before claim_dir, so a refused start writes nothing into the source; nothing when resume_path is unset)",
+        "_resume_source(config, own_checkpoint, num_stages, nesting_only=False) -> str | None (checkpoint.resume_path with links followed, None when unset; rank 0 checks it and broadcasts the outcome, so every rank raises the same ValueError for a path that cannot start the run, before any state is read)",
+        "_resume_source_refusal(config, source, own_checkpoint, num_stages, nesting_only=False) -> str | None (rank 0's refusal: a source inside checkpoint.dir or checkpoint.dir inside it, and with nesting_only nothing more; while checkpoint.dir holds no checkpoint, one that does not exist, a latest link, a run's directory, one is_complete_checkpoint rejects, or one without train_state.pt, or one whose metadata.json records a step at or past train.max_steps)",
         "_step_dir_in(run_dir) -> Path | None (the step directory latest names in a run's directory, else its newest step_N; None for a directory that holds neither)",
         "_tag_new_run(config, extra, source, setting) (rank 0, for a new run started from checkpoint source: setting 'load_path', a warm start, or 'resume_path'; logs the saved tracking runs it does not continue and, with MLflow on, adds kempnerforge.warm_start.* or kempnerforge.resumed_from.* tags naming the checkpoint and the MLflow run that saved it to metrics.mlflow_tags, a configured tag winning)",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
@@ -3229,9 +3230,9 @@
           "TestTheManagerChecksTheLineage(8)",
           "TestAnExactResumeOnTwoRanks(1)",
           "TestAnExactResumeOnAnotherTopology(1)",
-          "TestTheNewRunThroughRunTraining(5)"
+          "TestTheNewRunThroughRunTraining(7)"
         ],
-        "count": 33
+        "count": 35
       },
       "tests/unit/test_batch_record.py": {
         "classes": [

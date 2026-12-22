@@ -7,7 +7,8 @@ resume on two gloo ranks, each rank restoring its own RNG streams and data posit
 the topology and global batch checks an auto-resume makes, on four ranks; and, through
 ``run_training``, the lineage the new run's checkpoints record and carry on, its own tracking
 runs, its later starts, which resume its own checkpoints and refuse another lineage, and the
-source, which nothing of the new run changes.
+source, which nothing of the new run changes, nor a start refused for a checkpoint.dir nested
+with it.
 """
 
 from __future__ import annotations
@@ -813,6 +814,17 @@ class TestTheNewRunThroughRunTraining:
             assert "records no source" in message, message
         assert f"To start a new run from {named.resolve()}, set checkpoint.dir" in message
         assert reads == []
+
+    @pytest.mark.parametrize("run", ["src/step_2/fork", "src"], ids=["dir-inside", "source-inside"])
+    def test_a_refused_nesting_writes_nothing_into_the_source_run(self, tmp_path, monkeypatch, run):
+        """A checkpoint.dir inside resume_path, and a resume_path inside checkpoint.dir, are
+        refused before the run claims checkpoint.dir, so no directory, owner record or sweep of
+        temp files reaches the source run."""
+        _train(tmp_path, monkeypatch, "src", 3)
+        before = _snapshot(tmp_path / "src")
+        with pytest.raises(ValueError, match="inside"):
+            _train(tmp_path, monkeypatch, run, 6, resume_path=tmp_path / "src" / "step_2")
+        assert _snapshot(tmp_path / "src") == before
 
     def test_a_new_run_from_step_zero_saves_step_zero_in_its_own_directory(
         self, tmp_path, monkeypatch

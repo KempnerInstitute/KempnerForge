@@ -1215,8 +1215,10 @@ checkpoint.resume_path is set && (
 Checked by `restore_checkpoint` before any state is read, since only the
 filesystem tells: rank 0 checks the path, links followed, and broadcasts
 what it found, so every rank raises the same error, which names
-`checkpoint.resume_path`, the path and what to change. A complete step
-directory is one that
+`checkpoint.resume_path`, the path and what to change. `run_training`
+makes the first check earlier, before it claims `checkpoint.dir`
+(`check_resume_path_nesting`), so a start it refuses writes nothing into
+the source's directory. A complete step directory is one that
 [`is_complete_checkpoint`](../checkpointing/index.md#a-complete-save)
 accepts. A source at or past `train.max_steps` would train no step and
 save no checkpoint, so the error names both and says to raise

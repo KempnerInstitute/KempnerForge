@@ -105,8 +105,11 @@ code; the names after it are the core pieces it orders.
    and the optimizer has to hold those.
 7. **The checkpoint manager after the model and the optimizer, and `claim_dir`
    before the restore and any save** (`resume`; `build_checkpoint_manager`,
-   `CheckpointManager.claim_dir`). The manager holds both, and saves and loads
-   their state; the claim keeps two live runs out of one `checkpoint.dir`.
+   `check_resume_path_nesting`, `CheckpointManager.claim_dir`). The manager
+   holds both, and saves and loads their state; the claim keeps two live runs
+   out of one `checkpoint.dir`. Before the claim, a `checkpoint.resume_path` and
+   a `checkpoint.dir` that lie inside one another are refused, so a refused
+   start writes nothing into the run it would start from.
 8. **The restore after the model, the optimizer and the scheduler** (`resume`;
    `restore_checkpoint`). It restores their state and the RNGs', refuses a
    checkpoint that does not fit the built model before reading any of its

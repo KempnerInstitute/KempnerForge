@@ -394,6 +394,12 @@ and names the setting, the path and what to change:
 - On every start: a `resume_path` inside `checkpoint.dir`, the run's own
   directory, which auto-resume loads from and whose older checkpoints its
   retention removes, or a `checkpoint.dir` inside `resume_path`.
+  `run_training` checks these two with `check_resume_path_nesting` before
+  it claims `checkpoint.dir` (see
+  [One run per checkpoint directory](#one-run-per-checkpoint-directory)),
+  so a start they refuse writes nothing into the source's directory; a
+  run assembled from the training entry's pieces calls it before
+  `claim_dir` as well.
 - On the first start, a `resume_path` that is not a complete checkpoint
   step directory: one that does not exist; a run's `latest` link, which
   moves to each checkpoint that run saves (name the step directory it
@@ -422,11 +428,12 @@ or goes on alike.
 **The source stays untouched.** The new run's saves, its `latest` link,
 its retention (`keep_last_n`), the sweep of temp files after it claims
 its directory and an automatic rollback act on its own `checkpoint.dir`
-alone, and neither directory may lie inside the other, so nothing of the
-new run writes to, removes or relinks anything in the source's
-directory. The run that saved the source may go on training, and its
-retention may remove the source step later: the new run's later starts
-resume its own checkpoints and only compare the path they record.
+alone, and neither directory may lie inside the other, which is checked
+before the claim, so nothing of the new run writes to, removes or
+relinks anything in the source's directory. The run that saved the
+source may go on training, and its retention may remove the source step
+later: the new run's later starts resume its own checkpoints and only
+compare the path they record.
 
 **Under the [supervisor](../resilience/supervisor.md)**, which submits
 each job with the same arguments, the first job starts from

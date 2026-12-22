@@ -304,6 +304,24 @@ def test_a_run_that_raises_keeps_its_claim_and_its_shutdown_handler(
     assert all(signal.getsignal(sig) != handler for sig, handler in handlers.items())
 
 
+@pytest.mark.parametrize("inside", ["dir-in-source", "source-in-dir"])
+def test_a_resume_path_nested_with_checkpoint_dir_is_refused_before_the_claim(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path, inside: str
+) -> None:
+    """A ``checkpoint.dir`` inside ``checkpoint.resume_path``, or the reverse, is refused before
+    ``claim_dir``, so the run it would start from gets no new directory and keeps the owner
+    record its own run left."""
+    source = tmp_path / "source"
+    _train(example, monkeypatch, tokens, source, stop_at=STOP_AT)
+    step = source / f"step_{STOP_AT}"
+    run_dir = step / "fork" if inside == "dir-in-source" else source
+    owner = (source / ".owner").read_bytes()
+    with pytest.raises(ValueError, match="inside"):
+        _train(example, monkeypatch, tokens, run_dir, args=[f"--checkpoint.resume_path={step}"])
+    assert not (step / "fork").exists()
+    assert (source / ".owner").read_bytes() == owner
+
+
 @dataclass
 class Startup:
     """The rank agreements on the data build and the data positions applied, in order.
