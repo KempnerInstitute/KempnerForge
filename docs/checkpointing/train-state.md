@@ -87,7 +87,8 @@ ownership check refuses, it broadcasts why in place of the state: it
 raises its own error, and every other rank raises a `RuntimeError`
 naming it at once, instead of waiting in the broadcast until the
 process-group timeout. On an exact resume (the training entry's auto-resume
-of the run's own checkpoint, `load(..., exact_resume=True)`) each rank
+of the run's own checkpoint, or its start from the checkpoint
+`checkpoint.resume_path` names, `load(..., exact_resume=True)`) each rank
 then restores **its own** entry from `per_rank["ranks"]`, keyed by
 global rank. Any other load (a `load_path` warm start,
 `scripts/eval.py`) restores the single-copy `rng`/`dataloader` keys
@@ -355,7 +356,7 @@ On load, `restore_train_state` strips out the "standard" keys
 
 ```python
 step, tokens_seen, extra = ckpt_mgr.load(path=..., scheduler=scheduler)
-if resume_path is not None:
+if own_checkpoint is not None:  # an auto-resume of the run's own checkpoint
     if extra.get("wandb_run_id"):
         config.metrics.wandb_run_id = extra["wandb_run_id"]
     if extra.get("mlflow_run_id"):
@@ -383,9 +384,22 @@ KempnerForge uses this for:
   `global_batch_size` there before reading any state, and refuses another
   one, whatever its data-parallel size (see
   [Auto-resume](auto-resume.md#where-its-called)).
+- `resumed_from`: saved by a run started from `checkpoint.resume_path`,
+  in every checkpoint it writes, as `{"path": "/runs/a/step_150",
+  "step": 150}`: the checkpoint the run started from, with links
+  followed, and its step. The save adds it from
+  `CheckpointManager.resumed_from`, whatever the caller's `extra` holds,
+  and also records it in `metadata.json`. An exact resume of such a
+  checkpoint carries it on into the checkpoints it saves, and while
+  `resume_path` stays set, a later start refuses a checkpoint in
+  `checkpoint.dir` whose `metadata.json` records another source or none
+  (see
+  [Auto-resume § Starting a new run from a named checkpoint](auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
+  A warm start from it does not carry it on.
 - `wandb_run_id`: so an auto-resumed run appends to the same W&B run
   rather than starting a new one. A `checkpoint.load_path` warm start
-  does not restore it, since it is a new run with runs of its own.
+  does not restore it, nor does the first start from
+  `checkpoint.resume_path`, since each is a new run with runs of its own.
 - `mlflow_run_id`: the same for MLflow; on resume, steps up to the last
   `train/loss` step the run already holds are not logged again (best
   effort: if reading the run's history fails, nothing is skipped). A

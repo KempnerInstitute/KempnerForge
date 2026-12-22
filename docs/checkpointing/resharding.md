@@ -237,9 +237,12 @@ position and the RNG streams are not DCP state. `train_state.pt` holds
 one payload of them per rank
 ([Train state](train-state.md#per-rank-state-schema-v1)), and an
 auto-resume is an *exact* resume: each rank restores the payload its
-own rank saved, its RNG streams and its loader's state. Those payloads
-fit only the topology that saved them, so an auto-resume refuses to
-start when the topology moved:
+own rank saved, its RNG streams and its loader's state. So is the start
+of a new run from `checkpoint.resume_path`
+([Auto-resume § Starting a new run from a named checkpoint](auto-resume.md#starting-a-new-run-from-a-named-checkpoint)),
+and what this section says of an auto-resume holds for it too. Those
+payloads fit only the topology that saved them, so an auto-resume
+refuses to start when the topology moved:
 
 - a different world size, or
 - a different data-parallel layout at the same world size, which is

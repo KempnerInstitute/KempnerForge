@@ -11,7 +11,11 @@ or loses one of its nodes, submits it again, on fewer nodes while the
 larger size waits too long in the queue. Each new job resumes from the
 newest checkpoint through [auto-resume](../checkpointing/auto-resume.md),
 and DCP loads that checkpoint on the new number of GPUs (see
-[Resharding](../checkpointing/resharding.md)).
+[Resharding](../checkpointing/resharding.md)). A run started from a
+named checkpoint with `checkpoint.resume_path` needs nothing more: every
+job gets the same arguments, the first starts from that checkpoint, and
+the later ones resume the run's own (see
+[Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
 
 The supervisor does not make a job elastic: a preemption still stops every
 rank, and the run loses the steps since its last checkpoint.

@@ -291,6 +291,17 @@ File:
     `"disabled"` every save is written synchronously and nothing would
     read it. `--checkpoint.wait_timeout_sec=None` unsets it on the
     command line.
+- If `resume_path` is set:
+  - `load_path` is unset, since the two start a new run from a
+    checkpoint in two ways, an exact resume and a warm start;
+  - `exclude_from_loading` is empty, since an exact resume loads all of
+    the checkpoint.
+
+  Every script that builds the config refuses both, `scripts/eval.py`
+  included: to evaluate with `load_path` under a config that sets
+  `resume_path`, clear it with `--checkpoint.resume_path=`. The checks of
+  the path itself need the filesystem and run when training starts (see
+  [`checkpoint.resume_path` at startup](#checkpointresume_path-at-startup)).
 - If `dyn_ckpt_window` is set:
   - `dyn_ckpt_window.start >= 0`.
   - `dyn_ckpt_window.stop >= dyn_ckpt_window.start`.
@@ -1174,6 +1185,32 @@ raises `ValueError`, naming `resolve_global_batch`, when
 `setup_distributed` would otherwise train on the configured
 accumulation, and its checkpoints would record a global batch it never
 trained on.
+
+### `checkpoint.resume_path` at startup
+
+```
+checkpoint.resume_path is set && (
+    it lies inside checkpoint.dir, or checkpoint.dir inside it
+    || checkpoint.dir holds no checkpoint && it is no complete step directory
+       with a train_state.pt (missing, a latest link, a run's directory, a cut
+       save, an hf-to-dcp import)
+    || checkpoint.dir holds a checkpoint whose metadata.json does not record
+       it as resumed_from
+)  →  ValueError
+```
+
+Checked by `restore_checkpoint` before any state is read, since only the
+filesystem tells: rank 0 checks the path, links followed, and broadcasts
+what it found, so every rank raises the same error, which names
+`checkpoint.resume_path`, the path and what to change. A complete step
+directory is one that
+[`is_complete_checkpoint`](../checkpointing/index.md#a-complete-save)
+accepts. The last check runs in `CheckpointManager.load` on the
+checkpoint it settles on, on every rank from rank 0's read of its
+`metadata.json`: a run started from `resume_path` records the source in
+each of its checkpoints, and a later start may resume only a checkpoint
+of that lineage (see
+[Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
 
 ### A rollback cut without scheduler base rates
 

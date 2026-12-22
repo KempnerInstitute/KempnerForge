@@ -211,9 +211,12 @@
       ],
       "classes": {
         "CheckpointConfig": {
-          "purpose": "Checkpointing (dir, interval, keep, async mode, wait_timeout_sec: the bound on each wait for an async write, a finite number of seconds > 0 or None for no bound, refused with async_mode='disabled')"
+          "purpose": "Checkpointing (dir, interval, keep, async mode, wait_timeout_sec: the bound on each wait for an async write, a finite number of seconds > 0 or None for no bound, refused with async_mode='disabled'; resume_path: a complete checkpoint step directory a new run continues exactly, saving its own checkpoints to dir, refused with load_path or a non-empty exclude_from_loading)"
         }
-      }
+      },
+      "tested_by": [
+        "tests/unit/test_resume_path.py::TestTheSetting"
+      ]
     },
     "kempnerforge/config/metrics.py": {
       "classes": {
@@ -1287,7 +1290,10 @@
         "run_training(config, step_fn=None, hooks=None)",
         "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
-        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (an auto-resume passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected; a load_path warm start passes none; a resume that leaves train.global_batch_size unset takes the accepted_global_batch, so its checkpoints record it)",
+        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (the first of: auto-resume of a checkpoint in checkpoint.dir, an exact resume of checkpoint.resume_path, a load_path warm start, a fresh start; an exact resume, either of the first two, passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected, and a load_path warm start passes none; a resume that leaves train.global_batch_size unset takes the accepted_global_batch, so its checkpoints record it; only an auto-resume restores the tracking run ids; with resume_path set it passes the source as resumed_from)",
+        "_resume_source(config, own_checkpoint, num_stages) -> str | None (checkpoint.resume_path with links followed, None when unset; rank 0 checks it and broadcasts the outcome, so every rank raises the same ValueError for a path that cannot start the run, before any state is read)",
+        "_resume_source_refusal(config, source, own_checkpoint, num_stages) -> str | None (rank 0's refusal: a source inside checkpoint.dir or checkpoint.dir inside it; while checkpoint.dir holds no checkpoint, one that does not exist, a latest link, a run's directory, one is_complete_checkpoint rejects, or one without train_state.pt)",
+        "_step_dir_in(run_dir) -> Path | None (the step directory latest names in a run's directory, else its newest step_N; None for a directory that holds neither)",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
         "_apply_effective_freeze(model, vlm_cfg, step) (vlm.freeze and every FreezeStage up to step, at a fresh start and on a resume)",
         "_agreed_data_pipeline(config, runtime, data_fn, tokens_per_image, agree) -> DataPipeline (every rank reports its data build, partition check and check_phase_weights to the checkpoint manager's agreement before any rank goes on)"
@@ -1312,7 +1318,11 @@
         "tests/unit/test_train_entry.py::TestBuildModel",
         "tests/unit/test_global_batch.py::TestAResumeKeepsTheGlobalBatch",
         "tests/unit/test_global_batch.py::TestAResumeAcrossAResize",
-        "tests/unit/test_global_batch.py::TestTheTrainingLoopRunsTheDerivedMicroSteps"
+        "tests/unit/test_global_batch.py::TestTheTrainingLoopRunsTheDerivedMicroSteps",
+        "tests/unit/test_resume_path.py::TestThePathIsCheckedAtStartup",
+        "tests/unit/test_resume_path.py::TestAnExactResumeOnTwoRanks",
+        "tests/unit/test_resume_path.py::TestAnExactResumeOnAnotherTopology",
+        "tests/unit/test_resume_path.py::TestTheNewRunThroughRunTraining"
       ]
     },
     "kempnerforge/data/dataset.py": {
@@ -1749,8 +1759,9 @@
             "wait()",
             "flush_pending_save()",
             "peek_saved_step(path) -> int | None (this rank's read of a candidate's metadata.json step; None when absent, unreadable, not a JSON object or not a non-negative integer; load does not use it)",
-            "load(path, scheduler, dataloader, exclude_keys, vlm_freeze_expected, fresh_if_unheld, warm_start, exact_resume, plugins_expected, global_batch_expected)",
+            "load(path, scheduler, dataloader, exclude_keys, vlm_freeze_expected, fresh_if_unheld, warm_start, exact_resume, plugins_expected, global_batch_expected, resumed_from) (resumed_from, with exact_resume: the checkpoint checkpoint.resume_path names; a load that settles on it starts the run's lineage, and one of another checkpoint must find it recorded, see _check_resumed_from)",
             "accepted_global_batch (property: the global batch the last load compared and accepted, None when it compared none; restore_checkpoint gives it to a resume that leaves train.global_batch_size unset)",
+            "resumed_from (property: the lineage of a run started from checkpoint.resume_path, {path, step}, which every save writes to metadata.json and train_state.pt as resumed_from; set by an exact resume, from the load of the named checkpoint or carried on from the one loaded; None otherwise)",
             "_per_rank_view(train_state) -> (view, carried) (on an exact resume, this rank's own envelope entry over the single-copy keys; a mismatch refuses unless ignore_rank_state_mismatch, and a checkpoint with no envelope restores rank 0's copy unless that flag is set)",
             "_resume_past_mismatch(view, envelope, error) -> (view, carried) (with ignore_rank_state_mismatch: a changed topology keeps the saved data position if the envelope is sound where it was saved, rank 0's or for a stream on the saved data-parallel size its own data-parallel rank's, else drops it; never restores RNG)",
             "_resume_without_rank_state(train_state) -> (view, carried) (with ignore_rank_state_mismatch, a checkpoint with no per-rank state resumes as if the topology changed: rank 0's data position kept, its RNG dropped)",
@@ -1760,6 +1771,8 @@
             "_broadcast_metadata(ckpt_dir, read) -> (meta, error) (rank 0 shares the read _agreed_load_dir made, or reads metadata.json, and broadcasts the object or why it could not; the layout, scope, multipliers and group-layout checks all decide from one read per load)",
             "_check_plugins(metadata, ckpt_dir, expected) (every rank refuses another plugins list before any state is read, unless checkpoint.ignore_plugins_mismatch)",
             "_check_global_batch(metadata, ckpt_dir, expected) (every rank refuses, before any state is read, a checkpoint whose metadata.json global_batch differs from the run's global batch: global_batch_size when set, else batch_size x grad_accum_steps x the manager's data-parallel size; a checkpoint with no record is not compared, an unreadable or invalid one with a warning on rank 0; returns the recorded value it accepted, which load keeps as accepted_global_batch)",
+            "_check_resumed_from(metadata, ckpt_dir, expected) (every rank refuses, before any state is read, a checkpoint whose metadata.json records another resumed_from source than expected, none, or cannot be read, naming the checkpoint, both sources and what to change)",
+            "_carried_lineage(extra, ckpt_dir) -> dict | None (the resumed_from record an exact resume's train state holds; one that names no source is dropped with a warning on rank 0)",
             "_check_vlm_freeze(metadata, ckpt_dir, expected) (every rank compares the recorded VLM freeze with the expectation, a function of the step taking the recorded step, from rank 0's read; refuses a mismatch unless checkpoint.ignore_freeze_mismatch; an absent or unreadable record, or one without a step, is not compared, with a rank-0 warning)",
             "_broadcast_train_state(path) -> dict (rank 0 reads train_state.pt and broadcasts the state or why it could not; rank 0 re-raises its error, every other rank raises a RuntimeError naming it)",
             "_check_weight_decay_scope(metadata, ckpt_dir) (every rank refuses a mismatch, an unreadable record or a checkpoint without metadata.json, which is never taken for the legacy scope)",
@@ -1791,6 +1804,7 @@
       "functions": [
         "_weights_route(ckpt_dir) -> str (the dcp-to-hf, hf-to-dcp and load_path route a layout refusal names)",
         "_load_train_state(path) -> dict (ownership-gated torch.load with weights_only=False)",
+        "_lineage_record(value) -> dict | None (value as a resumed_from record, {path: str, step: int}, copied with those two keys alone; None when it is not one)",
         "_replace_file(path, content) (text, or a writer such as partial(torch.save, obj), into .<name>.<hex>.tmp beside path, flushed and fsynced, then os.replace; train_state.pt and metadata.json both go through it, and the caller syncs the directory: _commit_latest before latest moves, _record after an amend)",
         "_sync_dir(directory) (best-effort fsync of a directory: a refusal such as EINVAL or ENOTSUP is logged at debug, any other error as a warning; never raises)",
         "_sync_checkpoint_dirs(ckpt_dir) (_sync_dir of each pp{k} stage directory, then the step directory, before _commit_latest moves latest to it, since neither DCP's shards and .metadata rename nor rank 0's train_state.pt and metadata.json renames sync their directory)",
@@ -1862,7 +1876,8 @@
         "tests/unit/test_nan_rollback.py::TestRewind",
         "tests/unit/test_global_batch.py::TestAResumeKeepsTheGlobalBatch",
         "tests/unit/test_global_batch.py::TestARunWithoutTheSettingOnAnotherLayout",
-        "tests/unit/test_global_batch.py::TestOnlyRankZeroWarns"
+        "tests/unit/test_global_batch.py::TestOnlyRankZeroWarns",
+        "tests/unit/test_resume_path.py::TestTheManagerChecksTheLineage"
       ]
     },
     "kempnerforge/checkpoint/layout.py": {
@@ -3116,6 +3131,17 @@
           "TestTheTrainingLoopRunsTheDerivedMicroSteps(2)"
         ],
         "count": 46
+      },
+      "tests/unit/test_resume_path.py": {
+        "classes": [
+          "TestTheSetting(5)",
+          "TestThePathIsCheckedAtStartup(9)",
+          "TestTheManagerChecksTheLineage(8)",
+          "TestAnExactResumeOnTwoRanks(1)",
+          "TestAnExactResumeOnAnotherTopology(1)",
+          "TestTheNewRunThroughRunTraining(4)"
+        ],
+        "count": 28
       }
     },
     "integration": {

@@ -75,9 +75,12 @@ initializes the collaborators:
 - **`resolve_resume_path(config.checkpoint.dir)`** from
   [`kempnerforge.resilience.elastic`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/resilience/elastic.py)
   — follows the `latest` symlink or picks the newest `step_N` whose
-  save completed. If non-`None`, `ckpt_mgr.load(resume_path)` restores
-  model, optimizer, scheduler and RNG state before the loop starts, and
-  keeps the dataloader position for the data pipeline below.
+  save completed. If it finds one, `ckpt_mgr.load` restores model,
+  optimizer, scheduler and RNG state from it before the loop starts, and
+  keeps the dataloader position for the data pipeline below; if not, the
+  run starts from `checkpoint.resume_path` or `checkpoint.load_path`
+  when one is set (see
+  [Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
 - **`MetricsTracker`** from
   [`kempnerforge.metrics.tracker`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/metrics/tracker.py)
   — per-step metrics + EMA smoothing + WandB / TensorBoard backends.

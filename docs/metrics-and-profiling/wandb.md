@@ -63,7 +63,7 @@ On an auto-resume from `checkpoint.dir`:
 
 ```python
 # training/entry.py::restore_checkpoint, right after ckpt_mgr.load(...)
-if resume_path is not None:
+if own_checkpoint is not None:  # a checkpoint in checkpoint.dir
     if ckpt_extra_loaded.get("wandb_run_id"):
         config.metrics.wandb_run_id = ckpt_extra_loaded["wandb_run_id"]
 ```
@@ -74,7 +74,9 @@ Metrics continue on the same chart rather than splitting across runs.
 
 A `checkpoint.load_path` warm start is a new run, so it does not restore
 `wandb_run_id`: wandb mints a new run for it, and the warm start's own
-checkpoints carry that one, so its requeues continue it. To log a warm
+checkpoints carry that one, so its requeues continue it. The first start
+from `checkpoint.resume_path` is a new run the same way
+([Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)). To log a warm
 start into an existing run on purpose, set `metrics.wandb_run_id`; a run
 id the config sets is kept. The MLflow backend also tags its new run with
 the source checkpoint ([MLflow § Run ID and resume](mlflow.md#run-id-and-resume)).

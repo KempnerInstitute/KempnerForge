@@ -200,12 +200,12 @@ On an auto-resume from `checkpoint.dir` it is restored right after `ckpt_mgr.loa
 
 ```python
 # training/entry.py::restore_checkpoint
-if resume_path is not None:
+if own_checkpoint is not None:  # a checkpoint in checkpoint.dir
     if ckpt_extra_loaded.get("wandb_run_id"):
         config.metrics.wandb_run_id = ckpt_extra_loaded["wandb_run_id"]
     if ckpt_extra_loaded.get("mlflow_run_id"):
         config.metrics.mlflow_run_id = ckpt_extra_loaded["mlflow_run_id"]
-elif rank_zero:
+elif resume is None and rank_zero:  # a load_path warm start
     _tag_warm_start_run(config, ckpt_extra_loaded)
 ```
 
@@ -234,7 +234,10 @@ logs at step 10 with the default `metrics.log_interval`, so an emergency save or
 `dyn_ckpt_window` milestone before then is such a checkpoint. A requeue from it opens another
 new run, as a fresh run would, and that run carries no warm-start tags. To log a warm start
 into an existing run on purpose, set `metrics.mlflow_run_id`: a run id the config sets is kept,
-and the resume rules above apply to it.
+and the resume rules above apply to it. The first start from `checkpoint.resume_path` is a new
+run the same way, without warm-start tags: each checkpoint it saves records the source in
+`metadata.json` as `resumed_from`
+([Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
 
 ## Finding a checkpoint's run
 

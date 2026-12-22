@@ -186,4 +186,5 @@ the step, the token count or the logging runs can read it without loading the ch
   [HF conversion](hf-conversion.md).
 - **Config knobs**:
   [Configuration § CheckpointConfig](../configuration/config-sections.md)
-  (search for `interval`, `dyn_ckpt_window`, `async_mode`, `keep_last_n`, `load_path`).
+  (search for `interval`, `dyn_ckpt_window`, `async_mode`, `keep_last_n`, `load_path`,
+  `resume_path`).

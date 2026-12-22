@@ -6,7 +6,9 @@ H200s, and keeps it the same training run: the same model and optimizer
 state, the same data order (a streamed dataset excepted, see
 [Limits](#limits)), and the same global batch and learning-rate
 schedule. It uses auto-resume from the run's own `checkpoint.dir`, so
-nothing is converted and no new run is started.
+nothing is converted and no new run is started. To start new runs from
+one of its checkpoints instead, each in a directory of its own, see
+[Start a new run from a named checkpoint](#start-a-new-run-from-a-named-checkpoint).
 
 ## What to set
 
@@ -84,6 +86,36 @@ job again after a preemption and steps down to fewer nodes when the
 larger size waits too long in the queue, set both in the config or pass
 them as overrides after it: the supervisor passes every override to each
 job it submits, and refuses several node counts without the flag.
+
+## Start a new run from a named checkpoint
+
+To try several moves from the same step, as the measurements in
+[What to expect](#what-to-expect) do, start each one as a new run from
+that checkpoint with `checkpoint.resume_path`, rather than a copy of the
+checkpoint in each run's `checkpoint.dir`. The new run continues the
+checkpoint exactly, as an auto-resume of it would, with the settings
+above for another GPU count or model, and saves its own checkpoints in
+its own `checkpoint.dir`:
+
+```bash
+sbatch --nodes=2 scripts/slurm/multinode.sh configs/train/my_run.toml \
+    --checkpoint.resume_path=/checkpoints/my_run/step_150 \
+    --checkpoint.dir=/checkpoints/my_run_from_150_on_8 \
+    --checkpoint.ignore_rank_state_mismatch=true
+```
+
+Name the step directory itself, not the run's directory or its `latest`
+link, which moves with each save. The source is only read, so the
+original run can go on training in its own directory. The new run logs
+to new W&B and MLflow runs, and each of its checkpoints records the
+source as `resumed_from` in `metadata.json`. A requeue of the new run,
+or a job the supervisor submits again with the same arguments, resumes
+the new run's own checkpoints; with `resume_path` still set, a
+`checkpoint.dir` whose checkpoints record another source is refused (see
+[Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
+A `checkpoint.load_path` warm start is another thing: it restores rank
+0's data position and RNG streams on every rank and compares neither the
+topology nor the global batch.
 
 ## What carries over
 
