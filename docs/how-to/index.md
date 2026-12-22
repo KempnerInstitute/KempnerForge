@@ -22,6 +22,9 @@ with runnable code (or a link to a config or script that runs it)
   TP / FSDP / EP / PP, batch-size scaling, MFU goals, common pitfalls.
 - [SLURM distributed setup](slurm-distributed-setup.md) — single-node →
   multi-node, InfiniBand, NCCL env, preemption, auto-resume.
+- [Resume on another GPU count or GPU model](resume-on-different-gpus.md) —
+  move a run between allocations, such as 4 H100s to 8 H200s, with the
+  same model and optimizer state, data order, global batch and schedule.
 
 ## Operations
 
@@ -67,6 +70,7 @@ prepare-tokenized-data
 end-to-end-training-run
 scaling-guide
 slurm-distributed-setup
+resume-on-different-gpus
 run-evaluation
 generate-from-checkpoint
 debug-training-regressions

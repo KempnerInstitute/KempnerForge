@@ -385,3 +385,6 @@ at startup, naming the operands (see
   that adds parameters or changes `pp`.
 - [Device mesh](../distributed/device-mesh.md): the mesh construction
   that determines the target shard layout.
+- [Resume on another GPU count or GPU model](../how-to/resume-on-different-gpus.md):
+  the settings for each move, the learning rate and held-out evaluation
+  across it, and what to expect on H100 and H200.

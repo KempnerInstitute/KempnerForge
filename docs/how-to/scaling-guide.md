@@ -170,6 +170,8 @@ the training setup derives `grad_accum_steps = global_batch_size /
 (data-parallel size × batch_size)` for each run, and refuses a
 data-parallel size that does not divide it into whole micro-steps (see
 [Validation rules § Global batch size at setup](../configuration/validation-rules.md#global-batch-size-at-setup)).
+[Resume on another GPU count or GPU model](resume-on-different-gpus.md)
+walks through a resume that changes the GPU count this way.
 
 Concrete example: `moe_24gpu.toml` uses `grad_accum=32` to saturate
 throughput on a 24-GPU run where the per-rank batch size is bounded
