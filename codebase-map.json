@@ -1290,10 +1290,11 @@
         "run_training(config, step_fn=None, hooks=None)",
         "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
-        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (the first of: auto-resume of a checkpoint in checkpoint.dir, an exact resume of checkpoint.resume_path, a load_path warm start, a fresh start; an exact resume, either of the first two, passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected, and a load_path warm start passes none; a resume that leaves train.global_batch_size unset takes the accepted_global_batch, so its checkpoints record it; only an auto-resume restores the tracking run ids; with resume_path set it passes the source as resumed_from)",
+        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (the first of: auto-resume of a checkpoint in checkpoint.dir, an exact resume of checkpoint.resume_path, a load_path warm start, a fresh start; an exact resume, either of the first two, passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected, and a load_path warm start passes none; a resume that leaves train.global_batch_size unset takes the accepted_global_batch, so its checkpoints record it; only an auto-resume restores the tracking run ids; with resume_path set it passes the source as resumed_from; rank 0 tags the MLflow run of a resume_path start or a warm start with its source through _tag_new_run)",
         "_resume_source(config, own_checkpoint, num_stages) -> str | None (checkpoint.resume_path with links followed, None when unset; rank 0 checks it and broadcasts the outcome, so every rank raises the same ValueError for a path that cannot start the run, before any state is read)",
-        "_resume_source_refusal(config, source, own_checkpoint, num_stages) -> str | None (rank 0's refusal: a source inside checkpoint.dir or checkpoint.dir inside it; while checkpoint.dir holds no checkpoint, one that does not exist, a latest link, a run's directory, one is_complete_checkpoint rejects, or one without train_state.pt)",
+        "_resume_source_refusal(config, source, own_checkpoint, num_stages) -> str | None (rank 0's refusal: a source inside checkpoint.dir or checkpoint.dir inside it; while checkpoint.dir holds no checkpoint, one that does not exist, a latest link, a run's directory, one is_complete_checkpoint rejects, or one without train_state.pt, or one whose metadata.json records a step at or past train.max_steps)",
         "_step_dir_in(run_dir) -> Path | None (the step directory latest names in a run's directory, else its newest step_N; None for a directory that holds neither)",
+        "_tag_new_run(config, extra, source, setting) (rank 0, for a new run started from checkpoint source: setting 'load_path', a warm start, or 'resume_path'; logs the saved tracking runs it does not continue and, with MLflow on, adds kempnerforge.warm_start.* or kempnerforge.resumed_from.* tags naming the checkpoint and the MLflow run that saved it to metrics.mlflow_tags, a configured tag winning)",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
         "_apply_effective_freeze(model, vlm_cfg, step) (vlm.freeze and every FreezeStage up to step, at a fresh start and on a resume)",
         "_agreed_data_pipeline(config, runtime, data_fn, tokens_per_image, agree) -> DataPipeline (every rank reports its data build, partition check and check_phase_weights to the checkpoint manager's agreement before any rank goes on)"
@@ -1789,7 +1790,7 @@
             "release_dir() (marks the <dir>/.owner record this rank's claim_dir wrote released, at a clean exit)",
             "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts every param group on its schedule and warns when a restored rate differs, and with a scheduler that does not set its rates as LambdaLR does keeps a restored optimizer's rate)",
             "restored_extra (property: the extra keys the last load restored)",
-            "resumed_step (property: the step of the train state the last load restored on an exact resume, None before a load and after any other; every load first drops it; run_training_loop does not save step 0 again when it is 0)",
+            "resumed_step (property: the step of the train state the last load restored on an exact resume, None before a load and after any other, the load that starts a run from checkpoint.resume_path included, since that checkpoint is another run's; every load first drops it; run_training_loop does not save step 0 again when it is 0)",
             "has_pending_dataloader_state (property: whether the last load kept a data position that apply_dataloader_state has not taken, since each load first drops one an earlier load kept; run_training_loop raises while it is and the session has a loader)",
             "_resolve_load_path(path)",
             "_agreed_load_dir(path, fall_back) -> (Path | None, SavedLayout | None, rank 0's metadata read | None) (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest complete step_N beside it when that one is not complete, reads its metadata.json once for the whole load and its saved layout, and broadcasts the directory and the layout or its error)",
@@ -2213,7 +2214,7 @@
       ]
     },
     "scripts/eval.py": {
-      "purpose": "Standalone evaluation — load model + checkpoint, compute loss/perplexity",
+      "purpose": "Standalone evaluation: load model + checkpoint, compute loss/perplexity; lays --checkpoint.resume_path=None (UNSET_RESUME_PATH) over the command line, so a training config that sets resume_path evaluates unchanged with --checkpoint.load_path",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_eval_script.py",
@@ -2222,12 +2223,13 @@
       ]
     },
     "scripts/generate.py": {
-      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer; a standard MoE model's model.dim that --dtype cannot run (ModelConfig.check_grouped_mm_dims) is refused before the model loads",
+      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer; a standard MoE model's model.dim that --dtype cannot run (ModelConfig.check_grouped_mm_dims) is refused before the model loads; lays --checkpoint.resume_path=None (UNSET_RESUME_PATH) over the command line, so a training config that sets resume_path generates unchanged with --checkpoint.load_path",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_ep_checkpoint.py::TestUnfixedCheckpoint",
         "tests/unit/test_flash_attention_impl.py::TestTheSetupsActivateIt",
-        "tests/unit/test_generate.py::TestGenerateScriptGroupedGemmDims"
+        "tests/unit/test_generate.py::TestGenerateScriptGroupedGemmDims",
+        "tests/unit/test_generate.py::TestGenerateScriptOverrides"
       ]
     },
     "scripts/convert_checkpoint.py": {
@@ -2686,11 +2688,11 @@
           "TestSampling(6)",
           "TestGenerate(13)",
           "TestWindowCache(3)",
-          "TestGenerateScriptOverrides(2)",
+          "TestGenerateScriptOverrides(4)",
           "TestGenerateScriptWindowCache(2)",
           "TestGenerateScriptGroupedGemmDims(3)"
         ],
-        "count": 32
+        "count": 34
       },
       "tests/unit/test_convert_checkpoint.py": {
         "classes": [
@@ -3135,13 +3137,14 @@
       "tests/unit/test_resume_path.py": {
         "classes": [
           "TestTheSetting(5)",
-          "TestThePathIsCheckedAtStartup(9)",
+          "TestThePathIsCheckedAtStartup(12)",
+          "TestTheNewRunIsTagged(1)",
           "TestTheManagerChecksTheLineage(8)",
           "TestAnExactResumeOnTwoRanks(1)",
           "TestAnExactResumeOnAnotherTopology(1)",
-          "TestTheNewRunThroughRunTraining(4)"
+          "TestTheNewRunThroughRunTraining(5)"
         ],
-        "count": 28
+        "count": 33
       }
     },
     "integration": {

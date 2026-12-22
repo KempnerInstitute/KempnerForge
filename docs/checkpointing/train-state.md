@@ -395,7 +395,10 @@ KempnerForge uses this for:
   `checkpoint.dir` whose `metadata.json` records another source or none
   (see
   [Auto-resume § Starting a new run from a named checkpoint](auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
-  A warm start from it does not carry it on.
+  A warm start from it does not carry it on. Only the source the run
+  started from is recorded: when that source was itself started from a
+  `resume_path`, its own checkpoints record its source, so the chain can
+  be followed from one `metadata.json` to the next.
 - `wandb_run_id`: so an auto-resumed run appends to the same W&B run
   rather than starting a new one. A `checkpoint.load_path` warm start
   does not restore it, nor does the first start from
@@ -404,7 +407,8 @@ KempnerForge uses this for:
   `train/loss` step the run already holds are not logged again (best
   effort: if reading the run's history fails, nothing is skipped). A
   warm start instead tags its new run with this id, as
-  `kempnerforge.warm_start.source_run_id`. The checkpoint's
+  `kempnerforge.warm_start.source_run_id`, and a start from
+  `checkpoint.resume_path` as `kempnerforge.resumed_from.source_run_id`. The checkpoint's
   `metadata.json` also records the live run as plain JSON, for tools
   that read it without loading this file.
 - `consecutive_nans`: the NaN detector's count of NaN steps in a row,

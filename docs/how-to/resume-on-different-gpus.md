@@ -105,7 +105,8 @@ sbatch --nodes=2 scripts/slurm/multinode.sh configs/train/my_run.toml \
 ```
 
 Name the step directory itself, not the run's directory or its `latest`
-link, which moves with each save. The source is only read, so the
+link, which moves with each save, and keep `train.max_steps` above the
+source's step, or the start is refused. The source is only read, so the
 original run can go on training in its own directory. The new run logs
 to new W&B and MLflow runs, and each of its checkpoints records the
 source as `resumed_from` in `metadata.json`. A requeue of the new run,

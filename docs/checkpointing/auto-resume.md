@@ -169,11 +169,14 @@ if resume or config.checkpoint.load_path:
             config.metrics.wandb_run_id = ckpt_extra_loaded["wandb_run_id"]
         if ckpt_extra_loaded.get("mlflow_run_id"):
             config.metrics.mlflow_run_id = ckpt_extra_loaded["mlflow_run_id"]
+    elif source is not None and rank_zero:  # a new run from checkpoint.resume_path
+        _tag_new_run(config, ckpt_extra_loaded, Path(source), "resume_path")
+    elif rank_zero:  # a load_path warm start
+        load_path = Path(os.path.realpath(str(config.checkpoint.load_path)))
+        _tag_new_run(config, ckpt_extra_loaded, load_path, "load_path")
     if resume is not None:
         if ckpt_mgr.accepted_global_batch is not None and config.train.global_batch_size is None:
             config.train.global_batch_size = ckpt_mgr.accepted_global_batch
-    elif rank_zero:
-        _tag_warm_start_run(config, ckpt_extra_loaded)
 ```
 
 The load runs before the data pipeline exists, so it keeps the saved data
@@ -194,7 +197,8 @@ So three things can trigger a resume, the first that applies winning:
 - **`config.checkpoint.resume_path` set**: an exact resume of that
   checkpoint into a new run, used only while `checkpoint.dir` holds no
   checkpoint. It loads and checks the checkpoint as an auto-resume of
-  it would, but logs to new MLflow and W&B runs (see
+  it would, but logs to new MLflow and W&B runs, its MLflow run tagged
+  with the checkpoint it started from (see
   [Starting a new run from a named checkpoint](#starting-a-new-run-from-a-named-checkpoint)).
 - **`config.checkpoint.load_path` set**: a warm start from that
   path, used only while `checkpoint.dir` holds no checkpoint. Useful
@@ -351,7 +355,12 @@ scheduler and train state load in full. Two things differ:
 - **Tracking runs.** The ids of the runs that saved the source are not
   restored: the new run logs to new W&B and MLflow runs, unless
   `metrics.wandb_run_id` or `metrics.mlflow_run_id` names one, and its
-  own checkpoints record them, so its later starts continue them.
+  own checkpoints record them, so its later starts continue them. As on
+  a warm start, rank 0 names the runs it does not continue and, with
+  MLflow on, tags the new MLflow run with the source,
+  `kempnerforge.resumed_from.checkpoint`, and the MLflow run that saved
+  it, `kempnerforge.resumed_from.source_run_id`
+  ([MLflow § Run ID and resume](../metrics-and-profiling/mlflow.md#run-id-and-resume)).
 - **Lineage.** Every checkpoint the new run saves records where the run
   started, in `metadata.json` and `train_state.pt`, as `resumed_from`:
 
@@ -363,7 +372,11 @@ scheduler and train state load in full. Two things differ:
   resolved it, and `step` the step the run started at. A later start
   that auto-resumes one of these checkpoints, or an automatic rollback to
   one, carries the record on into the checkpoints it saves, whether
-  `resume_path` is still set or not.
+  `resume_path` is still set or not. Only the source the run started
+  from is recorded. A source that was itself started from a
+  `resume_path` records its own source in its checkpoints, so a chain of
+  runs can be followed from one `metadata.json` to the next, as long as
+  those checkpoints are kept.
 
 Each refusal below is raised on every rank, before any tensor is read,
 and names the setting, the path and what to change:
@@ -385,7 +398,9 @@ and names the setting, the path and what to change:
   save was cut short; and one without `train_state.pt`, such as an
   `hf-to-dcp` import, which has no step, schedule, data position or RNG
   state to continue (set `load_path` to it instead to start from its
-  weights).
+  weights). Also a source whose step, as its `metadata.json` records it,
+  is at or past `train.max_steps`: the run would train no step and save
+  no checkpoint, so the error says to raise `train.max_steps`.
 - On a later start, while `resume_path` stays set: a checkpoint in
   `checkpoint.dir` whose `metadata.json` records another source, or
   none, or cannot be read. The directory then holds another run, and the
@@ -634,7 +649,9 @@ committed and the save still succeeds on every rank.
   not save step 0 again, and logs that at INFO, since that save would
   rewrite in place the DCP shards of the checkpoint it just loaded. A
   `step_0` without `train_state.pt` restores no train state, so the run
-  still saves step 0 again.
+  still saves step 0 again. So does a new run started from another
+  run's `step_0` with `resume_path`: its save goes to its own
+  `checkpoint.dir`, which holds none of the source's shards.
 - **`latest` points at a removed or damaged checkpoint**: if the link's
   target is gone, the resolver goes straight to the `step_N` scan; if
   the target is there but is not a complete save, it warns, naming

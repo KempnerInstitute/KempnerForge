@@ -205,8 +205,11 @@ if own_checkpoint is not None:  # a checkpoint in checkpoint.dir
         config.metrics.wandb_run_id = ckpt_extra_loaded["wandb_run_id"]
     if ckpt_extra_loaded.get("mlflow_run_id"):
         config.metrics.mlflow_run_id = ckpt_extra_loaded["mlflow_run_id"]
-elif resume is None and rank_zero:  # a load_path warm start
-    _tag_warm_start_run(config, ckpt_extra_loaded)
+elif source is not None and rank_zero:  # a start from checkpoint.resume_path
+    _tag_new_run(config, ckpt_extra_loaded, Path(source), "resume_path")
+elif rank_zero:  # a load_path warm start
+    load_path = Path(os.path.realpath(str(config.checkpoint.load_path)))
+    _tag_new_run(config, ckpt_extra_loaded, load_path, "load_path")
 ```
 
 `start_run(run_id=...)` then reattaches to the same run, so metrics continue on one curve across
@@ -234,9 +237,13 @@ logs at step 10 with the default `metrics.log_interval`, so an emergency save or
 `dyn_ckpt_window` milestone before then is such a checkpoint. A requeue from it opens another
 new run, as a fresh run would, and that run carries no warm-start tags. To log a warm start
 into an existing run on purpose, set `metrics.mlflow_run_id`: a run id the config sets is kept,
-and the resume rules above apply to it. The first start from `checkpoint.resume_path` is a new
-run the same way, without warm-start tags: each checkpoint it saves records the source in
-`metadata.json` as `resumed_from`
+and the resume rules above apply to it.
+
+**A start from `checkpoint.resume_path`**, an exact resume of a named checkpoint into a new
+run, is a new run the same way, and everything above holds for it, with other tag names:
+`kempnerforge.resumed_from.checkpoint`, the real path of the step directory it started from,
+and `kempnerforge.resumed_from.source_run_id`, the MLflow run that saved it. Each checkpoint it
+saves also records the source in `metadata.json` as `resumed_from`
 ([Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
 
 ## Finding a checkpoint's run
@@ -382,9 +389,10 @@ finished evaluation.
   files differ from it), skipped quietly when git or a repository is missing;
   `metrics.mlflow_description` as the run description (`mlflow.note.content`); and every entry
   of `metrics.mlflow_tags`, which on a `checkpoint.load_path` warm start also holds
-  `kempnerforge.warm_start.checkpoint` and `kempnerforge.warm_start.source_run_id`
-  ([warm start](#run-id-and-resume)). Configured tags are applied last, so one replaces an
-  automatic tag of the same key.
+  `kempnerforge.warm_start.checkpoint` and `kempnerforge.warm_start.source_run_id`, and on a
+  start from `checkpoint.resume_path` `kempnerforge.resumed_from.checkpoint` and
+  `kempnerforge.resumed_from.source_run_id` ([warm start](#run-id-and-resume)). Configured tags
+  are applied last, so one replaces an automatic tag of the same key.
 - **Artifacts**, also when a new run starts: `config.json`, the resolved `JobConfig` (TOML, CLI
   overrides and defaults applied), and the launch TOML under its own file name when the first
   command-line argument names a `.toml` file (how `scripts/train.py` takes its config); without

@@ -78,8 +78,9 @@ checkpoints carry that one, so its requeues continue it. The first start
 from `checkpoint.resume_path` is a new run the same way
 ([Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)). To log a warm
 start into an existing run on purpose, set `metrics.wandb_run_id`; a run
-id the config sets is kept. The MLflow backend also tags its new run with
-the source checkpoint ([MLflow § Run ID and resume](mlflow.md#run-id-and-resume)).
+id the config sets is kept. For either start, the MLflow backend also tags
+its new run with the source checkpoint
+([MLflow § Run ID and resume](mlflow.md#run-id-and-resume)).
 
 `resume="allow"` (not `"must"`) is intentional: if the old run was
 deleted wandb-side, the flag falls back to a fresh run rather than
