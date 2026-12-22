@@ -246,7 +246,8 @@ class DataPositionError(ValueError):
     differ from another's, so ``CheckpointManager.apply_dataloader_state``
     shares every rank's verdict before any rank applies a position, and every
     rank raises it together, or restarts the data together where a warm start
-    or ``checkpoint.ignore_rank_state_mismatch`` allows.
+    allows, or ``checkpoint.allow_data_restart`` on a resume that
+    ``checkpoint.ignore_rank_state_mismatch`` lets through.
     """
 
 

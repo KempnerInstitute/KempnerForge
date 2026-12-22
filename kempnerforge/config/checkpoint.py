@@ -105,6 +105,14 @@ class CheckpointConfig:
     its own. It is used only while ``dir`` holds no checkpoint, as ``load_path`` is; later
     starts auto-resume the run's own checkpoints, which record the source as ``resumed_from``
     (see ``restore_checkpoint``). It excludes ``load_path`` and ``exclude_from_loading``.
+
+    ``ignore_rank_state_mismatch`` lets an exact resume (an auto-resume, or a start from
+    ``resume_path``) go on when the world size or data-parallel layout that saved the
+    checkpoint's per-rank state changed, keeping the data position where every rank's loader
+    can place it. A resume it lets through whose data position cannot carry over is refused,
+    unless ``allow_data_restart`` lets it start the data at its first sample while the model,
+    optimizer and schedule continue. Nothing else reads ``allow_data_restart``, so it needs
+    ``ignore_rank_state_mismatch``.
     """
 
     dir: str = "checkpoints"
@@ -119,6 +127,7 @@ class CheckpointConfig:
     exclude_from_loading: list[str] = field(default_factory=list)
     ignore_freeze_mismatch: bool = False
     ignore_rank_state_mismatch: bool = False
+    allow_data_restart: bool = False
     ignore_plugins_mismatch: bool = False
     ignore_extra_model_tensors: bool = False
 
@@ -148,6 +157,14 @@ class CheckpointConfig:
                     "it. Set async_mode to 'async' or 'async_with_pinned_mem', or leave "
                     "wait_timeout_sec unset."
                 )
+        if self.allow_data_restart and not self.ignore_rank_state_mismatch:
+            raise ValueError(
+                "checkpoint.allow_data_restart lets a resume that "
+                "checkpoint.ignore_rank_state_mismatch lets through start the data at its first "
+                "sample where the saved position does not carry over, and without that flag no "
+                "resume reads it. Set checkpoint.ignore_rank_state_mismatch = true as well, or "
+                "leave allow_data_restart unset."
+            )
         validate_exclude_keys(self.exclude_from_loading, "exclude_from_loading")
         if self.resume_path and self.load_path:
             raise ValueError(

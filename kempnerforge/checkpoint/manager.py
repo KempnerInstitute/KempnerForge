@@ -26,13 +26,14 @@ resume under a changed topology raises on every rank. Setting
 ``checkpoint.ignore_rank_state_mismatch`` resumes it anyway: step, model,
 optimizer and scheduler resume onto the new topology and the random streams
 restart fresh, while the saved data position carries over where every rank's
-loader can place it on the new layout, and every rank restarts at the first
-sample where one cannot. That position is the one the saved rank 0 reached,
-which a ``StatefulDataLoader`` counts across all data-parallel ranks, or for a
-stream on the saved data-parallel size the one each data-parallel rank saved
-for its own part. The flag covers that change alone: an envelope that is
-malformed, incomplete or of a newer schema version is refused on every rank,
-with the flag or without. A checkpoint saved before per-rank state was
+loader can place it on the new layout. Where one cannot, every rank refuses
+the resume, unless ``checkpoint.allow_data_restart`` lets every rank start
+the data at its first sample. That position is the one the saved rank 0
+reached, which a ``StatefulDataLoader`` counts across all data-parallel ranks,
+or for a stream on the saved data-parallel size the one each data-parallel
+rank saved for its own part. The flag covers that change alone: an envelope
+that is malformed, incomplete or of a newer schema version is refused on every
+rank, with the flag or without. A checkpoint saved before per-rank state was
 recorded cannot show whether the topology changed, so under the flag it
 resumes as if it had.
 """
@@ -683,6 +684,19 @@ def _unusable_rank_state(ckpt_dir: Path, error: ValueError) -> str:
         f"since training auto-resumes from a checkpoint there in place of load_path. That warm "
         f"start restores the model, optimizer, scheduler and step, and rank 0's single copy of "
         f"the data position and RNG state on every rank."
+    )
+
+
+def _data_restart_refusal(reason: str, where: str = "") -> str:
+    """The refusal of a resume that ``checkpoint.ignore_rank_state_mismatch`` let through and
+    that would start the data again at its first sample, naming why and the setting that allows
+    it."""
+    return (
+        f"The saved data position does not carry over to this run{where}: "
+        f"{reason.rstrip('.')}. Resuming anyway would start the data again at its first sample "
+        f"while the model, optimizer and schedule continue, which "
+        f"checkpoint.ignore_rank_state_mismatch does not do on its own: set "
+        f"checkpoint.allow_data_restart = true for that."
     )
 
 
@@ -2593,10 +2607,12 @@ class CheckpointManager:
         resumes from, rank 0's, or for a stream on the saved data-parallel size
         the one its own data-parallel rank saved (see ``saved_data_position``),
         which ``apply_dataloader_state`` resumes on every rank where the loaders
-        can place it on this layout and restarts on every rank where one cannot.
-        No RNG state is restored, so the random streams restart from this run's
-        seeds. Whether a position is kept depends only on the broadcast envelope
-        and the configured layout, so every rank keeps it or none does.
+        can place it on this layout. Where one cannot, every rank refuses the
+        resume, unless ``checkpoint.allow_data_restart`` lets every rank start
+        the data at its first sample. No RNG state is restored, so the random
+        streams restart from this run's seeds. Whether a position is kept depends
+        only on the broadcast envelope and the configured layout, so every rank
+        keeps it or none does.
         """
         reason = error.mismatch
         position = saved_data_position(envelope, self._dp_info)
@@ -2628,8 +2644,9 @@ class CheckpointManager:
         whether the world size or data-parallel layout changed, so the flag
         resumes it as if they had: the view keeps rank 0's single-copy data
         position, which ``apply_dataloader_state`` resumes on every rank where
-        the loader can place it on this layout and restarts where it cannot, and
-        drops rank 0's RNG state, so the random streams restart from this run's
+        the loader can place it on this layout and refuses where it cannot,
+        unless ``checkpoint.allow_data_restart`` restarts the data, and drops
+        rank 0's RNG state, so the random streams restart from this run's
         seeds. Reads only the broadcast train state, so every rank resumes alike.
         """
         view = {k: v for k, v in train_state.items() if k != "rng"}
@@ -2947,9 +2964,11 @@ class CheckpointManager:
                 ``checkpoint.ignore_rank_state_mismatch`` is set: a changed
                 topology, or a checkpoint with no per-rank state, then keeps
                 the saved data position where the loader can place it and
-                restarts the random streams. An envelope that is malformed,
-                incomplete or of a newer schema version is refused with the flag
-                or without. Every
+                restarts the random streams. Where no loader can place it, the
+                resume stops, unless ``checkpoint.allow_data_restart`` starts the
+                data at its first sample (see ``apply_dataloader_state``). An
+                envelope that is malformed, incomplete or of a newer schema
+                version is refused with the flag or without. Every
                 rank must pass the same value. Such a load that restores a train
                 state records its step as ``resumed_step``, unless it loads the checkpoint
                 ``checkpoint.resume_path`` names, another run's, and the lineage its saves
@@ -3920,27 +3939,31 @@ class CheckpointManager:
         before any rank applies it, since a rank's view of the data, such as a
         data file's size, can differ from another's: every rank applies the
         position, or none does. A position that some rank's loader cannot place
-        raises ``DataPositionError`` on every rank on a resume; after a
-        ``warm_start`` load, or an exact resume that
-        ``checkpoint.ignore_rank_state_mismatch`` let onto a changed topology or
-        past a checkpoint with no per-rank state, every rank starts the data at
-        its first sample instead, with a warning that names the ranks that cannot
-        place it and why. Whether the ranks share verdicts follows from the
-        broadcast train state and the loader's type alone, so every rank reaches
-        that collective or none does. On such a flag resume only these two
-        loaders take the saved position, since they check that it fits the new
-        layout; another loader's state may be rank 0's own, so it is dropped with
-        a warning and the data starts at its first sample. A restored checkpoint
-        that holds no data position, such as a streaming checkpoint saved before
-        streaming positions were recorded, leaves a stateful loader at its first
-        sample, with a warning.
+        raises ``DataPositionError`` on every rank on a resume, also on an exact
+        resume that ``checkpoint.ignore_rank_state_mismatch`` let onto a changed
+        topology or past a checkpoint with no per-rank state, where the error
+        names ``checkpoint.allow_data_restart``. After a ``warm_start`` load, and
+        on such a flag resume with ``checkpoint.allow_data_restart`` set, every
+        rank starts the data at its first sample instead, with a warning that
+        names the ranks that cannot place it and why. Whether the ranks share
+        verdicts follows from the broadcast train state and the loader's type
+        alone, so every rank reaches that collective or none does. On such a flag
+        resume only these two loaders take the saved position, since they check
+        that it fits the new layout; another loader's state may be rank 0's own,
+        so every rank refuses it, as a position no loader can place, or with
+        ``checkpoint.allow_data_restart`` drops it with a warning and starts the
+        data at its first sample. A restored checkpoint that holds no data
+        position, such as a streaming checkpoint saved before streaming positions
+        were recorded, leaves a stateful loader at its first sample, with a
+        warning.
 
         If sharing the verdicts itself fails, as on a rank that waited in it past
         the group's timeout, a rank whose check failed, or refused where a refusal
         raises, still raises its own error, with that failure in a note (see
         ``run_keeping_own_error``). After a ``warm_start`` load, or on a carried
-        position, a rank whose check refused logs why as a warning in its own log,
-        then raises that failure, as a rank whose check passed does.
+        position that ``checkpoint.allow_data_restart`` lets restart, a rank whose
+        check refused logs why as a warning in its own log, then raises that
+        failure, as a rank whose check passed does.
         """
         missing, self._pending_dataloader_missing = self._pending_dataloader_missing, False
         if self._pending_dataloader_state is None:
@@ -3957,12 +3980,21 @@ class CheckpointManager:
         warm_start = self._pending_dataloader_warm_start
         if dataloader is None or not hasattr(dataloader, "load_state_dict"):
             return
+        restart = carried and self.config.allow_data_restart
         if not isinstance(dataloader, (StatefulDataLoader, StreamingDataLoader)):
             if carried:
+                kind = type(dataloader).__name__
+                if not restart:
+                    raise DataPositionError(
+                        _data_restart_refusal(
+                            f"a {kind} does not check that a saved position fits its rank, and "
+                            f"the saved one may be one rank's own, which does not fit the others"
+                        )
+                    )
                 logger.warning(
-                    f"Dropping the saved data position on the changed topology: a "
-                    f"{type(dataloader).__name__} may keep one rank's own position, which does "
-                    f"not fit the other ranks, so the data starts at its first sample"
+                    f"Dropping the saved data position on the changed topology: a {kind} may "
+                    f"keep one rank's own position, which does not fit the other ranks, so the "
+                    f"data starts at its first sample (checkpoint.allow_data_restart=true)"
                 )
                 return
             try:
@@ -3978,7 +4010,7 @@ class CheckpointManager:
             logger.info("Applied stashed dataloader state")
             return
         refusals, world = self._position_refusals(
-            dataloader, state, refusal_raises=not (warm_start or carried)
+            dataloader, state, refusal_raises=not (warm_start or restart)
         )
         if refusals:
             mine = refusals.get(self._rank)
@@ -3991,13 +4023,15 @@ class CheckpointManager:
                     f"the data starts at its first sample on every rank: {reason}"
                 )
                 return
-            if carried:
+            if restart:
                 logger.warning(
                     f"The saved data position does not carry over to the changed topology"
                     f"{where}, so the data starts at its first sample on every rank "
-                    f"(checkpoint.ignore_rank_state_mismatch=true): {reason}"
+                    f"(checkpoint.allow_data_restart=true): {reason}"
                 )
                 return
+            if carried:
+                raise DataPositionError(_data_restart_refusal(reason, where))
             if mine is not None:
                 raise DataPositionError(mine)
             raise DataPositionError(f"The saved data position cannot be resumed{where}: {reason}")

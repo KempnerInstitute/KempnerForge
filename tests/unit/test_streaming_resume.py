@@ -787,13 +787,19 @@ def _next_batches(stream: BatchStream, count: int = 3) -> list:
     return [stream.next_batch()["input_ids"].tolist() for _ in range(count)]
 
 
-def _stream_manager(root: str, dp: tuple[int, int], lenient: bool):
-    """A manager that records this rank's data-parallel coordinates, as the training entry's."""
+def _stream_manager(root: str, dp: tuple[int, int], lenient: bool, restart: bool = False):
+    """A manager that records this rank's data-parallel coordinates, as the training entry's.
+
+    ``lenient`` sets ``checkpoint.ignore_rank_state_mismatch`` and ``restart``
+    ``checkpoint.allow_data_restart``.
+    """
     from kempnerforge.checkpoint.manager import CheckpointManager
 
     model = torch.nn.Linear(2, 2)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-    config = CheckpointConfig(dir=root, ignore_rank_state_mismatch=lenient)
+    config = CheckpointConfig(
+        dir=root, ignore_rank_state_mismatch=lenient, allow_data_restart=restart
+    )
     return CheckpointManager(config, model, optimizer, dp_info=dp)
 
 
@@ -832,12 +838,14 @@ def _resume_stream_job(
     lenient: bool,
     out: str,
     warm: bool = False,
+    restart: bool = False,
 ) -> None:
     """One rank of a gloo job that auto-resumes the stream checkpoint, as the training entry does.
 
     Rank ``r`` reads data-parallel part ``layout[r]`` of the stream in ``views[r]``,
-    loads with ``exact_resume=True`` and ``lenient`` as
-    ``checkpoint.ignore_rank_state_mismatch``, or with ``warm`` as a warm start
+    loads with ``exact_resume=True``, ``lenient`` as
+    ``checkpoint.ignore_rank_state_mismatch`` and ``restart`` as
+    ``checkpoint.allow_data_restart``, or with ``warm`` as a warm start
     (``warm_start=True``), then applies the position with ``apply_dataloader_state``.
     It seeds its generators with ``555 + r`` just before the load. Rank 0 writes every
     rank's report: the error the resume raised or the next 3 batches, the next random
@@ -846,7 +854,7 @@ def _resume_stream_job(
     with gloo_group(rank, world, port, timeout=timedelta(seconds=120)):
         warnings: list[str] = []
         dp = (layout[rank][0], layout[rank][1])
-        manager = _stream_manager(root, dp, lenient)
+        manager = _stream_manager(root, dp, lenient, restart)
         loader = _part_loader(views[rank], tokenizer, dp)
         logging.getLogger("kempnerforge").addHandler(_Collect(warnings))
         _seed_all(555 + rank)
@@ -886,9 +894,13 @@ def stream_checkpoint(uneven_corpus, tmp_path_factory) -> tuple[str, list[dict]]
     return str(root / "ckpt"), json.loads(Path(out).read_text())
 
 
-def _resume_streams(tmp_path, root, views, tokenizer, layout, lenient, warm=False) -> list[dict]:
+def _resume_streams(
+    tmp_path, root, views, tokenizer, layout, lenient, warm=False, restart=False
+) -> list[dict]:
     out = str(tmp_path / "resumed.json")
-    spawn(_resume_stream_job, len(layout), root, views, tokenizer, layout, lenient, out, warm)
+    spawn(
+        _resume_stream_job, len(layout), root, views, tokenizer, layout, lenient, out, warm, restart
+    )
     return json.loads(Path(out).read_text())
 
 
@@ -926,10 +938,34 @@ def test_a_flag_resume_on_the_saved_data_parallel_size_keeps_each_ranks_stream_p
         assert not [w for w in report["warnings"] if "does not carry over" in w]
 
 
-def test_a_flag_resume_on_another_data_parallel_size_restarts_the_stream_on_every_rank(
+def test_a_flag_resume_on_another_data_parallel_size_is_refused_on_every_rank(
     uneven_corpus, stream_checkpoint, tmp_path
 ):
     """Resumed as dp 4 on 4 ranks, the positions saved on dp 2 have no counterpart.
+
+    Resuming would start every rank's part of the stream at its first document while the
+    weights continue, which ``ignore_rank_state_mismatch`` does not allow on its own: every
+    rank refuses together, naming the changed data-parallel size and
+    ``checkpoint.allow_data_restart``, before any rank reads data, and no rank restores a
+    random stream.
+    """
+    data, tokenizer = (str(p) for p in uneven_corpus)
+    root, _ = stream_checkpoint
+    layout = [(r, 4) for r in range(4)]
+    resumed = _resume_streams(tmp_path, root, [data] * 4, tokenizer, layout, True)
+    for rank, report in enumerate(resumed):
+        assert report["error"] is not None, f"rank {rank} restarted its stream"
+        assert report["error"].startswith("DataPositionError: The saved data position does not")
+        assert "data_parallel_size: saved 2, now 4" in report["error"], report["error"]
+        assert "checkpoint.allow_data_restart = true" in report["error"], report["error"]
+        assert report["next"] == [], f"rank {rank} read data"
+        assert report["draw"] == report["fresh"], f"rank {rank} restored a saved RNG stream"
+
+
+def test_allow_data_restart_restarts_the_stream_on_another_data_parallel_size_on_every_rank(
+    uneven_corpus, stream_checkpoint, tmp_path
+):
+    """The same resume with ``checkpoint.allow_data_restart`` goes on.
 
     Every rank warns with the reason and starts its part of the stream at its first
     document, and the random streams restart.
@@ -937,28 +973,54 @@ def test_a_flag_resume_on_another_data_parallel_size_restarts_the_stream_on_ever
     data, tokenizer = (str(p) for p in uneven_corpus)
     root, _ = stream_checkpoint
     layout = [(r, 4) for r in range(4)]
-    resumed = _resume_streams(tmp_path, root, [data] * 4, tokenizer, layout, True)
+    resumed = _resume_streams(tmp_path, root, [data] * 4, tokenizer, layout, True, restart=True)
     for rank, report in enumerate(resumed):
         assert report["error"] is None, report["error"]
         assert report["next"] == _fresh_batches(data, tokenizer, layout[rank])
         assert report["draw"] == report["fresh"], f"rank {rank} restored a saved RNG stream"
         restarted = [w for w in report["warnings"] if "does not carry over" in w]
         assert restarted and "data_parallel_size: saved 2, now 4" in restarted[0], restarted
+        assert "checkpoint.allow_data_restart=true" in restarted[0], restarted[0]
 
 
-def test_a_flag_resume_restarts_every_rank_when_one_rank_sees_a_file_at_another_size(
+def test_a_flag_resume_is_refused_on_every_rank_when_one_rank_sees_a_file_at_another_size(
     uneven_corpus, stream_checkpoint, tmp_path
 ):
     """Rank 1 reads a copy with one data file grown, so only rank 1 cannot place its position.
 
-    The ranks agree before applying it: both start their parts of the stream at the
-    first document, rank 0's warning names rank 1 and why, and the random streams
-    restart. Before the agreement, rank 0 kept its position and rank 1 restarted.
+    The ranks agree before applying it, and the flag alone does not start the data again
+    at its first document: rank 1 refuses with its reason and rank 0 names rank 1 and why,
+    both with ``checkpoint.allow_data_restart``, and neither reads data.
     """
     data, tokenizer = (str(p) for p in uneven_corpus)
     root, _ = stream_checkpoint
     views = [data, _stale_copy(uneven_corpus, tmp_path / "stale")]
     resumed = _resume_streams(tmp_path, root, views, tokenizer, [(0, 2), (1, 2)], True)
+    for rank, report in enumerate(resumed):
+        assert report["error"] is not None, f"rank {rank} resumed past rank 1's refusal"
+        assert report["error"].startswith("DataPositionError: The saved data position does not")
+        assert "source data files differ" in report["error"], report["error"]
+        assert "checkpoint.allow_data_restart = true" in report["error"], report["error"]
+        assert report["next"] == [], f"rank {rank} read data"
+        assert report["draw"] == report["fresh"], f"rank {rank} restored a saved RNG stream"
+    assert "on ranks [1]: rank 1: " in resumed[0]["error"], resumed[0]["error"]
+
+
+def test_allow_data_restart_restarts_every_rank_when_one_rank_sees_a_file_at_another_size(
+    uneven_corpus, stream_checkpoint, tmp_path
+):
+    """The same resume with ``checkpoint.allow_data_restart`` goes on.
+
+    The ranks agree before applying the position: both start their parts of the stream at
+    the first document, rank 0's warning names rank 1 and why, and the random streams
+    restart. Before the agreement, rank 0 kept its position and rank 1 restarted.
+    """
+    data, tokenizer = (str(p) for p in uneven_corpus)
+    root, _ = stream_checkpoint
+    views = [data, _stale_copy(uneven_corpus, tmp_path / "stale")]
+    resumed = _resume_streams(
+        tmp_path, root, views, tokenizer, [(0, 2), (1, 2)], True, restart=True
+    )
     for rank, report in enumerate(resumed):
         assert report["error"] is None, report["error"]
         assert report["next"] == _fresh_batches(views[rank], tokenizer, (rank, 2)), f"rank {rank}"

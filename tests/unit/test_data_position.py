@@ -478,16 +478,21 @@ def _failing_check(kind: str):
     return check_state
 
 
-def _restore_on_a_changed_topology(tmp_path: Path):
+def _restore_on_a_changed_topology(tmp_path: Path, allow_data_restart: bool = False):
     """Auto-resume ``tmp_path / "saved"``, saved on one rank, as rank 0 of two.
 
     ``checkpoint.ignore_rank_state_mismatch`` lets the exact resume onto the changed
-    topology and carries the saved data position over to it.
+    topology and carries the saved data position over to it; ``allow_data_restart`` sets
+    ``checkpoint.allow_data_restart``.
     """
     from kempnerforge.checkpoint.manager import CheckpointManager
     from kempnerforge.config.checkpoint import CheckpointConfig
 
-    config = CheckpointConfig(dir=str(tmp_path / "saved"), ignore_rank_state_mismatch=True)
+    config = CheckpointConfig(
+        dir=str(tmp_path / "saved"),
+        ignore_rank_state_mismatch=True,
+        allow_data_restart=allow_data_restart,
+    )
     model = torch.nn.Linear(2, 2)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
     manager = CheckpointManager(config, model, optimizer)
@@ -501,20 +506,22 @@ _RESTORES = {
     "resume": lambda tmp_path: _restore(tmp_path, warm_start=False),
     "warm_start": lambda tmp_path: _restore(tmp_path, warm_start=True),
     "carried": _restore_on_a_changed_topology,
+    "carried_restart": lambda tmp_path: _restore_on_a_changed_topology(tmp_path, True),
 }
 
 
 @pytest.mark.parametrize("kind", ["failed", "refused"])
-@pytest.mark.parametrize("start", ["resume", "warm_start", "carried"])
+@pytest.mark.parametrize("start", ["resume", "warm_start", "carried", "carried_restart"])
 def test_a_failed_gather_keeps_a_ranks_own_error_and_logs_a_refusal_that_does_not_raise(
     tmp_path, caplog, monkeypatch, start, kind
 ):
     """The gather of the checks raises, as on a rank of two that waited in it past the
     group's timeout. A check that failed is this rank's own error after any restore, and so
-    is a refusal on a resume: the rank raises it, with the gather's failure in a note, and
-    logs nothing. After a warm start, or on a position that
-    ``checkpoint.ignore_rank_state_mismatch`` carried onto a changed topology, a refusal only
-    restarts the data when the gather completes, so a rank whose check refused logs why as a
+    is a refusal on a resume, also of a position that
+    ``checkpoint.ignore_rank_state_mismatch`` carried onto a changed topology: the rank
+    raises it, with the gather's failure in a note, and logs nothing. After a warm start, or
+    on a carried position with ``checkpoint.allow_data_restart``, a refusal only restarts the
+    data when the gather completes, so a rank whose check refused logs why as a
     warning that says the run stops, then raises the gather's failure, with a note naming the
     check, as a rank whose check passed does. Only that rank knows why, so the warning must
     pass the training log's rank-0 filter on the other ranks.
@@ -537,7 +544,7 @@ def test_a_failed_gather_keeps_a_ranks_own_error_and_logs_a_refusal_that_does_no
     monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
     loader = _loader(_Indices(4_096), 2, 0, 4)
     loader.check_state = _failing_check(kind)
-    restarts = kind == "refused" and start != "resume"
+    restarts = kind == "refused" and start in ("warm_start", "carried_restart")
     own = FileNotFoundError if kind == "failed" else DataPositionError
     caplog.clear()
     with (
@@ -792,19 +799,28 @@ def _draw() -> list[float]:
 
 
 def _kind_loader(kind: str, world: int, rank: int) -> _Recording:
-    if kind == "mixture":
+    """A mixture loader for a ``kind`` that starts with ``mixture``, else a single dataset's."""
+    if kind.startswith("mixture"):
         return _mixture(world, rank, 4, cls=_Recording)
     return _loader(_Indices(4_096), world, rank, 4, cls=_Recording)
 
 
-def _manager(root: str, kind: str, rank: int, world: int, lenient: bool = False):
-    """A manager that records this rank's data-parallel coordinates, as the training entry's."""
+def _manager(
+    root: str, kind: str, rank: int, world: int, lenient: bool = False, restart: bool = False
+):
+    """A manager that records this rank's data-parallel coordinates, as the training entry's.
+
+    ``lenient`` sets ``checkpoint.ignore_rank_state_mismatch`` and ``restart``
+    ``checkpoint.allow_data_restart``.
+    """
     from kempnerforge.checkpoint.manager import CheckpointManager
     from kempnerforge.config.checkpoint import CheckpointConfig
 
     model = torch.nn.Linear(2, 2)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-    config = CheckpointConfig(dir=str(Path(root) / kind), ignore_rank_state_mismatch=lenient)
+    config = CheckpointConfig(
+        dir=str(Path(root) / kind), ignore_rank_state_mismatch=lenient, allow_data_restart=restart
+    )
     return CheckpointManager(config, model, optimizer, dp_info=(rank, world))
 
 
@@ -832,14 +848,23 @@ def _save_both_kinds(rank: int, world: int, port: int, root: str, out: str) -> N
 
 
 def _auto_resume(
-    rank: int, world: int, port: int, root: str, out: str, kind: str, lenient: bool, direct: bool
+    rank: int,
+    world: int,
+    port: int,
+    root: str,
+    out: str,
+    kind: str,
+    lenient: bool,
+    direct: bool,
+    restart: bool = False,
 ) -> None:
     """One rank of a gloo job that auto-resumes ``kind``'s checkpoint.
 
     It loads with ``exact_resume=True``, as the training entry's auto-resume does, and
     then applies the data position with ``apply_dataloader_state``, or hands the loader
     to ``load`` when ``direct``; ``lenient`` sets
-    ``checkpoint.ignore_rank_state_mismatch``. The rank seeds its generators with
+    ``checkpoint.ignore_rank_state_mismatch`` and ``restart``
+    ``checkpoint.allow_data_restart``. The rank seeds its generators with
     ``555 + rank`` just before the load. Rank 0 writes every rank's report: the error
     the load raised or the 5 batches read after it, the next random draw and the one
     the fresh seeds give, the sampler ranks of the states the loader loaded, and the
@@ -847,7 +872,7 @@ def _auto_resume(
     """
     with gloo_group(rank, world, port, timeout=timedelta(seconds=120)):
         warnings: list[str] = []
-        manager = _manager(root, kind, rank, world, lenient)
+        manager = _manager(root, kind, rank, world, lenient, restart)
         loader = _kind_loader(kind, world, rank)
         logging.getLogger("kempnerforge").addHandler(_Collect(warnings))
         _seed_all(555 + rank)
@@ -882,9 +907,11 @@ def four_rank_checkpoints(tmp_path_factory) -> tuple[str, list[dict]]:
     return str(root), json.loads(Path(out).read_text())
 
 
-def _resume_job(root: str, world: int, kind: str, lenient: bool, direct: bool = False):
-    out = str(Path(root) / f"resumed_{world}_{kind}_{lenient}_{direct}.json")
-    spawn(_auto_resume, world, root, out, kind, lenient, direct)
+def _resume_job(
+    root: str, world: int, kind: str, lenient: bool, direct: bool = False, restart: bool = False
+):
+    out = str(Path(root) / f"resumed_{world}_{kind}_{lenient}_{direct}_{restart}.json")
+    spawn(_auto_resume, world, root, out, kind, lenient, direct, restart)
     return json.loads(Path(out).read_text())
 
 
@@ -1023,6 +1050,66 @@ def test_an_unsound_envelope_is_refused_on_every_rank_with_the_flag(
     for rank, report in enumerate(resumed):
         assert report["loaded_from"] == [], f"rank {rank} loaded a data position"
         assert report["draw"] == report["fresh"], f"rank {rank} restored a saved RNG stream"
+
+
+_POSITIONS_THAT_DO_NOT_CARRY_OVER = {
+    "legacy_batch_size": (lambda: _legacy_state(1, 100), "predates the saved batch size"),
+    "mixture_per_rank_order": (_per_rank_mixture_state, "per-rank order that mixtures drew"),
+    "stream_into_map_style": (
+        lambda: {"stream": {}, "epoch": 0, "batches_yielded": 3},
+        "holds a streaming data position",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_POSITIONS_THAT_DO_NOT_CARRY_OVER))
+def test_a_flag_resume_whose_data_position_cannot_carry_over_is_refused_on_every_rank(
+    tmp_path, case
+):
+    """Saved on 1 rank, auto-resumed on 2 with ``ignore_rank_state_mismatch`` alone.
+
+    The saved position does not carry over to 2 ranks: it predates the loader's record of
+    its batch size, it is a mixture's in the per-rank order of an earlier version, or it is
+    a stream's in a map-style run. Resuming would start the data at its first sample while
+    the weights continue, which the flag does not allow on its own: every rank refuses
+    together, naming why and ``checkpoint.allow_data_restart``, before any rank loads a
+    position, and no rank restores a random stream.
+    """
+    state, reason = _POSITIONS_THAT_DO_NOT_CARRY_OVER[case]
+    _save_loader_state(tmp_path / case, state())
+    resumed = _resume_job(str(tmp_path), 2, case, lenient=True)
+    errors = {report["error"] for report in resumed}
+    assert len(errors) == 1, f"the ranks did not refuse alike: {errors}"
+    error = errors.pop()
+    assert error is not None, "the ranks started the data again at its first sample"
+    assert error.startswith(
+        "DataPositionError: The saved data position does not carry over to this run: "
+    ), error
+    assert reason in error and "checkpoint.allow_data_restart = true" in error, error
+    for rank, report in enumerate(resumed):
+        assert report["loaded_from"] == [], f"rank {rank} loaded a data position"
+        assert report["draw"] == report["fresh"], f"rank {rank} restored a saved RNG stream"
+
+
+@pytest.mark.parametrize("case", list(_POSITIONS_THAT_DO_NOT_CARRY_OVER))
+def test_allow_data_restart_starts_the_data_at_its_first_sample_on_every_rank(tmp_path, case):
+    """The same resume with ``checkpoint.allow_data_restart`` goes on.
+
+    Every rank starts the data at its first sample, warns why the position does not carry
+    over, and restores no random stream.
+    """
+    state, reason = _POSITIONS_THAT_DO_NOT_CARRY_OVER[case]
+    _save_loader_state(tmp_path / case, state())
+    resumed = _resume_job(str(tmp_path), 2, case, lenient=True, restart=True)
+    for rank, report in enumerate(resumed):
+        assert report["error"] is None, report["error"]
+        first = iter(_kind_loader(case, 2, rank))
+        assert report["read"] == [i for _ in range(5) for i in next(first).tolist()]
+        assert report["loaded_from"] == [], f"rank {rank} loaded a data position"
+        assert report["draw"] == report["fresh"], f"rank {rank} restored a saved RNG stream"
+        restarted = [w for w in report["warnings"] if "does not carry over to the changed" in w]
+        assert restarted, report["warnings"]
+        assert reason in restarted[0] and "checkpoint.allow_data_restart=true" in restarted[0]
 
 
 def _check_with_rank_0_late(

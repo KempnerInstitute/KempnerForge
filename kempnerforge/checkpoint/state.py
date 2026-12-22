@@ -53,8 +53,9 @@ _RNG_STREAMS = ("python", "numpy", "torch_cpu")
 _MISMATCH_HINT = (
     "set checkpoint.ignore_rank_state_mismatch=true to resume anyway: model, "
     "optimizer, scheduler and step continue, the saved data position carries "
-    "over where the loader can place it on this layout (otherwise the data "
-    "restarts), and the random streams restart fresh"
+    "over where the loader can place it on this layout (otherwise the resume "
+    "stops, unless checkpoint.allow_data_restart=true restarts the data), and "
+    "the random streams restart fresh"
 )
 
 _GROUP_MODULES_KEY = "scheduler_group_modules"

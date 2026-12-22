@@ -986,20 +986,10 @@ class TestLegacyAndTopology:
             assert "Kept: rank 0's data position" in caplog.text
             assert "Dropped: rank 0's saved RNG state" in caplog.text
 
-    @pytest.mark.parametrize("lenient", [True, False], ids=["flag", "no_flag"])
-    def test_legacy_position_that_cannot_carry_over(self, tmp_path, monkeypatch, caplog, lenient):
-        """A pre-envelope position saved on 4 ranks, resumed on 2: restarts under the flag.
-
-        Without the flag the loader's ``DataPositionError`` stops the resume, as for any
-        resume of the run's own checkpoint. The ``kempnerforge`` logger stops propagation
-        once configured, so the test lets records reach ``caplog``.
-        """
-        import logging
-
-        from kempnerforge.config.schema import DataConfig
-        from kempnerforge.data.dataloader import DataPositionError, StatefulDataLoader
-        from kempnerforge.data.sampler import DistributedSampler
-
+    @staticmethod
+    def _write_legacy_position(tmp_path) -> None:
+        """A pre-envelope checkpoint whose position was saved on 4 ranks before the loader
+        recorded its batch size, so it carries over to no other data-parallel size."""
         d = Path(tmp_path) / "step_3"
         d.mkdir(parents=True)
         legacy_loader = {
@@ -1011,25 +1001,75 @@ class TestLegacyAndTopology:
             {"step": 3, "tokens_seen": 99, "rng": get_rng_state(), "dataloader": legacy_loader},
             d / "train_state.pt",
         )
+
+    @staticmethod
+    def _rank_one_of_two():
+        """Rank 1's loader of a 2-rank run over 64 samples."""
+        from kempnerforge.config.schema import DataConfig
+        from kempnerforge.data.dataloader import StatefulDataLoader
+        from kempnerforge.data.sampler import DistributedSampler
+
         dataset = list(range(64))
+        sampler = DistributedSampler(dataset, num_replicas=2, rank=1, seed=1)
+        config = DataConfig(num_workers=0, pin_memory=False)
+        return StatefulDataLoader(dataset, batch_size=2, sampler=sampler, config=config)
 
-        def loader() -> StatefulDataLoader:
-            sampler = DistributedSampler(dataset, num_replicas=2, rank=1, seed=1)
-            config = DataConfig(num_workers=0, pin_memory=False)
-            return StatefulDataLoader(dataset, batch_size=2, sampler=sampler, config=config)
+    @pytest.mark.parametrize(
+        "settings",
+        [{}, {"ignore_rank_state_mismatch": True}],
+        ids=["no_flag", "flag"],
+    )
+    def test_legacy_position_that_cannot_carry_over_is_refused(
+        self, tmp_path, monkeypatch, settings
+    ):
+        """A pre-envelope position saved on 4 ranks, resumed on 2, stops the resume.
 
+        Without the flag the loader's ``DataPositionError`` stops it, as for any resume of
+        the run's own checkpoint. The flag resumes the checkpoint as if the topology
+        changed, but it does not start the data again at its first sample on its own: the
+        error names why the position does not carry over and
+        ``checkpoint.allow_data_restart``, and the loader keeps its own position.
+        """
+        from kempnerforge.data.dataloader import DataPositionError
+
+        self._write_legacy_position(tmp_path)
+        resumed = self._rank_one_of_two()
+        mgr, _ = _load_as_rank(tmp_path, monkeypatch, rank=1, step=3, world_size=2, **settings)
+        with pytest.raises(DataPositionError, match="predates the saved batch size") as exc:
+            mgr.apply_dataloader_state(resumed)
+        assert ("checkpoint.allow_data_restart = true" in str(exc.value)) == bool(settings)
+        assert resumed.state_dict()["global_position"] == 0
+
+    def test_legacy_position_that_cannot_carry_over_restarts_with_allow_data_restart(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The same resume with ``checkpoint.allow_data_restart`` starts the data over.
+
+        The loader starts at its first sample, with a warning that names the reason. The
+        ``kempnerforge`` logger stops propagation once configured, so the test lets records
+        reach ``caplog``.
+        """
+        import logging
+
+        self._write_legacy_position(tmp_path)
         monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
-        cfg = {"ignore_rank_state_mismatch": True} if lenient else {}
-        mgr, _ = _load_as_rank(tmp_path, monkeypatch, rank=1, step=3, world_size=2, **cfg)
-        resumed = loader()
-        if not lenient:
-            with pytest.raises(DataPositionError, match="predates the saved batch size"):
-                mgr.apply_dataloader_state(resumed)
-            return
+        mgr, _ = _load_as_rank(
+            tmp_path,
+            monkeypatch,
+            rank=1,
+            step=3,
+            world_size=2,
+            ignore_rank_state_mismatch=True,
+            allow_data_restart=True,
+        )
+        resumed = self._rank_one_of_two()
         with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
             mgr.apply_dataloader_state(resumed)
         assert "does not carry over to the changed topology" in caplog.text
-        assert next(iter(resumed)).tolist() == next(iter(loader())).tolist()
+        assert "checkpoint.allow_data_restart=true" in caplog.text
+        assert "predates the saved batch size" in caplog.text
+        fresh = self._rank_one_of_two()
+        assert next(iter(resumed)).tolist() == next(iter(fresh)).tolist()
 
     def test_new_checkpoint_keeps_legacy_single_copy_keys(self, tmp_path, monkeypatch):
         """Old readers keep working: the single-copy keys sit beside the envelope.
@@ -1257,15 +1297,18 @@ class TestDataParallelLayout:
     def test_only_a_position_checking_loader_takes_a_carried_position(
         self, tmp_path, monkeypatch, caplog
     ):
-        """Another loader's saved state may be rank 0's own, so it is dropped with a warning.
+        """Another loader's saved state may be rank 0's own, so the flag alone refuses it.
 
-        The ``kempnerforge`` logger stops propagation once configured, so the test lets
-        records reach ``caplog``.
+        The refusal names why and ``checkpoint.allow_data_restart``, with which the state
+        is dropped with a warning and the data starts at its first sample. A
+        ``StatefulDataLoader`` checks the position and takes it. The ``kempnerforge``
+        logger stops propagation once configured, so the test lets records reach
+        ``caplog``.
         """
         import logging
 
         from kempnerforge.config.schema import DataConfig
-        from kempnerforge.data.dataloader import StatefulDataLoader
+        from kempnerforge.data.dataloader import DataPositionError, StatefulDataLoader
         from kempnerforge.data.sampler import DistributedSampler
 
         class CursorLoader:
@@ -1295,10 +1338,26 @@ class TestDataParallelLayout:
             tmp_path, monkeypatch, rank=1, step=7, layout=DP2_TP2, ignore_rank_state_mismatch=True
         )
         cursor = CursorLoader()
+        with pytest.raises(DataPositionError, match="a CursorLoader does not check") as exc:
+            mgr.apply_dataloader_state(cursor)
+        assert "checkpoint.allow_data_restart = true" in str(exc.value)
+        assert cursor.restored is None
+
+        mgr, _, _ = _load_in_layout(
+            tmp_path,
+            monkeypatch,
+            rank=1,
+            step=7,
+            layout=DP2_TP2,
+            ignore_rank_state_mismatch=True,
+            allow_data_restart=True,
+        )
+        cursor = CursorLoader()
         with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
             mgr.apply_dataloader_state(cursor)
         assert cursor.restored is None
         assert "Dropping the saved data position" in caplog.text
+        assert "checkpoint.allow_data_restart=true" in caplog.text
 
         mgr, _, _ = _load_in_layout(
             tmp_path, monkeypatch, rank=1, step=7, layout=DP2_TP2, ignore_rank_state_mismatch=True
