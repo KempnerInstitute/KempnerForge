@@ -126,36 +126,43 @@ envelope records each rank's payload:
   capture plus, when its loader is stateful, its `dataloader` state
   (on every rank or none).
 
-The whole envelope is checked before any rank selects its entry: a
-missing, extra or incomplete entry (no full `rng` capture, an RNG
-stream such as `torch_cuda` or `dataloader` state on only some ranks)
-refuses the resume. The check reads only what every rank shares (the
-broadcast envelope, the world size, the gathered current layout), so
-all ranks restore, refuse, keep the data position or discard together.
-To proceed past a refusal, set
-`checkpoint.ignore_rank_state_mismatch = true`. Model, optimizer,
-scheduler and step still resume, no rank restores saved RNG state, so
-the random streams restart fresh, and a warning names what was kept and
-what was dropped. What happens to the data position depends on the
-refusal:
+The whole envelope is checked first on the topology that saved it,
+before any rank selects its entry: a missing, extra or incomplete entry
+(no full `rng` capture, an RNG stream such as `torch_cuda` or
+`dataloader` state on only some ranks), a malformed field or layout, or
+a newer schema version refuses the resume on every rank, with
+`checkpoint.ignore_rank_state_mismatch` or without, since no topology
+could restore it. The error names the checkpoint, what is wrong and the
+way to go on without that state: a warm start, with
+`checkpoint.load_path` set to the checkpoint and a `checkpoint.dir`
+that holds no checkpoint, which restores rank 0's single copy (below)
+on every rank. Only a sound envelope is compared with this run's world
+size and data-parallel layout. The check reads only what every rank
+shares (the broadcast envelope, the world size, the gathered current
+layout), so all ranks restore, refuse or keep the data position
+together, before any rank restores loader or RNG state.
 
-- **A changed world size or data-parallel layout**: when the envelope
-  is sound on the topology that saved it, every rank keeps the data
-  position the saved rank 0 reached, `per_rank["ranks"][0]["dataloader"]`.
-  With a `DistributedSampler` that position counts the samples all
-  data-parallel ranks consumed, so it means the same on every rank.
-  A stream's count is one data-parallel rank's, so on the saved
-  data-parallel size each rank keeps the entry whose stream state
-  records its own `data_parallel_rank`. Every rank's loader checks the
-  position and the ranks agree before any rank applies it: every rank
-  applies it where it fits the new layout, and otherwise every rank
-  starts at its first sample with a warning (see
-  [Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
-  Only `StatefulDataLoader` and `StreamingDataLoader` take it, since
-  they check the fit; another loader's state is dropped.
-- **A malformed or incomplete envelope**, or one written by a newer
-  schema version: the loader state is discarded as well, and the data
-  restarts from its first sample.
+A changed world size or data-parallel layout raises
+`RankStateMismatchError`, the one refusal that
+`checkpoint.ignore_rank_state_mismatch = true` lets a resume go past.
+Model, optimizer, scheduler and step still resume, no rank restores
+saved RNG state, so the random streams restart fresh, and a warning
+names what was kept and what was dropped. Every rank keeps the data
+position the saved rank 0 reached, `per_rank["ranks"][0]["dataloader"]`.
+With a `DistributedSampler` that position counts the samples all
+data-parallel ranks consumed, so it means the same on every rank. A
+stream's count is one data-parallel rank's, so on the saved
+data-parallel size each rank keeps the entry whose stream state records
+its own `data_parallel_rank`. Every rank's loader checks the position
+and the ranks agree before any rank applies it: every rank applies it
+where it fits the new layout, and otherwise every rank refuses the
+resume with a `DataPositionError`, unless
+`checkpoint.allow_data_restart = true` lets every rank start at its
+first sample with a warning (see
+[Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
+Only `StatefulDataLoader` and `StreamingDataLoader` take it, since they
+check the fit; another loader's state is refused the same way, or
+dropped with `checkpoint.allow_data_restart`.
 
 See
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size)
@@ -168,7 +175,8 @@ Compatibility:
   as before. Such a checkpoint cannot show whether the topology
   changed, so with `checkpoint.ignore_rank_state_mismatch = true` an
   auto-resume treats it as changed: rank 0's data position carries over
-  where the loader can place it, and the RNG streams restart.
+  where the loader can place it, and is refused where it cannot unless
+  `checkpoint.allow_data_restart = true`, and the RNG streams restart.
 - **New checkpoint, old reader**: the single-copy keys (rank 0's)
   are still written beside the envelope, so pre-envelope readers
   keep loading. Their documented limitation is unchanged: they

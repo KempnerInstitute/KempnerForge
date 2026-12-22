@@ -303,6 +303,11 @@ File:
   sets it evaluates and generates unchanged. The checks of the path
   itself need the filesystem and run when training starts (see
   [`checkpoint.resume_path` at startup](#checkpointresume_path-at-startup)).
+- If `allow_data_restart` is set, `ignore_rank_state_mismatch` is set
+  too: only a resume that flag lets through reads it, to start the data
+  at its first sample where the saved position does not carry over (see
+  [Resharding § Scaling a run to a different world size](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)).
+  `--checkpoint.allow_data_restart=false` unsets it on the command line.
 - If `dyn_ckpt_window` is set:
   - `dyn_ckpt_window.start >= 0`.
   - `dyn_ckpt_window.stop >= dyn_ckpt_window.start`.

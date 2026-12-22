@@ -124,7 +124,12 @@ The supervisor refuses several node counts without it, before it submits
 anything. With it, a resume on another size keeps the step, the model,
 optimizer and scheduler state and the data position, and restarts the
 random streams from the run's seeds; a resume on the size that saved the
-checkpoint is exact, as before.
+checkpoint is exact, as before. A data position that cannot carry over to
+the new size, such as one in a checkpoint saved before the loader
+recorded its batch size, stops the worker at startup instead, naming the
+reason, unless the config also sets
+`checkpoint.allow_data_restart = true`, which starts the data again at
+its first sample; a worker that stops so stops the supervisor.
 
 Every node count must fit the run's parallel layout: nodes times GPUs per
 node must be divisible by `dp_replicate × tp × pp × cp × ep`, with
@@ -154,12 +159,13 @@ records, and refuses another (see
 
 A stream's data position resumes only on the data-parallel size that saved
 it: `data.hf_streaming = true` saves a count of batches of a split that
-depends on the data-parallel size, and with
-`checkpoint.ignore_rank_state_mismatch` the data would start over from its
-first sample on another size. The supervisor refuses several node counts
-for such a run before it submits anything; give it one. It loads the config
-and the overrides as the worker does and follows the data pipeline's choice
-of loader.
+depends on the data-parallel size, so a resume on another size stops
+even with `checkpoint.ignore_rank_state_mismatch`, and with
+`checkpoint.allow_data_restart` too the data would start over from its
+first sample. The supervisor refuses several node counts for such a run
+before it submits anything, with either setting; give it one. It loads
+the config and the overrides as the worker does and follows the data
+pipeline's choice of loader.
 
 A single dataset (`data.dataset_path`, or `data.hf_dataset_name` without
 streaming), a weighted `[[data.datasets]]` mixture and the dataset of a VLM

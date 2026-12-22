@@ -232,15 +232,20 @@ state was recorded applies rank 0's position on every rank and raises
 `DataPositionError` where it cannot carry over. With
 `checkpoint.ignore_rank_state_mismatch` set, a resume onto another world
 size or layout, and any resume of a checkpoint saved before per-rank
-state was recorded, even on the topology that saved it, treats the data
-position as a warm start does, except that a stream on the saved
+state was recorded, even on the topology that saved it, carries the data
+position over as a warm start does, except that a stream on the saved
 data-parallel size resumes each data-parallel rank from the position it
-saved, and restarts the RNG streams. Per-rank
-state that is unreadable or incomplete even on the topology that saved
-it is the exception: the flag keeps no data position from it, so the
-data starts at its first sample. The flag does not cover a position
-that does not fit on the topology that saved per-rank state: it still
-raises `DataPositionError` (see
+saved, and restarts the RNG streams. Unlike a warm start, it does not
+start the data at its first sample where the position cannot carry
+over: every rank raises `DataPositionError`, naming the reason and
+`checkpoint.allow_data_restart`, and only with that setting too does
+every rank start the data at its first sample, with a warning. The flag
+covers a changed topology alone. Per-rank state that is unreadable,
+incomplete or of a newer schema version is refused on every rank with
+the flag or without, before any rank restores loader or RNG state,
+naming the checkpoint and the warm start that goes on without that
+state; and a position that does not fit on the topology that saved
+per-rank state still raises `DataPositionError` (see
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size)).
 
 If `dir` holds a checkpoint and `load_path` is set, the checkpoint in
@@ -265,8 +270,9 @@ a weights-only one (below) restores neither
 (see [Train state](train-state.md#per-rank-state-schema-v1)). To
 auto-resume onto a different topology anyway, set
 `checkpoint.ignore_rank_state_mismatch`: the data position then carries
-over where the loader can place it on the new layout, and the RNG
-streams restart. See
+over where the loader can place it on the new layout, the resume stops
+where it cannot unless `checkpoint.allow_data_restart` restarts the
+data, and the RNG streams restart. See
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size).
 
 A run that sets `train.global_batch_size` records it in each checkpoint's

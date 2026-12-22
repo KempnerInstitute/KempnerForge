@@ -36,9 +36,12 @@ count.
 the checkpoint holds per-rank state (see
 [Train state](../checkpointing/train-state.md#per-rank-state-schema-v1))
 and the topology is the one that saved it, each rank still restores its
-own RNG streams and loader state. Its one cost there: per-rank state
-that is incomplete or malformed no longer stops the resume, which then
-restarts the data and the random streams with a warning.
+own RNG streams and loader state. The flag lets a change of topology
+through and nothing else: per-rank state that is incomplete or
+malformed stops the resume with the flag as without it, naming the
+checkpoint and the warm start that goes on without that state, and a
+resume whose data position cannot carry over to the new GPU count stops
+too (see [Limits](#limits)).
 
 The table assumes every job runs the same `tp`, `pp` and `ep`, so that
 the GPU count sets the data-parallel size, the world size divided by
@@ -124,7 +127,7 @@ topology nor the global batch.
 |-------|----------------|----------------------------------|
 | `step`, `tokens_seen` | continue | continue |
 | Model, optimizer, scheduler | continue | continue, resharded by DCP onto the new topology |
-| Data position | each rank continues its own | continues at the next unread sample of the epoch's global order for a map-style dataset; a streamed dataset (`data.hf_streaming`) restarts its data, with a warning |
+| Data position | each rank continues its own | continues at the next unread sample of the epoch's global order for a map-style dataset; a streamed dataset (`data.hf_streaming`) cannot continue, so the resume stops, unless `checkpoint.allow_data_restart = true` restarts its data, with a warning |
 | RNG streams | each rank restores its own | restart from the run's seeds |
 
 The data order does not depend on the RNG streams, so after a change of
@@ -187,9 +190,15 @@ size, for example 64 on 4 GPUs and 32 on 8.
   microbatches.
 - **Streamed data.** A streamed dataset (`data.hf_streaming = true`)
   keeps its data position only on the data-parallel size that saved it:
-  on another GPU count its data restarts from the first sample, with a
-  warning. The supervisor refuses several node counts for such a run
-  (see
+  on another GPU count every rank refuses the resume, naming the changed
+  data-parallel size, since it would train the saved weights on data
+  started again from the first sample. Set
+  `checkpoint.allow_data_restart = true` beside the flag to go on that
+  way, with a warning. A checkpoint saved before the loader recorded its
+  batch size, or a mixture checkpoint saved before mixtures used one
+  global order, is refused the same way (see
+  [Resharding § Scaling a run to a different world size](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)).
+  The supervisor refuses several node counts for a streamed run (see
   [Resubmitting a preempted run § Runs that keep their size](../resilience/supervisor.md#runs-that-keep-their-size)).
 - **Masked labels.** The loss of a micro-step is the mean over its
   unmasked label positions, and the micro-steps and ranks are averaged.

@@ -173,8 +173,12 @@ earlier, before any rank applies a position, unless
 per-rank state was recorded cannot show the change, so without the flag its
 position meets the rules above and raises where it cannot carry over. With
 the flag, every rank applies the position the saved rank 0 reached by the
-rules above and, where it cannot carry over, starts the data at its first
-sample with a warning, as a warm start does (see
+rules above and, where it cannot carry over, every rank raises
+`DataPositionError`, naming the reason and `checkpoint.allow_data_restart`:
+the flag lets the weights move to the new layout, not the data start
+again. With `checkpoint.allow_data_restart = true` too, every rank starts
+the data at its first sample with a warning instead, as a warm start does
+(see
 [Resharding § Scaling a run to a different world size](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)).
 
 ## Save and restore
@@ -229,8 +233,9 @@ of a Hub dataset with the same shard count, or a new version of
 replay. A map-style position meeting a stream, or the reverse, raises too.
 Each rank checks the stream as it sees it, the sizes of its data files
 included, and the ranks share their verdicts before any rank replays, so a
-rank whose copy of a file differs stops every rank, not only itself, or under
-the flag onto another layout restarts every rank's stream.
+rank whose copy of a file differs stops every rank, not only itself, also
+under the flag onto another layout, where `checkpoint.allow_data_restart`
+restarts every rank's stream instead.
 A `checkpoint.load_path` warm start does not raise: it logs the reason and
 every rank starts its stream at the first document (see
 [Auto-resume](../checkpointing/auto-resume.md#where-its-called)). A
@@ -270,8 +275,10 @@ An auto-resume that `checkpoint.ignore_rank_state_mismatch` lets onto
 another layout of the same data-parallel size gives each rank the position
 its own data-parallel rank saved, found by the `data_parallel_rank` saved
 with it, so it is exact in every pass too. On another data-parallel size
-the saved positions have no counterpart, and every rank starts its stream
-at the first document, with a warning.
+the saved positions have no counterpart, so every rank refuses the resume,
+naming the changed data-parallel size, unless
+`checkpoint.allow_data_restart` starts every rank's stream at the first
+document, with a warning.
 
 A `checkpoint.load_path` warm start gives every rank rank 0's position
 instead, which is exact only while every rank started its current pass on
