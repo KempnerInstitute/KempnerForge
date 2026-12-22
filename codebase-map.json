@@ -1918,6 +1918,7 @@
         "tests/unit/test_global_batch.py::TestARunWithoutTheSettingOnAnotherLayout",
         "tests/unit/test_global_batch.py::TestOnlyRankZeroWarns",
         "tests/unit/test_resume_path.py::TestTheManagerChecksTheLineage",
+        "tests/unit/test_resume_path.py::TestAnUnsoundSource",
         "tests/unit/test_batch_record.py::TestTheRecordsEdges"
       ]
     },
@@ -3227,13 +3228,14 @@
         "classes": [
           "TestTheSetting(5)",
           "TestThePathIsCheckedAtStartup(12)",
+          "TestAnUnsoundSource(1)",
           "TestTheNewRunIsTagged(1)",
           "TestTheManagerChecksTheLineage(8)",
           "TestAnExactResumeOnTwoRanks(1)",
           "TestAnExactResumeOnAnotherTopology(1)",
           "TestTheNewRunThroughRunTraining(8)"
         ],
-        "count": 36
+        "count": 37
       },
       "tests/unit/test_batch_record.py": {
         "classes": [

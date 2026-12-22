@@ -134,9 +134,10 @@ a newer schema version refuses the resume on every rank, with
 `checkpoint.ignore_rank_state_mismatch` or without, since no topology
 could restore it. The error names the checkpoint, what is wrong and the
 way to go on without that state: a warm start, with
-`checkpoint.load_path` set to the checkpoint and a `checkpoint.dir`
-that holds no checkpoint, which restores rank 0's single copy (below)
-on every rank. Only a sound envelope is compared with this run's world
+`checkpoint.load_path` set to the checkpoint, `checkpoint.resume_path`
+unset, since the config refuses it beside `load_path`, and a
+`checkpoint.dir` that holds no checkpoint, which restores rank 0's
+single copy (below) on every rank. Only a sound envelope is compared with this run's world
 size and data-parallel layout. The check reads only what every rank
 shares (the broadcast envelope, the world size, the gathered current
 layout), so all ranks restore, refuse or keep the data position

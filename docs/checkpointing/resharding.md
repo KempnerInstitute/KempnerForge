@@ -281,9 +281,10 @@ version than the code reads cannot be restored on any topology, so
 every rank refuses it with the flag or without, before any rank
 restores loader or RNG state. The error names the checkpoint, what is
 wrong and the way to go on without that state: a warm start, with
-`checkpoint.load_path` set to the checkpoint and a `checkpoint.dir`
-that holds no checkpoint, which restores rank 0's single copy of the
-data position and RNG state on every rank (see
+`checkpoint.load_path` set to the checkpoint, `checkpoint.resume_path`
+unset, since the config refuses it beside `load_path`, and a
+`checkpoint.dir` that holds no checkpoint, which restores rank 0's
+single copy of the data position and RNG state on every rank (see
 [Train state](train-state.md#per-rank-state-schema-v1)).
 
 The data position kept is the one the saved rank 0 reached, except a

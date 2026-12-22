@@ -1,7 +1,8 @@
 """``checkpoint.resume_path``: a new run that continues a named checkpoint exactly.
 
 The setting and the refusals the config makes when it is built; the refusals of the path at
-startup, which come before any tensor is read; the lineage check of the manager; the exact
+startup, which come before any tensor is read; the refusal of a source whose per-rank state
+cannot be restored, and the warm start it names; the lineage check of the manager; the exact
 resume on two gloo ranks, each rank restoring its own RNG streams and data position, beside a
 ``checkpoint.load_path`` warm start of the same checkpoint, which gives every rank rank 0's;
 the topology and global batch checks an auto-resume makes, on four ranks; and, through
@@ -32,6 +33,7 @@ from torch.distributed.tensor import DTensor
 
 import kempnerforge.training.entry as entry
 from kempnerforge.checkpoint.compare import compare_checkpoints
+from kempnerforge.checkpoint.state import PER_RANK_KEY, PER_RANK_VERSION
 from kempnerforge.config.checkpoint import CheckpointConfig, DynamicCheckpointWindow
 from kempnerforge.config.data import DataConfig
 from kempnerforge.config.job import JobConfig
@@ -267,6 +269,31 @@ class TestThePathIsCheckedAtStartup:
         config, model, _, manager = _small_run(tmp_path / "new", source / "step_2", 2)
         config.train.max_steps = 2
         assert restore_checkpoint(config, model, None, manager) == (3, 30)
+
+
+class TestAnUnsoundSource:
+    def test_its_refusal_names_a_warm_start_the_config_takes(self, tmp_path, source):
+        """Per-rank state of a newer schema version cannot be restored on any topology. The
+        refusal's way out is a load_path warm start, which the config refuses beside
+        resume_path, so it says to unset resume_path; done so, the warm start loads."""
+        saved = source / "step_2" / "train_state.pt"
+        state = torch.load(saved, weights_only=False)
+        state[PER_RANK_KEY]["version"] = PER_RANK_VERSION + 1
+        torch.save(state, saved)
+        config, model, _, manager = _small_run(tmp_path / "new", source / "step_2", seed=1)
+        with pytest.raises(ValueError) as refused:
+            restore_checkpoint(config, model, None, manager)
+        named = str((source / "step_2").resolve())
+        assert (
+            f"checkpoint.load_path={named!r}, with checkpoint.resume_path unset, and a "
+            "checkpoint.dir that holds no checkpoint" in str(refused.value)
+        ), str(refused.value)
+
+        config, model, optimizer, manager = _small_run(tmp_path / "warm", seed=1)
+        config.checkpoint.load_path = named
+        config.validate()
+        assert restore_checkpoint(config, model, None, manager) == (2, 20)
+        assert optimizer.state, "the warm start did not load the optimizer state"
 
 
 class TestTheNewRunIsTagged:

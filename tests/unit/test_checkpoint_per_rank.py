@@ -552,7 +552,8 @@ class TestEnvelopeValidatedBeforeSelection:
         On the topology that saved it, an envelope that is incomplete, malformed or of a
         newer schema version is refused on every rank with the flag set, as without it,
         with one message that names the checkpoint, the defect and the warm start that goes
-        on without the per-rank state. No rank keeps a data position or restores RNG state.
+        on without the per-rank state, with checkpoint.resume_path unset, which the config
+        refuses beside load_path. No rank keeps a data position or restores RNG state.
         """
         payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
         _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
@@ -575,7 +576,10 @@ class TestEnvelopeValidatedBeforeSelection:
         assert len(set(messages)) == 1, f"ranks disagree: {messages}"
         assert messages[0].startswith(f"Cannot resume {ckpt_dir}: its per-rank")
         assert "with the flag or without" in messages[0]
-        assert f"checkpoint.load_path={str(ckpt_dir)!r}" in messages[0]
+        assert (
+            f"checkpoint.load_path={str(ckpt_dir)!r}, with checkpoint.resume_path unset, and a "
+            "checkpoint.dir that holds no checkpoint" in messages[0]
+        ), messages[0]
 
 
 class TestGatherMustCoverTheWorld:

@@ -673,17 +673,19 @@ def _unusable_rank_state(ckpt_dir: Path, error: ValueError) -> str:
 
     ``error`` says why: the envelope is malformed, incomplete or of a newer schema version.
     ``checkpoint.ignore_rank_state_mismatch`` does not cover that, so the refusal names the warm
-    start that goes on without the per-rank state.
+    start that goes on without the per-rank state, with ``checkpoint.resume_path`` unset, since
+    the config refuses it beside ``checkpoint.load_path``.
     """
     return (
         f"Cannot resume {ckpt_dir}: its per-rank dataloader/RNG state cannot be restored "
         f"({error}). checkpoint.ignore_rank_state_mismatch covers only a changed world size or "
         f"data-parallel layout of sound per-rank state, so every rank stops, with the flag or "
         f"without. To go on without that state, start a new run from the checkpoint: "
-        f"checkpoint.load_path={str(ckpt_dir)!r} and a checkpoint.dir that holds no checkpoint, "
-        f"since training auto-resumes from a checkpoint there in place of load_path. That warm "
-        f"start restores the model, optimizer, scheduler and step, and rank 0's single copy of "
-        f"the data position and RNG state on every rank."
+        f"checkpoint.load_path={str(ckpt_dir)!r}, with checkpoint.resume_path unset, and a "
+        f"checkpoint.dir that holds no checkpoint, since training auto-resumes from a "
+        f"checkpoint there in place of load_path. That warm start restores the model, "
+        f"optimizer, scheduler and step, and rank 0's single copy of the data position and RNG "
+        f"state on every rank."
     )
 
 
