@@ -46,6 +46,14 @@ from kempnerforge.training.runtime import apply_flash_attention_impl, apply_matm
 
 logger = get_logger(__name__)
 
+UNSET_RESUME_PATH = "--checkpoint.resume_path=None"
+"""Laid over the command line, so evaluation ignores ``checkpoint.resume_path``.
+
+That setting names the checkpoint a training run starts from, and the config refuses it beside
+``checkpoint.load_path``, which names the checkpoint to evaluate; unset here, a training config
+that sets it evaluates unchanged.
+"""
+
 
 def _newest_save(checkpoint_dir: str) -> str | None:
     """The newest save in ``checkpoint_dir`` that holds the weights, as rank 0 finds it.
@@ -82,7 +90,7 @@ def main() -> None:
 
     config_path = sys.argv[1]
     cli_args = sys.argv[2:]
-    config = load_config(config_path, cli_args=cli_args)
+    config = load_config(config_path, cli_args=[*cli_args, UNSET_RESUME_PATH])
 
     config.eval.enabled = True
 

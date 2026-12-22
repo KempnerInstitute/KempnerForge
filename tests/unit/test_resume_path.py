@@ -16,6 +16,7 @@ import json
 import os
 import random
 import re
+import shutil
 import stat
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,7 @@ from torch.distributed.fsdp import MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor
 
 import kempnerforge.training.entry as entry
-from kempnerforge.config.checkpoint import CheckpointConfig
+from kempnerforge.config.checkpoint import CheckpointConfig, DynamicCheckpointWindow
 from kempnerforge.config.data import DataConfig
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import load_config
@@ -225,13 +226,71 @@ class TestThePathIsCheckedAtStartup:
         assert not optimizer.state
 
     def test_a_complete_step_directory_starts_the_run_at_its_step(self, tmp_path, source):
-        """Its weights and optimizer state load as an auto-resume loads them."""
+        """Its weights and optimizer state load as an auto-resume loads them. The step is
+        another run's, so the manager records no step of this run's own as resumed."""
         config, model, optimizer, manager = _small_run(tmp_path / "new", source / "step_2", 1)
         assert restore_checkpoint(config, model, None, manager) == (2, 20)
         saved = torch.load(source / "step_2" / "train_state.pt", weights_only=False)
-        assert manager.resumed_step == saved["step"] == 2
+        assert saved["step"] == 2
+        assert manager.resumed_step is None
         assert manager.resumed_from == {"path": str((source / "step_2").resolve()), "step": 2}
         assert optimizer.state, "the optimizer state did not load"
+
+    @pytest.mark.parametrize("max_steps", [1, 2], ids=["past", "at"])
+    def test_a_source_at_or_past_max_steps_is_refused_before_any_tensor_is_read(
+        self, tmp_path, source, monkeypatch, max_steps
+    ):
+        """The new run would train no step and save no checkpoint."""
+        config, model, optimizer, manager = _small_run(tmp_path / "new", source / "step_2", 1)
+        config.train.max_steps = max_steps
+        reads: list = []
+        monkeypatch.setattr(entry.CheckpointManager, "load", lambda *a, **k: reads.append(a))
+        with pytest.raises(ValueError) as refused:
+            restore_checkpoint(config, model, None, manager)
+        message = str(refused.value)
+        assert (
+            f"checkpoint.resume_path = '{source / 'step_2'}' holds step 2, and "
+            f"train.max_steps = {max_steps}, so the new run would train no step" in message
+        ), message
+        assert "Raise train.max_steps above 2" in message
+        assert reads == []
+        assert not optimizer.state
+
+    def test_a_later_start_at_max_steps_resumes_the_runs_own_checkpoint(self, tmp_path, source):
+        """The refusal is for the first start: once the new run has saved, it resumes its own
+        checkpoint as any run does, whatever the source's step."""
+        config, model, _, manager = _small_run(tmp_path / "new", source / "step_2", 1)
+        assert restore_checkpoint(config, model, None, manager) == (2, 20)
+        manager.save(3, tokens_seen=30)
+        config, model, _, manager = _small_run(tmp_path / "new", source / "step_2", 2)
+        config.train.max_steps = 2
+        assert restore_checkpoint(config, model, None, manager) == (3, 30)
+
+
+class TestTheNewRunIsTagged:
+    def test_its_mlflow_run_is_tagged_with_the_source_and_the_run_that_saved_it(
+        self, tmp_path, monkeypatch
+    ):
+        """As a warm start's is, under tag names of its own; the source's tracking runs are
+        not continued, and rank 0 names them."""
+        _, model, optimizer, manager = _small_run(tmp_path / "src")
+        model(torch.ones(2, 4)).sum().backward()
+        optimizer.step()
+        manager.save(2, tokens_seen=20, extra={"mlflow_run_id": "M1", "wandb_run_id": "W1"})
+        source = tmp_path / "src" / "step_2"
+        config, model, _, manager = _small_run(tmp_path / "new", source, seed=1)
+        config.metrics.enable_mlflow = True
+        config.metrics.enable_wandb = True
+        seen: list[str] = []
+        monkeypatch.setattr(entry.logger, "info", lambda msg, *a, **k: seen.append(str(msg)))
+        assert restore_checkpoint(config, model, None, manager) == (2, 20)
+        assert config.metrics.mlflow_tags == {
+            "kempnerforge.resumed_from.checkpoint": str(source.resolve()),
+            "kempnerforge.resumed_from.source_run_id": "M1",
+        }
+        assert (config.metrics.mlflow_run_id, config.metrics.wandb_run_id) == ("", "")
+        (line,) = [m for m in seen if m.startswith("Exact resume from")]
+        assert "mlflow_run_id=M1" in line and "wandb_run_id=W1" in line, line
 
 
 def _saved_with(tmp_path, monkeypatch, record: Any) -> Path:
@@ -617,8 +676,10 @@ def _train(
     resume_path: Path | None = None,
     keep_last_n: int = 0,
     new_run_id: str = "RUN",
+    window: DynamicCheckpointWindow | None = None,
 ) -> _Run:
-    """``run_training`` on one CPU process in ``tmp_path/run``, saving every step."""
+    """``run_training`` on one CPU process in ``tmp_path/run``, saving every step, and, inside
+    ``window``, the steps it saves."""
     config = JobConfig(
         model=MODEL,
         train=TrainConfig(
@@ -632,6 +693,7 @@ def _train(
         checkpoint=CheckpointConfig(
             dir=str(tmp_path / run),
             interval=1,
+            dyn_ckpt_window=window,
             keep_last_n=keep_last_n,
             resume_path=None if resume_path is None else str(resume_path),
         ),
@@ -751,3 +813,27 @@ class TestTheNewRunThroughRunTraining:
             assert "records no source" in message, message
         assert f"To start a new run from {named.resolve()}, set checkpoint.dir" in message
         assert reads == []
+
+    def test_a_new_run_from_step_zero_saves_step_zero_in_its_own_directory(
+        self, tmp_path, monkeypatch
+    ):
+        """Inside a dyn_ckpt_window from 0 a run saves step 0 before its first step, and so does
+        a run started from another run's step_0, since that save rewrites none of the source's
+        shards; it records the lineage there. A restart from the run's own step_0 saves step 0
+        no more, since that save would rewrite the shards it loaded."""
+        window = DynamicCheckpointWindow(start=0, stop=4)
+        _train(tmp_path, monkeypatch, "src", 1, window=window)
+        source = tmp_path / "src" / "step_0"
+        before = _snapshot(tmp_path / "src")
+        hook = _train(tmp_path, monkeypatch, "new", 1, resume_path=source, window=window)
+        assert hook.steps == [1]
+        lineage = {"path": str(source.resolve()), "step": 0}
+        assert _records(tmp_path / "new", 0)[0]["resumed_from"] == lineage
+        assert _snapshot(tmp_path / "src") == before
+
+        own = _snapshot(tmp_path / "new" / "step_0")
+        shutil.rmtree(tmp_path / "new" / "step_1")
+        (tmp_path / "new" / "latest").unlink()
+        hook = _train(tmp_path, monkeypatch, "new", 1, resume_path=source, window=window)
+        assert hook.steps == [1]
+        assert _snapshot(tmp_path / "new" / "step_0") == own, "the restart saved step 0 again"

@@ -2922,8 +2922,9 @@ class CheckpointManager:
                 the saved data position where the loader can place it and
                 restarts the random streams. Every
                 rank must pass the same value. Such a load that restores a train
-                state records its step as ``resumed_step``, and the lineage its saves carry
-                as the property ``resumed_from``. False (a ``load_path`` warm
+                state records its step as ``resumed_step``, unless it loads the checkpoint
+                ``checkpoint.resume_path`` names, another run's, and the lineage its saves
+                carry as the property ``resumed_from``. False (a ``load_path`` warm
                 start, evaluation, any other load) restores the single-copy
                 ``rng``/``dataloader`` keys (rank 0's) on every rank with no
                 topology check. The weights-only ``exclude_keys`` pair reads no
@@ -3321,7 +3322,7 @@ class CheckpointManager:
             if scheduler is not None and "scheduler" in train_state and taken_scheduled:
                 _rate_taken_groups(self.optimizer, scheduler, taken_scheduled)
             if exact_resume:
-                self._resumed_step = step
+                self._resumed_step = None if starts_run else step
                 self._resumed_from = (
                     {"path": resumed_from, "step": step}
                     if starts_run and resumed_from is not None
@@ -3849,9 +3850,12 @@ class CheckpointManager:
 
         None before a load, and after a load that resumed no step: a warm start or any other
         load without ``exact_resume``, a weights-only load, a load of a checkpoint without
-        ``train_state.pt``, and one that found no checkpoint. Every rank reads the same value,
-        since every rank loads the checkpoint rank 0 resolves and takes the step from the train
-        state rank 0 broadcasts. ``run_training_loop`` does not save step 0 again when it is 0.
+        ``train_state.pt``, and one that found no checkpoint. None too after the load that
+        starts a run from ``checkpoint.resume_path`` (see ``load``'s ``resumed_from``): that
+        checkpoint is another run's, so a save of its step into this run's ``checkpoint.dir``
+        rewrites none of the shards loaded. Every rank reads the same value, since every rank
+        loads the checkpoint rank 0 resolves and takes the step from the train state rank 0
+        broadcasts. ``run_training_loop`` does not save step 0 again when it is 0.
         """
         return self._resumed_step
 

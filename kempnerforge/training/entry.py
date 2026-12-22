@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 
 from kempnerforge.checkpoint.layout import TRAIN_STATE_FILE, _incomplete_reason
-from kempnerforge.checkpoint.manager import CheckpointManager
+from kempnerforge.checkpoint.manager import CheckpointManager, _metadata_outcome, _recorded_step
 from kempnerforge.config.checkpoint import is_weights_only
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.vlm import MoTConfig, VLMConfig
@@ -388,7 +388,9 @@ def _resume_source_refusal(
     ``resumed_from``). Otherwise ``source`` must be a complete save, by the rule of
     ``is_complete_checkpoint``, with the ``train_state.pt`` an exact resume restores, named by
     its own step directory: not by a run's ``latest`` link, which moves to each new
-    checkpoint of that run, nor by the run's directory.
+    checkpoint of that run, nor by the run's directory. Its step, as its ``metadata.json``
+    records it, must be below ``train.max_steps``: a run that starts at or past it trains no
+    step and saves no checkpoint. A step the file does not record is not compared.
     """
     ckpt = config.checkpoint
     named = str(ckpt.resume_path)
@@ -437,6 +439,15 @@ def _resume_source_refusal(
             f"{setting} holds no {TRAIN_STATE_FILE}, as an hf-to-dcp import does, so it has "
             "no step, LR schedule, data position or RNG state to continue. To start a run "
             "from its weights, set checkpoint.load_path to it in place of resume_path."
+        )
+    meta, _ = _metadata_outcome(source)
+    saved_step = None if meta is None else _recorded_step(meta)
+    max_steps = config.train.max_steps
+    if saved_step is not None and saved_step >= max_steps:
+        return (
+            f"{setting} holds step {saved_step}, and train.max_steps = {max_steps}, so the new "
+            "run would train no step and save no checkpoint. Raise train.max_steps above "
+            f"{saved_step}, to the step the new run should end at."
         )
     return None
 
@@ -516,6 +527,15 @@ def _load_path_is_the_resume(config: JobConfig, resume_path: Path) -> bool:
 
 WARM_START_CHECKPOINT_TAG = "kempnerforge.warm_start.checkpoint"
 WARM_START_SOURCE_RUN_TAG = "kempnerforge.warm_start.source_run_id"
+RESUMED_FROM_CHECKPOINT_TAG = "kempnerforge.resumed_from.checkpoint"
+RESUMED_FROM_SOURCE_RUN_TAG = "kempnerforge.resumed_from.source_run_id"
+
+_NEW_RUN_STARTS: dict[str, tuple[str, str, str]] = {
+    "load_path": ("Warm start", WARM_START_CHECKPOINT_TAG, WARM_START_SOURCE_RUN_TAG),
+    "resume_path": ("Exact resume", RESUMED_FROM_CHECKPOINT_TAG, RESUMED_FROM_SOURCE_RUN_TAG),
+}
+"""For each setting that starts a new run from a checkpoint, the start's name in the log line
+and its MLflow tags of the checkpoint and of the run that saved it."""
 
 
 def _source_mlflow_run_id(source: Path, extra: dict) -> str | None:
@@ -536,18 +556,21 @@ def _source_mlflow_run_id(source: Path, extra: dict) -> str | None:
     return run_id if isinstance(run_id, str) and run_id.strip() else None
 
 
-def _tag_warm_start_run(config: JobConfig, extra: dict) -> None:
-    """Point a ``load_path`` warm start's new MLflow run at the checkpoint it starts from.
+def _tag_new_run(config: JobConfig, extra: dict, source: Path, setting: str) -> None:
+    """Point the new MLflow run of a run started from the checkpoint ``source`` at it.
 
-    A warm start is a new run, so the run ids its checkpoint carries are not restored and each
-    enabled tracking backend opens a run of its own, unless the config names one. Rank 0 says
-    which saved runs it does not continue and, with MLflow on, adds the tags
-    ``kempnerforge.warm_start.checkpoint`` (the checkpoint's real path) and, when the run that
-    saved it is known, ``kempnerforge.warm_start.source_run_id`` to ``metrics.mlflow_tags``; a
-    tag of the same name already there wins.
+    ``setting`` says how the run started: ``"load_path"`` for a ``checkpoint.load_path`` warm
+    start, ``"resume_path"`` for an exact resume of ``checkpoint.resume_path``. Either is a new
+    run, so the run ids its checkpoint carries are not restored and each enabled tracking
+    backend opens a run of its own, unless the config names one. Rank 0 says which saved runs
+    it does not continue and, with MLflow on, adds to ``metrics.mlflow_tags`` the checkpoint's
+    real path, as ``kempnerforge.warm_start.checkpoint`` or
+    ``kempnerforge.resumed_from.checkpoint``, and, when the run that saved it is known, that
+    run, as ``kempnerforge.warm_start.source_run_id`` or
+    ``kempnerforge.resumed_from.source_run_id``; a tag of the same name already there wins.
     """
+    start, checkpoint_tag, source_run_tag = _NEW_RUN_STARTS[setting]
     metrics = config.metrics
-    source = Path(os.path.realpath(str(config.checkpoint.load_path)))
     mlflow_source = _source_mlflow_run_id(source, extra) if metrics.enable_mlflow else None
     unused = [
         f"{key}={run_id}"
@@ -559,15 +582,15 @@ def _tag_warm_start_run(config: JobConfig, extra: dict) -> None:
     ]
     if unused:
         logger.info(
-            f"Warm start from {source}: not continuing the tracking runs that saved it "
+            f"{start} from {source}: not continuing the tracking runs that saved it "
             f"({', '.join(unused)}); set metrics.mlflow_run_id or metrics.wandb_run_id to "
             f"continue one"
         )
     if not metrics.enable_mlflow:
         return
-    tags = {WARM_START_CHECKPOINT_TAG: str(source)}
+    tags = {checkpoint_tag: str(source)}
     if mlflow_source is not None:
-        tags[WARM_START_SOURCE_RUN_TAG] = mlflow_source
+        tags[source_run_tag] = mlflow_source
     metrics.mlflow_tags = {**tags, **metrics.mlflow_tags}
 
 
@@ -626,8 +649,8 @@ def restore_checkpoint(
     Only an auto-resume restores the metrics run ids. A ``resume_path`` start and a
     ``load_path`` warm start are new runs: each enabled tracking backend opens a run of its own
     unless ``metrics.mlflow_run_id`` or ``metrics.wandb_run_id`` names one, and their
-    checkpoints record those runs. With MLflow on, rank 0 tags a warm start's new run with the
-    checkpoint and the MLflow run that saved it (``_tag_warm_start_run``).
+    checkpoints record those runs. With MLflow on, rank 0 tags either new run with the
+    checkpoint it started from and the MLflow run that saved it (``_tag_new_run``).
 
     A checkpoint saved with another ``plugins`` list is refused before any state is read
     (see ``CheckpointManager.load``'s ``plugins_expected``). A VLM run, unless it warm starts
@@ -707,9 +730,13 @@ def restore_checkpoint(
     elif source is not None and rank_zero:
         logger.info(
             f"Started a new run from {source} (checkpoint.resume_path) at step {step}: its "
-            f"checkpoints go to checkpoint.dir = {config.checkpoint.dir} and record "
-            "resumed_from, and it does not continue the tracking runs that saved the source"
+            f"checkpoints go to checkpoint.dir = {config.checkpoint.dir} and record the "
+            "source as resumed_from"
         )
+        _tag_new_run(config, ckpt_extra_loaded, Path(source), "resume_path")
+    elif rank_zero:
+        load_path = Path(os.path.realpath(str(config.checkpoint.load_path)))
+        _tag_new_run(config, ckpt_extra_loaded, load_path, "load_path")
     if resume is not None:
         accepted = ckpt_mgr.accepted_global_batch
         if accepted is not None and train.global_batch_size is None:
@@ -720,8 +747,6 @@ def restore_checkpoint(
                     "trains on the global batch the checkpoint records, and its own "
                     "checkpoints record it"
                 )
-    elif rank_zero:
-        _tag_warm_start_run(config, ckpt_extra_loaded)
 
     if warm_start_exclude is not None and "model" in warm_start_exclude:
         _mot_text_warm_start(vlm_cfg, model, ckpt_mgr.agree)
