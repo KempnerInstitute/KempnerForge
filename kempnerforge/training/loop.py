@@ -49,6 +49,11 @@ from kempnerforge.model.vlm import inner_transformer
 from kempnerforge.profiling.profiler import print_profiler_summary
 from kempnerforge.resilience.health import NaNDetector, check_nccl_health, params_are_finite
 from kempnerforge.resilience.signal_handler import ShutdownHandler
+from kempnerforge.training.batch_record import (
+    BatchRecord,
+    check_batch_record,
+    open_batch_record,
+)
 from kempnerforge.training.data_pipeline import (
     DataPipeline,
     PhaseState,
@@ -1343,7 +1348,16 @@ def run_training_loop(
     ``_check_the_cut_applies``), which every rank builds alike, and when
     ``train.global_batch_size`` is set but the accumulation does not give it, as
     in a run assembled without ``setup_distributed`` (see
-    ``_check_the_global_batch``).
+    ``_check_the_global_batch``), and when ``data.batch_record`` is set and the
+    run's loader is not a ``StatefulDataLoader`` (see ``check_batch_record``).
+
+    With ``data.batch_record``, rank 0 appends to ``batch_record.jsonl`` in
+    ``checkpoint.dir`` a line that opens the run's part of the record, then one
+    line per step, a step skipped for a NaN or Inf loss included, written as the
+    step ends, and a line for each rollback (see
+    ``kempnerforge.training.batch_record``). Every rank agrees that rank 0 opened
+    the record before the first step, so one that cannot fails the run on every
+    rank.
 
     A run that starts at step 0 inside a ``dyn_ckpt_window`` that starts at 0
     saves step 0 before its first step, unless ``session.checkpointer``
@@ -1375,6 +1389,7 @@ def run_training_loop(
         )
     _check_the_cut_applies(session)
     _check_the_global_batch(session)
+    check_batch_record(config, data.dataloader)
 
     logger.info(
         f"Starting training: step={step}, max_steps={tc.max_steps}, "
@@ -1422,8 +1437,12 @@ def run_training_loop(
     if owns_control_group:
         session.control_group = new_control_group(config.distributed.nccl_timeout_sec)
     session._vote_seconds, session._vote_count = 0.0, 0
+    record: BatchRecord | None = None
 
     try:
+        record = open_batch_record(
+            config, data, ckpt_mgr, rank=runtime.rank, step=step, tokens_seen=tokens_seen
+        )
         while step < tc.max_steps:
             session.batches.ensure_started()
 
@@ -1467,10 +1486,15 @@ def run_training_loop(
                         )
                     if rolled_back is None:
                         break
+                    at_step = step
                     step, tokens_seen = rolled_back
+                    if record is not None:
+                        record.rollback(at_step, step, tokens_seen, ckpt_mgr.loaded_checkpoint)
                     phases = session.phases
                     continue
                 step += 1
+                if record is not None:
+                    record.write_step(step, tokens_seen, nan_skipped=True)
                 _apply_step_transitions(session, step)
                 _advance_lr_schedule(session)
                 if _shutdown_if_requested(
@@ -1486,6 +1510,8 @@ def run_training_loop(
 
             step += 1
             tokens_seen += tokens_in_step
+            if record is not None:
+                record.write_step(step, tokens_seen)
             if documents_in_step is not None:
                 session.documents_seen = (session.documents_seen or 0) + documents_in_step
 
@@ -1589,6 +1615,8 @@ def run_training_loop(
                 completed_normally = True
 
     finally:
+        if record is not None:
+            record.close()
         if prof is not None:
             prof.stop()
             if runtime.rank == 0:

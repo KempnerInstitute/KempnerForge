@@ -1758,6 +1758,7 @@ class CheckpointManager:
         self._resumed_step: int | None = None
         self._accepted_global_batch: int | None = None
         self._resumed_from: dict[str, Any] | None = None
+        self._loaded_checkpoint: Path | None = None
         self._pending_finalize: tuple[int, Path] | None = None
         self._inflight_dir: Path | None = None
         self._tracking_source: TrackingSource | None = None
@@ -3086,6 +3087,7 @@ class CheckpointManager:
         self._resumed_step = None
         self._accepted_global_batch = None
         self._resumed_from = None
+        self._loaded_checkpoint = None
         self._pending_dataloader_state = None
         self._pending_dataloader_warm_start = False
         self._pending_dataloader_carried = False
@@ -3395,6 +3397,7 @@ class CheckpointManager:
             logger.info(f"{dcp_dir} holds no optimizer state; the optimizer starts fresh")
         self._restored_extra = dict(extra)
         self._restored_optimizer = load_optim
+        self._loaded_checkpoint = ckpt_dir
         return step, tokens_seen, extra
 
     def _train_state_exists(self, path: Path) -> bool:
@@ -3892,6 +3895,18 @@ class CheckpointManager:
         from rank 0's broadcasts.
         """
         return None if self._resumed_from is None else dict(self._resumed_from)
+
+    @property
+    def loaded_checkpoint(self) -> Path | None:
+        """The checkpoint directory the last ``load()`` restored state from.
+
+        None before a load, after one that found no checkpoint, and after one that raised.
+        It is the directory rank 0 resolved, after the fallback of an exact resume to the
+        newest complete step (see ``_agreed_load_dir``), so every rank reads the same path.
+        A load of any kind sets it, a weights-only warm start included; ``resumed_step``
+        tells an exact resume from the others.
+        """
+        return self._loaded_checkpoint
 
     @property
     def resumed_step(self) -> int | None:

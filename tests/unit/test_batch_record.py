@@ -1,0 +1,509 @@
+"""``data.batch_record``: rank 0's record of the data positions each training step consumed.
+
+The setting and its refusals; a real run's record, one line per step, whose positions are
+contiguous, advance by the global batch and name the samples each step trained on; no file
+with the setting off; an auto-resume and a warm start, which append their line and continue
+the positions; a 2-rank and a 4-rank run of one global batch, and a resume from 2 ranks onto
+4, on gloo; a step skipped for a NaN loss and a rollback; and the loader's epoch end, the
+manager's loaded checkpoint, a line a kill cut short and a write that fails.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.utils.data import DataLoader, TensorDataset
+
+import kempnerforge.training.batch_record as batch_record
+import kempnerforge.training.entry as entry
+from kempnerforge.checkpoint.manager import CheckpointManager
+from kempnerforge.config.checkpoint import CheckpointConfig
+from kempnerforge.config.data import DataConfig
+from kempnerforge.config.job import JobConfig
+from kempnerforge.config.loader import load_config
+from kempnerforge.config.model import ModelConfig
+from kempnerforge.config.training import TrainConfig
+from kempnerforge.data.dataloader import StatefulDataLoader
+from kempnerforge.data.sampler import DistributedSampler
+from kempnerforge.training.batch_record import BATCH_RECORD_FILE, BatchRecord, read_batch_record
+from kempnerforge.training.data_pipeline import DataPipeline
+from kempnerforge.training.loop import run_training_loop, text_step
+from kempnerforge.training.runtime import RuntimeContext, resolve_global_batch
+from tests.gloo_ranks import gloo_group, spawn
+from tests.unit.test_train_entry import FakeShutdownHandler, make_config, make_session
+
+MODEL = ModelConfig(dim=16, n_layers=1, n_heads=2, vocab_size=256, max_seq_len=16)
+SEQ = 8
+FIRST_TOKEN_INVERSE = pow(SEQ + 1, -1, MODEL.vocab_size)
+BUILD_MODEL = entry.build_model
+STREAMING_REFUSAL = (
+    r"data.batch_record = True records the position each step reaches in the epoch's sample "
+    r"order, but data.hf_streaming = True streams the data"
+)
+
+
+def _shards(root: Path, samples: int) -> Path:
+    """A token shard of ``samples`` samples of ``SEQ + 1`` tokens that count up through the
+    vocabulary, so each of the first 256 samples starts with a token of its own."""
+    data = root / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    tokens = np.arange(samples * (SEQ + 1)) % MODEL.vocab_size
+    np.save(data / "shard_0.npy", tokens.astype(np.uint16))
+    return data
+
+
+def _config(data: Path, ckpt: Path, max_steps: int, **settings: Any) -> JobConfig:
+    """A tiny run on ``data``, saving every 2 steps into ``ckpt``, with the record on."""
+    record = settings.pop("batch_record", True)
+    checkpoint = {"dir": str(ckpt), "interval": 2}
+    checkpoint.update(settings.pop("checkpoint", {}))
+    train = {
+        "batch_size": 2,
+        "seq_len": SEQ,
+        "max_steps": max_steps,
+        "compile_model": False,
+        "compute_precision": "fp32",
+        **settings,
+    }
+    return JobConfig(
+        model=MODEL,
+        train=TrainConfig(**train),
+        data=DataConfig(
+            dataset_path=str(data), num_workers=0, pin_memory=False, batch_record=record
+        ),
+        checkpoint=CheckpointConfig(**checkpoint),
+    )
+
+
+def _train(monkeypatch, config: JobConfig, step_fn=None) -> list[int]:
+    """``run_training`` in this one CPU process; return the sample index of every row each
+    forward pass ran on, in order, read off the row's first token."""
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(entry, "ShutdownHandler", lambda **_kw: FakeShutdownHandler())
+    rows: list[int] = []
+
+    def counted(*args: Any, **kwargs: Any):
+        model, pipeline = BUILD_MODEL(*args, **kwargs)
+        model.register_forward_pre_hook(
+            lambda _module, inputs: rows.extend(
+                token * FIRST_TOKEN_INVERSE % MODEL.vocab_size for token in inputs[0][:, 0].tolist()
+            )
+        )
+        return model, pipeline
+
+    monkeypatch.setattr(entry, "build_model", counted)
+    entry.run_training(config, step_fn=step_fn)
+    return rows
+
+
+def _order(samples: int, seed: int, epoch: int) -> list[int]:
+    """The epoch's global sample order, which record positions index: a one-replica sampler's."""
+    sampler = DistributedSampler(range(samples), num_replicas=1, rank=0, seed=seed)
+    sampler.set_epoch(epoch)
+    return list(sampler)
+
+
+def _named(line: dict, samples: int, seed: int) -> list[int]:
+    """The dataset indices a step line's positions name, in order, across any epoch it ends."""
+    epoch, start = line["before"]["epoch"], line["before"]["position"]
+    named: list[int] = []
+    for end in line.get("epoch_ends", []):
+        named += _order(samples, seed, epoch)[start:end]
+        epoch, start = epoch + 1, 0
+    return named + _order(samples, seed, epoch)[start : line["after"]["position"]]
+
+
+def _steps(lines: list[dict]) -> list[dict]:
+    return [line for line in lines if line["event"] == "step"]
+
+
+def _saved_position(step_dir: Path) -> dict[str, int]:
+    state = torch.load(step_dir / "train_state.pt", weights_only=False)["dataloader"]
+    return {"epoch": state["epoch"], "position": state["global_position"]}
+
+
+class TestTheSetting:
+    def test_it_is_off_by_default(self):
+        assert DataConfig().batch_record is False
+
+    def test_the_loader_reads_it_from_the_toml_and_the_command_line(self, tmp_path):
+        toml = tmp_path / "run.toml"
+        toml.write_text("[data]\nbatch_record = true\n")
+        assert load_config(toml, cli_args=[]).data.batch_record is True
+        assert load_config(toml, cli_args=["--data.batch_record=false"]).data.batch_record is False
+
+    def test_a_streamed_dataset_is_refused_when_built_and_by_validate(self):
+        """A stream's position is each rank's count of batches in its own part of the stream,
+        which names no sample."""
+        with pytest.raises(ValueError, match=STREAMING_REFUSAL):
+            DataConfig(hf_dataset_name="wikitext", hf_streaming=True, batch_record=True)
+        config = JobConfig(data=DataConfig(hf_dataset_name="wikitext", hf_streaming=True))
+        config.data.batch_record = True
+        with pytest.raises(ValueError, match=STREAMING_REFUSAL):
+            config.validate()
+
+
+class TestARunRecordsEachStep:
+    def test_one_line_per_step_whose_positions_advance_by_the_global_batch(
+        self, tmp_path, monkeypatch
+    ):
+        """6 sequences a step (3 micro-steps of 2) over 20 samples: four steps, the fourth
+        across the end of the epoch, each starting where the last ended; each checkpoint saves
+        the position its step's line ends at."""
+        data, ckpt = _shards(tmp_path, 20), tmp_path / "ckpt"
+        _train(monkeypatch, _config(data, ckpt, max_steps=4, grad_accum_steps=3))
+        lines = read_batch_record(ckpt / BATCH_RECORD_FILE)
+        start, steps = lines[0], lines[1:]
+        assert start == {
+            "event": "start",
+            "step": 0,
+            "tokens_seen": 0,
+            "position": {"epoch": 0, "position": 0},
+            "data": {
+                "sources": {"data.dataset_path": str(data)},
+                "dataset": "MemoryMappedDataset",
+                "samples": 20,
+                "sampler": "DistributedSampler",
+                "seed": 42,
+                "seq_len": SEQ,
+            },
+            "global_batch": 6,
+            "layout": {"dp_size": 1, "batch_size": 2, "grad_accum_steps": 3},
+        }
+        assert [line["event"] for line in steps] == ["step"] * 4
+        assert [line["step"] for line in steps] == [1, 2, 3, 4]
+        assert [line["tokens_seen"] for line in steps] == [48, 96, 144, 192]
+        previous = start["position"]
+        for line in steps:
+            assert line["before"] == previous
+            previous = line["after"]
+        positions = [(line["before"]["position"], line["after"]["position"]) for line in steps]
+        assert positions == [(0, 6), (6, 12), (12, 18), (18, 4)]
+        assert [line.get("epoch_ends") for line in steps] == [None, None, None, [20]]
+        assert steps[3]["after"]["epoch"] == 1
+        assert _saved_position(ckpt / "step_2") == steps[1]["after"]
+        assert _saved_position(ckpt / "step_4") == steps[3]["after"]
+
+    def test_the_positions_name_the_samples_each_step_trained_on(self, tmp_path, monkeypatch):
+        """The rows each step's forward passes ran are the samples its positions name in the
+        epoch's global order, across the end of the epoch too, as a reader recovers them."""
+        data, ckpt = _shards(tmp_path, 20), tmp_path / "ckpt"
+        rows = _train(monkeypatch, _config(data, ckpt, max_steps=4, grad_accum_steps=3))
+        lines = read_batch_record(ckpt / BATCH_RECORD_FILE)
+        seed, samples = lines[0]["data"]["seed"], lines[0]["data"]["samples"]
+        named = [index for line in _steps(lines) for index in _named(line, samples, seed)]
+        assert len(rows) == 4 * 6
+        assert rows == named
+
+    def test_with_the_setting_off_no_file_is_written(self, tmp_path, monkeypatch):
+        data, ckpt = _shards(tmp_path, 20), tmp_path / "ckpt"
+        _train(monkeypatch, _config(data, ckpt, max_steps=2, batch_record=False))
+        assert (ckpt / "step_2").is_dir()
+        assert not (ckpt / BATCH_RECORD_FILE).exists()
+
+
+class TestAResumeAppendsItsLine:
+    def test_an_auto_resume_appends_its_line_and_continues_with_no_gap_or_repeat(
+        self, tmp_path, monkeypatch
+    ):
+        data, ckpt = _shards(tmp_path, 40), tmp_path / "ckpt"
+        _train(monkeypatch, _config(data, ckpt, max_steps=2, grad_accum_steps=3))
+        rows = _train(monkeypatch, _config(data, ckpt, max_steps=4, grad_accum_steps=3))
+        lines = read_batch_record(ckpt / BATCH_RECORD_FILE)
+        assert [line["event"] for line in lines] == [
+            "start",
+            "step",
+            "step",
+            "resume",
+            "step",
+            "step",
+        ]
+        resume = lines[3]
+        assert resume["exact"] is True
+        assert resume["checkpoint"] == str((ckpt / "step_2").resolve())
+        assert (resume["step"], resume["tokens_seen"]) == (2, 96)
+        assert resume["position"] == lines[2]["after"] == {"epoch": 0, "position": 12}
+        assert lines[4]["before"] == resume["position"]
+        assert lines[4]["after"] == lines[5]["before"]
+        covered = [p for line in _steps(lines) for p in range(*_span(line))]
+        assert covered == list(range(24))
+        seed = lines[0]["data"]["seed"]
+        assert rows == [i for line in lines[4:] for i in _named(line, 40, seed)]
+
+    def test_a_warm_start_marks_its_line_as_not_exact(self, tmp_path, monkeypatch):
+        """A run started from another run's checkpoint with checkpoint.load_path opens its own
+        record with a resume line that is not exact, at the step and position it loaded."""
+        data = _shards(tmp_path, 40)
+        _train(monkeypatch, _config(data, tmp_path / "first", max_steps=2, grad_accum_steps=3))
+        source = tmp_path / "first" / "step_2"
+        warm = _config(
+            data,
+            tmp_path / "second",
+            max_steps=3,
+            grad_accum_steps=3,
+            checkpoint={"load_path": str(source)},
+        )
+        _train(monkeypatch, warm)
+        lines = read_batch_record(tmp_path / "second" / BATCH_RECORD_FILE)
+        assert [line["event"] for line in lines] == ["resume", "step"]
+        assert lines[0]["exact"] is False
+        assert lines[0]["checkpoint"] == str(source.resolve())
+        assert (lines[0]["step"], lines[0]["position"]) == (2, {"epoch": 0, "position": 12})
+        assert lines[1]["before"] == lines[0]["position"]
+        assert lines[1]["after"] == {"epoch": 0, "position": 18}
+
+
+def _span(line: dict) -> tuple[int, int]:
+    """A step line's positions in its epoch, for a step that stays in one."""
+    assert line["before"]["epoch"] == line["after"]["epoch"]
+    return line["before"]["position"], line["after"]["position"]
+
+
+GLOO_PHASES = (
+    ("two", 2, "a", 2),
+    ("four", 4, "b", 4),
+    ("grown", 4, "a", 4),
+)
+"""Each phase's group name, data-parallel size, checkpoint directory and max_steps."""
+
+
+def _run_training_on_gloo(config: JobConfig) -> None:
+    """``run_training`` on this gloo group's ranks, a CPU mesh of ``dp_shard`` over all."""
+    world, rank = dist.get_world_size(), dist.get_rank()
+
+    def setup(job: JobConfig) -> RuntimeContext:
+        job.validate(world)
+        mesh = init_device_mesh("cpu", (world,), mesh_dim_names=("dp_shard",))
+        resolve_global_batch(job, mesh)
+        return RuntimeContext(rank, rank, world, torch.device("cpu"), mesh)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(entry, "setup_distributed", setup)
+        patch.setattr(entry, "ShutdownHandler", lambda **_kw: FakeShutdownHandler())
+        patch.setattr(entry, "destroy_distributed", lambda: None)
+        entry.run_training(config)
+
+
+def _train_on_two_and_four(rank: int, world: int, port: int, root: str) -> None:
+    """8 sequences a step on 2 ranks into ``a`` and on 4 ranks into ``b``, then ``a`` resumed
+    on 4 ranks, each phase in a group of its own."""
+    data = Path(root) / "data"
+    for name, dp, directory, max_steps in GLOO_PHASES:
+        if rank >= dp:
+            continue
+        with gloo_group(rank, dp, port, name=name):
+            config = _config(
+                data,
+                Path(root) / directory,
+                max_steps=max_steps,
+                global_batch_size=8,
+                checkpoint={"ignore_rank_state_mismatch": True},
+            )
+            _run_training_on_gloo(config)
+
+
+class TestAcrossDataParallelSizes:
+    @pytest.mark.timeout(300)
+    def test_two_and_four_ranks_record_the_same_positions_and_a_resume_onto_four_continues(
+        self, tmp_path
+    ):
+        """One global batch of 8 sequences: the 2-rank run takes 2 micro-steps and the 4-rank
+        run 1, and every step's line holds the same positions and token count; the 2-rank run,
+        resumed on 4 ranks with checkpoint.ignore_rank_state_mismatch, appends an exact resume
+        line and goes on from where it stopped. Rank 0 alone writes each record."""
+        _shards(tmp_path, 40)
+        spawn(_train_on_two_and_four, 4, str(tmp_path))
+        grown = read_batch_record(tmp_path / "a" / BATCH_RECORD_FILE)
+        four = read_batch_record(tmp_path / "b" / BATCH_RECORD_FILE)
+        assert [line["event"] for line in grown] == [
+            "start",
+            "step",
+            "step",
+            "resume",
+            "step",
+            "step",
+        ]
+        assert [line["event"] for line in four] == ["start", "step", "step", "step", "step"]
+        assert grown[0]["layout"] == {"dp_size": 2, "batch_size": 2, "grad_accum_steps": 2}
+        assert four[0]["layout"] == {"dp_size": 4, "batch_size": 2, "grad_accum_steps": 1}
+        assert grown[3]["layout"] == four[0]["layout"]
+        assert grown[0]["global_batch"] == grown[3]["global_batch"] == four[0]["global_batch"] == 8
+        assert _steps(grown) == _steps(four)
+        assert [_span(line) for line in _steps(four)] == [(0, 8), (8, 16), (16, 24), (24, 32)]
+        assert [line["tokens_seen"] for line in _steps(four)] == [64, 128, 192, 256]
+        resume = grown[3]
+        assert resume["exact"] is True
+        assert (resume["step"], resume["position"]) == (2, grown[2]["after"])
+        assert grown[4]["before"] == resume["position"]
+
+
+class TestRefusals:
+    def test_a_run_without_a_loader_is_refused_before_its_first_step(self):
+        config = make_config()
+        config.data.batch_record = True
+        session = make_session(config)
+        expected = r"but this run has no data loader, so it trains on random tokens"
+        with pytest.raises(ValueError, match=expected):
+            run_training_loop(session)
+        assert session.checkpointer.saves == []
+
+    def test_a_loader_that_keeps_no_position_in_the_global_order_is_refused(self):
+        config = make_config()
+        config.data.batch_record = True
+        loader = DataLoader(TensorDataset(torch.zeros(8, 4, dtype=torch.long)), batch_size=2)
+        session = make_session(config, data=DataPipeline(dataloader=loader))
+        with pytest.raises(ValueError, match=r"but this run has a DataLoader\. Set"):
+            run_training_loop(session)
+
+    def test_a_record_rank_zero_cannot_open_fails_the_run_before_its_first_step(self, tmp_path):
+        config = make_config()
+        config.data.batch_record = True
+        (tmp_path / "file").write_text("")
+        config.checkpoint.dir = str(tmp_path / "file" / "ckpt")
+        session = make_session(config, data=DataPipeline(dataloader=_loader(8)))
+        session.checkpointer.loaded_checkpoint = None
+        with pytest.raises(OSError):
+            run_training_loop(session)
+        assert session.checkpointer.saves == []
+
+
+def _nan_on_first_visit(steps: set[int]):
+    """``text_step``, with a NaN loss on the first visit of the iterations that start at
+    ``steps``."""
+    visits: dict[int, int] = {}
+
+    def step_fn(session, step):
+        visits[step] = visits.get(step, 0) + 1
+        result = text_step(session, step)
+        if step in steps and visits[step] == 1:
+            return dataclasses.replace(result, loss=float("nan"))
+        return result
+
+    return step_fn
+
+
+class TestNanStepsAndRollbacks:
+    def test_a_skipped_step_is_marked_and_a_rollback_goes_on_from_the_checkpoint(
+        self, tmp_path, monkeypatch
+    ):
+        """NaN on the first visit of the iterations at steps 2 and 3: step 3 is skipped and
+        recorded, the second NaN in a row rolls back to step 2, whose position the next step
+        starts from, and the run goes on to step 5."""
+        data, ckpt = _shards(tmp_path, 60), tmp_path / "ckpt"
+        config = _config(
+            data,
+            ckpt,
+            max_steps=5,
+            grad_accum_steps=3,
+            nan_max_consecutive=2,
+            nan_max_rollbacks=1,
+        )
+        _train(monkeypatch, config, step_fn=_nan_on_first_visit({2, 3}))
+        lines = read_batch_record(ckpt / BATCH_RECORD_FILE)
+        events = [(line["event"], line.get("step"), line.get("nan_skipped")) for line in lines]
+        assert events == [
+            ("start", 0, None),
+            ("step", 1, None),
+            ("step", 2, None),
+            ("step", 3, True),
+            ("rollback", 2, None),
+            ("step", 3, None),
+            ("step", 4, None),
+            ("step", 5, None),
+        ]
+        skipped, rollback, redone = lines[3], lines[4], lines[5]
+        assert skipped["before"] == lines[2]["after"]
+        assert skipped["tokens_seen"] == lines[2]["tokens_seen"] == 96
+        assert rollback["at_step"] == 3
+        assert rollback["checkpoint"] == str((ckpt / "step_2").resolve())
+        assert rollback["position"] == lines[2]["after"] == {"epoch": 0, "position": 12}
+        assert redone["before"] == rollback["position"]
+        assert [_span(line) for line in lines[5:]] == [(12, 18), (18, 24), (24, 30)]
+
+
+def _loader(samples: int, *, replicas: int = 1, batch_size: int = 2) -> StatefulDataLoader:
+    """A worker-free loader over ``samples`` indices, as rank 0 of ``replicas``."""
+    dataset = TensorDataset(torch.arange(samples))
+    sampler = DistributedSampler(dataset, num_replicas=replicas, rank=0, seed=0)
+    config = DataConfig(num_workers=0, pin_memory=False)
+    return StatefulDataLoader(dataset, batch_size=batch_size, sampler=sampler, config=config)
+
+
+def _logged(level: int, call) -> list[str]:
+    """Run ``call`` and return the messages the batch record logged at ``level`` or above."""
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    capture = _Capture(level=level)
+    batch_record.logger.addHandler(capture)
+    try:
+        call()
+    finally:
+        batch_record.logger.removeHandler(capture)
+    return [record.getMessage() for record in records]
+
+
+class TestTheRecordsEdges:
+    def test_the_loaders_epoch_end_is_where_its_position_stops(self):
+        """20 samples in batches of 2 on 1 rank end at 20; on rank 0 of 2 in batches of 3 each
+        rank takes 3 batches of its 10 samples, so the epoch ends at 18, from any position."""
+        for loader, end in ((_loader(20), 20), (_loader(20, replicas=2, batch_size=3), 18)):
+            assert loader.epoch_end(0) == end
+            batches = iter(loader)
+            for _ in range(len(loader)):
+                next(batches)
+            assert loader.state_dict()["global_position"] == end
+            assert loader.epoch_end(end) == end
+        assert _loader(20, replicas=2, batch_size=3).epoch_end(6) == 18
+
+    def test_the_manager_names_the_checkpoint_it_loaded(self, tmp_path):
+        model = torch.nn.Linear(4, 4)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        manager = CheckpointManager(CheckpointConfig(dir=str(tmp_path / "ckpt")), model, optimizer)
+        assert manager.loaded_checkpoint is None
+        manager.save(1)
+        manager.wait()
+        manager.load()
+        assert manager.loaded_checkpoint == (tmp_path / "ckpt" / "step_1").resolve()
+        empty = CheckpointManager(CheckpointConfig(dir=str(tmp_path / "none")), model, optimizer)
+        empty.load()
+        assert empty.loaded_checkpoint is None
+
+    def test_a_line_a_kill_cut_short_stays_on_its_own_and_is_skipped_when_read(self, tmp_path):
+        path = tmp_path / BATCH_RECORD_FILE
+        whole = {"event": "step", "step": 1}
+        path.write_text(json.dumps(whole) + '\n{"event": "st')
+        record = BatchRecord(path, DataPipeline(dataloader=_loader(8)))
+        record.open_run(make_config(), 1, 0, None, False)
+        record.close()
+        read: list[dict] = []
+        warnings = _logged(logging.WARNING, lambda: read.extend(read_batch_record(path)))
+        assert [line["event"] for line in read] == ["step", "start"]
+        assert warnings == [f"Skipping line 2 of {path}, which is not whole JSON"]
+
+    @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs Linux's /dev/full")
+    def test_a_write_that_fails_ends_the_record_and_training_goes_on(self):
+        """Writing to /dev/full fails with ENOSPC; the step's line is lost, an error says the
+        record ends, and nothing raises, since rank 0 alone writes."""
+        record = BatchRecord(Path("/dev/full"), DataPipeline(dataloader=_loader(8)))
+        errors = _logged(logging.ERROR, lambda: record.write_step(1, 16))
+        assert record.closed
+        assert len(errors) == 1
+        assert errors[0].startswith("The batch record /dev/full ends here")
+        assert "writing the line of step 1 failed" in errors[0]
+        record.write_step(2, 32)

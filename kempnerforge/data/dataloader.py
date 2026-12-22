@@ -354,6 +354,17 @@ class StatefulDataLoader:
         """Samples of the epoch's global order all ranks consumed this epoch."""
         return self._start + self._batches_yielded * self.batch_size * self.sampler.num_replicas
 
+    def epoch_end(self, position: int) -> int:
+        """The position an epoch ends at, for a pass that reaches ``position`` in it.
+
+        Every data-parallel rank yields ``samples_after(position)`` more samples, in whole
+        batches only (``drop_last``), so the epoch ends after the last batch of
+        ``batch_size`` that every rank fills: the position ``state_dict`` records once the
+        epoch's last batch is taken. A position with no full batch left gives itself.
+        """
+        batches = self.sampler.samples_after(position) // self.batch_size
+        return position + batches * self.batch_size * self.sampler.num_replicas
+
     def __iter__(self) -> _SizedLoaderIterator:
         """Start a pass at the loader's position and return an iterator over it.
 

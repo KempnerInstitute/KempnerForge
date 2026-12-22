@@ -91,6 +91,12 @@ class DataConfig:
     or ``token_dtype`` when it reads Hugging Face data and no token shards; and
     ``anneal_start_step`` or ``anneal_weights`` without the other, or ``anneal_weights``
     beside ``phases``.
+
+    ``batch_record`` has rank 0 append one JSON line per training step to
+    ``batch_record.jsonl`` in ``checkpoint.dir``, with the data position the step started
+    and ended at (see ``kempnerforge.training.batch_record``). It is refused with
+    ``hf_streaming``: a stream's position is each data-parallel rank's count of batches in
+    its own part of the stream, which names no sample.
     """
 
     dataset_path: str = ""
@@ -115,6 +121,7 @@ class DataConfig:
     phases: list[TrainingPhase] = field(default_factory=list)
     anneal_start_step: int = 0
     anneal_weights: dict[str, float] = field(default_factory=dict)
+    batch_record: bool = False
 
     def __post_init__(self) -> None:
         if self.num_workers < 0:
@@ -141,6 +148,15 @@ class DataConfig:
             raise ValueError(
                 "Cannot use both data.phases and data.anneal_start_step; "
                 "use phases for multi-phase scheduling"
+            )
+        if self.batch_record and self.hf_streaming:
+            raise ValueError(
+                "data.batch_record = True records the position each step reaches in the "
+                "epoch's sample order, but data.hf_streaming = True streams the data, and a "
+                "stream's position is each data-parallel rank's count of batches in its own "
+                "part of the stream, which names no sample. Set data.batch_record = False, or "
+                "train with data.hf_streaming = False, which loads data.hf_dataset_name whole "
+                "into a map-style dataset, or on pre-tokenized shards (data.dataset_path)."
             )
 
     def mixture_weight_fields(self) -> list[str]:
