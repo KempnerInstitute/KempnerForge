@@ -264,6 +264,29 @@ class TestAResumeAppendsItsLine:
         assert lines[1]["before"] == lines[0]["position"]
         assert lines[1]["after"] == {"epoch": 0, "position": 18}
 
+    def test_a_start_from_resume_path_marks_its_line_exact(self, tmp_path, monkeypatch):
+        """A new run started from another run's checkpoint with checkpoint.resume_path opens its
+        own record with an exact resume line, though that load sets no resumed_step, and goes on
+        from the position the source saved."""
+        data = _shards(tmp_path, 40)
+        _train(monkeypatch, _config(data, tmp_path / "first", max_steps=2, grad_accum_steps=3))
+        source = tmp_path / "first" / "step_2"
+        branch = _config(
+            data,
+            tmp_path / "second",
+            max_steps=3,
+            grad_accum_steps=3,
+            checkpoint={"resume_path": str(source)},
+        )
+        _train(monkeypatch, branch)
+        lines = read_batch_record(tmp_path / "second" / BATCH_RECORD_FILE)
+        assert [line["event"] for line in lines] == ["resume", "step"]
+        assert lines[0]["exact"] is True
+        assert lines[0]["checkpoint"] == str(source.resolve())
+        assert (lines[0]["step"], lines[0]["position"]) == (2, {"epoch": 0, "position": 12})
+        assert lines[1]["before"] == lines[0]["position"]
+        assert lines[1]["after"] == {"epoch": 0, "position": 18}
+
 
 def _span(line: dict) -> tuple[int, int]:
     """A step line's positions in its epoch, for a step that stays in one."""

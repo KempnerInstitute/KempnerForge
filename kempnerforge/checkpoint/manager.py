@@ -3903,8 +3903,9 @@ class CheckpointManager:
         None before a load, after one that found no checkpoint, and after one that raised.
         It is the directory rank 0 resolved, after the fallback of an exact resume to the
         newest complete step (see ``_agreed_load_dir``), so every rank reads the same path.
-        A load of any kind sets it, a weights-only warm start included; ``resumed_step``
-        tells an exact resume from the others.
+        A load of any kind sets it, a weights-only warm start included; ``resumed_step``, or
+        ``resumed_from`` for a start from ``checkpoint.resume_path``, tells an exact resume
+        from the others.
         """
         return self._loaded_checkpoint
 

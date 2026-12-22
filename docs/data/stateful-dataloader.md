@@ -234,8 +234,9 @@ record:
 - `start`, for a run that loaded no checkpoint, or `resume`, for one that
   did, with the `checkpoint` it loaded and `exact`: `true` for an
   auto-resume of the run's own checkpoint, on another layout with
-  `checkpoint.ignore_rank_state_mismatch` too, and `false` for a
-  `checkpoint.load_path` warm start. Either gives the `step`, `tokens_seen`
+  `checkpoint.ignore_rank_state_mismatch` too, and for a new run's start
+  from `checkpoint.resume_path`, and `false` for a `checkpoint.load_path`
+  warm start. Either gives the `step`, `tokens_seen`
   and `position` the run starts from.
 - The same line says what tells this record from another run's: the
   settings that name the data (`data.dataset_path`, the `[[data.datasets]]`

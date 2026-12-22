@@ -20,7 +20,8 @@ over a dataset of the recorded length, seed and epoch yields in full.
 Every run appends to the file. Its first line opens the run's part of the record: ``start`` for
 a run that loaded no checkpoint and ``resume`` for one that did, with the step, token count and
 position it starts from, and for a resume the checkpoint and whether it was an exact resume
-(auto-resume) or a warm start (``checkpoint.load_path``). The line also says what tells this
+(an auto-resume, or a start from ``checkpoint.resume_path``) or a warm start
+(``checkpoint.load_path``). The line also says what tells this
 record from another run's: the data sources, sample count, seed and sampler, and the global
 batch with the layout that makes it. A rollback to an earlier checkpoint after NaN steps writes
 a ``rollback`` line. Lines after a ``resume`` or ``rollback`` line redo any steps that the lines
@@ -337,7 +338,8 @@ def open_batch_record(
     rank 0 that could not, as in a ``checkpoint.dir`` it cannot write to, fails the run on every
     rank before the first step. The line is ``resume`` when ``checkpointer`` loaded a
     checkpoint (``loaded_checkpoint``), exact when that load was an exact resume
-    (``resumed_step``), and ``start`` otherwise.
+    (``resumed_step``, or ``resumed_from`` for a start from ``checkpoint.resume_path``, which
+    sets no ``resumed_step``), and ``start`` otherwise.
 
     Args:
         config: The job config; the record is ``batch_record.jsonl`` in ``checkpoint.dir``.
@@ -365,7 +367,7 @@ def open_batch_record(
                 step,
                 tokens_seen,
                 checkpointer.loaded_checkpoint,
-                checkpointer.resumed_step is not None,
+                checkpointer.resumed_step is not None or checkpointer.resumed_from is not None,
             )
         except OSError as e:
             if record is not None:
