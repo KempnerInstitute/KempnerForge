@@ -60,9 +60,10 @@ back whole whatever layout saved it, so a checkpoint saved on 2 ranks
 compares with one saved on 4, under FSDP, HSDP, tensor or expert
 parallelism alike. A checkpoint saved under pipeline parallelism keeps one
 DCP index per stage: its entries are named `pp<k>/` and their key, so it
-compares with a checkpoint of the same pipeline degree; two pipeline
-layouts are reported as one difference, and their entries are not
-compared.
+compares with a checkpoint of the same pipeline degree. Two pipeline
+layouts are reported as a `layout` difference, and their entries are not
+compared; the degree a pipeline checkpoint's `metadata.json` records as
+`pp` is a difference of its own, `metadata.pp`.
 
 ## What is not compared
 

@@ -112,9 +112,9 @@ private function behind it that also says why not. Two fallbacks:
    holds.
 
 If neither path finds anything, the function returns `None` and
-training starts from step 0, or from `checkpoint.load_path` when one is
-set. When `step_N` directories exist but none
-holds a complete save, it says so at ERROR level.
+training starts from `checkpoint.resume_path` or `checkpoint.load_path`
+when one is set, else from step 0. When `step_N` directories exist but
+none holds a complete save, it says so at ERROR level.
 
 ## Where it's called
 
@@ -768,8 +768,8 @@ and requeues of the new run resume from its own checkpoints in the new
 `exclude_from_loading` empty it restores the full state of step 5000 too,
 but rank 0's data position and RNG streams on every rank, and compares
 neither the topology nor the global batch. Either way the new run logs to
-new MLflow and W&B runs, a warm start's MLflow run tagged with the
-checkpoint it started from
+new MLflow and W&B runs, its MLflow run tagged with the checkpoint it
+started from
 ([MLflow § Run ID and resume](../metrics-and-profiling/mlflow.md#run-id-and-resume)),
 while rewinding `latest` as above continues the original runs, where
 MLflow drops the rerun's steps up to the last `train/loss` step the run

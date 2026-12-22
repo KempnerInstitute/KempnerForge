@@ -87,10 +87,13 @@ modules and the module of each optimizer param group, `lr_group_modules`, when
 `optimizer.lr_multipliers` lists any), the run's `plugins` list as `plugins` (see
 [Train state](train-state.md)), with `train.global_batch_size` set the global batch and
 the accumulation derived from it as `global_batch` (see
-[Train state § The `extra` dict](train-state.md#the-extra-dict)), and under pipeline
+[Train state § The `extra` dict](train-state.md#the-extra-dict)), under pipeline
 parallelism the degree as `pp` (see
-[Resharding § PP](resharding.md#pp-the-one-special-case)). A load reads it on rank 0,
-once, for the checks of those records and the checkpoint's layout. A checkpoint without the
+[Resharding § PP](resharding.md#pp-the-one-special-case)), and in a run started from
+`checkpoint.resume_path` the checkpoint it started from and its step as `resumed_from` (see
+[Auto-resume § Starting a new run from a named checkpoint](auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
+A load reads it on rank 0, once, for the checks of those records and the checkpoint's
+layout. A checkpoint without the
 file records none of them: the `plugins`, global batch and VLM freeze comparisons are
 skipped with a warning, and the training entry refuses to restore its optimizer state,
 since the weight-decay scope it was saved under is unknown (see
