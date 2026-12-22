@@ -1304,7 +1304,7 @@
         }
       },
       "functions": [
-        "open_batch_record(config, pipeline, checkpointer, rank, step, tokens_seen) -> BatchRecord | None (None with data.batch_record off and on every rank but 0; every rank checks the loader, then agrees through checkpointer.agree that rank 0 opened the file and wrote the opening line, resume when checkpointer.loaded_checkpoint is set, exact when resumed_step is)",
+        "open_batch_record(config, pipeline, checkpointer, rank, step, tokens_seen) -> BatchRecord | None (None with data.batch_record off and on every rank but 0; every rank checks the loader, then agrees through checkpointer.agree that rank 0 opened the file and wrote the opening line, resume when checkpointer.loaded_checkpoint is set, exact when resumed_step or resumed_from (a start from checkpoint.resume_path) is set)",
         "check_batch_record(config, loader) (ValueError when data.batch_record is set and the loader is not a StatefulDataLoader: none, as on random tokens, or another kind; every rank raises together)",
         "read_batch_record(path) -> list[dict] (each line parsed; a line a kill cut short is skipped with a warning)",
         "_sources(config) -> dict (the [data] source settings that differ from their defaults, a mixture as one table per source, a [video] run's dataset settings)",
@@ -2778,11 +2778,11 @@
           "TestSampling(6)",
           "TestGenerate(13)",
           "TestWindowCache(3)",
-          "TestGenerateScriptOverrides(4)",
+          "TestGenerateScriptOverrides(3)",
           "TestGenerateScriptWindowCache(2)",
           "TestGenerateScriptGroupedGemmDims(3)"
         ],
-        "count": 34
+        "count": 33
       },
       "tests/unit/test_convert_checkpoint.py": {
         "classes": [
