@@ -458,16 +458,26 @@ _ENVELOPE_DEFECTS = [
 
 
 def _corrupt_saved_entry(tmp_path, step: int, defect: str) -> None:
-    """Rewrite rank 2's entry of a saved checkpoint (missing or empty)."""
+    """Rewrite a saved checkpoint's envelope: rank 2's entry missing or empty, or the
+    envelope's version one newer than this code reads."""
     path = Path(tmp_path) / f"step_{step}" / "train_state.pt"
     raw = torch.load(path, weights_only=False)
     if defect == "missing_entry":
         del raw[PER_RANK_KEY]["ranks"][2]
     elif defect == "empty_entry":
         raw[PER_RANK_KEY]["ranks"][2] = {}
+    elif defect == "newer_version":
+        raw[PER_RANK_KEY]["version"] = PER_RANK_VERSION + 1
     else:
         raise AssertionError(defect)
     torch.save(raw, path)
+
+
+_UNSOUND = [
+    ("missing_entry", r"no payload for ranks \[2\] of world_size=4"),
+    ("empty_entry", r"entry for rank 2 lacks a complete 'rng' capture"),
+    ("newer_version", r"version 2 is newer than this code reads"),
+]
 
 
 class TestEnvelopeValidatedBeforeSelection:
@@ -533,22 +543,39 @@ class TestEnvelopeValidatedBeforeSelection:
             with pytest.raises(ValueError, match=reason):
                 _load_as_rank(tmp_path, monkeypatch, rank=r, step=7)
 
-    @pytest.mark.parametrize("defect", ["missing_entry", "empty_entry"])
-    def test_override_discards_on_every_rank(self, tmp_path, monkeypatch, defect):
+    @pytest.mark.parametrize(("defect", "reason"), _UNSOUND, ids=[d for d, _ in _UNSOUND])
+    def test_the_flag_does_not_cover_an_unsound_envelope(
+        self, tmp_path, monkeypatch, defect, reason
+    ):
+        """``ignore_rank_state_mismatch`` covers a changed topology alone.
+
+        On the topology that saved it, an envelope that is incomplete, malformed or of a
+        newer schema version is refused on every rank with the flag set, as without it,
+        with one message that names the checkpoint, the defect and the warm start that goes
+        on without the per-rank state. No rank keeps a data position or restores RNG state.
+        """
         payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
         _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
         _corrupt_saved_entry(tmp_path, step=7, defect=defect)
+        ckpt_dir = Path(tmp_path) / "step_7"
+        messages = []
         for r in range(WORLD):
             mgr = _mock_mgr(tmp_path, monkeypatch, ignore_rank_state_mismatch=True)
             mgr._rank = r
             mgr._world_size = WORLD
             _seed_all(555)
-            ref = _draw()
+            untouched = _draw()
             _seed_all(555)
-            step, tokens, _ = mgr.load(path=str(Path(tmp_path) / "step_7"), exact_resume=True)
-            assert (step, tokens) == (7, 448)
-            assert mgr._pending_dataloader_state is None, f"rank {r} restored a loader cursor"
-            assert _draw() == ref, f"rank {r} restored RNG from a defective envelope"
+            with pytest.raises(ValueError, match=reason) as exc:
+                mgr.load(path=str(ckpt_dir), exact_resume=True)
+            assert not isinstance(exc.value, RankStateMismatchError)
+            assert mgr._pending_dataloader_state is None, f"rank {r} kept a loader cursor"
+            assert _draw() == untouched, f"rank {r} restored RNG from a defective envelope"
+            messages.append(str(exc.value))
+        assert len(set(messages)) == 1, f"ranks disagree: {messages}"
+        assert messages[0].startswith(f"Cannot resume {ckpt_dir}: its per-rank")
+        assert "with the flag or without" in messages[0]
+        assert f"checkpoint.load_path={str(ckpt_dir)!r}" in messages[0]
 
 
 class TestGatherMustCoverTheWorld:
@@ -1071,25 +1098,68 @@ class TestLegacyAndTopology:
         )
         assert "to resume anyway" not in caplog.text
 
-    @pytest.mark.parametrize("defect", ["missing_entry", "empty_entry"])
-    def test_world_size_mismatch_ignored_on_an_unsound_envelope_discards_both(
-        self, tmp_path, monkeypatch, defect
+    def test_world_size_mismatch_ignored_without_a_saved_position_keeps_none(
+        self, tmp_path, monkeypatch, caplog
     ):
-        """An envelope unsound on the topology that saved it keeps no data position."""
+        """A checkpoint whose loaders kept no state has no data position to carry over.
+
+        The resume goes on with the flag, as on the topology that saved it: no position is
+        pending or carried, the RNG stays untouched, and the warning says what was dropped.
+        The ``kempnerforge`` logger stops propagation once configured, so the test lets
+        records reach ``caplog``.
+        """
+        import logging
+
+        payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
+        for p in payloads.values():
+            del p["dataloader"]
+        _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
+        monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+        mgr = _mock_mgr(tmp_path, monkeypatch, ignore_rank_state_mismatch=True)
+        mgr._rank = 1
+        mgr._world_size = 2
+        _seed_all(555)
+        untouched = _draw()
+        _seed_all(555)
+        with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
+            step, _, _ = mgr.load(path=str(Path(tmp_path) / "step_7"), exact_resume=True)
+        assert step == 7
+        assert mgr._pending_dataloader_state is None
+        assert not mgr._pending_dataloader_carried
+        assert _draw() == untouched, "RNG must stay untouched on a changed topology"
+        assert "world_size=2. The checkpoint holds no data position. Dropped:" in caplog.text
+
+    @pytest.mark.parametrize(("defect", "reason"), _UNSOUND, ids=[d for d, _ in _UNSOUND])
+    @pytest.mark.parametrize("lenient", [True, False], ids=["flag", "no_flag"])
+    def test_an_unsound_envelope_on_another_world_size_is_refused_as_unsound(
+        self, tmp_path, monkeypatch, defect, reason, lenient
+    ):
+        """Saved on 4 ranks, resumed on 2: the defect is named, not the changed world size.
+
+        The envelope is checked on the topology that saved it before it is compared with
+        this run's, so every rank refuses it as unsound, with the flag or without, instead
+        of asking for the flag, which would not help. No rank keeps a data position or
+        restores RNG state.
+        """
         payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
         _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
         _corrupt_saved_entry(tmp_path, step=7, defect=defect)
+        messages = []
         for r in range(2):
-            mgr = _mock_mgr(tmp_path, monkeypatch, ignore_rank_state_mismatch=True)
+            mgr = _mock_mgr(tmp_path, monkeypatch, ignore_rank_state_mismatch=lenient)
             mgr._rank = r
             mgr._world_size = 2
             _seed_all(555)
             untouched = _draw()
             _seed_all(555)
-            step, _, _ = mgr.load(path=str(Path(tmp_path) / "step_7"), exact_resume=True)
-            assert step == 7
+            with pytest.raises(ValueError, match=reason) as exc:
+                mgr.load(path=str(Path(tmp_path) / "step_7"), exact_resume=True)
+            assert not isinstance(exc.value, RankStateMismatchError)
             assert mgr._pending_dataloader_state is None, f"rank {r} kept a data position"
             assert _draw() == untouched, f"rank {r} restored RNG from an unsound envelope"
+            messages.append(str(exc.value))
+        assert len(set(messages)) == 1, f"ranks disagree: {messages}"
+        assert "set checkpoint.ignore_rank_state_mismatch=true" not in messages[0]
 
     def test_single_process_round_trip(self, tmp_path, monkeypatch):
         """The default non-distributed path uses the envelope end to end."""

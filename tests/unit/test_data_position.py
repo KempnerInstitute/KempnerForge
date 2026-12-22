@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import shutil
 from datetime import timedelta
 from pathlib import Path
 
@@ -28,6 +29,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from kempnerforge.checkpoint.state import PER_RANK_KEY, PER_RANK_VERSION
 from kempnerforge.config.schema import DataConfig
 from kempnerforge.data.dataloader import DataPositionError, StatefulDataLoader
 from kempnerforge.data.sampler import DistributedSampler, MixtureSampler
@@ -962,6 +964,65 @@ def test_the_saved_layout_restores_each_ranks_own_state(four_rank_checkpoints, l
             if "ignore_rank_state_mismatch" in w or "data position" in w.lower()
         ]
         assert about_the_position == [], about_the_position
+
+
+_UNSOUND_ENVELOPES = {
+    "missing_entry": "per-rank state envelope is incomplete: no payload for ranks [2] of "
+    "world_size=4",
+    "wrong_field": "per-rank state envelope entry for rank 1 has a non-dict 'dataloader' state",
+    "newer_version": f"per-rank state envelope version {PER_RANK_VERSION + 1} is newer than "
+    "this code reads",
+}
+
+
+def _unsound_copy(root: str, tmp_path: Path, defect: str) -> str:
+    """Copy the 4-rank single-dataset checkpoint into ``tmp_path`` with ``defect`` in its envelope.
+
+    Rank 2's entry is removed, rank 1's loader state is not a dict, or the envelope claims
+    a newer schema version. Returns the copy's kind, its directory under ``tmp_path``.
+    """
+    kind = f"single_{defect}"
+    shutil.copytree(Path(root) / "single", tmp_path / kind, symlinks=True)
+    path = tmp_path / kind / "step_1" / "train_state.pt"
+    raw = torch.load(path, weights_only=False)
+    envelope = raw[PER_RANK_KEY]
+    if defect == "missing_entry":
+        del envelope["ranks"][2]
+    elif defect == "wrong_field":
+        envelope["ranks"][1]["dataloader"] = None
+    else:
+        envelope["version"] = PER_RANK_VERSION + 1
+    torch.save(raw, path)
+    return kind
+
+
+@pytest.mark.parametrize("defect", list(_UNSOUND_ENVELOPES))
+@pytest.mark.parametrize("world", [4, 2], ids=["saved_topology", "another_world_size"])
+def test_an_unsound_envelope_is_refused_on_every_rank_with_the_flag(
+    four_rank_checkpoints, tmp_path, defect, world
+):
+    """``ignore_rank_state_mismatch`` covers a changed topology of sound per-rank state alone.
+
+    The 4-rank checkpoint's envelope lacks rank 2's entry, holds a loader state for rank 1
+    that is not a dict, or claims a newer schema version. Auto-resumed with the flag on the
+    4 ranks that saved it and on 2, every rank refuses together, with one message that
+    names the checkpoint, the defect and the warm start, before any rank loads a data
+    position or restores a random stream, and no rank is left waiting for another.
+    """
+    root, _ = four_rank_checkpoints
+    kind = _unsound_copy(root, tmp_path, defect)
+    resumed = _resume_job(str(tmp_path), world, kind, lenient=True, direct=True)
+    errors = {report["error"] for report in resumed}
+    assert len(errors) == 1, f"the ranks did not refuse alike: {errors}"
+    error = errors.pop()
+    assert error is not None, "the ranks resumed past an unsound envelope"
+    ckpt = (tmp_path / kind / "step_1").resolve()
+    assert error.startswith(f"ValueError: Cannot resume {ckpt}: its per-rank"), error
+    assert _UNSOUND_ENVELOPES[defect] in error, error
+    assert f"checkpoint.load_path={str(ckpt)!r}" in error, error
+    for rank, report in enumerate(resumed):
+        assert report["loaded_from"] == [], f"rank {rank} loaded a data position"
+        assert report["draw"] == report["fresh"], f"rank {rank} restored a saved RNG stream"
 
 
 def _check_with_rank_0_late(

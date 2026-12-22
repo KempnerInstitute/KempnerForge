@@ -30,10 +30,11 @@ loader can place it on the new layout, and every rank restarts at the first
 sample where one cannot. That position is the one the saved rank 0 reached,
 which a ``StatefulDataLoader`` counts across all data-parallel ranks, or for a
 stream on the saved data-parallel size the one each data-parallel rank saved
-for its own part. An envelope the flag lets through for another reason
-(unreadable or incomplete) restores neither loader nor RNG state. A checkpoint
-saved before per-rank state was recorded cannot show whether the topology
-changed, so under the flag it resumes as if it had.
+for its own part. The flag covers that change alone: an envelope that is
+malformed, incomplete or of a newer schema version is refused on every rank,
+with the flag or without. A checkpoint saved before per-rank state was
+recorded cannot show whether the topology changed, so under the flag it
+resumes as if it had.
 """
 
 from __future__ import annotations
@@ -663,6 +664,25 @@ def _fresh_optimizer_route(ckpt_dir: Path) -> str:
         f"step, schedule and data position) and a checkpoint.dir that holds no checkpoint, "
         f"since training auto-resumes from a checkpoint there in place of load_path, optimizer "
         f"state included."
+    )
+
+
+def _unusable_rank_state(ckpt_dir: Path, error: ValueError) -> str:
+    """The refusal of an exact resume whose per-rank state cannot be restored on any topology.
+
+    ``error`` says why: the envelope is malformed, incomplete or of a newer schema version.
+    ``checkpoint.ignore_rank_state_mismatch`` does not cover that, so the refusal names the warm
+    start that goes on without the per-rank state.
+    """
+    return (
+        f"Cannot resume {ckpt_dir}: its per-rank dataloader/RNG state cannot be restored "
+        f"({error}). checkpoint.ignore_rank_state_mismatch covers only a changed world size or "
+        f"data-parallel layout of sound per-rank state, so every rank stops, with the flag or "
+        f"without. To go on without that state, start a new run from the checkpoint: "
+        f"checkpoint.load_path={str(ckpt_dir)!r} and a checkpoint.dir that holds no checkpoint, "
+        f"since training auto-resumes from a checkpoint there in place of load_path. That warm "
+        f"start restores the model, optimizer, scheduler and step, and rank 0's single copy of "
+        f"the data position and RNG state on every rank."
     )
 
 
@@ -2498,7 +2518,9 @@ class CheckpointManager:
         coords = {int(rank): dp for rank, dp in gathered}
         return coords if all(dp is not None for dp in coords.values()) else None
 
-    def _per_rank_view(self, train_state: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def _per_rank_view(
+        self, train_state: dict[str, Any], ckpt_dir: Path
+    ) -> tuple[dict[str, Any], bool]:
         """This rank's view of the broadcast train state on an exact resume.
 
         A checkpoint with a per-rank envelope: the view replaces the legacy
@@ -2509,18 +2531,29 @@ class CheckpointManager:
         every rank must reach, and after the checks of the broadcast state,
         which every rank passes or fails together; whether to gather depends
         on the broadcast state alone, so no rank waits in the gather for one
-        that failed earlier in ``load()``. A topology or schema mismatch refuses
-        the load unless ``checkpoint.ignore_rank_state_mismatch`` downgrades
-        it to a warning (see ``_resume_past_mismatch``). The envelope check
-        reads only state every rank shares, so all ranks restore, refuse, keep
-        the data position or discard together. A legacy checkpoint (no
-        envelope) keeps its old behavior, rank 0's single copy restoring on
-        every rank, unless that flag is set (see ``_resume_without_rank_state``).
+        that failed earlier in ``load()``. A sound envelope saved on another
+        world size or data-parallel layout refuses the load unless
+        ``checkpoint.ignore_rank_state_mismatch`` downgrades it to a warning
+        (see ``_resume_past_mismatch``). An envelope that is malformed,
+        incomplete or of a newer schema version refuses it with the flag or
+        without, naming ``ckpt_dir`` and the warm start that goes on without
+        that state (see ``_unusable_rank_state``). The envelope check reads only
+        state every rank shares, so all ranks restore, refuse or keep the data
+        position together, before any rank restores loader or RNG state. A
+        legacy checkpoint (no envelope) keeps its old behavior, rank 0's single
+        copy restoring on every rank, unless that flag is set (see
+        ``_resume_without_rank_state``).
 
         Returns:
             The view, and whether its ``dataloader`` state is a saved data
             position carried onto a changed topology (see
             ``saved_data_position``) rather than this rank's own state.
+
+        Raises:
+            RankStateMismatchError: A sound envelope saved on another world size or
+                data-parallel layout, without ``checkpoint.ignore_rank_state_mismatch``.
+            ValueError: An envelope that is malformed, incomplete or of a newer schema
+                version, with the flag or without.
         """
         envelope = train_state.get(PER_RANK_KEY)
         if envelope is None:
@@ -2538,47 +2571,41 @@ class CheckpointManager:
             entry = select_rank_state(
                 envelope, rank=self._rank, world_size=self._world_size, data_parallel=layout
             )
-        except ValueError as e:
+        except RankStateMismatchError as e:
             if not self.config.ignore_rank_state_mismatch:
                 raise
             return self._resume_past_mismatch(view, envelope, e)
+        except ValueError as e:
+            raise ValueError(_unusable_rank_state(ckpt_dir, e)) from e
         view["rng"] = entry["rng"]
         if "dataloader" in entry:
             view["dataloader"] = entry["dataloader"]
         return view, False
 
     def _resume_past_mismatch(
-        self, view: dict[str, Any], envelope: Any, error: ValueError
+        self, view: dict[str, Any], envelope: Any, error: RankStateMismatchError
     ) -> tuple[dict[str, Any], bool]:
-        """The view when ``checkpoint.ignore_rank_state_mismatch`` lets a refused resume through.
+        """The view when ``checkpoint.ignore_rank_state_mismatch`` lets a changed topology through.
 
-        A changed world size or data-parallel layout (``RankStateMismatchError``)
-        keeps the data position when the envelope is sound on the topology that
-        saved it: the view holds the saved loader state this rank resumes from,
-        rank 0's, or for a stream on the saved data-parallel size the one its own
-        data-parallel rank saved (see ``saved_data_position``), which
-        ``apply_dataloader_state`` resumes on every rank where the loaders can
-        place it on this layout and restarts on every rank where one cannot. Any
-        other refusal drops the loader state too. No RNG state is restored either
-        way, so the random streams restart from this run's seeds. Whether a
-        position is kept depends only on the broadcast envelope, an error every
-        rank met alike and the configured layout, so every rank keeps or drops it
-        together.
+        ``select_rank_state`` raises ``RankStateMismatchError`` only for an
+        envelope that is sound on the topology that saved it, so the data
+        position is kept: the view holds the saved loader state this rank
+        resumes from, rank 0's, or for a stream on the saved data-parallel size
+        the one its own data-parallel rank saved (see ``saved_data_position``),
+        which ``apply_dataloader_state`` resumes on every rank where the loaders
+        can place it on this layout and restarts on every rank where one cannot.
+        No RNG state is restored, so the random streams restart from this run's
+        seeds. Whether a position is kept depends only on the broadcast envelope
+        and the configured layout, so every rank keeps it or none does.
         """
-        position = None
-        reason = str(error)
-        if isinstance(error, RankStateMismatchError):
-            reason = error.mismatch
-            try:
-                position = saved_data_position(envelope, self._dp_info)
-            except ValueError as e:
-                reason = str(e)
+        reason = error.mismatch
+        position = saved_data_position(envelope, self._dp_info)
         if position is None:
             logger.warning(
-                f"Discarding saved per-rank dataloader/RNG state because "
-                f"checkpoint.ignore_rank_state_mismatch=true: {reason}. Data order and "
-                f"random streams restart fresh; model/optimizer/scheduler/step "
-                f"still resume."
+                f"Resuming on a changed topology because checkpoint.ignore_rank_state_mismatch="
+                f"true: {reason}. The checkpoint holds no data position. Dropped: every "
+                f"rank's saved RNG state, so the random streams restart from this run's "
+                f"seeds. Model, optimizer, scheduler and step resume."
             )
             return view, False
         view["dataloader"] = position
@@ -2920,7 +2947,9 @@ class CheckpointManager:
                 ``checkpoint.ignore_rank_state_mismatch`` is set: a changed
                 topology, or a checkpoint with no per-rank state, then keeps
                 the saved data position where the loader can place it and
-                restarts the random streams. Every
+                restarts the random streams. An envelope that is malformed,
+                incomplete or of a newer schema version is refused with the flag
+                or without. Every
                 rank must pass the same value. Such a load that restores a train
                 state records its step as ``resumed_step``, unless it loads the checkpoint
                 ``checkpoint.resume_path`` names, another run's, and the lineage its saves
@@ -2981,8 +3010,9 @@ class CheckpointManager:
                 patterns of their modules (see ``__init__``), with another ``plugins``
                 list (see ``plugins_expected``), or with another global batch than
                 ``global_batch_expected`` gives; or, on an exact resume, its per-rank state
-                does not fit this run's topology and
-                ``checkpoint.ignore_rank_state_mismatch`` is off (see ``exact_resume``).
+                is malformed, incomplete or of a newer schema version, or does not fit this
+                run's topology and ``checkpoint.ignore_rank_state_mismatch`` is off (see
+                ``exact_resume``), before any rank restores loader or RNG state.
                 Also, for a load that reads DCP shards, before any is read: the checkpoint
                 was saved under pipeline parallelism and this run has none, or another
                 pipeline degree (see ``pp_size`` in ``__init__``). Each message names both
@@ -3302,7 +3332,7 @@ class CheckpointManager:
             held_position = "dataloader" in train_state
             carried = False
             if exact_resume:
-                train_state, carried = self._per_rank_view(train_state)
+                train_state, carried = self._per_rank_view(train_state, ckpt_dir)
             if "dataloader" in train_state:
                 position = train_state["dataloader"]
                 if dataloader is not None:

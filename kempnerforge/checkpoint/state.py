@@ -21,13 +21,15 @@ The legacy single-copy ``"rng"``/``"dataloader"`` keys (always rank 0's) are
 still written beside the envelope, so readers that predate it keep loading,
 with their documented limitation that they restore rank 0's copy everywhere.
 
-An envelope saved on another world size or data-parallel layout is refused
-with ``RankStateMismatchError``. Its RNG captures cannot follow the change, but
-the data position a ``StatefulDataLoader`` saves with a ``DistributedSampler``
-is the same on every rank, and a stream's, which counts one data-parallel
-rank's part of the stream, fits that data-parallel rank on the saved
-data-parallel size, so ``saved_data_position`` reads them for a resume that
-continues anyway.
+An envelope is first checked on the topology that saved it: one that is
+malformed, incomplete or of a newer schema version is refused with a plain
+``ValueError`` on any topology. A sound envelope saved on another world size or
+data-parallel layout is refused with ``RankStateMismatchError``. Its RNG
+captures cannot follow the change, but the data position a
+``StatefulDataLoader`` saves with a ``DistributedSampler`` is the same on every
+rank, and a stream's, which counts one data-parallel rank's part of the stream,
+fits that data-parallel rank on the saved data-parallel size, so
+``saved_data_position`` reads them for a resume that continues anyway.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from __future__ import annotations
 import logging
 import math
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from typing import Any, TypeGuard
 
 import numpy as np
@@ -64,10 +66,12 @@ _SAME_RATE_REL_TOL = 1e-9
 class RankStateMismatchError(ValueError):
     """Per-rank state saved under another world size or data-parallel layout.
 
-    ``select_rank_state`` raises it on every rank alike. ``mismatch`` says what
+    ``select_rank_state`` raises it on every rank alike, and only for an
+    envelope that is sound on the topology that saved it. ``mismatch`` says what
     changed, without the way out the message adds, for a warning when
     ``checkpoint.ignore_rank_state_mismatch`` lets the resume go on. Every other
-    refusal of an envelope is a plain ``ValueError``.
+    refusal of an envelope is a plain ``ValueError``, which the flag does not
+    cover.
     """
 
     def __init__(self, message: str, mismatch: str | None = None) -> None:
@@ -187,14 +191,35 @@ def build_per_rank_envelope(
     }
 
 
+def _first_missing(present: Container[Any], world_size: int) -> list[int]:
+    """The first ranks of ``0..world_size - 1`` that ``present`` lacks, up to nine.
+
+    Nine are enough for ``_ranks_text`` to name eight and show that more follow, and
+    stopping there keeps a ``world_size`` far above the ranks present from costing more
+    than a pass over them.
+    """
+    missing: list[int] = []
+    for r in range(world_size):
+        if r not in present:
+            missing.append(r)
+            if len(missing) > 8:
+                break
+    return missing
+
+
 def _check_envelope(
     envelope: Any, world_size: int, data_parallel: dict[int, tuple[int, int]] | None
 ) -> None:
     """Refuse an envelope that every rank cannot restore alike.
 
-    Inspects the whole envelope before any rank selects its entry, and reads
-    only inputs every rank shares (the broadcast envelope, the world size, the
-    gathered current layout), so all ranks reach the same verdict.
+    The envelope is checked first on the topology that saved it, its own
+    ``world_size``: a malformed, incomplete or unreadable envelope, or one of a
+    newer schema version, raises ``ValueError`` on any topology. Only a sound
+    envelope is then compared with this run's world size and data-parallel
+    layout, and a change raises ``RankStateMismatchError``. Inspects the whole
+    envelope before any rank selects its entry, and reads only inputs every rank
+    shares (the broadcast envelope, the world size, the gathered current
+    layout), so all ranks reach the same verdict.
     """
     if not isinstance(envelope, dict) or not isinstance(envelope.get("ranks"), dict):
         raise ValueError(
@@ -213,31 +238,21 @@ def _check_envelope(
     saved_world = envelope.get("world_size")
     if not _is_int(saved_world) or saved_world < 1:
         raise ValueError(f"per-rank state envelope has invalid world_size {saved_world!r}")
-    if saved_world != world_size:
-        mismatch = (
-            f"checkpoint per-rank state was saved with world_size={saved_world} but "
-            f"this run has world_size={world_size}"
-        )
-        raise RankStateMismatchError(
-            f"{mismatch}. Restoring each rank's own loader and RNG state needs the saved "
-            f"topology: resume with {saved_world} ranks, or {_MISMATCH_HINT}",
-            mismatch,
-        )
 
     ranks = envelope["ranks"]
-    missing = [r for r in range(world_size) if r not in ranks]
-    unexpected = [k for k in ranks if not (_is_int(k) and 0 <= k < world_size)]
+    missing = _first_missing(ranks, saved_world)
+    unexpected = [k for k in ranks if not (_is_int(k) and 0 <= k < saved_world)]
     if missing:
         raise ValueError(
             f"per-rank state envelope is incomplete: no payload for ranks "
-            f"{_ranks_text(missing)} of world_size={world_size}"
+            f"{_ranks_text(missing)} of world_size={saved_world}"
         )
     if unexpected:
         raise ValueError(
             f"per-rank state envelope has payloads for ranks {_ranks_text(unexpected)} "
-            f"outside world_size={world_size}"
+            f"outside world_size={saved_world}"
         )
-    for r in range(world_size):
+    for r in range(saved_world):
         entry = ranks[r]
         rng = entry.get("rng") if isinstance(entry, dict) else None
         if not isinstance(rng, dict) or any(k not in rng for k in _RNG_STREAMS):
@@ -249,19 +264,19 @@ def _check_envelope(
             raise ValueError(
                 f"per-rank state envelope entry for rank {r} has a non-dict 'dataloader' state"
             )
-    rng_keys = [set(ranks[r]["rng"]) for r in range(world_size)]
+    rng_keys = [set(ranks[r]["rng"]) for r in range(saved_world)]
     shared = rng_keys[0].intersection(*rng_keys[1:])
     gaps = []
     for k in sorted(rng_keys[0].union(*rng_keys[1:]) - shared, key=repr):
-        lacking = [r for r in range(world_size) if k not in rng_keys[r]]
+        lacking = [r for r in range(saved_world) if k not in rng_keys[r]]
         gaps.append(f"{k!r} missing on ranks {_ranks_text(lacking)}")
     if gaps:
         raise ValueError(
             f"per-rank state envelope 'rng' captures differ across ranks: {'; '.join(gaps)}. "
             f"Every rank must capture the same RNG streams"
         )
-    without_loader = [r for r in range(world_size) if "dataloader" not in ranks[r]]
-    if without_loader and len(without_loader) < world_size:
+    without_loader = [r for r in range(saved_world) if "dataloader" not in ranks[r]]
+    if without_loader and len(without_loader) < saved_world:
         raise ValueError(
             f"per-rank state envelope has no 'dataloader' state for ranks "
             f"{_ranks_text(without_loader)} while the other ranks have one"
@@ -270,12 +285,24 @@ def _check_envelope(
     if "data_parallel" not in envelope:
         raise ValueError("per-rank state envelope has no data-parallel layout entry")
     saved_layout = envelope["data_parallel"]
-    if saved_layout is None:
-        return
-    problem = _layout_problem(saved_layout, world_size)
-    if problem is not None:
-        raise ValueError(f"per-rank state envelope data-parallel layout is malformed: {problem}")
-    if data_parallel is None:
+    if saved_layout is not None:
+        problem = _layout_problem(saved_layout, saved_world)
+        if problem is not None:
+            raise ValueError(
+                f"per-rank state envelope data-parallel layout is malformed: {problem}"
+            )
+
+    if saved_world != world_size:
+        mismatch = (
+            f"checkpoint per-rank state was saved with world_size={saved_world} but "
+            f"this run has world_size={world_size}"
+        )
+        raise RankStateMismatchError(
+            f"{mismatch}. Restoring each rank's own loader and RNG state needs the saved "
+            f"topology: resume with {saved_world} ranks, or {_MISMATCH_HINT}",
+            mismatch,
+        )
+    if saved_layout is None or data_parallel is None:
         return
     changed = [r for r in range(world_size) if dp_coordinates(saved_layout[r]) != data_parallel[r]]
     if changed:
@@ -305,11 +332,12 @@ def select_rank_state(
     """Return ``rank``'s own payload from a per-rank envelope, or refuse.
 
     Refuses with ``ValueError`` rather than guessing when the envelope is
-    malformed or incomplete, or written by a newer schema version, and with
-    ``RankStateMismatchError`` when it was saved under a different world size
-    or data-parallel layout: a loader/RNG payload restored onto the wrong rank
-    or data partition silently changes the data order and random streams of
-    the resumed run. The whole envelope is checked before ``rank``'s entry is
+    malformed or incomplete, or written by a newer schema version, on any
+    topology, and with ``RankStateMismatchError`` when an envelope sound on the
+    topology that saved it was saved under a different world size or
+    data-parallel layout: a loader/RNG payload restored onto the wrong rank or
+    data partition silently changes the data order and random streams of the
+    resumed run. The whole envelope is checked before ``rank``'s entry is
     selected, so every rank reaches the same verdict.
 
     Args:
@@ -342,9 +370,9 @@ def saved_data_position(
     version. Returns
     None when the saved loaders kept no state.
 
-    The envelope is checked against the world size and layout that saved it,
-    as ``select_rank_state`` checks it against this run's, so a malformed or
-    incomplete one raises ``ValueError`` on every rank alike.
+    The envelope is checked on the world size and layout that saved it, as
+    ``select_rank_state`` checks it before comparing it with this run's, so a
+    malformed or incomplete one raises ``ValueError`` on every rank alike.
     """
     saved_world = envelope.get("world_size") if isinstance(envelope, dict) else None
     _check_envelope(envelope, saved_world if _is_int(saved_world) else 0, None)
