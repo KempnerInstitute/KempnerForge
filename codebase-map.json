@@ -1984,15 +1984,16 @@
         "digest_checkpoint(path) -> dict (SHA-256 of each tensor's bytes with its shape and dtype, every other entry's value, the compared train state and metadata.json fields, and a digest of each field not compared; compare_checkpoints takes it in place of a checkpoint)",
         "tensor_difference(x, y, atol, rtol) -> dict | None (numel, differing elements and the largest absolute difference; bitwise, or torch.isclose in float64 with NaN matching NaN; in chunks of 16M elements)",
         "tensor_digest(tensor) -> dict (shape, dtype and SHA-256 of the bytes)",
-        "train_state_view(state) -> (compared, digests of the rest) (every field but rng, per_rank, the tracking run ids and the layout fields of the loader, its sampler and the global_batch record; the data position by epoch, global_position, dataset length and the sampler's seed and weights, a stream's per data-parallel rank)",
-        "metadata_view(meta) -> (compared, digests of the rest) (every field but tracking and the layout fields of the global_batch record)"
+        "train_state_view(state) -> (compared, digests of the rest) (every field but rng, per_rank, the tracking run ids, the resumed_from lineage and the layout fields of the loader, its sampler and the global_batch record; the data position by epoch, global_position, dataset length and the sampler's seed and weights, a stream's per data-parallel rank)",
+        "metadata_view(meta) -> (compared, digests of the rest) (every field but tracking, the resumed_from lineage and the layout fields of the global_batch record)"
       ],
       "globals": [
         "DIGEST_FORMAT",
         "DIGEST_VERSION"
       ],
       "tested_by": [
-        "tests/unit/test_compare_checkpoints.py"
+        "tests/unit/test_compare_checkpoints.py",
+        "tests/unit/test_resume_path.py::TestTheNewRunThroughRunTraining"
       ]
     },
     "kempnerforge/checkpoint/async_save.py": {
@@ -3230,9 +3231,9 @@
           "TestTheManagerChecksTheLineage(8)",
           "TestAnExactResumeOnTwoRanks(1)",
           "TestAnExactResumeOnAnotherTopology(1)",
-          "TestTheNewRunThroughRunTraining(7)"
+          "TestTheNewRunThroughRunTraining(8)"
         ],
-        "count": 35
+        "count": 36
       },
       "tests/unit/test_batch_record.py": {
         "classes": [

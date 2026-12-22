@@ -6,9 +6,9 @@ resume on two gloo ranks, each rank restoring its own RNG streams and data posit
 ``checkpoint.load_path`` warm start of the same checkpoint, which gives every rank rank 0's;
 the topology and global batch checks an auto-resume makes, on four ranks; and, through
 ``run_training``, the lineage the new run's checkpoints record and carry on, its own tracking
-runs, its later starts, which resume its own checkpoints and refuse another lineage, and the
-source, which nothing of the new run changes, nor a start refused for a checkpoint.dir nested
-with it.
+runs, its later starts, which resume its own checkpoints and refuse another lineage, its
+checkpoint, which compares equal with the uninterrupted run's, and the source, which nothing
+of the new run changes, nor a start refused for a checkpoint.dir nested with it.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from torch.distributed.fsdp import MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor
 
 import kempnerforge.training.entry as entry
+from kempnerforge.checkpoint.compare import compare_checkpoints
 from kempnerforge.config.checkpoint import CheckpointConfig, DynamicCheckpointWindow
 from kempnerforge.config.data import DataConfig
 from kempnerforge.config.job import JobConfig
@@ -825,6 +826,17 @@ class TestTheNewRunThroughRunTraining:
         with pytest.raises(ValueError, match="inside"):
             _train(tmp_path, monkeypatch, run, 6, resume_path=tmp_path / "src" / "step_2")
         assert _snapshot(tmp_path / "src") == before
+
+    def test_its_checkpoint_compares_equal_to_the_uninterrupted_runs(self, tmp_path, monkeypatch):
+        """A new run from step 2 saves at step 4 what a run that trained steps 1 to 4 saves. Its
+        lineage describes the run that saved the checkpoint, not the state it holds, so the
+        comparison lists it without counting it."""
+        _train(tmp_path, monkeypatch, "src", 4)
+        _train(tmp_path, monkeypatch, "new", 4, resume_path=tmp_path / "src" / "step_2")
+        result = compare_checkpoints(tmp_path / "src" / "step_4", tmp_path / "new" / "step_4")
+        assert result.match, result.report()
+        differ = {entry["key"] for entry in result.not_compared if entry["differs"]}
+        assert {"train_state.resumed_from", "metadata.resumed_from"} <= differ, differ
 
     def test_a_new_run_from_step_zero_saves_step_zero_in_its_own_directory(
         self, tmp_path, monkeypatch

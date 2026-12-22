@@ -19,7 +19,8 @@ pipeline degree only.
 Some fields describe the layout or the run that saved a checkpoint rather than the state it
 holds, and are listed as not compared, with whether they differ: each rank's RNG streams and
 loader state (``rng`` and the per-rank envelope), the loader's batch size, batch count and base
-seed state, the sampler's replica count and rank, the runs of the tracking backends, and the
+seed state, the sampler's replica count and rank, the runs of the tracking backends, the
+checkpoint a run started from with ``checkpoint.resume_path`` (``resumed_from``), and the
 data-parallel size, ``batch_size`` and ``grad_accum_steps`` of the global batch record, which a
 resume on another layout changes while ``global_batch_size`` stays.
 
@@ -69,7 +70,7 @@ DIGEST_VERSION = 1
 _CHUNK_ELEMENTS = 1 << 24
 _SECTIONS = ("model", "optimizer", "other", "train_state", "metadata")
 _RANK_STATE_KEYS = frozenset({"rng", PER_RANK_KEY})
-_RUN_KEYS = frozenset({"wandb_run_id", "mlflow_run_id", "tracking"})
+_RUN_KEYS = frozenset({"wandb_run_id", "mlflow_run_id", "tracking", "resumed_from"})
 _LOADER_LAYOUT_KEYS = frozenset({"batch_size", "batches_yielded", "base_seed_rng_state"})
 _SAMPLER_LAYOUT_KEYS = frozenset({"num_replicas", "rank"})
 _GLOBAL_BATCH_LAYOUT_KEYS = frozenset({"dp_size", "batch_size", "grad_accum_steps"})
@@ -194,8 +195,8 @@ def train_state_view(state: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str
     Every field but those that describe the layout or the saving run is checked, each leaf of a
     nested record on its own: the step, ``tokens_seen``, the scheduler state, the data position
     (see ``_data_position``), and the run's other records, such as ``phase_idx``. The rest are
-    each rank's RNG streams and loader state, the tracking run ids, the layout fields of the
-    loader and of the global batch record.
+    each rank's RNG streams and loader state, the tracking run ids, the ``resumed_from``
+    lineage, and the layout fields of the loader and of the global batch record.
     """
     compared: dict[str, Any] = {}
     left: dict[str, str] = {}
@@ -218,7 +219,8 @@ def train_state_view(state: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str
 def metadata_view(meta: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
     """The ``metadata.json`` fields a comparison checks, by dotted path, and digests of the rest.
 
-    Not checked: the tracking runs, and the layout fields of the global batch record.
+    Not checked: the tracking runs, the ``resumed_from`` lineage, and the layout fields of the
+    global batch record.
     """
     compared: dict[str, Any] = {}
     left: dict[str, str] = {}

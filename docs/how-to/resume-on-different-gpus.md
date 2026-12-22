@@ -194,7 +194,9 @@ Two tools show whether a resumed run continued the training it left.
   uninterrupted run's checkpoint of the same step: the two can differ in
   the last bits, as two runs on the same GPUs can (see [Limits](#limits)),
   and the report gives each tensor's largest absolute difference, which
-  `--atol` and `--rtol` can bound.
+  `--atol` and `--rtol` can bound. The source that a run started with
+  `checkpoint.resume_path` records as `resumed_from` is listed and not
+  compared, as the tracking runs are.
 
 ## Held-out loss across a move
 

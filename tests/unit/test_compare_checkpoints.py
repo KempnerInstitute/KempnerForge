@@ -3,7 +3,8 @@
 Checkpoints written in this process: two saves of one state match; a changed element is
 reported with its key and largest absolute difference; an optimizer entry, a tensor in one
 checkpoint only, a shape and a dtype; tolerances; the train state and ``metadata.json``
-compared without the fields that describe the layout; the exit codes, ``--json`` and digests.
+compared without the fields that describe the layout or the saving run; the exit codes,
+``--json`` and digests.
 On gloo, the same state saved on 2 and on 4 ranks compares equal, and one changed element of
 a model tensor or of an optimizer moment, or a changed step, is reported with exit 1.
 """
@@ -241,7 +242,8 @@ class TestTolerances:
 class TestTheTrainStateAndMetadata:
     def test_the_fields_that_describe_the_layout_are_listed_and_not_compared(self, tmp_path):
         """A resume on 4 ranks of 2 sequences saves another replica count, batch count, RNG
-        state and global batch layout, at the same position of the same global batch."""
+        state and global batch layout, at the same position of the same global batch; a run
+        started from checkpoint.resume_path records its source as resumed_from."""
 
         def four_ranks(_model, _optimizer, state, metadata):
             state["dataloader"]["sampler"].update(num_replicas=4)
@@ -251,6 +253,8 @@ class TestTheTrainStateAndMetadata:
             state["global_batch"].update(layout)
             metadata["global_batch"].update(layout)
             metadata["tracking"] = [{"backend": "tensorboard", "log_dir": "tb_logs"}]
+            state["resumed_from"] = {"path": "/runs/a/step_2", "step": 2}
+            metadata["resumed_from"] = {"path": "/runs/a/step_2", "step": 2}
 
         a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", four_ranks)
         result = compare_checkpoints(a, b)
@@ -261,9 +265,11 @@ class TestTheTrainStateAndMetadata:
             "train_state.dataloader.sampler.num_replicas",
             "train_state.global_batch.dp_size",
             "train_state.global_batch.grad_accum_steps",
+            "train_state.resumed_from",
             "train_state.rng",
             "metadata.global_batch.dp_size",
             "metadata.global_batch.grad_accum_steps",
+            "metadata.resumed_from",
             "metadata.tracking",
         ]
         code, out = _run(str(a), str(b))

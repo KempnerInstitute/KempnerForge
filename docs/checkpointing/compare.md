@@ -74,6 +74,7 @@ difference in them does not count:
 | `train_state.dataloader.batch_size`, `batches_yielded`, `base_seed_rng_state`; `train_state.dataloader.sampler.num_replicas`, `rank` | The loader's micro-batch, its count in this layout's batches, and the CPU RNG state its workers' seeds came from (see [Worker RNG](../data/stateful-dataloader.md#worker-rng)) |
 | `dp_size`, `batch_size`, `grad_accum_steps` of `global_batch`, in both files | A resume on another layout changes them while `global_batch_size` stays (see [Resume on another GPU count or GPU model](../how-to/resume-on-different-gpus.md)) |
 | `wandb_run_id`, `mlflow_run_id`, `metadata.json`'s `tracking` | The tracking runs that saved the checkpoint |
+| `resumed_from`, in both files | The checkpoint a run started from with `checkpoint.resume_path`, which only that run's checkpoints record (see [Auto-resume § Starting a new run from a named checkpoint](auto-resume.md#starting-a-new-run-from-a-named-checkpoint)) |
 
 `--json` prints them under `not_compared`, each with its `differs` flag.
 
