@@ -1,8 +1,8 @@
 # Checkpointing
 
 Distributed checkpoints via `torch.distributed.checkpoint` (DCP):
-what's saved, how resharding works, auto-resume rules, and
-HuggingFace interchange.
+what's saved, how resharding works, auto-resume rules, HuggingFace
+interchange, and comparing two checkpoints.
 
 ```{toctree}
 :maxdepth: 1
@@ -12,6 +12,7 @@ resharding
 train-state
 auto-resume
 hf-conversion
+compare
 ```
 
 ## At a glance
@@ -175,6 +176,10 @@ the step, the token count or the logging runs can read it without loading the ch
   back to the newest `step_N` whose save completed).
 - [`scripts/convert_checkpoint.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/convert_checkpoint.py)
   — `dcp-to-hf` and `hf-to-dcp` CLI.
+- [`scripts/compare_checkpoints.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/compare_checkpoints.py):
+  compares two checkpoints entry by entry, however they were sharded, through
+  [`kempnerforge/checkpoint/compare.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/checkpoint/compare.py)
+  (see [Comparing checkpoints](compare.md)).
 
 ## Read next
 
@@ -184,6 +189,8 @@ the step, the token count or the logging runs can read it without loading the ch
   [Resharding](resharding.md) if you're changing GPU count.
 - **Exporting for inference or HF checkpoints**:
   [HF conversion](hf-conversion.md).
+- **Checking that two checkpoints hold the same state**:
+  [Comparing checkpoints](compare.md).
 - **Config knobs**:
   [Configuration § CheckpointConfig](../configuration/config-sections.md)
   (search for `interval`, `dyn_ckpt_window`, `async_mode`, `keep_last_n`, `load_path`,

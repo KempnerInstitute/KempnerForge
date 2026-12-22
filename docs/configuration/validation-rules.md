@@ -208,6 +208,11 @@ File:
   monotonically increasing (and unique).
 - `anneal_start_step ≥ 0`.
 - `phases` and `anneal_start_step > 0` are mutually exclusive.
+- `batch_record` and `hf_streaming` are mutually exclusive: a stream's
+  position is each data-parallel rank's count of batches in its own part
+  of the stream, which names no sample to record (see
+  [The batch record without a stateful loader](#the-batch-record-without-a-stateful-loader)
+  for the check the training loop adds).
 
 `JobConfig.validate` refuses `datasets` and mixture weights on a VLM run
 ([A mixture on a VLM run](#a-mixture-on-a-vlm-run)), weights for a mixture
@@ -1222,6 +1227,24 @@ checkpoint it settles on, on every rank from rank 0's read of its
 each of its checkpoints, and a later start may resume only a checkpoint
 of that lineage (see
 [Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
+
+### The batch record without a stateful loader
+
+```
+data.batch_record && the run's training loader is not a StatefulDataLoader  →  ValueError
+```
+
+Checked by `run_training_loop` before the first step, and by
+`kempnerforge.training.batch_record.open_batch_record`, since only the
+built pipeline tells: a run with no data source trains on random tokens
+and has no loader, and a custom data pipeline can build another kind of
+loader. The record reads the position a `StatefulDataLoader` keeps in the
+epoch's global sample order (see
+[Stateful dataloader § Recording what each step trained on](../data/stateful-dataloader.md#recording-what-each-step-trained-on)).
+Every rank builds the same kind of loader from the config, so every rank
+raises together. Rank 0 then opens the record, and every rank agrees that
+it did, so a `checkpoint.dir` rank 0 cannot write to fails the run on
+every rank before the first step too.
 
 ### A rollback cut without scheduler base rates
 

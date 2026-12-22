@@ -53,6 +53,9 @@ mix_temperature = 1.0             # weight scaling (1.0 = as-is, >1 = more unifo
 phases            = []
 anneal_start_step = 0             # shortcut for a common 2-phase pattern
 anneal_weights    = {}
+
+# A line per step with the data position it consumed, in checkpoint.dir
+batch_record      = false
 ```
 
 See [Configuration § `[data]` — DataConfig](../configuration/config-sections.md)

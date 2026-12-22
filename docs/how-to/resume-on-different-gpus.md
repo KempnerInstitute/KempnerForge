@@ -165,6 +165,37 @@ optimizer state, the step, the schedule and the data order then start
 afresh (see
 [Auto-resume § Where it's called](../checkpointing/auto-resume.md#where-its-called)).
 
+## Checking a resume
+
+Two tools show whether a resumed run continued the training it left.
+
+- **The data each step trained on.** Set `data.batch_record = true` from
+  the first job on. Rank 0 of every job then appends to
+  `batch_record.jsonl` in `checkpoint.dir` one line per step, with the
+  position in the epoch's sample order the step started and ended at, and
+  a resumed job first writes a `resume` line with the checkpoint, the
+  step and the position it restored (see
+  [Stateful dataloader § Recording what each step trained on](../data/stateful-dataloader.md#recording-what-each-step-trained-on)).
+  The resume continues the data when its `resume` line's position is the
+  `after` of the restored step's line and each step after it starts where
+  the previous one ended. Two runs, such as the uninterrupted run and the
+  resumed one, trained on the same samples where their step lines hold the
+  same positions, up to the end of the epoch (see
+  [What carries over](#what-carries-over)). A streamed dataset is
+  refused, since its position names no sample.
+- **The state two checkpoints hold.**
+  `scripts/compare_checkpoints.py A B` compares every model tensor and
+  optimizer entry, bitwise, and the step, `tokens_seen`, scheduler state
+  and data position, whatever GPU count saved each checkpoint, and exits 0
+  when they match (see [Comparing checkpoints](../checkpointing/compare.md)).
+  Record a checkpoint before you copy or move it with `--digest`, and
+  compare the copy with the record before the next job resumes from it.
+  The first checkpoint the resumed run saves can be compared with the
+  uninterrupted run's checkpoint of the same step: the two can differ in
+  the last bits, as two runs on the same GPUs can (see [Limits](#limits)),
+  and the report gives each tensor's largest absolute difference, which
+  `--atol` and `--rtol` can bound.
+
 ## Held-out loss across a move
 
 `eval.steps` counts batches per data-parallel rank. Each rank scores its
@@ -266,6 +297,9 @@ longer runs.
   checkpoint, and the global batch comparison.
 - [Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size):
   how the data position carries over.
+- [Stateful dataloader § Recording what each step trained on](../data/stateful-dataloader.md#recording-what-each-step-trained-on)
+  and [Comparing checkpoints](../checkpointing/compare.md): the record
+  and the comparison of [Checking a resume](#checking-a-resume).
 - [Scaling guide](scaling-guide.md): choosing the global batch.
 - [Resubmitting a preempted run](../resilience/supervisor.md): the
   supervisor that resubmits a job on fewer nodes.

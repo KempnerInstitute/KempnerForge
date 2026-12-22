@@ -282,6 +282,7 @@ After the step body, before advancing:
 
 | Tick | Trigger | What it does |
 |------|---------|--------------|
+| Batch record | every step, with `data.batch_record` | Rank 0 appends the step's line, with the data position it started and ended at, to `batch_record.jsonl` in `checkpoint.dir` (see [Stateful dataloader § Recording what each step trained on](../data/stateful-dataloader.md#recording-what-each-step-trained-on)) |
 | NCCL health | `step % tc.nccl_health_check_interval == 0` | Small all-reduce; if it failed on any rank, every rank stops without saving and the loop raises `RuntimeError` |
 | Eval | `step % eval_config.interval == 0` | [`run_eval`](evaluation.md), `on_eval_end` hook |
 | Profiler | every step | `prof.step()` advances the schedule |
@@ -307,8 +308,9 @@ checkpoint, so a crash from then on resumes from it rather than from
 the checkpoint before it. The check adds nothing to the vote's one
 all-reduce per step.
 
-A step skipped for a NaN / Inf loss runs only the shutdown row, through
-the same `_shutdown_if_requested` helper. The checkpoint tick does not
+A step skipped for a NaN / Inf loss runs only the batch record row, which
+marks its line `nan_skipped`, and the shutdown row, through the same
+`_shutdown_if_requested` helper. The checkpoint tick does not
 save a skipped step, so its shutdown writes its own emergency checkpoint,
 but only after an all-reduced check that every rank's parameters are
 finite: if a bad update has left NaN in them, it logs an ERROR and saves

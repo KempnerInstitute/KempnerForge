@@ -244,7 +244,7 @@ kempnerforge/
   metrics/     # MetricsTracker, MFU computation, WandB/TensorBoard/MLflow backends
   profiling/   # torch.profiler integration, CUDA timing
 configs/       # TOML configs for training runs and model architecture presets
-scripts/       # training entry point, data validation, checkpoint conversion, SLURM launch
+scripts/       # training entry point, data validation, checkpoint conversion and comparison, SLURM launch
 benchmarks/    # performance benchmarks (forward pass, MoE, data pipeline, optimizer, MFU scaling)
 tests/         # unit, integration, distributed, and end-to-end tests
 ```

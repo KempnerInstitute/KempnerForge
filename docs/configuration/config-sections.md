@@ -230,6 +230,7 @@ Single dataset, HuggingFace source, or mixture; optional phase schedule.
 | `phases` | `list[TrainingPhase]` | `[]` | multi-phase schedule: LR scaling on any run, weight transitions on a `datasets` mixture |
 | `anneal_start_step` | `int` | `0` | syntactic sugar for a common 2-phase annealing pattern of a `datasets` mixture (`0` = disabled); needs `anneal_weights` |
 | `anneal_weights` | `dict[str, float]` | `{}` | per-dataset weights applied at `anneal_start_step`, keyed by source name; needs `anneal_start_step > 0` and no `phases` |
+| `batch_record` | `bool` | `False` | rank 0 appends one JSON line per training step to `batch_record.jsonl` in `checkpoint.dir`: the data position the step started and ended at, with a line that opens each run's part of the record (see [Stateful dataloader § Recording what each step trained on](../data/stateful-dataloader.md#recording-what-each-step-trained-on)); refused with `hf_streaming`, and by the training loop for a loader that is not a `StatefulDataLoader` |
 
 For text training without a dataset mixture, set at most one of `data.dataset_path`
 and `data.hf_dataset_name`; see
