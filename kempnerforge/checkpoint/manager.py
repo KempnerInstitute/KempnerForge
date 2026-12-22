@@ -657,14 +657,18 @@ def _global_batch_text(record: Mapping[str, Any], sequences: int) -> str:
 
 
 def _fresh_optimizer_route(ckpt_dir: Path) -> str:
-    """How to continue from ``ckpt_dir`` with a fresh optimizer, as a refusal names it."""
+    """How to continue from ``ckpt_dir`` with a fresh optimizer, as a refusal names it.
+
+    The route unsets ``checkpoint.resume_path``, which the config refuses beside
+    ``checkpoint.load_path`` and ``checkpoint.exclude_from_loading``.
+    """
     return (
         f"continue from the checkpoint with a fresh optimizer: "
         f"checkpoint.load_path={str(ckpt_dir)!r} with "
         f'checkpoint.exclude_from_loading=["optimizer"] (add "train_state" to also restart the '
-        f"step, schedule and data position) and a checkpoint.dir that holds no checkpoint, "
-        f"since training auto-resumes from a checkpoint there in place of load_path, optimizer "
-        f"state included."
+        f"step, schedule and data position), with checkpoint.resume_path unset, and a "
+        f"checkpoint.dir that holds no checkpoint, since training auto-resumes from a "
+        f"checkpoint there in place of load_path, optimizer state included."
     )
 
 
@@ -3849,9 +3853,10 @@ class CheckpointManager:
             f"checkpoint's optimizer and scheduler state belong to the groups it was saved with. "
             f"Resume with the saved values, or start from its weights alone under the new ones: "
             f"checkpoint.load_path={str(ckpt_dir)!r} with "
-            f'checkpoint.exclude_from_loading=["optimizer", "train_state"], which restarts the '
-            f"step, schedule and data position, and a checkpoint.dir that holds no checkpoint, "
-            f"since training auto-resumes from a checkpoint there in place of load_path."
+            f'checkpoint.exclude_from_loading=["optimizer", "train_state"] (which restarts '
+            f"the step, schedule and data position), with checkpoint.resume_path unset, and a "
+            f"checkpoint.dir that holds no checkpoint, since training auto-resumes from a "
+            f"checkpoint there in place of load_path."
         )
 
     @property

@@ -2402,7 +2402,8 @@ class TestWeightDecayScopeWarmStart:
         assert not optimizer.state
 
     def test_the_refusal_names_a_warm_start_that_works(self, tmp_path):
-        """The error's way out needs a ``checkpoint.dir`` with nothing to resume, and says so."""
+        """The error's way out needs ``checkpoint.resume_path`` unset, which the config refuses
+        beside ``load_path``, and a ``checkpoint.dir`` with nothing to resume, and says so."""
         from kempnerforge.training.entry import restore_checkpoint
 
         _, model, optimizer, manager = self._run(tmp_path / "saved", "exclude_norms_and_biases", 0)
@@ -2411,7 +2412,8 @@ class TestWeightDecayScopeWarmStart:
         manager.save(step=1)
 
         config, model, _, manager = self._run(tmp_path / "saved", "all", seed=1)
-        with pytest.raises(ValueError, match="a checkpoint.dir that holds no checkpoint"):
+        unset = "with checkpoint.resume_path unset, and a checkpoint.dir that holds no checkpoint"
+        with pytest.raises(ValueError, match=unset):
             restore_checkpoint(config, model, None, manager)
 
         config.checkpoint.load_path = str(tmp_path / "saved" / "step_1")

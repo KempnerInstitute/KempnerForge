@@ -114,7 +114,8 @@ stage alone. To continue from the weights with
 a fresh optimizer instead, set `checkpoint.load_path` to the
 checkpoint with `checkpoint.exclude_from_loading = ["optimizer"]` (add
 `"train_state"` to also restart the step, schedule and data
-position), in a `checkpoint.dir` that holds no checkpoint yet. An
+position) and `checkpoint.resume_path` unset, in a `checkpoint.dir`
+that holds no checkpoint yet. An
 auto-resume onto PP usually changes the world size or the
 data-parallel layout, and then it also needs
 `checkpoint.ignore_rank_state_mismatch` (see

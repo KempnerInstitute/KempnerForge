@@ -914,6 +914,10 @@ class TestResume:
             manager.load(scheduler=scheduler, exclude_keys=["optimizer"])
         assert f"checkpoint.load_path={str(step_dir)!r}" in str(refused.value)
         assert 'checkpoint.exclude_from_loading=["optimizer", "train_state"]' in str(refused.value)
+        assert (
+            "with checkpoint.resume_path unset, and a checkpoint.dir that holds no checkpoint"
+            in str(refused.value)
+        )
         assert scheduler.last_epoch == 0
         assert manager.load(scheduler=scheduler, exclude_keys=self.WEIGHTS_ONLY) == (0, 0, {})
         assert scheduler.last_epoch == 0

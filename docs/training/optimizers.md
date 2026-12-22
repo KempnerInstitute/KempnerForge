@@ -39,8 +39,9 @@ before writing it, records no scope, so such a resume is refused under either
 scope, naming the route below. To change the scope, continue from the checkpoint
 with a fresh optimizer: set `checkpoint.load_path` to it and
 `checkpoint.exclude_from_loading = ["optimizer"]` (add `"train_state"` to also
-restart the step, schedule and data position), with a `checkpoint.dir` that holds
-no checkpoint. Training auto-resumes from a checkpoint in `checkpoint.dir` in place of
+restart the step, schedule and data position), with `checkpoint.resume_path` unset,
+since the config refuses it beside either, and a `checkpoint.dir` that holds no
+checkpoint. Training auto-resumes from a checkpoint in `checkpoint.dir` in place of
 `load_path`, optimizer state included (see
 [Auto-resume](../checkpointing/auto-resume.md)). Code that builds its own
 `CheckpointManager` gets the same record and check by passing `weight_decay_scope`.
