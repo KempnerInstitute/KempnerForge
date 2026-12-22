@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import cast
 import torch
 import torch.distributed as dist
 
+from kempnerforge.checkpoint.layout import TRAIN_STATE_FILE, _incomplete_reason
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.checkpoint import is_weights_only
 from kempnerforge.config.job import JobConfig
@@ -357,6 +359,126 @@ def _resume_path_on_rank_zero(checkpoint_dir: str, num_stages: int | None) -> Pa
     return Path(outcome[0]["path"]) if outcome[0]["path"] else None
 
 
+_STEP_DIR = re.compile(r"step_[0-9]+")
+
+
+def _step_dir_in(run_dir: Path) -> Path | None:
+    """The step directory ``latest`` in ``run_dir`` names, else its newest ``step_N``.
+
+    None when ``run_dir`` holds neither, so it is no run's checkpoint directory.
+    """
+    latest = run_dir / "latest"
+    if latest.exists():
+        return latest.resolve()
+    steps = [d for d in run_dir.iterdir() if _STEP_DIR.fullmatch(d.name) and d.is_dir()]
+    return max(steps, key=lambda d: int(d.name.removeprefix("step_")), default=None)
+
+
+def _resume_source_refusal(
+    config: JobConfig, source: Path, own_checkpoint: Path | None, num_stages: int | None
+) -> str | None:
+    """Why ``checkpoint.resume_path``, ``source`` with links followed, cannot start this run.
+
+    None when it can. Run on rank 0 alone, before any state is read. The source and
+    ``checkpoint.dir`` must not lie inside one another: retention and the ``latest`` link of
+    this run act on ``checkpoint.dir`` alone, which then holds nothing of the source, and a
+    checkpoint already in ``checkpoint.dir`` is this run's own, which auto-resume loads. When
+    ``checkpoint.dir`` holds a checkpoint (``own_checkpoint``) the run resumes that one, and
+    the load checks that it records ``source`` (see ``CheckpointManager.load``'s
+    ``resumed_from``). Otherwise ``source`` must be a complete save, by the rule of
+    ``is_complete_checkpoint``, with the ``train_state.pt`` an exact resume restores, named by
+    its own step directory: not by a run's ``latest`` link, which moves to each new
+    checkpoint of that run, nor by the run's directory.
+    """
+    ckpt = config.checkpoint
+    named = str(ckpt.resume_path)
+    setting = f"checkpoint.resume_path = {named!r}"
+    run_dir = Path(ckpt.dir).resolve()
+    if source == run_dir or run_dir in source.parents:
+        return (
+            f"{setting} is inside this run's checkpoint.dir = {ckpt.dir!r}, which the run "
+            "resumes its own newest checkpoint from and whose older checkpoints its retention "
+            "removes. Unset checkpoint.resume_path to resume this run, or set checkpoint.dir "
+            f"to a new, empty directory outside it to start a new run from {source}."
+        )
+    if source in run_dir.parents:
+        return (
+            f"checkpoint.dir = {ckpt.dir!r} is inside {setting}, so this run would write its "
+            f"checkpoints into the one it starts from. Set checkpoint.dir to a new, empty "
+            f"directory outside {source}."
+        )
+    if own_checkpoint is not None:
+        return None
+    if not source.exists():
+        return (
+            f"{setting} does not exist. Set it to a complete checkpoint step directory, "
+            "such as /runs/<run>/step_<N>."
+        )
+    if Path(named).name == "latest" and Path(named).is_symlink():
+        return (
+            f"{setting} is a run's latest link, which moves to each checkpoint that run saves, "
+            "so a later start of this run could find another checkpoint there. Name the step "
+            f"directory it points to: checkpoint.resume_path = {str(source)!r}."
+        )
+    inner = _step_dir_in(source) if source.is_dir() else None
+    if inner is not None:
+        return (
+            f"{setting} is a run's checkpoint directory, not a checkpoint. Name one of its "
+            f"step directories, such as checkpoint.resume_path = {str(inner)!r}."
+        )
+    reason = _incomplete_reason(source, num_stages)
+    if reason is not None:
+        return (
+            f"{setting} is not a complete checkpoint: {reason}. Name a step directory whose "
+            "save completed, such as an earlier step of the same run."
+        )
+    if not (source / TRAIN_STATE_FILE).exists():
+        return (
+            f"{setting} holds no {TRAIN_STATE_FILE}, as an hf-to-dcp import does, so it has "
+            "no step, LR schedule, data position or RNG state to continue. To start a run "
+            "from its weights, set checkpoint.load_path to it in place of resume_path."
+        )
+    return None
+
+
+def _resume_source(
+    config: JobConfig, own_checkpoint: Path | None, num_stages: int | None
+) -> str | None:
+    """The checkpoint ``checkpoint.resume_path`` names, links followed, as rank 0 checked it.
+
+    None when the setting is unset. Only rank 0 looks at the filesystem (see
+    ``_resume_source_refusal``) and broadcasts what it found, so every rank goes on with the
+    same path or raises the same error, before any state is read.
+
+    Raises:
+        ValueError: On every rank, the refusal of a path that cannot start this run, naming
+            the setting, the path and what to change.
+        Exception: On rank 0, what checking the path raised, such as an ``OSError``.
+        RuntimeError: On every other rank, naming rank 0's error.
+    """
+    if not config.checkpoint.resume_path:
+        return None
+    outcome: list[dict[str, str | None]] = [{"source": None, "refusal": None, "error": None}]
+    error: Exception | None = None
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        try:
+            source = Path(str(config.checkpoint.resume_path)).resolve()
+            refusal = _resume_source_refusal(config, source, own_checkpoint, num_stages)
+            outcome = [{"source": str(source), "refusal": refusal, "error": None}]
+        except Exception as e:
+            error = e
+            outcome = [{"source": None, "refusal": None, "error": f"{type(e).__name__}: {e}"}]
+    if dist.is_initialized():
+        dist.broadcast_object_list(outcome, src=0)
+    if error is not None:
+        raise error
+    if outcome[0]["error"] is not None:
+        raise RuntimeError(f"Rank 0 could not check checkpoint.resume_path: {outcome[0]['error']}")
+    if outcome[0]["refusal"] is not None:
+        raise ValueError(outcome[0]["refusal"])
+    return outcome[0]["source"]
+
+
 def _unused_load_path_message(config: JobConfig, resume_path: Path) -> str:
     """The warning that a resume from ``checkpoint.dir`` wins over ``checkpoint.load_path``."""
     ckpt = config.checkpoint
@@ -465,7 +587,16 @@ def restore_checkpoint(
     scheduler: object,
     ckpt_mgr: CheckpointManager,
 ) -> tuple[int, int]:
-    """Auto-resume from ``latest`` (or ``checkpoint.load_path``).
+    """Start the run from its own checkpoint, ``checkpoint.resume_path``, ``load_path`` or scratch.
+
+    The first that applies of:
+
+    1. A checkpoint in ``checkpoint.dir`` (``resolve_resume_path``): auto-resume, an exact
+       resume of the run's own newest checkpoint.
+    2. ``checkpoint.resume_path``: an exact resume of the checkpoint it names, which starts a
+       new run in ``checkpoint.dir``.
+    3. ``checkpoint.load_path``: a warm start from it.
+    4. Nothing: a fresh start.
 
     Returns ``(step, tokens_seen)`` — ``(0, 0)`` when there is nothing to
     resume from. Also restores the metrics run ids, runs the MoT text warm
@@ -478,11 +609,24 @@ def restore_checkpoint(
     A checkpoint in ``checkpoint.dir`` takes precedence over ``checkpoint.load_path``, so a
     requeued warm start resumes rather than starting over; rank 0 then warns that
     ``load_path`` is not used, naming both paths, unless ``load_path`` names the resumed
-    checkpoint and excludes nothing.
+    checkpoint and excludes nothing. It takes precedence over ``checkpoint.resume_path`` too,
+    which the config never sets with ``load_path``: a run started from a named checkpoint
+    resumes its own checkpoints once it has saved one.
 
-    Only that auto-resume restores the metrics run ids. A ``load_path`` warm start is a new run:
-    each enabled tracking backend opens a run of its own unless ``metrics.mlflow_run_id`` or
-    ``metrics.wandb_run_id`` names one, and with MLflow on, rank 0 tags the new run with the
+    An exact resume of ``checkpoint.resume_path`` makes the same load, with the same checks, as
+    an auto-resume of that checkpoint: each rank's own RNG streams and data position, the
+    topology the per-rank state was saved on (unless ``checkpoint.ignore_rank_state_mismatch``),
+    the global batch, and the model, optimizer, scheduler and train state. Rank 0 first checks
+    the path (see ``_resume_source_refusal``), and every rank refuses one that cannot start the
+    run before any state is read. The new run's checkpoints record the source and its step as
+    ``resumed_from`` (``CheckpointManager.resumed_from``), and while ``resume_path`` stays set,
+    each later start refuses a checkpoint in ``checkpoint.dir`` that records another source or
+    none (see ``CheckpointManager.load``'s ``resumed_from``). Nothing writes to the source.
+
+    Only an auto-resume restores the metrics run ids. A ``resume_path`` start and a
+    ``load_path`` warm start are new runs: each enabled tracking backend opens a run of its own
+    unless ``metrics.mlflow_run_id`` or ``metrics.wandb_run_id`` names one, and their
+    checkpoints record those runs. With MLflow on, rank 0 tags a warm start's new run with the
     checkpoint and the MLflow run that saved it (``_tag_warm_start_run``).
 
     A checkpoint saved with another ``plugins`` list is refused before any state is read
@@ -502,25 +646,29 @@ def restore_checkpoint(
     """
     num_stages = config.distributed.pp if config.distributed.pp > 1 else None
     if dist.is_initialized():
-        resume_path = _resume_path_on_rank_zero(config.checkpoint.dir, num_stages)
+        own_checkpoint = _resume_path_on_rank_zero(config.checkpoint.dir, num_stages)
     else:
-        resume_path = resolve_resume_path(config.checkpoint.dir, num_stages)
+        own_checkpoint = resolve_resume_path(config.checkpoint.dir, num_stages)
+    source = _resume_source(config, own_checkpoint, num_stages)
+    resume = own_checkpoint
+    if resume is None and source is not None:
+        resume = Path(source)
     vlm_cfg = config.vlm
-    if not resume_path and not config.checkpoint.load_path:
+    if resume is None and not config.checkpoint.load_path:
         _mot_text_warm_start(vlm_cfg, model, ckpt_mgr.agree)
         _apply_effective_freeze(model, vlm_cfg, 0)
         return 0, 0
     rank_zero = not dist.is_initialized() or dist.get_rank() == 0
     if (
-        resume_path
+        own_checkpoint
         and config.checkpoint.load_path
         and rank_zero
-        and not _load_path_is_the_resume(config, resume_path)
+        and not _load_path_is_the_resume(config, own_checkpoint)
     ):
-        logger.warning(_unused_load_path_message(config, resume_path))
+        logger.warning(_unused_load_path_message(config, own_checkpoint))
 
     warm_start_exclude = (
-        (config.checkpoint.exclude_from_loading or None) if resume_path is None else None
+        (config.checkpoint.exclude_from_loading or None) if resume is None else None
     )
     weights_only = is_weights_only(warm_start_exclude)
     vlm_freeze_expected = None
@@ -534,33 +682,41 @@ def restore_checkpoint(
             "batch_size": train.batch_size,
             "grad_accum_steps": train.grad_accum_steps,
         }
-        if resume_path is not None
+        if resume is not None
         else None
     )
 
     with _trainable_for_the_run(model, config) as unfrozen_later:
         step, tokens_seen, ckpt_extra_loaded = ckpt_mgr.load(
-            path=str(resume_path) if resume_path else None,
+            path=str(resume) if resume is not None else None,
             scheduler=scheduler,
-            warm_start=resume_path is None,
+            warm_start=resume is None,
             exclude_keys=warm_start_exclude,
             vlm_freeze_expected=vlm_freeze_expected,
             fresh_if_unheld=unfrozen_later,
-            exact_resume=resume_path is not None,
+            exact_resume=resume is not None,
             plugins_expected=list(config.plugins),
             global_batch_expected=global_batch_expected,
+            resumed_from=source,
         )
-    if resume_path is not None:
+    if own_checkpoint is not None:
         if ckpt_extra_loaded.get("wandb_run_id"):
             config.metrics.wandb_run_id = ckpt_extra_loaded["wandb_run_id"]
         if ckpt_extra_loaded.get("mlflow_run_id"):
             config.metrics.mlflow_run_id = ckpt_extra_loaded["mlflow_run_id"]
+    elif source is not None and rank_zero:
+        logger.info(
+            f"Started a new run from {source} (checkpoint.resume_path) at step {step}: its "
+            f"checkpoints go to checkpoint.dir = {config.checkpoint.dir} and record "
+            "resumed_from, and it does not continue the tracking runs that saved the source"
+        )
+    if resume is not None:
         accepted = ckpt_mgr.accepted_global_batch
         if accepted is not None and train.global_batch_size is None:
             train.global_batch_size = accepted
             if rank_zero:
                 logger.info(
-                    f"train.global_batch_size = {accepted}, from {resume_path}: this run "
+                    f"train.global_batch_size = {accepted}, from {resume}: this run "
                     "trains on the global batch the checkpoint records, and its own "
                     "checkpoints record it"
                 )

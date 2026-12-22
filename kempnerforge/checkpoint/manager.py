@@ -124,6 +124,7 @@ _NEVER_STEPPED_KEY = "optimizer_never_stepped"
 _NEVER_STEPPED_PREFIX = f"{_NEVER_STEPPED_KEY}."
 _OPTIM_PREFIX = "optimizer."
 _MODEL_PREFIX = "model."
+_RESUMED_FROM_KEY = "resumed_from"
 _UNRECORDED_WEIGHT_DECAY_SCOPE = "exclude_norms_and_biases"
 _TRANSIENT_REMOVE_ERRNOS = frozenset({errno.ENOTEMPTY, errno.EBUSY, errno.ENOENT})
 _REMOVE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4)
@@ -622,6 +623,21 @@ def _recorded_step(meta: Mapping[str, Any]) -> int | None:
     if isinstance(step, bool) or not isinstance(step, int) or step < 0:
         return None
     return step
+
+
+def _lineage_record(value: object) -> dict[str, Any] | None:
+    """``value`` as a ``resumed_from`` record, ``{"path": str, "step": int}``; None if it is not.
+
+    The copy holds those two keys alone, so a save can always write it to ``metadata.json``.
+    """
+    if not isinstance(value, dict):
+        return None
+    path, step = value.get("path"), value.get("step")
+    if not isinstance(path, str) or not path:
+        return None
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        return None
+    return {"path": path, "step": step}
 
 
 def _global_batch_text(record: Mapping[str, Any], sequences: int) -> str:
@@ -1707,6 +1723,7 @@ class CheckpointManager:
         self._restored_optimizer = False
         self._resumed_step: int | None = None
         self._accepted_global_batch: int | None = None
+        self._resumed_from: dict[str, Any] | None = None
         self._pending_finalize: tuple[int, Path] | None = None
         self._inflight_dir: Path | None = None
         self._tracking_source: TrackingSource | None = None
@@ -2732,11 +2749,14 @@ class CheckpointManager:
         ``canonical_freeze_meta`` has already sorted and deduplicated it, so the comparison
         on load does not depend on order. ``extra["plugins"]`` and ``extra["global_batch"]``,
         when present, are recorded there too, for ``load`` to compare before reading any
-        state.
+        state. A run started from ``checkpoint.resume_path`` records its lineage in both files
+        as ``resumed_from`` (see ``resumed_from``), whatever ``extra`` holds.
 
         ``per_rank`` is the envelope ``save()`` gathered from every rank; omitting it writes
         a legacy train state carrying rank 0's loader/RNG state only.
         """
+        if self._resumed_from is not None:
+            extra = {**(extra or {}), _RESUMED_FROM_KEY: dict(self._resumed_from)}
         train_state = build_train_state(
             step=step,
             tokens_seen=tokens_seen,
@@ -2747,7 +2767,7 @@ class CheckpointManager:
         )
         _replace_file(ckpt_dir / _TRAIN_STATE_FILE, partial(torch.save, train_state))
         meta: dict[str, Any] = {"step": step, "tokens_seen": tokens_seen}
-        for key in ("vlm_freeze", "plugins", "global_batch"):
+        for key in ("vlm_freeze", "plugins", "global_batch", _RESUMED_FROM_KEY):
             if extra is not None and key in extra:
                 meta[key] = extra[key]
         text = self._sidecar_text(meta)
@@ -2842,6 +2862,7 @@ class CheckpointManager:
         exact_resume: bool = False,
         plugins_expected: list[str] | None = None,
         global_batch_expected: Mapping[str, Any] | None = None,
+        resumed_from: str | None = None,
     ) -> tuple[int, int, dict[str, Any]]:
         """Load a checkpoint and restore all state.
 
@@ -2891,7 +2912,9 @@ class CheckpointManager:
                 ``apply_dataloader_state``, then starts the data at its first
                 sample with a warning, instead of raising ``DataPositionError``.
             exact_resume: True only when the run resumes from its own
-                checkpoint (auto-resume). Each rank then restores its own
+                checkpoint (auto-resume), or starts from the checkpoint
+                ``checkpoint.resume_path`` names, which it continues as its own (see
+                ``resumed_from``). Each rank then restores its own
                 dataloader/RNG state from the per-rank envelope, which must
                 match this run's world size and data-parallel layout unless
                 ``checkpoint.ignore_rank_state_mismatch`` is set: a changed
@@ -2899,7 +2922,8 @@ class CheckpointManager:
                 the saved data position where the loader can place it and
                 restarts the random streams. Every
                 rank must pass the same value. Such a load that restores a train
-                state records its step as ``resumed_step``. False (a ``load_path`` warm
+                state records its step as ``resumed_step``, and the lineage its saves carry
+                as the property ``resumed_from``. False (a ``load_path`` warm
                 start, evaluation, any other load) restores the single-copy
                 ``rng``/``dataloader`` keys (rank 0's) on every rank with no
                 topology check. The weights-only ``exclude_keys`` pair reads no
@@ -2927,6 +2951,16 @@ class CheckpointManager:
                 the same value. A weights-only warm start, which reads no train state, is
                 not compared. A global batch the comparison accepts is kept as
                 ``accepted_global_batch``.
+            resumed_from: For a run with ``checkpoint.resume_path``, on an exact resume, the
+                checkpoint that setting names, as rank 0 resolved it, links followed; every
+                rank must pass the same value. When the load settles on that checkpoint,
+                which happens only while ``checkpoint.dir`` holds none, the run starts there:
+                its lineage, ``{"path": resumed_from, "step": <the step loaded>}``, becomes
+                ``resumed_from`` and every later save records it. When it settles on another,
+                a checkpoint of the run's own, that checkpoint's ``metadata.json`` must
+                record the same source, or every rank refuses before any state is read (see
+                ``_check_resumed_from``). None, the default, compares nothing, and an exact
+                resume then carries on the lineage its checkpoint records, if any.
 
         Returns:
             Tuple of (step, tokens_seen, extra) where extra contains any
@@ -2938,7 +2972,10 @@ class CheckpointManager:
                 ``train_state.pt``. Raised before any state is loaded.
             ValueError: ``exclude_keys`` is not a list of distinct DCP keys, names
                 ``"train_state"`` outside ``["optimizer", "train_state"]``, or is that
-                pair with ``exact_resume``, raised before the path is resolved; the
+                pair with ``exact_resume``, or ``resumed_from`` comes without
+                ``exact_resume``, raised before the path is resolved; with ``resumed_from``,
+                the checkpoint is another one than it names and records another source or
+                none (see ``_check_resumed_from``); the
                 checkpoint was saved under another weight-decay scope, LR multipliers or
                 patterns of their modules (see ``__init__``), with another ``plugins``
                 list (see ``plugins_expected``), or with another global batch than
@@ -2998,6 +3035,7 @@ class CheckpointManager:
         self._restored_optimizer = False
         self._resumed_step = None
         self._accepted_global_batch = None
+        self._resumed_from = None
         self._pending_dataloader_state = None
         self._pending_dataloader_warm_start = False
         self._pending_dataloader_carried = False
@@ -3010,6 +3048,11 @@ class CheckpointManager:
                 "which exclude_keys=['optimizer', 'train_state'] skips: a weights-only warm "
                 "start begins a new run at step 0. Load it with exact_resume=False, or drop "
                 "'train_state' from exclude_keys to resume."
+            )
+        if resumed_from is not None and not exact_resume:
+            raise ValueError(
+                f"resumed_from={resumed_from!r} names the checkpoint a run started with "
+                "checkpoint.resume_path continues exactly, so it needs exact_resume=True"
             )
         will_load_dcp = (
             exclude_keys is None or "model" not in exclude_keys or "optimizer" not in exclude_keys
@@ -3041,8 +3084,13 @@ class CheckpointManager:
             )
 
         metadata: _MetadataOutcome | None = None
-        if vlm_freeze_expected is not None and load_train_state:
+        starts_run = resumed_from is not None and ckpt_dir == Path(resumed_from)
+        if resumed_from is not None and not starts_run:
             metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
+            self._check_resumed_from(metadata, ckpt_dir, resumed_from)
+        if vlm_freeze_expected is not None and load_train_state:
+            if metadata is None:
+                metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
             self._check_vlm_freeze(metadata, ckpt_dir, vlm_freeze_expected)
         if plugins_expected is not None and load_train_state:
             if metadata is None:
@@ -3274,6 +3322,11 @@ class CheckpointManager:
                 _rate_taken_groups(self.optimizer, scheduler, taken_scheduled)
             if exact_resume:
                 self._resumed_step = step
+                self._resumed_from = (
+                    {"path": resumed_from, "step": step}
+                    if starts_run and resumed_from is not None
+                    else self._carried_lineage(extra, ckpt_dir)
+                )
             logger.info(f"Resumed from step {step}, {tokens_seen:,} tokens seen")
         else:
             step, tokens_seen, extra = 0, 0, {}
@@ -3528,6 +3581,74 @@ class CheckpointManager:
             "directory."
         )
 
+    def _check_resumed_from(
+        self, metadata: _MetadataOutcome, ckpt_dir: Path, expected: str
+    ) -> None:
+        """Refuse a checkpoint that does not continue the run started from ``expected``.
+
+        A run started with ``checkpoint.resume_path`` records the checkpoint it started from in
+        the ``metadata.json`` of every checkpoint it saves, as ``resumed_from`` (see
+        ``resumed_from``). Each later start of the run resumes its own newest checkpoint,
+        which must record ``expected``, the checkpoint the setting names: one that records
+        another source, or none, continues another run, and one whose ``metadata.json`` cannot
+        be read cannot show which. The paths compare as recorded, both with links followed.
+        ``metadata`` is what ``_broadcast_metadata`` returned on every rank, so every rank
+        raises or goes on together.
+
+        Raises:
+            ValueError: The checkpoint records another source or none, or its record cannot
+                be read. The message names the checkpoint, both sources and what to change.
+        """
+        meta, error = metadata
+        setting = f"checkpoint.resume_path = {expected!r}"
+        new_run = (
+            f"To start a new run from {expected}, set checkpoint.dir to a new, empty directory."
+        )
+        if meta is None:
+            raise ValueError(
+                f"Cannot check that {ckpt_dir} continues the run started from {setting}: "
+                f"{error}. Restore its {_METADATA_FILE} as the save wrote it, or unset "
+                f"checkpoint.resume_path to resume {ckpt_dir} without the check. {new_run}"
+            )
+        record = meta.get(_RESUMED_FROM_KEY)
+        lineage = _lineage_record(record)
+        if lineage is not None and lineage["path"] == expected:
+            return
+        if record is None:
+            found = "records no source, so its run was not started from checkpoint.resume_path"
+            resume = "To resume that run, unset checkpoint.resume_path."
+        elif lineage is None:
+            found = f"records {_RESUMED_FROM_KEY} = {record!r}, which names no source"
+            resume = f"To resume {ckpt_dir} as it is, unset checkpoint.resume_path."
+        else:
+            found = f"continues a run started from {lineage['path']!r}"
+            resume = (
+                f"To resume that run, set checkpoint.resume_path = {lineage['path']!r}, or "
+                "unset it."
+            )
+        raise ValueError(
+            f"{setting}, but {ckpt_dir}, the checkpoint this run resumes from checkpoint.dir = "
+            f"{self.config.dir!r}, {found} ({_RESUMED_FROM_KEY} in its {_METADATA_FILE}). "
+            f"{resume} {new_run}"
+        )
+
+    def _carried_lineage(self, extra: Mapping[str, Any], ckpt_dir: Path) -> dict[str, Any] | None:
+        """The lineage the train state of an exact resume records, for this run's saves to carry.
+
+        None for a checkpoint that records none. One that records something other than a
+        ``{"path": str, "step": int}`` record is not carried, with a warning on rank 0.
+        """
+        record = extra.get(_RESUMED_FROM_KEY)
+        if record is None:
+            return None
+        lineage = _lineage_record(record)
+        if lineage is None and self._rank == 0:
+            logger.warning(
+                f"{ckpt_dir} records {_RESUMED_FROM_KEY} = {record!r}, which names no source "
+                "checkpoint, so this run's checkpoints do not record it"
+            )
+        return lineage
+
     def _check_vlm_freeze(
         self,
         metadata: _MetadataOutcome,
@@ -3706,6 +3827,21 @@ class CheckpointManager:
         value, since every rank decides from rank 0's read of ``metadata.json``.
         """
         return self._accepted_global_batch
+
+    @property
+    def resumed_from(self) -> dict[str, Any] | None:
+        """The lineage of a run started with ``checkpoint.resume_path``, which its saves record.
+
+        ``{"path": <the checkpoint it started from, links followed>, "step": <its step>}``,
+        which every later ``save()`` writes to ``metadata.json`` and ``train_state.pt`` as
+        ``resumed_from``. The last ``load()`` sets it, on an exact resume that restores a
+        train state: the load of the checkpoint its ``resumed_from`` argument names starts
+        it, and any other carries on the one its checkpoint records, if any. None before a
+        load, after any other load, and for a run that did not start from
+        ``checkpoint.resume_path``. Every rank reads the same value, since every rank decides
+        from rank 0's broadcasts.
+        """
+        return None if self._resumed_from is None else dict(self._resumed_from)
 
     @property
     def resumed_step(self) -> int | None:
