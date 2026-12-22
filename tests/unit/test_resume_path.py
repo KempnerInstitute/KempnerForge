@@ -18,7 +18,6 @@ import json
 import os
 import random
 import re
-import shutil
 import stat
 from pathlib import Path
 from typing import Any
@@ -883,7 +882,7 @@ class TestTheNewRunThroughRunTraining:
         assert _snapshot(tmp_path / "src") == before
 
         own = _snapshot(tmp_path / "new" / "step_0")
-        shutil.rmtree(tmp_path / "new" / "step_1")
+        (tmp_path / "new" / "step_1").rename(tmp_path / "step_1_aside")
         (tmp_path / "new" / "latest").unlink()
         hook = _train(tmp_path, monkeypatch, "new", 1, resume_path=source, window=window)
         assert hook.steps == [1]
