@@ -2332,7 +2332,7 @@
       ]
     },
     "scripts/compare_checkpoints.py": {
-      "purpose": "Checkpoint comparison CLI over kempnerforge.checkpoint.compare: A B [--atol X] [--rtol Y] [--json], or --digest A; A and B are step directories or digests; one CPU process without a distributed launch; exits 0 when they match, 1 when anything differs, 2 on a usage error",
+      "purpose": "Checkpoint comparison CLI over kempnerforge.checkpoint.compare: A B [--atol X] [--rtol Y] [--json], or --digest A; A and B are step directories or digests; one CPU process without a distributed launch; exits 0 when they match, 1 when anything differs, 2 on a usage error or an error reading a checkpoint",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_compare_checkpoints.py"
@@ -3254,10 +3254,10 @@
           "TestOneProcess(6)",
           "TestTolerances(3)",
           "TestTheTrainStateAndMetadata(3)",
-          "TestTheScript(10)",
+          "TestTheScript(12)",
           "TestAcrossRanks(1)"
         ],
-        "count": 23
+        "count": 25
       }
     },
     "integration": {

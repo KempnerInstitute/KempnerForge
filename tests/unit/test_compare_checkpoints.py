@@ -4,7 +4,8 @@ Checkpoints written in this process: two saves of one state match; a changed ele
 reported with its key and largest absolute difference; an optimizer entry, a tensor in one
 checkpoint only, a shape and a dtype; tolerances; the train state and ``metadata.json``
 compared without the fields that describe the layout or the saving run, and a streamed
-dataset's position rank by rank; the exit codes, ``--json`` and digests.
+dataset's position rank by rank; the exit codes, a read error's included, ``--json`` and
+digests.
 On gloo, the same state saved on 2 and on 4 ranks compares equal, and one changed element of
 a model tensor or of an optimizer moment, or a changed step, is reported with exit 1.
 """
@@ -422,6 +423,23 @@ class TestTheScript:
         code, _ = _run(*(arg.format(**paths) for arg in argv))
         assert code == 2
         assert message in capsys.readouterr().err
+
+    @pytest.mark.parametrize("damage", ["lost-shard", "damaged-train-state"])
+    def test_a_checkpoint_that_cannot_be_read_exits_2(self, tmp_path, damage):
+        """A read that fails says nothing of whether the checkpoints differ, so the script
+        exits 2, not 1, and names the error."""
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b")
+        if damage == "lost-shard":
+            for shard in b.glob("*.distcp"):
+                shard.unlink()
+        else:
+            (b / "train_state.pt").write_bytes(b"not a pickle")
+        done = subprocess.run(
+            [sys.executable, str(SCRIPT), str(a), str(b)], capture_output=True, text=True
+        )
+        assert done.returncode == 2, done.stderr
+        assert done.stdout == ""
+        assert "compare_checkpoints.py: error: " in done.stderr, done.stderr
 
     def test_a_digest_recorded_once_compares_with_the_checkpoint_later(self, tmp_path, capsys):
         def change(model, *_):

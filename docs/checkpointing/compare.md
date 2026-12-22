@@ -24,8 +24,10 @@ The checkpoints differ.
 Without the changed element, the same comparison ends `0 differ, 0 only in A,
 0 only in B.` and `The checkpoints match.`, and exits 0.
 
-It exits 0 when the checkpoints match, 1 when anything differs, and 2 on a
-usage error, such as a path that is not a checkpoint step directory.
+It exits 0 when the checkpoints match, 1 when anything differs, and 2 when
+it cannot compare them: on a usage error, such as a path that is not a
+checkpoint step directory, and on an error reading a checkpoint, such as a
+shard file that was lost, which it prints.
 `A` and `B` are `step_N` directories, or links to one such as `latest`,
 or digests (see [Digests](#digests)). The logic lives in
 `kempnerforge.checkpoint.compare`, whose `compare_checkpoints` returns

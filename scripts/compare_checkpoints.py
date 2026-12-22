@@ -16,9 +16,10 @@ Usage:
 
 A and B are checkpoint step directories (``step_N``, or a link to one such as ``latest``), or
 a digest that ``--digest`` wrote, which records a checkpoint once to compare it later. Exits 0
-when they match, 1 when anything differs, and 2 on a usage error, such as a path that is not a
-checkpoint. Reading a checkpoint unpickles parts of it, as a load does: compare only
-checkpoints you trust.
+when they match, 1 when anything differs, and 2 when it cannot compare them: on a usage error,
+such as a path that is not a checkpoint, and on an error reading a checkpoint, such as a lost
+shard file, which it prints. Reading a checkpoint unpickles parts of it, as a load does:
+compare only checkpoints you trust.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ import argparse
 import json
 import logging
 import sys
+
+import torch.distributed.checkpoint as dcp
 
 from kempnerforge.checkpoint.compare import (
     CheckpointCompareError,
@@ -40,7 +43,8 @@ def _parser() -> argparse.ArgumentParser:
         prog="compare_checkpoints.py",
         description=(
             "Compare two checkpoint step directories, or a digest and a checkpoint, entry by "
-            "entry. Exits 0 when they match, 1 when anything differs, 2 on a usage error."
+            "entry. Exits 0 when they match, 1 when anything differs, 2 on a usage error or "
+            "an error reading a checkpoint."
         ),
     )
     parser.add_argument("a", help="a checkpoint step directory, or a digest --digest wrote")
@@ -63,7 +67,12 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the comparison or the digest; return the exit code."""
+    """Run the comparison or the digest; return the exit code.
+
+    An error that stops the comparison, such as a shard file that cannot be read, returns 2
+    with the error on stderr: exit 1 is the verdict that the checkpoints differ. DCP raises
+    its read errors as ``CheckpointException``, which derives from ``BaseException``.
+    """
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
     parser = _parser()
     args = parser.parse_args(argv)
@@ -78,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
         result = compare_checkpoints(args.a, args.b, atol=args.atol, rtol=args.rtol)
     except CheckpointCompareError as error:
         print(f"{parser.prog}: error: {error}", file=sys.stderr)
+        return 2
+    except (Exception, dcp.CheckpointException) as error:
+        print(f"{parser.prog}: error: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result.to_json(), indent=1) if args.json else result.report())
     return 0 if result.match else 1
