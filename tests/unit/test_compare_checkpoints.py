@@ -719,6 +719,7 @@ class TestTheScript:
             ("not-json", "{path} is not valid JSON: Expecting"),
             ("not-an-object", "{path} holds list, not an object"),
         ],
+        ids=["not-json", "not-an-object"],
     )
     def test_a_metadata_json_that_cannot_be_read_exits_2(self, tmp_path, capsys, damage, message):
         a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b")
