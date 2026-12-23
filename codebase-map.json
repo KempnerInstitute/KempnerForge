@@ -3245,7 +3245,7 @@
       "tests/unit/test_resume_path.py": {
         "classes": [
           "TestTheSetting(5)",
-          "TestThePathIsCheckedAtStartup(12)",
+          "TestThePathIsCheckedAtStartup(13)",
           "TestAnUnsoundSource(1)",
           "TestTheNewRunIsTagged(1)",
           "TestTheManagerChecksTheLineage(8)",
@@ -3253,7 +3253,7 @@
           "TestAnExactResumeOnAnotherTopology(1)",
           "TestTheNewRunThroughRunTraining(8)"
         ],
-        "count": 37
+        "count": 38
       },
       "tests/unit/test_batch_record.py": {
         "classes": [

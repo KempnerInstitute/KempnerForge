@@ -1,7 +1,8 @@
 """``checkpoint.resume_path``: a new run that continues a named checkpoint exactly.
 
 The setting and the refusals the config makes when it is built; the refusals of the path at
-startup, which come before any tensor is read; the refusal of a source whose per-rank state
+startup, which come before any tensor is read, and an error rank 0 hits checking the path,
+which reaches every rank; the refusal of a source whose per-rank state
 cannot be restored, and the warm start it names; the lineage check of the manager; the exact
 resume on two gloo ranks, each rank restoring its own RNG streams and data position, beside a
 ``checkpoint.load_path`` warm start of the same checkpoint, which gives every rank rank 0's;
@@ -268,6 +269,41 @@ class TestThePathIsCheckedAtStartup:
         config, model, _, manager = _small_run(tmp_path / "new", source / "step_2", 2)
         config.train.max_steps = 2
         assert restore_checkpoint(config, model, None, manager) == (3, 30)
+
+    def test_an_error_rank_zero_hits_checking_the_path_reaches_every_rank(
+        self, tmp_path, monkeypatch
+    ):
+        """Rank 0 alone looks at the path. It broadcasts an error it hits there, as on a
+        directory it cannot read, before it raises that error, and every other rank raises one
+        naming it, so no rank waits in the broadcast for another."""
+
+        def unreadable(*_args, **_kwargs):
+            raise PermissionError(13, "Permission denied", NAMED)
+
+        sent: list = []
+        rank = 0
+
+        def broadcast(objects, src=0):
+            if rank == 0:
+                sent.append(dict(objects[0]))
+            else:
+                objects[0] = sent[0]
+
+        monkeypatch.setattr(entry, "_resume_source_refusal", unreadable)
+        monkeypatch.setattr(entry.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(entry.dist, "get_rank", lambda: rank)
+        monkeypatch.setattr(entry.dist, "broadcast_object_list", broadcast)
+        config = JobConfig(
+            checkpoint=CheckpointConfig(dir=str(tmp_path / "new"), resume_path=NAMED)
+        )
+        error = f"PermissionError: [Errno 13] Permission denied: '{NAMED}'"
+        with pytest.raises(PermissionError, match="Permission denied"):
+            entry.check_resume_path_nesting(config)
+        assert sent == [{"source": None, "refusal": None, "error": error}]
+        rank = 1
+        with pytest.raises(RuntimeError) as raised:
+            entry.check_resume_path_nesting(config)
+        assert str(raised.value) == f"Rank 0 could not check checkpoint.resume_path: {error}"
 
 
 class TestAnUnsoundSource:
