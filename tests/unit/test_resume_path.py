@@ -3,7 +3,8 @@
 The setting and the refusals the config makes when it is built; the refusals of the path at
 startup, which come before any tensor is read, and an error rank 0 hits checking the path,
 which reaches every rank; the refusal of a source whose per-rank state
-cannot be restored, and the warm start it names; the lineage check of the manager; the exact
+cannot be restored, and the warm start it names; the lineage check of the manager, before a
+VLM run's freeze check; the exact
 resume on two gloo ranks, each rank restoring its own RNG streams and data position, beside a
 ``checkpoint.load_path`` warm start of the same checkpoint, which gives every rank rank 0's;
 the topology and global batch checks an auto-resume makes, on four ranks; and, through
@@ -391,12 +392,17 @@ class TestTheManagerChecksTheLineage:
                 "as it is, unset checkpoint.resume_path.",
             ),
             (
+                {"path": "", "step": 9},
+                "records resumed_from = {'path': '', 'step': 9}, which names no source",
+                "as it is, unset checkpoint.resume_path.",
+            ),
+            (
                 "unreadable",
                 "Cannot check that",
                 "Restore its metadata.json as the save wrote it",
             ),
         ],
-        ids=["none", "another", "not-a-record", "unreadable"],
+        ids=["none", "another", "not-a-record", "an-empty-path", "unreadable"],
     )
     def test_a_checkpoint_of_another_lineage_is_refused_before_any_state_is_read(
         self, tmp_path, monkeypatch, record, found, remedy
@@ -452,6 +458,38 @@ class TestTheManagerChecksTheLineage:
         mgr = _make_mock_mgr(tmp_path, monkeypatch)
         with pytest.raises(ValueError, match="needs exact_resume=True"):
             mgr.load(path=str(tmp_path), resumed_from=NAMED)
+
+    def test_a_vlm_runs_own_checkpoint_is_checked_for_its_lineage_then_its_freeze(
+        self, tmp_path, monkeypatch
+    ):
+        """A later start of a VLM run begun from checkpoint.resume_path resumes its own
+        checkpoint, and both checks read its metadata.json: one of another lineage is refused
+        for that before its freeze is compared, and one of this lineage whose freeze differs
+        from the run's is refused for the freeze. Neither reads any state."""
+        from kempnerforge.checkpoint import manager as mgr_mod
+        from tests.unit.test_checkpoint import _freeze_meta
+
+        thawed = _freeze_meta(("vision_encoder", False))
+        cases = (
+            ("ours", {"path": NAMED, "step": 150}, "VLM freeze mismatch"),
+            ("theirs", {"path": "/runs/b/step_9", "step": 9}, "continues a run started from"),
+        )
+        for name, lineage, refusal in cases:
+            run_dir = tmp_path / name
+            run_dir.mkdir()
+            frozen = _freeze_meta(("vision_encoder", True))
+            _make_mock_mgr(run_dir, monkeypatch).save(
+                step=3, extra={"resumed_from": lineage, "vlm_freeze": frozen}
+            )
+            mgr = _make_mock_mgr(run_dir, monkeypatch)
+            with pytest.raises(ValueError, match=refusal):
+                mgr.load(
+                    path=str(run_dir / "step_3"),
+                    exact_resume=True,
+                    resumed_from=NAMED,
+                    vlm_freeze_expected=thawed,
+                )
+            mgr_mod.dcp.load.assert_not_called()
 
 
 def _ranked_run(

@@ -3248,12 +3248,12 @@
           "TestThePathIsCheckedAtStartup(13)",
           "TestAnUnsoundSource(1)",
           "TestTheNewRunIsTagged(1)",
-          "TestTheManagerChecksTheLineage(8)",
+          "TestTheManagerChecksTheLineage(10)",
           "TestAnExactResumeOnTwoRanks(1)",
           "TestAnExactResumeOnAnotherTopology(1)",
           "TestTheNewRunThroughRunTraining(8)"
         ],
-        "count": 38
+        "count": 40
       },
       "tests/unit/test_batch_record.py": {
         "classes": [
