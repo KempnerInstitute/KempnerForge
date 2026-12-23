@@ -5,8 +5,9 @@ reported with its key and largest absolute difference; an optimizer entry, a ten
 checkpoint only, a shape and a dtype; tolerances; the train state and ``metadata.json``
 compared without the fields that describe the layout or the saving run, a streamed
 dataset's position rank by rank, and a position saved before ``global_position`` was
-recorded by its batch count, normalized to samples only when its batch size is saved; the
-exit codes, a read error's included, ``--json`` and digests.
+recorded by its batch count, replica count and saved batch size as saved, never normalized
+to samples, since a resume reads such a count in batches of its own batch size; the exit
+codes, a read error's included, ``--json`` and digests.
 On gloo, the same state saved on 2 and on 4 ranks compares equal, and one changed element of
 a model tensor or of an optimizer moment, or a changed step, is reported with exit 1.
 """
@@ -161,6 +162,20 @@ def _older_position(batches: int, replicas: int, batch_size: int | None) -> Chan
         state["dataloader"] = loader
 
     return change
+
+
+def _resumed_at(path: Path, batch_size: int) -> int:
+    """The sample of the epoch's global order a loader of ``batch_size`` on rank 0 of 2 resumes
+    at from the loader state saved in ``path``, as a resume restores it."""
+    dataset = TensorDataset(torch.arange(400))
+    loader = StatefulDataLoader(
+        dataset,
+        batch_size=batch_size,
+        sampler=DistributedSampler(dataset, num_replicas=2, rank=0, seed=0),
+        config=DataConfig(num_workers=0, pin_memory=False),
+    )
+    loader.load_state_dict(torch.load(path / "train_state.pt", weights_only=False)["dataloader"])
+    return loader.state_dict()["global_position"]
 
 
 def _run(*argv: str) -> tuple[int, str]:
@@ -366,48 +381,46 @@ class TestTheTrainStateAndMetadata:
         }
 
     @pytest.mark.parametrize(
-        ("batch_size", "key", "positions"),
-        [
-            (None, "train_state.dataloader.batches_yielded", (3, 4)),
-            (2, "train_state.dataloader.global_position", (12, 16)),
-        ],
-        ids=["without_a_batch_size", "with_a_batch_size"],
+        "batch_size", [None, 2], ids=["without_a_batch_size", "with_a_batch_size"]
     )
-    def test_an_older_position_counted_in_batches_is_compared(
-        self, tmp_path, batch_size, key, positions
-    ):
+    def test_an_older_position_counted_in_batches_is_compared(self, tmp_path, batch_size):
         """A loader state saved before global_position was recorded counts one rank's batches,
-        which is its position: 3 and 4 batches on 2 ranks resume at different samples. Without
-        a saved batch size the count is compared as saved; with one, as the samples all ranks
-        consumed, 3 or 4 batches of 2 on each of 2 ranks."""
+        which is its position: 3 and 4 batches on 2 ranks resume at different samples. The
+        count is compared as saved, with a saved batch size or without one."""
         a = _checkpoint(tmp_path / "a", _older_position(3, 2, batch_size))
         same = _checkpoint(tmp_path / "same", _older_position(3, 2, batch_size))
         b = _checkpoint(tmp_path / "b", _older_position(4, 2, batch_size))
         assert compare_checkpoints(a, same).match
         result = compare_checkpoints(a, b)
         assert result.differences == [
-            {"key": key, "kind": "value", "a": positions[0], "b": positions[1]}
+            {"key": "train_state.dataloader.batches_yielded", "kind": "value", "a": 3, "b": 4}
         ]
         assert _run(str(a), str(b))[0] == 1
 
-    def test_an_older_position_is_normalized_only_with_a_batch_size(self, tmp_path):
-        """6 batches on 2 ranks and 3 on 4 are one position, 24 samples, when the batch size, 2,
-        is saved, so the two match and the counts are listed as not compared. Without it they
-        are counts of batches of a size neither records, which a resume reads only on the
-        replica count that saved it, so both the count and the replica count differ."""
-        a = _checkpoint(tmp_path / "a", _older_position(6, 2, 2))
-        b = _checkpoint(tmp_path / "b", _older_position(3, 4, 2))
+    def test_an_older_position_is_compared_as_saved_as_a_resume_reads_it(self, tmp_path):
+        """3 batches of a saved 4 and 6 batches of a saved 2, on 2 ranks, would both be 24
+        samples if each count were multiplied by its saved batch size, but a resume reads such a
+        count in batches of its own batch size: at 2, the first resumes at sample 12 and the
+        second at 24. So the count and the saved batch size are compared as saved, and differ.
+        6 batches on 2 ranks and 3 on 4 differ in the count and the replica count the same way,
+        with a saved batch size or without one."""
+        a = _checkpoint(tmp_path / "a", _older_position(3, 2, 4))
+        b = _checkpoint(tmp_path / "b", _older_position(6, 2, 2))
+        assert (_resumed_at(a, batch_size=2), _resumed_at(b, batch_size=2)) == (12, 24)
         result = compare_checkpoints(a, b)
-        assert result.match
-        differ = [entry["key"] for entry in result.not_compared if entry["differs"]]
-        assert "train_state.dataloader.batches_yielded" in differ
-        assert "train_state.dataloader.sampler.num_replicas" in differ
-        a = _checkpoint(tmp_path / "a_unsized", _older_position(6, 2, None))
-        b = _checkpoint(tmp_path / "b_unsized", _older_position(3, 4, None))
-        assert _keys(compare_checkpoints(a, b)) == [
-            "train_state.dataloader.batches_yielded",
-            "train_state.dataloader.sampler.num_replicas",
+        assert result.differences == [
+            {"key": "train_state.dataloader.batch_size", "kind": "value", "a": 4, "b": 2},
+            {"key": "train_state.dataloader.batches_yielded", "kind": "value", "a": 3, "b": 6},
         ]
+        assert _run(str(a), str(b))[0] == 1
+        for batch_size in (2, None):
+            name = f"sized_{batch_size}"
+            a = _checkpoint(tmp_path / f"a_{name}", _older_position(6, 2, batch_size))
+            b = _checkpoint(tmp_path / f"b_{name}", _older_position(3, 4, batch_size))
+            assert _keys(compare_checkpoints(a, b)) == [
+                "train_state.dataloader.batches_yielded",
+                "train_state.dataloader.sampler.num_replicas",
+            ]
 
     def test_a_stream_position_is_compared_rank_by_rank(self, tmp_path):
         """A streamed dataset's position is each data-parallel rank's epoch and batch count,

@@ -20,11 +20,12 @@ Some fields describe the layout or the run that saved a checkpoint rather than t
 holds, and are listed as not compared, with whether they differ: each rank's RNG streams and
 loader state (``rng`` and the per-rank envelope), the loader's batch size, batch count and base
 seed state, the sampler's replica count and rank (except in a loader state saved before
-``global_position`` was recorded, whose count and replica count are its position, see
-``_per_rank_position``), the runs of the tracking backends, the
-checkpoint a run started from with ``checkpoint.resume_path`` (``resumed_from``), and the
-data-parallel size, ``batch_size`` and ``grad_accum_steps`` of the global batch record, which a
-resume on another layout changes while ``global_batch_size`` stays.
+``global_position`` was recorded, whose count, replica count and any batch size beside a count
+of batches are compared as saved, see ``_per_rank_position``), the runs of the tracking
+backends, the checkpoint a run started from with ``checkpoint.resume_path``
+(``resumed_from``), and the data-parallel size, ``batch_size`` and ``grad_accum_steps`` of the
+global batch record, which a resume on another layout changes while ``global_batch_size``
+stays.
 
 ``digest_checkpoint`` records a checkpoint as JSON: a SHA-256 digest of each tensor with its
 shape and dtype, every other entry's value, the compared train state and ``metadata.json``
@@ -181,11 +182,6 @@ def _data_position(state: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, 
     return {"dataloader": kept}, left
 
 
-def _is_count(value: Any) -> bool:
-    """Whether ``value`` is a whole number of zero or more, not a bool."""
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-
-
 def _per_rank_position(
     loader: Mapping[str, Any], kept: dict[str, Any], left: dict[str, str], prefix: str
 ) -> None:
@@ -193,26 +189,23 @@ def _per_rank_position(
 
     Such a state counts the part of the epoch one of ``num_replicas`` ranks consumed: a
     mixture's ``samples_consumed``, in the per-rank order of an earlier version, or
-    ``batches_yielded``, in batches of the loader's ``batch_size``, which the oldest states do
-    not record. ``StatefulDataLoader.load_state_dict`` resumes either at that count of this
-    rank's order, so the count and the sampler's ``num_replicas`` are compared rather than
-    listed: ``kept`` takes them from ``left``. Only ``batches_yielded`` with a ``batch_size``
-    and a ``num_replicas`` gives the samples all ranks consumed, ``batches_yielded x
-    batch_size x num_replicas``, which is compared as ``global_position``, as a newer state
-    records it, so the same position saved on another layout matches; the three stay listed.
+    ``batches_yielded``, in batches. ``StatefulDataLoader.load_state_dict`` resumes a count of
+    batches in batches of the resuming loader's batch size, whatever ``batch_size`` the state
+    records, so two states that count the same samples in other batch sizes resume at other
+    samples. The fields are therefore compared as saved, never normalized to samples:
+    ``kept`` takes from ``left`` the count, the sampler's ``num_replicas`` and, beside
+    ``batches_yielded``, the saved ``batch_size``, when the state records one. No version
+    saved a ``batch_size`` without ``samples_consumed`` or ``global_position``: the states
+    that predate both record a count of batches alone.
     """
     sampler = loader.get("sampler")
-    replicas = sampler.get("num_replicas") if isinstance(sampler, Mapping) else None
-    batches = loader.get("batches_yielded")
-    in_batches = "samples_consumed" not in loader and "batches_yielded" in loader
-    if in_batches and all(_is_count(v) for v in (batches, loader.get("batch_size"), replicas)):
-        kept["global_position"] = batches * loader["batch_size"] * replicas
-        return
-    if in_batches:
-        kept["batches_yielded"] = batches
-        left.pop(f"{prefix}.batches_yielded", None)
+    if "samples_consumed" not in loader and "batches_yielded" in loader:
+        for key in ("batches_yielded", "batch_size"):
+            if key in loader:
+                kept[key] = loader[key]
+                left.pop(f"{prefix}.{key}", None)
     if isinstance(sampler, Mapping) and "num_replicas" in sampler:
-        kept["sampler"]["num_replicas"] = replicas
+        kept["sampler"]["num_replicas"] = sampler["num_replicas"]
         left.pop(f"{prefix}.sampler.num_replicas", None)
 
 
