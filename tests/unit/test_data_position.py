@@ -1124,6 +1124,8 @@ _UNSOUND_ENVELOPES = {
     "missing_entry": "per-rank state envelope is incomplete: no payload for ranks [2] of "
     "world_size=4",
     "wrong_field": "per-rank state envelope entry for rank 1 has a non-dict 'dataloader' state",
+    "empty_cuda": "per-rank state envelope entry for rank 0 has an RNG capture that cannot be "
+    "restored: its 'torch_cuda' stream, an empty tensor, which holds no CUDA generator state",
     "newer_version": f"per-rank state envelope version {PER_RANK_VERSION + 1} is newer than "
     "this code reads",
 }
@@ -1134,8 +1136,9 @@ def _unsound_copy(root: str, tmp_path: Path, defect: str) -> str:
     envelope.
 
     Rank 2's entry is removed, rank 1's loader state is not a dict, rank 1's Python RNG state
-    is None (``bad_rng``), or the envelope claims a newer schema version. Returns the copy's
-    kind, its directory under ``tmp_path``.
+    is None (``bad_rng``), every rank's CUDA RNG capture is an empty tensor of bytes, alike on
+    every rank (``empty_cuda``), or the envelope claims a newer schema version. Returns the
+    copy's kind, its directory under ``tmp_path``.
     """
     kind = f"single_{defect}"
     shutil.copytree(Path(root) / "single", tmp_path / kind, symlinks=True)
@@ -1148,6 +1151,9 @@ def _unsound_copy(root: str, tmp_path: Path, defect: str) -> str:
         envelope["ranks"][1]["dataloader"] = None
     elif defect == "bad_rng":
         envelope["ranks"][1]["rng"]["python"] = None
+    elif defect == "empty_cuda":
+        for entry in envelope["ranks"].values():
+            entry["rng"]["torch_cuda"] = torch.zeros(0, dtype=torch.uint8)
     else:
         envelope["version"] = PER_RANK_VERSION + 1
     torch.save(raw, path)
@@ -1162,10 +1168,11 @@ def test_an_unsound_envelope_is_refused_on_every_rank_with_the_flag(
     """``ignore_rank_state_mismatch`` covers a changed topology of sound per-rank state alone.
 
     The 4-rank checkpoint's envelope lacks rank 2's entry, holds a loader state for rank 1
-    that is not a dict, or claims a newer schema version. Auto-resumed with the flag on the
-    4 ranks that saved it and on 2, every rank refuses together, with one message that
-    names the checkpoint, the defect and the warm start, before any rank loads a data
-    position or restores a random stream, and no rank is left waiting for another.
+    that is not a dict, holds an empty CUDA RNG capture on every rank, which no process could
+    restore, or claims a newer schema version. Auto-resumed with the flag on the 4 ranks that
+    saved it and on 2, every rank refuses together, with one message that names the
+    checkpoint, the defect and the warm start, before any rank loads a data position or
+    restores a random stream, and no rank is left waiting for another.
     """
     root, _ = four_rank_checkpoints
     kind = _unsound_copy(root, tmp_path, defect)

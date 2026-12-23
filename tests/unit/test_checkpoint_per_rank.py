@@ -4,8 +4,15 @@ Four simulated ranks with distinct loader cursors, prefetch depths, and RNG
 streams prove that each rank saves and restores its own payload. Legacy
 checkpoints, topology mismatches, and mid-save interruption cover the
 compatibility and durability surface. An RNG capture that its rank's restore
-would refuse, on any rank, is refused on every rank as malformed state. Uses
-the mocked-DCP manager patterns from test_checkpoint.py.
+would refuse, on any rank, is refused on every rank as malformed state, as are
+CUDA RNG captures that are empty on every rank, which agree in size, on the
+topology that saved them and on another world size with
+``checkpoint.ignore_rank_state_mismatch``, and a CUDA capture that one rank's CUDA
+generator refuses, which the ranks share in the gather of their layouts. Where
+CUDA is available, a CUDA capture of the right form and size that the CUDA
+generator refuses is refused with the flag or without, and captures that
+``torch.cuda.get_rng_state`` took restore. Uses the mocked-DCP manager patterns
+from test_checkpoint.py.
 
 The layout fixtures ``DP4``, ``DP2_TP2`` and ``PP2_DP2`` are hand-enumerated
 global rank -> ``(dp_rank, dp_size)`` maps for a 4-rank job under
@@ -18,6 +25,7 @@ from __future__ import annotations
 
 import pickle
 import random
+import re
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -188,14 +196,21 @@ def _model_check_gather(world: int):
 
 
 def _install_fake_load_world(
-    m, rank: int, layout: dict | None, ckpt_dir: Path, gathers: list, world: int = WORLD
+    m,
+    rank: int,
+    layout: dict | None,
+    ckpt_dir: Path,
+    gathers: list,
+    world: int = WORLD,
+    cuda_problems: dict[int, str] | None = None,
 ):
     """Simulate global rank ``rank`` of a ``world``-rank job during ``load()``.
 
     Broadcasts deliver rank 0's values (the checkpoint it picks, the file-existence
     flag, then the train state rank 0 reads). The gather delivers every rank's current
-    ``(global_rank, dp_coordinates)`` from ``layout`` and records what this
-    rank contributed and on which group. The load's agreement reports no
+    ``(global_rank, dp_coordinates, cuda_problem)``, the coordinates from ``layout`` and
+    the refusal ``cuda_problems`` gives the rank's CUDA generator, None by default, and
+    records what this rank contributed and on which group. The load's agreement reports no
     failure on any other rank. The model check hands rank 0 this rank's model as every
     rank's, and its verdict delivers nothing to refuse.
     """
@@ -218,7 +233,8 @@ def _install_fake_load_world(
     def fake_all_gather(obj_list, obj, group=None):
         gathers.append((obj, group))
         for r in range(world):
-            obj_list[r] = (r, layout[r] if layout is not None else None)
+            dp = layout[r] if layout is not None else None
+            obj_list[r] = (r, dp, (cuda_problems or {}).get(r))
 
     m.setattr(mgr_mod.dist, "broadcast_object_list", fake_broadcast)
     m.setattr(mgr_mod.dist, "all_gather_object", fake_all_gather)
@@ -444,6 +460,9 @@ def _defective_envelope(defect: str) -> dict:
         ranks[2]["rng"]["numpy"] = "state"
     elif defect == "rng_torch_cpu_wrong_size":
         ranks[3]["rng"]["torch_cpu"] = torch.zeros(5, dtype=torch.uint8)
+    elif defect == "rng_torch_cuda_empty_on_every_rank":
+        for entry in ranks.values():
+            entry["rng"]["torch_cuda"] = torch.zeros(0, dtype=torch.uint8)
     else:
         raise AssertionError(defect)
     return {"version": PER_RANK_VERSION, "world_size": WORLD, "data_parallel": None, "ranks": ranks}
@@ -464,12 +483,15 @@ _ENVELOPE_DEFECTS = [
     "rng_python_none",
     "rng_numpy_not_a_state",
     "rng_torch_cpu_wrong_size",
+    "rng_torch_cuda_empty_on_every_rank",
 ]
 
 
 def _corrupt_saved_entry(tmp_path, step: int, defect: str) -> None:
     """Rewrite a saved checkpoint's envelope: rank 2's entry missing or empty, its Python RNG
-    state None, or the envelope's version one newer than this code reads."""
+    state None, every rank's CUDA RNG capture an empty tensor of bytes (``empty_cuda``), which
+    is alike on every rank and so passes a comparison of sizes, every rank's a 16-byte one
+    (``cuda``), or the envelope's version one newer than this code reads."""
     path = Path(tmp_path) / f"step_{step}" / "train_state.pt"
     raw = torch.load(path, weights_only=False)
     if defect == "missing_entry":
@@ -478,6 +500,10 @@ def _corrupt_saved_entry(tmp_path, step: int, defect: str) -> None:
         raw[PER_RANK_KEY]["ranks"][2] = {}
     elif defect == "bad_rng":
         raw[PER_RANK_KEY]["ranks"][2]["rng"]["python"] = None
+    elif defect in ("empty_cuda", "cuda"):
+        size = 0 if defect == "empty_cuda" else 16
+        for entry in raw[PER_RANK_KEY]["ranks"].values():
+            entry["rng"]["torch_cuda"] = torch.zeros(size, dtype=torch.uint8)
     elif defect == "newer_version":
         raw[PER_RANK_KEY]["version"] = PER_RANK_VERSION + 1
     else:
@@ -485,10 +511,16 @@ def _corrupt_saved_entry(tmp_path, step: int, defect: str) -> None:
     torch.save(raw, path)
 
 
+EMPTY_CUDA = (
+    r"entry for rank 0 has an RNG capture that cannot be restored: its 'torch_cuda' stream, an "
+    r"empty tensor, which holds no CUDA generator state"
+)
+
 _UNSOUND = [
     ("missing_entry", r"no payload for ranks \[2\] of world_size=4"),
     ("empty_entry", r"entry for rank 2 lacks a complete 'rng' capture"),
     ("bad_rng", r"entry for rank 2 has an RNG capture that cannot be restored: its 'python'"),
+    ("empty_cuda", EMPTY_CUDA),
     ("newer_version", r"version 2 is newer than this code reads"),
 ]
 
@@ -597,6 +629,7 @@ class TestEnvelopeValidatedBeforeSelection:
         [
             ("missing_entry", r"no payload for ranks \[2\]"),
             ("empty_entry", r"entry for rank 2 lacks a complete 'rng' capture"),
+            ("empty_cuda", EMPTY_CUDA),
         ],
     )
     def test_load_refuses_on_every_rank(self, tmp_path, monkeypatch, defect, reason):
@@ -644,6 +677,105 @@ class TestEnvelopeValidatedBeforeSelection:
             f"checkpoint.load_path={str(ckpt_dir)!r}, with checkpoint.resume_path unset, and a "
             "checkpoint.dir that holds no checkpoint" in messages[0]
         ), messages[0]
+
+    @pytest.mark.parametrize(
+        ("world", "lenient"),
+        [(WORLD, False), (2, True)],
+        ids=["saved_topology", "another_world_size_with_the_flag"],
+    )
+    def test_a_capture_one_ranks_cuda_generator_refuses_is_refused_on_every_rank(
+        self, tmp_path, monkeypatch, world, lenient
+    ):
+        """Every rank holds a 16-byte CUDA capture of one form and size, and rank 1's CUDA
+        generator refuses rank 3's, which the ranks learn in the gather of their layouts. Every
+        rank refuses the envelope with rank 1's reason, also a rank whose own check found
+        nothing, as one without CUDA does, on the topology that saved it and on another world
+        size with the flag, before any rank keeps a data position or restores a random
+        stream."""
+        payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
+        _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
+        _corrupt_saved_entry(tmp_path, step=7, defect="cuda")
+        ckpt_dir = Path(tmp_path) / "step_7"
+        refusal = (
+            "per-rank state envelope entry for rank 3 has an RNG capture that cannot be "
+            "restored: its 'torch_cuda' stream, which a CUDA generator on rank 1 of this run "
+            "refuses (RuntimeError: RNG state is wrong size)"
+        )
+        messages = []
+        for r in range(world):
+            with monkeypatch.context() as m:
+                problems = {1: refusal}
+                _install_fake_load_world(m, r, None, ckpt_dir, [], world, cuda_problems=problems)
+                mgr = _mock_mgr(tmp_path, m, ignore_rank_state_mismatch=lenient)
+                _seed_all(555)
+                untouched = _draw()
+                _seed_all(555)
+                with pytest.raises(ValueError, match=re.escape(refusal)) as exc:
+                    mgr.load(path=str(ckpt_dir), exact_resume=True)
+            assert not isinstance(exc.value, RankStateMismatchError)
+            assert mgr._pending_dataloader_state is None, f"rank {r} kept a data position"
+            assert _draw() == untouched, f"rank {r} restored RNG past a refused capture"
+            messages.append(str(exc.value))
+        assert len(set(messages)) == 1, f"ranks disagree: {messages}"
+        assert messages[0].startswith(f"Cannot resume {ckpt_dir}: its per-rank"), messages[0]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+class TestCudaCapturesWhereCudaIsAvailable:
+    """Where CUDA is available, a rank sets every saved CUDA RNG capture on a throwaway CUDA
+    generator, so a capture of the right form and size that the restoring torch refuses is
+    refused before the topology is compared, and a sound one still restores."""
+
+    @pytest.mark.parametrize(
+        ("world", "lenient"),
+        [(WORLD, False), (WORLD, True), (2, True)],
+        ids=["saved_topology", "saved_topology_with_the_flag", "another_world_size_with_the_flag"],
+    )
+    def test_a_capture_the_cuda_generator_refuses_is_refused_with_the_flag_or_without(
+        self, tmp_path, monkeypatch, world, lenient
+    ):
+        """Every rank's CUDA capture is 3 bytes, a contiguous CPU tensor of bytes of one size
+        that is not empty, which the checks of form and size pass and a CUDA generator refuses.
+        Each rank refuses it as malformed state naming its CUDA generator's reason, with the
+        flag or without, and no CPU or CUDA stream and no data position is restored."""
+        payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
+        _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
+        path = Path(tmp_path) / "step_7" / "train_state.pt"
+        raw = torch.load(path, weights_only=False)
+        for entry in raw[PER_RANK_KEY]["ranks"].values():
+            entry["rng"]["torch_cuda"] = torch.zeros(3, dtype=torch.uint8)
+        torch.save(raw, path)
+        for r in range(world):
+            mgr = _mock_mgr(tmp_path, monkeypatch, ignore_rank_state_mismatch=lenient)
+            mgr._rank = r
+            mgr._world_size = world
+            _seed_all(555)
+            untouched = (_draw(), torch.cuda.get_rng_state())
+            _seed_all(555)
+            reason = (
+                r"Cannot resume .*: its per-rank .*entry for rank 0 has an RNG capture that cannot "
+                rf"be restored: its 'torch_cuda' stream, which a CUDA generator on rank {r} of "
+                r"this run refuses \(RuntimeError: "
+            )
+            with pytest.raises(ValueError, match=reason) as exc:
+                mgr.load(path=str(path.parent), exact_resume=True)
+            assert not isinstance(exc.value, RankStateMismatchError)
+            assert mgr._pending_dataloader_state is None, f"rank {r} kept a data position"
+            after = (_draw(), torch.cuda.get_rng_state())
+            assert after[0] == untouched[0], f"rank {r} restored a CPU stream"
+            assert torch.equal(after[1], untouched[1]), f"rank {r} changed its CUDA stream"
+
+    def test_each_rank_restores_its_own_cuda_capture(self, tmp_path, monkeypatch):
+        """Captures that torch.cuda.get_rng_state took pass the check, and each rank of the
+        topology that saved them resumes its own CUDA stream."""
+        payloads, _ = _mk_payloads(seed_base=1000, cursor_base=100)
+        assert all("torch_cuda" in p["rng"] for p in payloads.values())
+        _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
+        for r in range(WORLD):
+            torch.cuda.manual_seed(555)
+            _load_as_rank(tmp_path, monkeypatch, rank=r, step=7)
+            assert torch.equal(torch.cuda.get_rng_state(), payloads[r]["rng"]["torch_cuda"])
 
 
 class TestGatherMustCoverTheWorld:
@@ -1320,7 +1452,7 @@ class TestDataParallelLayout:
             assert (step, tokens) == (7, 448)
             assert mgr._pending_dataloader_state == {"cursor": 100 + r, "prefetch_depth": 1 + r}
             assert _draw() == expected[r]
-            assert gathers == [((r, DP2_TP2[r]), "GLOO_PG")]
+            assert gathers == [((r, DP2_TP2[r], None), "GLOO_PG")]
 
     @pytest.mark.parametrize(
         ("saved", "current"),
@@ -1533,7 +1665,7 @@ class TestDataParallelLayout:
             assert step == 7
             assert mgr._pending_dataloader_state == {"cursor": 100 + r, "prefetch_depth": 1 + r}
             assert _draw() == expected[r]
-            assert gathers == [((r, None), "GLOO_PG")]
+            assert gathers == [((r, None, None), "GLOO_PG")]
 
     @pytest.mark.parametrize(
         "saved_layout",

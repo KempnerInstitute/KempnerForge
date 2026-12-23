@@ -136,8 +136,16 @@ version refuses the resume on every rank, with
 could restore it. Every rank's `python`, `numpy` and `torch_cpu`
 captures are set on throwaway generators of their kind, which refuse
 what the live ones would, so the check changes no stream. A `torch_cuda`
-capture, restored only where CUDA is available, must be a CPU tensor of
-bytes the size of rank 0's. The error names the checkpoint, what is wrong and the
+capture must be a contiguous CPU tensor of bytes that is not empty, the
+size of rank 0's, on every process. Where CUDA is available, each
+process also sets every rank's `torch_cuda` capture on a throwaway
+generator of its current CUDA device, which refuses what
+`torch.cuda.set_rng_state` would, and the ranks share what their CUDA
+generators found in the gather of their data-parallel coordinates, so a
+capture any rank's generator refuses is refused on every rank, before
+the topology is compared. A process without CUDA never restores a CUDA
+stream, so it checks only that form and size: a capture of that form
+that only a CUDA generator would refuse passes there. The error names the checkpoint, what is wrong and the
 way to go on without that state: a warm start, with
 `checkpoint.load_path` set to the checkpoint, `checkpoint.resume_path`
 unset, since the config refuses it beside `load_path`, and a
@@ -145,8 +153,8 @@ unset, since the config refuses it beside `load_path`, and a
 single copy (below) on every rank. Only a sound envelope is compared with this run's world
 size and data-parallel layout. The check reads only what every rank
 shares (the broadcast envelope, the world size, the gathered current
-layout), so all ranks restore, refuse or keep the data position
-together, before any rank restores loader or RNG state. The ranks then
+layout and CUDA verdicts), so all ranks restore, refuse or keep the data
+position together, before any rank restores loader or RNG state. The ranks then
 agree that each one's restore of its loader position and of its RNG
 streams succeeded, so a restore that fails on one rank alone, such as a
 CUDA capture that rank's torch refuses, raises on every rank instead of

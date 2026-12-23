@@ -981,17 +981,17 @@ class TestPerRankState:
             return read(reader)
 
         layout_gathers: list[int] = []
-        gather_layout = CheckpointManager._gather_dp_layout
+        gather_layout = CheckpointManager._gather_rank_checks
 
-        def counting_gather(manager):
+        def counting_gather(manager, envelope):
             layout_gathers.append(rank)
-            return gather_layout(manager)
+            return gather_layout(manager, envelope)
 
         expected = OSError if rank == last else RuntimeError
         reason = "index unreadable" if rank == last else rf"on ranks \[{last}\]"
         with (
             patch.object(mgr_mod.dcp.FileSystemReader, "read_metadata", read_metadata),
-            patch.object(CheckpointManager, "_gather_dp_layout", counting_gather),
+            patch.object(CheckpointManager, "_gather_rank_checks", counting_gather),
             pytest.raises(expected, match=reason),
         ):
             mgr.load(path=path, dataloader=_CursorLoader(cursor=-1), exact_resume=True)

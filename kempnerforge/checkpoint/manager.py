@@ -104,6 +104,7 @@ from kempnerforge.checkpoint.state import (
     build_per_rank_envelope,
     build_train_state,
     capture_rank_state,
+    cuda_rng_problem,
     dp_coordinates,
     restore_train_state,
     saved_data_position,
@@ -2638,20 +2639,33 @@ class CheckpointManager:
         layout = coords if all(dp is not None for dp in coords.values()) else None
         return build_per_rank_envelope(entries, world_size=self._world_size, data_parallel=layout)
 
-    def _gather_dp_layout(self) -> dict[int, tuple[int, int]] | None:
-        """This run's global rank -> ``(dp_rank, dp_size)``, or None if unknown.
+    def _gather_rank_checks(
+        self, envelope: Any
+    ) -> tuple[dict[int, tuple[int, int]] | None, dict[int, str | None]]:
+        """This run's data-parallel layout, and what each rank's CUDA generator makes of the
+        envelope's ``torch_cuda`` captures.
 
         Collective on the dedicated gloo group: each rank knows only its own
-        coordinates, and the envelope check needs the whole layout so every
-        rank reaches the same verdict.
+        coordinates, and only a rank's own CUDA generator can say whether it
+        takes a saved capture, while the envelope check needs every rank's of
+        both so every rank reaches the same verdict. One gather carries both.
+        A rank's CUDA check (``cuda_rng_problem``) sets every saved rank's
+        capture on a throwaway generator where CUDA is available, never raises,
+        and is None elsewhere.
+
+        Returns:
+            Global rank -> ``(dp_rank, dp_size)``, or None if unknown; and global
+            rank -> why its CUDA generator refused a capture, or None.
         """
-        mine = (self._rank, self._dp_info)
+        mine = (self._rank, self._dp_info, cuda_rng_problem(envelope, self._rank))
         gathered: list[Any] = [mine]
         if dist.is_initialized():
             gathered = [None] * self._world_size
             dist.all_gather_object(gathered, mine, group=self._sync_group)
-        coords = {int(rank): dp for rank, dp in gathered}
-        return coords if all(dp is not None for dp in coords.values()) else None
+        coords = {int(rank): dp for rank, dp, _ in gathered}
+        problems = {int(rank): problem for rank, _, problem in gathered}
+        layout = coords if all(dp is not None for dp in coords.values()) else None
+        return layout, problems
 
     def _per_rank_view(
         self, train_state: dict[str, Any], ckpt_dir: Path
@@ -2661,12 +2675,13 @@ class CheckpointManager:
         A checkpoint with a per-rank envelope: the view replaces the legacy
         single-copy ``rng``/``dataloader`` keys (always rank 0's) with this
         rank's own entry, selected by global rank. With an envelope it gathers
-        the current data-parallel layout (a collective), so every rank must
-        call it. ``load()`` calls it after the train-state broadcast, which
-        every rank must reach, and after the checks of the broadcast state,
-        which every rank passes or fails together; whether to gather depends
-        on the broadcast state alone, so no rank waits in the gather for one
-        that failed earlier in ``load()``. A sound envelope saved on another
+        the current data-parallel layout and each rank's check of the saved
+        CUDA RNG captures in one collective (see ``_gather_rank_checks``), so
+        every rank must call it. ``load()`` calls it after the train-state
+        broadcast, which every rank must reach, and after the checks of the
+        broadcast state, which every rank passes or fails together; whether to
+        gather depends on the broadcast state alone, so no rank waits in the
+        gather for one that failed earlier in ``load()``. A sound envelope saved on another
         world size or data-parallel layout refuses the load unless
         ``checkpoint.ignore_rank_state_mismatch`` downgrades it to a warning
         (see ``_resume_past_mismatch``). An envelope that is malformed,
@@ -2701,10 +2716,14 @@ class CheckpointManager:
                 )
             return train_state, False
         view = {k: v for k, v in train_state.items() if k not in ("rng", "dataloader")}
-        layout = self._gather_dp_layout()
+        layout, cuda_problems = self._gather_rank_checks(envelope)
         try:
             entry = select_rank_state(
-                envelope, rank=self._rank, world_size=self._world_size, data_parallel=layout
+                envelope,
+                rank=self._rank,
+                world_size=self._world_size,
+                data_parallel=layout,
+                cuda_problems=cuda_problems,
             )
         except RankStateMismatchError as e:
             if not self.config.ignore_rank_state_mismatch:

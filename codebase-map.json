@@ -1777,7 +1777,8 @@
         "capture_rank_state(dataloader) -> dict (this rank's RNG capture and loader state)",
         "dp_coordinates(value) -> (dp_rank, dp_size) | None (a valid pair of ints with 0 <= dp_rank < dp_size, else None)",
         "build_per_rank_envelope(entries, world_size, data_parallel) -> dict (versioned envelope of every rank's payload and the data-parallel layout)",
-        "select_rank_state(envelope, rank, world_size, data_parallel) -> dict (this rank's payload; checks the envelope on the topology that saved it first: ValueError for a malformed, incomplete or newer-version envelope on any topology, malformed including an RNG capture that its rank's restore would refuse, found by setting every rank's python, numpy and torch_cpu captures on throwaway generators and checking a torch_cuda capture is a CPU tensor of bytes the size of rank 0's, then RankStateMismatchError for another world size or layout, the same verdict on every rank)",
+        "select_rank_state(envelope, rank, world_size, data_parallel, cuda_problems) -> dict (this rank's payload; checks the envelope on the topology that saved it first: ValueError for a malformed, incomplete or newer-version envelope on any topology, malformed including an RNG capture that its rank's restore would refuse, found by setting every rank's python, numpy and torch_cpu captures on throwaway generators, checking a torch_cuda capture is a CPU tensor of bytes, not empty, the size of rank 0's, which is all a process without CUDA checks, and raising the first refusal in cuda_problems, each rank's cuda_rng_problem as the manager gathers it, then RankStateMismatchError for another world size or layout, the same verdict on every rank)",
+        "cuda_rng_problem(envelope, rank) -> str | None (where CUDA is available, sets every saved rank's torch_cuda capture of the right form on one throwaway generator of the current CUDA device and returns the first refusal, naming the saved rank and this rank; None where CUDA is not available; never raises, so every rank can share it in a collective)",
         "saved_data_position(envelope, data_parallel) -> dict | None (the saved loader state a rank resumes from on another topology, checked on the topology that saved it: rank 0's, or for a stream on the saved data-parallel size the one its own data-parallel rank saved)",
         "_scheduler_state_for(scheduler, saved, saved_modules, lr_multipliers) -> dict (lays a LambdaLR state out by module for other param groups; a module with no saved group runs at the saved peak times its multiplier)"
       ],
@@ -1807,7 +1808,8 @@
             "accepted_global_batch (property: the global batch the last load compared and accepted, None when it compared none; restore_checkpoint gives it to a resume that leaves train.global_batch_size unset)",
             "resumed_from (property: the lineage of a run started from checkpoint.resume_path, {path, step}, which every save writes to metadata.json and train_state.pt as resumed_from; set by an exact resume, from the load of the named checkpoint or carried on from the one loaded; None otherwise)",
             "loaded_checkpoint (property: the directory the last load restored state from, rank 0's resolution after an exact resume's fallback, the same on every rank; None before a load and after one that found no checkpoint or raised; the batch record's resume line names it)",
-            "_per_rank_view(train_state, ckpt_dir) -> (view, carried) (on an exact resume, this rank's own envelope entry over the single-copy keys; a changed topology refuses unless ignore_rank_state_mismatch, a malformed, incomplete or newer-version envelope refuses on every rank flag or not, naming ckpt_dir and the load_path warm start, and a checkpoint with no envelope restores rank 0's copy unless that flag is set)",
+            "_per_rank_view(train_state, ckpt_dir) -> (view, carried) (on an exact resume, this rank's own envelope entry over the single-copy keys; a changed topology refuses unless ignore_rank_state_mismatch, a malformed, incomplete or newer-version envelope, a torch_cuda capture any rank's CUDA generator refuses included, refuses on every rank flag or not, before the topology is compared, naming ckpt_dir and the load_path warm start, and a checkpoint with no envelope restores rank 0's copy unless that flag is set)",
+            "_gather_rank_checks(envelope) -> (layout | None, cuda_problems) (one gather on the gloo group of every rank's (dp_rank, dp_size) and its cuda_rng_problem verdict on the envelope's torch_cuda captures, which select_rank_state reads alike on every rank)",
             "_resume_past_mismatch(view, envelope, error) -> (view, carried) (with ignore_rank_state_mismatch, on a RankStateMismatchError, which only a sound envelope raises: keeps the saved data position, rank 0's or for a stream on the saved data-parallel size its own data-parallel rank's; never restores RNG)",
             "_resume_without_rank_state(train_state) -> (view, carried) (with ignore_rank_state_mismatch, a checkpoint with no per-rank state resumes as if the topology changed: rank 0's data position kept, its RNG dropped)",
             "_read_saved_keys(dcp_dir) -> (keys, restored_on_any_rank) (this rank's DCP keys; with a scope or multipliers an all-reduce on the gloo group tells every rank whether any rank's index holds optimizer state)",
@@ -2613,7 +2615,8 @@
       "tests/unit/test_checkpoint_per_rank.py": {
         "classes": [
           "TestPerRankEnvelopeSchema(17)",
-          "TestEnvelopeValidatedBeforeSelection(8)",
+          "TestEnvelopeValidatedBeforeSelection(9)",
+          "TestCudaCapturesWhereCudaIsAvailable(2)",
           "TestGatherMustCoverTheWorld(2)",
           "TestAFailedCaptureFailsEveryRank(6)",
           "TestFourRankSaveLoad(6)",
@@ -2623,7 +2626,7 @@
           "TestWeightsOnlyWarmStart(3)",
           "TestMidSaveInterruption(1)"
         ],
-        "count": 69
+        "count": 72
       },
       "tests/unit/test_observability.py": {
         "classes": [

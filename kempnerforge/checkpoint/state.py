@@ -24,9 +24,15 @@ with their documented limitation that they restore rank 0's copy everywhere.
 An envelope is first checked on the topology that saved it: one that is
 malformed, incomplete or of a newer schema version is refused with a plain
 ``ValueError`` on any topology. Malformed includes an RNG capture that its
-restore would refuse, on any rank: each rank's streams are set on throwaway
-generators first, so no live stream changes. A sound envelope saved on another
-world size or data-parallel layout is refused with ``RankStateMismatchError``. Its RNG
+restore would refuse, on any rank: each rank's CPU streams are set on throwaway
+generators first, so no live stream changes. A ``torch_cuda`` capture must be a
+CPU tensor of bytes, not empty, the size of rank 0's; where CUDA is available, a
+process also sets every rank's on a throwaway CUDA generator
+(``cuda_rng_problem``), and the ranks share their verdicts, which
+``select_rank_state`` takes as ``cuda_problems``. A process without CUDA never
+restores a CUDA stream, so it checks only that form and size. A sound envelope
+saved on another world size or data-parallel layout is refused with
+``RankStateMismatchError``. Its RNG
 captures cannot follow the change, but the data position a
 ``StatefulDataLoader`` saves with a ``DistributedSampler`` is the same on every
 rank, and a stream's, which counts one data-parallel rank's part of the stream,
@@ -225,8 +231,9 @@ def _rng_problem(rng: Mapping[str, Any], scratch: _ThrowawayGenerators) -> str |
 
     Each CPU stream is set on ``scratch``'s generator of its kind. A ``"torch_cuda"`` capture is
     restored only where CUDA is available, which this check does not assume, so it must be a
-    contiguous CPU tensor of bytes, as ``torch.cuda.get_rng_state`` returns; ``_check_rng_values``
-    also compares its size across ranks.
+    contiguous CPU tensor of bytes, as ``torch.cuda.get_rng_state`` returns, and not an empty one,
+    which holds no generator state at all; ``_check_rng_values`` also compares its size across
+    ranks, and ``cuda_rng_problem`` sets it on a CUDA generator where CUDA is available.
     """
     setters = (
         ("python", scratch.python.setstate),
@@ -249,20 +256,30 @@ def _rng_problem(rng: Mapping[str, Any], scratch: _ThrowawayGenerators) -> str |
             f"its 'torch_cuda' stream, {kind}, where torch.cuda.get_rng_state() captures a "
             f"contiguous CPU tensor of bytes"
         )
+    if "torch_cuda" in rng and cuda.numel() == 0:
+        return "its 'torch_cuda' stream, an empty tensor, which holds no CUDA generator state"
     return None
 
 
-def _check_rng_values(ranks: Mapping[int, Any], world_size: int) -> None:
+def _check_rng_values(
+    ranks: Mapping[int, Any],
+    world_size: int,
+    cuda_problems: Mapping[int, str | None] | None = None,
+) -> None:
     """Refuse an envelope with an RNG capture that ``set_rng_state`` would refuse on its rank.
 
     ``ranks`` holds a complete capture for every rank ``0..world_size - 1`` (see
     ``_check_envelope``). Every capture is checked, also those of ranks that a resume on
     another topology never restores, so every rank reaches the same verdict from the
-    broadcast envelope alone, with no collective.
+    broadcast envelope alone, with no collective. A ``torch_cuda`` capture is checked here by
+    its form and size alone, which is all a process without CUDA checks: it never restores a
+    CUDA stream. ``cuda_problems`` holds what ``cuda_rng_problem`` found on each rank of this
+    run, by global rank, as the manager gathers it; the first refusal in rank order is raised,
+    after the checks above, so every rank given the same verdicts raises the same error.
 
     Raises:
-        ValueError: A rank's capture has a stream its restore refuses, or the ``torch_cuda``
-            captures differ in size across ranks.
+        ValueError: A rank's capture has a stream its restore refuses, the ``torch_cuda``
+            captures differ in size across ranks, or a rank's CUDA generator refused one.
     """
     scratch = _ThrowawayGenerators()
     for r in range(world_size):
@@ -284,6 +301,57 @@ def _check_rng_values(ranks: Mapping[int, Any], world_size: int) -> None:
             f"of ranks {_ranks_text(odd)} do not hold rank 0's {sizes[0]} bytes. Every rank "
             f"captures the same CUDA RNG state layout"
         )
+    refused = {r: problem for r, problem in (cuda_problems or {}).items() if problem is not None}
+    if refused:
+        raise ValueError(refused[min(refused)])
+
+
+def cuda_rng_problem(envelope: Any, rank: int) -> str | None:
+    """Why a CUDA generator on this process, ``rank`` of this run, refuses a saved
+    ``torch_cuda`` capture of ``envelope``, or None.
+
+    Where CUDA is available, every saved rank's capture of the form ``_rng_problem`` asks
+    for, a contiguous CPU tensor of bytes that is not empty, is set on one throwaway generator
+    of this process's current CUDA device, which refuses what ``torch.cuda.set_rng_state``
+    would on the live one, so no live stream changes. Where CUDA is not available it returns
+    None: such a process never restores a CUDA stream, so it checks a capture's form and size
+    alone (see ``_check_rng_values``). Reads the envelope whatever its shape and never raises,
+    an error making the generator included, so every rank can share its verdict in a
+    collective whatever it found; ``CheckpointManager`` gathers every rank's and hands them to
+    ``select_rank_state`` as ``cuda_problems``.
+    """
+    if not torch.cuda.is_available():
+        return None
+    ranks = envelope.get("ranks") if isinstance(envelope, dict) else None
+    if not isinstance(ranks, dict):
+        return None
+    captures: list[tuple[int, Any]] = []
+    for saved_rank in sorted(key for key in ranks if _is_int(key)):
+        entry = ranks[saved_rank]
+        rng = entry.get("rng") if isinstance(entry, dict) else None
+        capture = rng.get("torch_cuda") if isinstance(rng, dict) else None
+        if _is_byte_tensor(capture) and capture.numel() > 0:
+            captures.append((saved_rank, capture))
+    if not captures:
+        return None
+    where = f"a CUDA generator on rank {rank} of this run"
+    try:
+        generator = torch.Generator(device=torch.device("cuda", torch.cuda.current_device()))
+        for saved_rank, capture in captures:
+            try:
+                generator.set_state(capture)
+            except Exception as e:
+                return (
+                    f"per-rank state envelope entry for rank {saved_rank} has an RNG capture "
+                    f"that cannot be restored: its 'torch_cuda' stream, which {where} refuses "
+                    f"({type(e).__name__}: {e})"
+                )
+    except Exception as e:
+        return (
+            f"per-rank state envelope 'torch_cuda' captures could not be checked on {where} "
+            f"({type(e).__name__}: {e})"
+        )
+    return None
 
 
 def _first_missing(present: Container[Any], world_size: int) -> list[int]:
@@ -303,7 +371,10 @@ def _first_missing(present: Container[Any], world_size: int) -> list[int]:
 
 
 def _check_envelope(
-    envelope: Any, world_size: int, data_parallel: dict[int, tuple[int, int]] | None
+    envelope: Any,
+    world_size: int,
+    data_parallel: dict[int, tuple[int, int]] | None,
+    cuda_problems: Mapping[int, str | None] | None = None,
 ) -> None:
     """Refuse an envelope that every rank cannot restore alike.
 
@@ -311,14 +382,16 @@ def _check_envelope(
     ``world_size``: a malformed, incomplete or unreadable envelope, or one of a
     newer schema version, raises ``ValueError`` on any topology. Malformed
     includes a rank whose RNG capture ``set_rng_state`` would refuse, which
-    setting each rank's capture on throwaway generators finds (see
+    setting each rank's CPU streams on throwaway generators finds, with the form
+    and size of its ``torch_cuda`` capture and, where CUDA is available, what
+    ``cuda_problems`` says the ranks' CUDA generators found (see
     ``_check_rng_values``), so no rank restores a stream before every rank's
     capture is known to restore. Only a sound
     envelope is then compared with this run's world size and data-parallel
     layout, and a change raises ``RankStateMismatchError``. Inspects the whole
     envelope before any rank selects its entry, and reads only inputs every rank
     shares (the broadcast envelope, the world size, the gathered current
-    layout), so all ranks reach the same verdict.
+    layout and CUDA verdicts), so all ranks reach the same verdict.
     """
     if not isinstance(envelope, dict) or not isinstance(envelope.get("ranks"), dict):
         raise ValueError(
@@ -374,7 +447,7 @@ def _check_envelope(
             f"per-rank state envelope 'rng' captures differ across ranks: {'; '.join(gaps)}. "
             f"Every rank must capture the same RNG streams"
         )
-    _check_rng_values(ranks, saved_world)
+    _check_rng_values(ranks, saved_world, cuda_problems)
     without_loader = [r for r in range(saved_world) if "dataloader" not in ranks[r]]
     if without_loader and len(without_loader) < saved_world:
         raise ValueError(
@@ -428,6 +501,7 @@ def select_rank_state(
     rank: int,
     world_size: int,
     data_parallel: dict[int, tuple[int, int]] | None = None,
+    cuda_problems: Mapping[int, str | None] | None = None,
 ) -> dict[str, Any]:
     """Return ``rank``'s own payload from a per-rank envelope, or refuse.
 
@@ -447,8 +521,12 @@ def select_rank_state(
         world_size: This run's world size.
         data_parallel: This run's complete global rank -> ``(dp_rank, dp_size)``
             layout, or None when unknown (the layout check is then skipped).
+        cuda_problems: What ``cuda_rng_problem`` found on each rank of this run, by global
+            rank, as every rank gathers it; a refusal on any rank refuses the envelope, before
+            the topology is compared. None, the default, checks a ``torch_cuda`` capture's
+            form and size alone, as a process without CUDA does.
     """
-    _check_envelope(envelope, world_size, data_parallel)
+    _check_envelope(envelope, world_size, data_parallel, cuda_problems)
     return envelope["ranks"][rank]
 
 
@@ -473,7 +551,10 @@ def saved_data_position(
 
     The envelope is checked on the world size and layout that saved it, as
     ``select_rank_state`` checks it before comparing it with this run's, so a
-    malformed or incomplete one raises ``ValueError`` on every rank alike.
+    malformed or incomplete one raises ``ValueError`` on every rank alike. A
+    ``torch_cuda`` capture is checked by its form and size alone here: the
+    manager calls this after ``select_rank_state``, which took the ranks' CUDA
+    verdicts.
     """
     saved_world = envelope.get("world_size") if isinstance(envelope, dict) else None
     _check_envelope(envelope, saved_world if _is_int(saved_world) else 0, None)
