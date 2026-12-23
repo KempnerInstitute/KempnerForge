@@ -129,10 +129,15 @@ envelope records each rank's payload:
 The whole envelope is checked first on the topology that saved it,
 before any rank selects its entry: a missing, extra or incomplete entry
 (no full `rng` capture, an RNG stream such as `torch_cuda` or
-`dataloader` state on only some ranks), a malformed field or layout, or
-a newer schema version refuses the resume on every rank, with
+`dataloader` state on only some ranks), a malformed field or layout, an
+RNG capture that its rank's restore would refuse, or a newer schema
+version refuses the resume on every rank, with
 `checkpoint.ignore_rank_state_mismatch` or without, since no topology
-could restore it. The error names the checkpoint, what is wrong and the
+could restore it. Every rank's `python`, `numpy` and `torch_cpu`
+captures are set on throwaway generators of their kind, which refuse
+what the live ones would, so the check changes no stream. A `torch_cuda`
+capture, restored only where CUDA is available, must be a CPU tensor of
+bytes the size of rank 0's. The error names the checkpoint, what is wrong and the
 way to go on without that state: a warm start, with
 `checkpoint.load_path` set to the checkpoint, `checkpoint.resume_path`
 unset, since the config refuses it beside `load_path`, and a
@@ -141,7 +146,11 @@ single copy (below) on every rank. Only a sound envelope is compared with this r
 size and data-parallel layout. The check reads only what every rank
 shares (the broadcast envelope, the world size, the gathered current
 layout), so all ranks restore, refuse or keep the data position
-together, before any rank restores loader or RNG state.
+together, before any rank restores loader or RNG state. The ranks then
+agree that each one's restore of its loader position and of its RNG
+streams succeeded, so a restore that fails on one rank alone, such as a
+CUDA capture that rank's torch refuses, raises on every rank instead of
+leaving the others waiting in their next collective.
 
 A changed world size or data-parallel layout raises
 `RankStateMismatchError`, the one refusal that

@@ -240,12 +240,15 @@ start the data at its first sample where the position cannot carry
 over: every rank raises `DataPositionError`, naming the reason and
 `checkpoint.allow_data_restart`, and only with that setting too does
 every rank start the data at its first sample, with a warning. The flag
-covers a changed topology alone. Per-rank state that is unreadable,
+covers a changed topology alone. Per-rank state that is unreadable or
+malformed, such as an RNG capture that a rank's restore would refuse,
 incomplete or of a newer schema version is refused on every rank with
 the flag or without, before any rank restores loader or RNG state,
 naming the checkpoint and the warm start that goes on without that
 state; and a position that does not fit on the topology that saved
-per-rank state still raises `DataPositionError` (see
+per-rank state still raises `DataPositionError`. The ranks agree that
+each one's restore succeeded, so a restore that fails on one rank stops
+every rank together (see
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size)).
 
 If `dir` holds a checkpoint and `load_path` is set, the checkpoint in

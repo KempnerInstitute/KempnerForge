@@ -1276,7 +1276,11 @@ class TestResume:
         assert agreed == ([] if exclude else [("all_reduce", "GLOO_GROUP", [0, 0])])
 
     def test_every_rank_checks_the_scheduler_state_rank_zero_sent(self, tmp_path, monkeypatch):
-        """Each rank decides from the train state rank 0 broadcast, so all check or none do."""
+        """Each rank decides from the train state rank 0 broadcast, so all check or none do.
+
+        A train state without a scheduler state needs no record, so no rank waits for rank 0
+        to send one; the ranks then agree that each one's restore of the train state
+        succeeded."""
         step_dir = self._save(tmp_path, {"head": 2.0})
         train_state = torch.load(step_dir / "train_state.pt", weights_only=False)
         _, scheduler, manager = self._resume(tmp_path, {})
@@ -1289,7 +1293,12 @@ class TestResume:
         without_scheduler = {k: v for k, v in train_state.items() if k != "scheduler"}
         calls = self._as_rank(monkeypatch, manager, 1, sent=[True, (without_scheduler, None)])
         assert manager.load(scheduler=scheduler, exclude_keys=["model", "optimizer"])[0] == 3
-        assert len(self._past_the_path(calls)) == 2
+        assert [call[0] for call in self._past_the_path(calls)] == [
+            "broadcast",
+            "broadcast",
+            "all_reduce",
+        ]
+        assert self._past_the_path(calls)[-1] == ("all_reduce", "GLOO_GROUP", [0, 0])
 
 
 class TestLayoutChange:

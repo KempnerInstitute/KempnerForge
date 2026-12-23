@@ -32,10 +32,13 @@ the data at its first sample. That position is the one the saved rank 0
 reached, which a ``StatefulDataLoader`` counts across all data-parallel ranks,
 or for a stream on the saved data-parallel size the one each data-parallel
 rank saved for its own part. The flag covers that change alone: an envelope
-that is malformed, incomplete or of a newer schema version is refused on every
+that is malformed, such as one whose RNG capture for some rank its restore
+would refuse, incomplete or of a newer schema version is refused on every
 rank, with the flag or without. A checkpoint saved before per-rank state was
 recorded cannot show whether the topology changed, so under the flag it
-resumes as if it had.
+resumes as if it had. Every rank restores its own part of the train state and
+its loader's position, and the ranks agree that each restore succeeded, so a
+restore that fails on one rank stops every rank together.
 """
 
 from __future__ import annotations
@@ -3036,9 +3039,10 @@ class CheckpointManager:
                 patterns of their modules (see ``__init__``), with another ``plugins``
                 list (see ``plugins_expected``), or with another global batch than
                 ``global_batch_expected`` gives; or, on an exact resume, its per-rank state
-                is malformed, incomplete or of a newer schema version, or does not fit this
-                run's topology and ``checkpoint.ignore_rank_state_mismatch`` is off (see
-                ``exact_resume``), before any rank restores loader or RNG state.
+                is malformed, as an RNG capture its rank's restore would refuse, incomplete
+                or of a newer schema version, or does not fit this run's topology and
+                ``checkpoint.ignore_rank_state_mismatch`` is off (see ``exact_resume``),
+                before any rank restores loader or RNG state.
                 Also, for a load that reads DCP shards, before any is read: the checkpoint
                 was saved under pipeline parallelism and this run has none, or another
                 pipeline degree (see ``pp_size`` in ``__init__``). Each message names both
@@ -3087,7 +3091,11 @@ class CheckpointManager:
         read that fails on one stage, which DCP reports to that stage's ranks alone, raises on
         every rank at once. A load of the model without optimizer state, of a model whose
         modules derive buffers from the other state, reads the DCP index for them under one
-        more such all-reduce (see ``_agreed_dcp_keys``).
+        more such all-reduce (see ``_agreed_dcp_keys``). A load that restores a train state
+        ends with one more: each rank restores its step, scheduler and RNG streams, and the
+        ranks agree that every rank's restore succeeded, so one that fails on a single rank,
+        as on a CUDA RNG state that rank's torch refuses, raises on every rank (see
+        ``agree``), and no rank goes on to wait for it in a later collective.
         """
         self._restored_optimizer = False
         self._resumed_step = None
@@ -3370,12 +3378,19 @@ class CheckpointManager:
             self._pending_dataloader_missing = not held_position
             if dataloader is not None:
                 self.apply_dataloader_state(dataloader)
-            step, tokens_seen, extra = restore_train_state(
-                train_state,
-                scheduler=scheduler,
-                dataloader=dataloader,
-                lr_multipliers=self._lr_multipliers,
+            restored: list[tuple[int, int, dict[str, Any]]] = []
+            restore_error = _attempt(
+                lambda: restored.append(
+                    restore_train_state(
+                        train_state,
+                        scheduler=scheduler,
+                        dataloader=dataloader,
+                        lr_multipliers=self._lr_multipliers,
+                    )
+                )
             )
+            self.agree(restore_error, "Restoring the train state")
+            step, tokens_seen, extra = restored[0]
             if scheduler is not None and "scheduler" in train_state and taken_scheduled:
                 _rate_taken_groups(self.optimizer, scheduler, taken_scheduled)
             if exact_resume:
@@ -3987,6 +4002,13 @@ class CheckpointManager:
         position that ``checkpoint.allow_data_restart`` lets restart, a rank whose
         check refused logs why as a warning in its own log, then raises that
         failure, as a rank whose check passed does.
+
+        Once every rank goes on to apply the position, the ranks agree that each one's
+        ``load_state_dict`` succeeded (see ``agree``), so a load that fails on one rank
+        alone, unexpectedly or as a loader that does not check positions refuses one,
+        raises on every rank: that rank's own error, and a ``RuntimeError`` naming it on the
+        others. A warm start's ``DataPositionError`` from a loader that does not check
+        positions still starts that rank's data at its first sample, with a warning.
         """
         missing, self._pending_dataloader_missing = self._pending_dataloader_missing, False
         if self._pending_dataloader_state is None:
@@ -4020,17 +4042,17 @@ class CheckpointManager:
                     f"data starts at its first sample (checkpoint.allow_data_restart=true)"
                 )
                 return
-            try:
-                dataloader.load_state_dict(state)
-            except DataPositionError as e:
-                if not warm_start:
-                    raise
+            error = _attempt(dataloader.load_state_dict, state)
+            restarted = warm_start and isinstance(error, DataPositionError)
+            if restarted:
                 logger.warning(
                     f"The warm start's data position does not carry over to this run, so the "
-                    f"data starts at its first sample: {e}"
+                    f"data starts at its first sample: {error}"
                 )
-                return
-            logger.info("Applied stashed dataloader state")
+                error = None
+            self.agree(error, "Restoring the data position")
+            if not restarted:
+                logger.info("Applied stashed dataloader state")
             return
         refusals, world = self._position_refusals(
             dataloader, state, refusal_raises=not (warm_start or restart)
@@ -4058,7 +4080,7 @@ class CheckpointManager:
             if mine is not None:
                 raise DataPositionError(mine)
             raise DataPositionError(f"The saved data position cannot be resumed{where}: {reason}")
-        dataloader.load_state_dict(state)
+        self.agree(_attempt(dataloader.load_state_dict, state), "Restoring the data position")
         logger.info("Applied stashed dataloader state")
 
     def _position_refusals(

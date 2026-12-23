@@ -23,8 +23,10 @@ with their documented limitation that they restore rank 0's copy everywhere.
 
 An envelope is first checked on the topology that saved it: one that is
 malformed, incomplete or of a newer schema version is refused with a plain
-``ValueError`` on any topology. A sound envelope saved on another world size or
-data-parallel layout is refused with ``RankStateMismatchError``. Its RNG
+``ValueError`` on any topology. Malformed includes an RNG capture that its
+restore would refuse, on any rank: each rank's streams are set on throwaway
+generators first, so no live stream changes. A sound envelope saved on another
+world size or data-parallel layout is refused with ``RankStateMismatchError``. Its RNG
 captures cannot follow the change, but the data position a
 ``StatefulDataLoader`` saves with a ``DistributedSampler`` is the same on every
 rank, and a stream's, which counts one data-parallel rank's part of the stream,
@@ -192,6 +194,98 @@ def build_per_rank_envelope(
     }
 
 
+class _ThrowawayGenerators:
+    """One generator of each kind ``set_rng_state`` restores, to set a saved capture on.
+
+    A capture that one of them refuses is one its live counterpart would refuse, since each is
+    of the same kind: ``random.Random`` for the ``random`` module, a legacy
+    ``numpy.random.RandomState`` for ``numpy.random``, and a CPU ``torch.Generator`` for
+    torch's default one. Setting a capture on them changes no live stream.
+    """
+
+    def __init__(self) -> None:
+        self.python = random.Random()
+        self.numpy = np.random.RandomState()
+        self.torch_cpu = torch.Generator()
+
+
+def _is_byte_tensor(value: Any) -> bool:
+    """Whether ``value`` is a contiguous CPU tensor of bytes, the form an RNG state takes."""
+    return (
+        isinstance(value, torch.Tensor)
+        and value.dtype == torch.uint8
+        and value.device.type == "cpu"
+        and value.layout == torch.strided
+        and value.is_contiguous()
+    )
+
+
+def _rng_problem(rng: Mapping[str, Any], scratch: _ThrowawayGenerators) -> str | None:
+    """Why ``set_rng_state`` would refuse ``rng``, a complete capture, or None if it would not.
+
+    Each CPU stream is set on ``scratch``'s generator of its kind. A ``"torch_cuda"`` capture is
+    restored only where CUDA is available, which this check does not assume, so it must be a
+    contiguous CPU tensor of bytes, as ``torch.cuda.get_rng_state`` returns; ``_check_rng_values``
+    also compares its size across ranks.
+    """
+    setters = (
+        ("python", scratch.python.setstate),
+        ("numpy", scratch.numpy.set_state),
+        ("torch_cpu", scratch.torch_cpu.set_state),
+    )
+    for stream, setter in setters:
+        try:
+            setter(rng[stream])
+        except Exception as e:
+            return f"its {stream!r} stream ({type(e).__name__}: {e})"
+    cuda = rng.get("torch_cuda")
+    if "torch_cuda" in rng and not _is_byte_tensor(cuda):
+        kind = (
+            f"a {cuda.dtype} tensor on {cuda.device}"
+            if isinstance(cuda, torch.Tensor)
+            else f"a {type(cuda).__name__}"
+        )
+        return (
+            f"its 'torch_cuda' stream, {kind}, where torch.cuda.get_rng_state() captures a "
+            f"contiguous CPU tensor of bytes"
+        )
+    return None
+
+
+def _check_rng_values(ranks: Mapping[int, Any], world_size: int) -> None:
+    """Refuse an envelope with an RNG capture that ``set_rng_state`` would refuse on its rank.
+
+    ``ranks`` holds a complete capture for every rank ``0..world_size - 1`` (see
+    ``_check_envelope``). Every capture is checked, also those of ranks that a resume on
+    another topology never restores, so every rank reaches the same verdict from the
+    broadcast envelope alone, with no collective.
+
+    Raises:
+        ValueError: A rank's capture has a stream its restore refuses, or the ``torch_cuda``
+            captures differ in size across ranks.
+    """
+    scratch = _ThrowawayGenerators()
+    for r in range(world_size):
+        problem = _rng_problem(ranks[r]["rng"], scratch)
+        if problem is not None:
+            raise ValueError(
+                f"per-rank state envelope entry for rank {r} has an RNG capture that cannot be "
+                f"restored: {problem}"
+            )
+    sizes = {
+        r: ranks[r]["rng"]["torch_cuda"].numel()
+        for r in range(world_size)
+        if "torch_cuda" in ranks[r]["rng"]
+    }
+    odd = [r for r, size in sizes.items() if size != sizes[0]]
+    if odd:
+        raise ValueError(
+            f"per-rank state envelope 'torch_cuda' captures differ in size across ranks: those "
+            f"of ranks {_ranks_text(odd)} do not hold rank 0's {sizes[0]} bytes. Every rank "
+            f"captures the same CUDA RNG state layout"
+        )
+
+
 def _first_missing(present: Container[Any], world_size: int) -> list[int]:
     """The first ranks of ``0..world_size - 1`` that ``present`` lacks, up to nine.
 
@@ -215,7 +309,11 @@ def _check_envelope(
 
     The envelope is checked first on the topology that saved it, its own
     ``world_size``: a malformed, incomplete or unreadable envelope, or one of a
-    newer schema version, raises ``ValueError`` on any topology. Only a sound
+    newer schema version, raises ``ValueError`` on any topology. Malformed
+    includes a rank whose RNG capture ``set_rng_state`` would refuse, which
+    setting each rank's capture on throwaway generators finds (see
+    ``_check_rng_values``), so no rank restores a stream before every rank's
+    capture is known to restore. Only a sound
     envelope is then compared with this run's world size and data-parallel
     layout, and a change raises ``RankStateMismatchError``. Inspects the whole
     envelope before any rank selects its entry, and reads only inputs every rank
@@ -276,6 +374,7 @@ def _check_envelope(
             f"per-rank state envelope 'rng' captures differ across ranks: {'; '.join(gaps)}. "
             f"Every rank must capture the same RNG streams"
         )
+    _check_rng_values(ranks, saved_world)
     without_loader = [r for r in range(saved_world) if "dataloader" not in ranks[r]]
     if without_loader and len(without_loader) < saved_world:
         raise ValueError(
@@ -333,8 +432,9 @@ def select_rank_state(
     """Return ``rank``'s own payload from a per-rank envelope, or refuse.
 
     Refuses with ``ValueError`` rather than guessing when the envelope is
-    malformed or incomplete, or written by a newer schema version, on any
-    topology, and with ``RankStateMismatchError`` when an envelope sound on the
+    malformed, such as a rank's RNG capture that its restore would refuse, or
+    incomplete, or written by a newer schema version, on any topology, and with
+    ``RankStateMismatchError`` when an envelope sound on the
     topology that saved it was saved under a different world size or
     data-parallel layout: a loader/RNG payload restored onto the wrong rank or
     data partition silently changes the data order and random streams of the

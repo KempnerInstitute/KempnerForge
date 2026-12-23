@@ -277,7 +277,8 @@ the mismatch, what was kept and what was dropped:
 | RNG streams | restart from the run's seeds |
 
 The flag covers a changed topology of sound per-rank state, nothing
-else. Per-rank state that is malformed, incomplete or of a newer schema
+else. Per-rank state that is malformed, such as an RNG capture that its
+rank's restore would refuse, incomplete or of a newer schema
 version than the code reads cannot be restored on any topology, so
 every rank refuses it with the flag or without, before any rank
 restores loader or RNG state. The error names the checkpoint, what is

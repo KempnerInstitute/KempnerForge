@@ -3,8 +3,9 @@
 Four simulated ranks with distinct loader cursors, prefetch depths, and RNG
 streams prove that each rank saves and restores its own payload. Legacy
 checkpoints, topology mismatches, and mid-save interruption cover the
-compatibility and durability surface. Uses the mocked-DCP manager patterns
-from test_checkpoint.py.
+compatibility and durability surface. An RNG capture that its rank's restore
+would refuse, on any rank, is refused on every rank as malformed state. Uses
+the mocked-DCP manager patterns from test_checkpoint.py.
 
 The layout fixtures ``DP4``, ``DP2_TP2`` and ``PP2_DP2`` are hand-enumerated
 global rank -> ``(dp_rank, dp_size)`` maps for a 4-rank job under
@@ -437,6 +438,12 @@ def _defective_envelope(defect: str) -> dict:
         ranks[3]["dataloader"] = None
     elif defect == "str_rank_keys":
         ranks = {str(r): p for r, p in payloads.items()}
+    elif defect == "rng_python_none":
+        ranks[1]["rng"]["python"] = None
+    elif defect == "rng_numpy_not_a_state":
+        ranks[2]["rng"]["numpy"] = "state"
+    elif defect == "rng_torch_cpu_wrong_size":
+        ranks[3]["rng"]["torch_cpu"] = torch.zeros(5, dtype=torch.uint8)
     else:
         raise AssertionError(defect)
     return {"version": PER_RANK_VERSION, "world_size": WORLD, "data_parallel": None, "ranks": ranks}
@@ -454,18 +461,23 @@ _ENVELOPE_DEFECTS = [
     "dataloader_on_some_ranks",
     "dataloader_not_dict",
     "str_rank_keys",
+    "rng_python_none",
+    "rng_numpy_not_a_state",
+    "rng_torch_cpu_wrong_size",
 ]
 
 
 def _corrupt_saved_entry(tmp_path, step: int, defect: str) -> None:
-    """Rewrite a saved checkpoint's envelope: rank 2's entry missing or empty, or the
-    envelope's version one newer than this code reads."""
+    """Rewrite a saved checkpoint's envelope: rank 2's entry missing or empty, its Python RNG
+    state None, or the envelope's version one newer than this code reads."""
     path = Path(tmp_path) / f"step_{step}" / "train_state.pt"
     raw = torch.load(path, weights_only=False)
     if defect == "missing_entry":
         del raw[PER_RANK_KEY]["ranks"][2]
     elif defect == "empty_entry":
         raw[PER_RANK_KEY]["ranks"][2] = {}
+    elif defect == "bad_rng":
+        raw[PER_RANK_KEY]["ranks"][2]["rng"]["python"] = None
     elif defect == "newer_version":
         raw[PER_RANK_KEY]["version"] = PER_RANK_VERSION + 1
     else:
@@ -476,6 +488,7 @@ def _corrupt_saved_entry(tmp_path, step: int, defect: str) -> None:
 _UNSOUND = [
     ("missing_entry", r"no payload for ranks \[2\] of world_size=4"),
     ("empty_entry", r"entry for rank 2 lacks a complete 'rng' capture"),
+    ("bad_rng", r"entry for rank 2 has an RNG capture that cannot be restored: its 'python'"),
     ("newer_version", r"version 2 is newer than this code reads"),
 ]
 
@@ -527,6 +540,57 @@ class TestEnvelopeValidatedBeforeSelection:
                 select_rank_state(env, rank=r, world_size=WORLD)
             reasons.append(str(exc.value))
         assert len(set(reasons)) == 1, f"ranks disagree: {reasons}"
+
+    @pytest.mark.parametrize(
+        ("rank", "capture", "reason"),
+        [
+            (
+                1,
+                torch.zeros(16, dtype=torch.float32),
+                r"entry for rank 1 has an RNG capture that cannot be restored: its 'torch_cuda' "
+                r"stream, a torch.float32 tensor on cpu, where torch.cuda.get_rng_state\(\) "
+                r"captures a contiguous CPU tensor of bytes",
+            ),
+            (
+                1,
+                [0] * 16,
+                r"entry for rank 1 has an RNG capture that cannot be restored: its 'torch_cuda' "
+                r"stream, a list, where",
+            ),
+            (
+                2,
+                torch.zeros(15, dtype=torch.uint8),
+                r"'torch_cuda' captures differ in size across ranks: those of ranks \[2\] do not "
+                r"hold rank 0's 16 bytes",
+            ),
+        ],
+        ids=["not_bytes", "not_a_tensor", "another_size"],
+    )
+    def test_a_torch_cuda_capture_its_restore_would_refuse_is_refused_on_every_rank(
+        self, rank, capture, reason
+    ):
+        """A CUDA capture restores only where CUDA is available, so it is checked by its form:
+        a CPU tensor of bytes, of the size every other rank's holds. Every rank refuses the
+        envelope, without CUDA too, with one reason."""
+        env = self._cuda_envelope(without_cuda=[])
+        env["ranks"][rank]["rng"]["torch_cuda"] = capture
+        reasons = []
+        for r in range(WORLD):
+            with pytest.raises(ValueError, match=reason) as exc:
+                select_rank_state(env, rank=r, world_size=WORLD)
+            reasons.append(str(exc.value))
+        assert len(set(reasons)) == 1, f"ranks disagree: {reasons}"
+
+    def test_the_check_of_every_ranks_rng_capture_changes_no_live_stream(self):
+        """Each capture is set on throwaway generators, so checking an envelope, whose last
+        rank's capture its restore would refuse, leaves this process's streams as they were."""
+        env = _defective_envelope("rng_torch_cpu_wrong_size")
+        _seed_all(555)
+        untouched = _draw()
+        _seed_all(555)
+        with pytest.raises(ValueError, match=r"entry for rank 3 has an RNG capture"):
+            select_rank_state(env, rank=0, world_size=WORLD)
+        assert _draw() == untouched
 
     @pytest.mark.parametrize(
         ("defect", "reason"),

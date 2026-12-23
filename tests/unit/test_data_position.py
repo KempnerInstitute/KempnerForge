@@ -12,7 +12,11 @@ changed-topology tests auto-resume each rank's per-rank state, as the training e
 does, with and without ``checkpoint.ignore_rank_state_mismatch``. The gather tests make
 the gather of every rank's check of the position fail, as on a rank that waited in it
 past the group's timeout: a rank keeps the error its own check would raise, and logs why
-its check refused where a refusal would only restart the data.
+its check refused where a refusal would only restart the data. The RNG tests save on 2 and
+4 gloo ranks with rank 1's Python RNG state then set to None: every rank refuses it, on the
+ranks that saved it and on another world size with the flag. The restore tests make rank
+1's restore of its loader or its RNG streams fail after every check has passed, and every
+rank raises.
 """
 
 from __future__ import annotations
@@ -1003,10 +1007,12 @@ _UNSOUND_ENVELOPES = {
 
 
 def _unsound_copy(root: str, tmp_path: Path, defect: str) -> str:
-    """Copy the 4-rank single-dataset checkpoint into ``tmp_path`` with ``defect`` in its envelope.
+    """Copy the single-dataset checkpoint under ``root`` into ``tmp_path`` with ``defect`` in its
+    envelope.
 
-    Rank 2's entry is removed, rank 1's loader state is not a dict, or the envelope claims
-    a newer schema version. Returns the copy's kind, its directory under ``tmp_path``.
+    Rank 2's entry is removed, rank 1's loader state is not a dict, rank 1's Python RNG state
+    is None (``bad_rng``), or the envelope claims a newer schema version. Returns the copy's
+    kind, its directory under ``tmp_path``.
     """
     kind = f"single_{defect}"
     shutil.copytree(Path(root) / "single", tmp_path / kind, symlinks=True)
@@ -1017,6 +1023,8 @@ def _unsound_copy(root: str, tmp_path: Path, defect: str) -> str:
         del envelope["ranks"][2]
     elif defect == "wrong_field":
         envelope["ranks"][1]["dataloader"] = None
+    elif defect == "bad_rng":
+        envelope["ranks"][1]["rng"]["python"] = None
     else:
         envelope["version"] = PER_RANK_VERSION + 1
     torch.save(raw, path)
@@ -1050,6 +1058,118 @@ def test_an_unsound_envelope_is_refused_on_every_rank_with_the_flag(
     for rank, report in enumerate(resumed):
         assert report["loaded_from"] == [], f"rank {rank} loaded a data position"
         assert report["draw"] == report["fresh"], f"rank {rank} restored a saved RNG stream"
+
+
+@pytest.fixture(scope="module")
+def two_rank_checkpoints(tmp_path_factory) -> tuple[str, list[dict]]:
+    """A single-dataset and a mixture checkpoint saved by a 2-rank gloo job, and its reports."""
+    root = tmp_path_factory.mktemp("two_ranks")
+    out = str(root / "saved.json")
+    spawn(_save_both_kinds, 2, str(root), out)
+    return str(root), json.loads(Path(out).read_text())
+
+
+BAD_RNG = (
+    "per-rank state envelope entry for rank 1 has an RNG capture that cannot be restored: its "
+    "'python' stream (TypeError: "
+)
+
+
+@pytest.mark.parametrize(
+    ("saved", "world", "lenient"),
+    [(2, 2, False), (2, 4, True), (4, 4, False), (4, 2, True)],
+    ids=["2_ranks_as_saved", "2_to_4_with_the_flag", "4_ranks_as_saved", "4_to_2_with_the_flag"],
+)
+def test_an_rng_capture_rank_1_cannot_restore_is_refused_on_every_rank(
+    two_rank_checkpoints, four_rank_checkpoints, tmp_path, saved, world, lenient
+):
+    """Rank 1's saved Python RNG state is None, which ``random.setstate`` refuses.
+
+    Auto-resumed on the ranks that saved it, rank 1 alone would fail as it restored its
+    streams, while the others went on to their next collective; on another world size with
+    ``ignore_rank_state_mismatch``, the capture would be dropped unseen. Either way every rank
+    refuses the envelope together, as malformed per-rank state, with one message that names
+    the checkpoint, rank 1's capture and the warm start, before any rank loads a data position
+    or restores a random stream.
+    """
+    root = (two_rank_checkpoints if saved == 2 else four_rank_checkpoints)[0]
+    kind = _unsound_copy(root, tmp_path, "bad_rng")
+    resumed = _resume_job(str(tmp_path), world, kind, lenient=lenient, direct=True)
+    errors = {report["error"] for report in resumed}
+    assert len(errors) == 1, f"the ranks did not refuse alike: {errors}"
+    error = errors.pop()
+    assert error is not None, "the ranks resumed past rank 1's RNG capture"
+    ckpt = (tmp_path / kind / "step_1").resolve()
+    assert error.startswith(f"ValueError: Cannot resume {ckpt}: its per-rank"), error
+    assert BAD_RNG in error, error
+    assert "with the flag or without" in error, error
+    assert f"checkpoint.load_path={str(ckpt)!r}, with checkpoint.resume_path unset" in error
+    for rank, report in enumerate(resumed):
+        assert report["loaded_from"] == [], f"rank {rank} loaded a data position"
+        assert report["draw"] == report["fresh"], f"rank {rank} restored a saved RNG stream"
+
+
+class _FailingLoad(_Recording):
+    """A ``_Recording`` loader whose ``load_state_dict`` fails, as on data files moved away."""
+
+    def load_state_dict(self, state: dict) -> None:
+        raise RuntimeError("rank 1 could not reopen its data files")
+
+
+def _fail_to_set_rng(state: dict) -> None:
+    raise RuntimeError("rank 1 could not set its RNG streams")
+
+
+def _resume_failing_on_rank_1(
+    rank: int, world: int, port: int, root: str, out: str, where: str
+) -> None:
+    """One rank of a gloo job that auto-resumes the single-dataset checkpoint on the ranks that
+    saved it, while rank 1's restore of its loader's position (``where`` is ``loader``) or of
+    its RNG streams (``rng``) fails, after every check has passed. Every rank catches what the
+    load raised, and rank 0 writes each rank's error, None where the load returned."""
+    import kempnerforge.checkpoint.state as state_module
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=60)):
+        manager = _manager(root, "single", rank, world)
+        loader = _kind_loader("single", world, rank)
+        if rank == 1 and where == "loader":
+            loader = _loader(_Indices(4_096), world, rank, 4, cls=_FailingLoad)
+        if rank == 1 and where == "rng":
+            state_module.set_rng_state = _fail_to_set_rng
+        error = None
+        try:
+            manager.load(exact_resume=True, dataloader=loader)
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+        gathered: list = [None] * world
+        dist.all_gather_object(gathered, error)
+        if rank == 0:
+            Path(out).write_text(json.dumps(gathered))
+
+
+@pytest.mark.parametrize(
+    ("where", "what", "own"),
+    [
+        ("loader", "Restoring the data position", "rank 1 could not reopen its data files"),
+        ("rng", "Restoring the train state", "rank 1 could not set its RNG streams"),
+    ],
+    ids=["loader", "rng"],
+)
+def test_a_restore_that_fails_on_one_rank_raises_on_every_rank(
+    two_rank_checkpoints, tmp_path, where, what, own
+):
+    """Rank 1's restore fails once every check has passed, so no check could foresee it.
+
+    The ranks agree on the restore: rank 1 raises its own error, and rank 0 raises one that
+    names rank 1, rather than going on to its next collective, where it would wait for rank
+    1 until the process group's timeout.
+    """
+    root, _ = two_rank_checkpoints
+    out = str(tmp_path / "errors.json")
+    spawn(_resume_failing_on_rank_1, 2, root, out, where)
+    errors = json.loads(Path(out).read_text())
+    assert errors[1] == f"RuntimeError: {own}", errors
+    assert errors[0] == f"RuntimeError: {what} failed on ranks [1]", errors
 
 
 _POSITIONS_THAT_DO_NOT_CARRY_OVER = {
