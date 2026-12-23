@@ -495,6 +495,16 @@ class MixtureSampler(Sampler[int]):
             state["epoch_weights"] = [[pos, list(probs)] for pos, probs in self._epoch_weights]
         return state
 
+    @property
+    def probabilities(self) -> list[float]:
+        """The sampling probabilities the next pass draws with, one per sub-dataset.
+
+        The weights the sampler was built with or ``update_weights`` set last, normalized and
+        flattened by their temperature. A pass inside an epoch whose record holds other ones
+        draws the rest of the epoch with these (see ``state_dict``'s ``epoch_weights``).
+        """
+        return list(self._probs)
+
     def update_weights(self, weights: list[float], temperature: float = 1.0) -> None:
         """Update sampling weights for phase transitions.
 

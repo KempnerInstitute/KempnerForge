@@ -1296,9 +1296,9 @@
             "closed"
           ],
           "methods": [
-            "open_run(config, step, tokens_seen, checkpoint, exact) (the line that opens the run's part: start, or resume with the checkpoint and whether it was an exact resume; the step, tokens_seen and position the run starts from, the data sources, dataset class, sample count, sampler, seed and seq_len, the global batch and the layout that makes it; raises OSError)",
-            "write_step(step, tokens_seen, nan_skipped) (the step's line: before is where the previous line left the data, after the loader's position; epoch_ends when the step runs into the next epoch; nan_skipped for a step skipped for a NaN/Inf loss)",
-            "rollback(at_step, step, tokens_seen, checkpoint) (the line of a NaN rollback, at the position the checkpoint restored)",
+            "open_run(config, step, tokens_seen, checkpoint, exact) (the line that opens the run's part: start, or resume with the checkpoint and whether it was an exact resume; the step, tokens_seen and position the run starts from, the data sources, dataset class, sample count, sampler, seed and seq_len, the global batch and the layout that makes it, and for a mixture the probabilities its next pass draws with (weights) and the epoch's epoch_weights record the loader holds, a resume's restored one; raises OSError)",
+            "write_step(step, tokens_seen, nan_skipped) (the step's line: before is where the previous line left the data, after the loader's position; epoch_ends when the step runs into the next epoch; epoch_weights, for a mixture, when the sampler's record for the epoch of the after position differs from the last one written, as at the epoch's first pass, a data phase that reweights it, or a new epoch; nan_skipped for a step skipped for a NaN/Inf loss)",
+            "rollback(at_step, step, tokens_seen, checkpoint) (the line of a NaN rollback, at the position the checkpoint restored, with a mixture's weights and epoch_weights as an opening line gives them)",
             "close() (idempotent)"
           ]
         }
@@ -1310,7 +1310,9 @@
         "_sources(config) -> dict (the [data] source settings that differ from their defaults, a mixture as one table per source, a [video] run's dataset settings)",
         "_identity(config, loader) -> dict (data, global_batch and layout of the opening line)",
         "_epoch_ends(loader, before, after) -> list[int] (StatefulDataLoader.epoch_end from where the step started, then whole epochs)",
-        "_open_for_append(path) -> IO (line-buffered append, creating the directory; ends a last line a kill cut short first)"
+        "_open_for_append(path) -> IO (line-buffered append, creating the directory; ends a last line a kill cut short first)",
+        "_epoch_weights(state) -> (epoch, record) | None (a mixture sampler state's epoch and its epoch_weights record; None for another sampler or before the epoch's first pass)",
+        "_mixture_weights(loader, state) -> dict (for a MixtureSampler, weights, the probabilities its next pass draws with, and epoch_weights when the sampler holds a record; empty for another sampler)"
       ],
       "globals": [
         "BATCH_RECORD_FILE"
@@ -1526,6 +1528,7 @@
             "set_epoch(epoch)",
             "set_position(position)",
             "samples_after(position)",
+            "probabilities (property: the sampling probabilities the next pass draws with, after the temperature; the batch record writes them)",
             "update_weights(weights, temperature)",
             "check_weights(weights)",
             "__iter__()",
@@ -3243,12 +3246,13 @@
           "TestTheSetting(3)",
           "TestARunRecordsEachStep(3)",
           "TestAResumeAppendsItsLine(3)",
+          "TestAMixturesWeights(3)",
           "TestAcrossDataParallelSizes(1)",
           "TestRefusals(3)",
           "TestNanStepsAndRollbacks(1)",
           "TestTheRecordsEdges(4)"
         ],
-        "count": 18
+        "count": 21
       },
       "tests/unit/test_compare_checkpoints.py": {
         "classes": [

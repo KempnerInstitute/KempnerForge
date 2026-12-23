@@ -12,10 +12,18 @@ NaN or Inf loss or gradient norm, which took its batches all the same, is marked
 ``nan_skipped``.
 
 The data order is deterministic: an epoch's global order follows from the sampler's seed, the
-epoch and the dataset, and for a mixture from its weights, never from the data-parallel size,
-so positions name samples. The samples of a step that stays in one epoch are positions
-``before`` to ``after`` of that epoch's order, which a ``DistributedSampler`` of one replica
-over a dataset of the recorded length, seed and epoch yields in full.
+epoch and the dataset, and for a mixture from the weights it drew the epoch with, never from
+the data-parallel size, so positions name samples. The samples of a step that stays in one
+epoch are positions ``before`` to ``after`` of that epoch's order, which a
+``DistributedSampler`` of one replica over a dataset of the recorded length, seed and epoch
+yields in full. A mixture's weights change where a data phase starts, so the record writes
+them as the ``MixtureSampler`` keeps them: each run's first line and each rollback line give
+the probabilities its next pass draws with (``weights``) and the epoch's record so far, the
+one a resume restored (``epoch_weights``, pairs of a position and the probabilities the epoch
+draws with from it), and a step's line gives ``epoch_weights`` whenever the record of the epoch
+its ``after`` position is in changed in the step: at the epoch's first pass, at a data phase
+that reweights the mixture, and in a new epoch. Positions of a mixture name samples of the
+order those weights give.
 
 Every run appends to the file. Its first line opens the run's part of the record: ``start`` for
 a run that loaded no checkpoint and ``resume`` for one that did, with the step, token count and
@@ -41,6 +49,7 @@ from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.data import DataConfig
 from kempnerforge.config.job import JobConfig
 from kempnerforge.data.dataloader import StatefulDataLoader
+from kempnerforge.data.sampler import MixtureSampler
 from kempnerforge.metrics.logger import get_logger
 from kempnerforge.training.data_pipeline import DataPipeline
 
@@ -128,11 +137,32 @@ def _sources(config: JobConfig) -> dict[str, Any]:
     return sources
 
 
-def _position(loader: Any) -> dict[str, int]:
-    """A ``StatefulDataLoader``'s position as a checkpoint saves it: the epoch, and the samples
-    of its global order consumed in it."""
-    state = loader.state_dict()
+def _position(state: dict[str, Any]) -> dict[str, int]:
+    """The position a ``StatefulDataLoader`` state records, as a checkpoint saves it: the epoch,
+    and the samples of its global order consumed in it."""
     return {"epoch": state["epoch"], "position": state["global_position"]}
+
+
+def _epoch_weights(state: dict[str, Any]) -> tuple[Any, list[Any]] | None:
+    """The epoch a loader state's mixture sampler is in and its record of the weights it draws
+    that epoch with (``epoch_weights``); None when the state holds none, as another sampler's,
+    or a mixture's before the epoch's first pass, does."""
+    sampler = state.get("sampler")
+    record = sampler.get("epoch_weights") if isinstance(sampler, dict) else None
+    return None if record is None else (sampler.get("epoch"), record)
+
+
+def _mixture_weights(loader: StatefulDataLoader, state: dict[str, Any]) -> dict[str, Any]:
+    """For a mixture, the weights that order its epoch: ``weights``, the probabilities the next
+    pass draws with, and ``epoch_weights``, the epoch's record so far when the sampler holds
+    one. Empty for another sampler."""
+    if not isinstance(loader.sampler, MixtureSampler):
+        return {}
+    weights: dict[str, Any] = {"weights": loader.sampler.probabilities}
+    record = _epoch_weights(state)
+    if record is not None:
+        weights["epoch_weights"] = record[1]
+    return weights
 
 
 def _identity(config: JobConfig, loader: StatefulDataLoader) -> dict[str, Any]:
@@ -148,6 +178,7 @@ def _identity(config: JobConfig, loader: StatefulDataLoader) -> dict[str, Any]:
             "sampler": type(loader.sampler).__name__,
             "seed": state["sampler"].get("seed"),
             "seq_len": config.train.seq_len,
+            **_mixture_weights(loader, state),
         },
         "global_batch": dp_size * loader.batch_size * accum,
         "layout": {
@@ -192,8 +223,9 @@ class BatchRecord:
     ``write_step`` writes a step's line once the step has taken its batches: the position
     before the step is where the record's previous line left the data, and the position after
     it is the loader's when the line is written, so the loop calls it before any later batch is
-    taken. ``rollback`` writes the line of a rollback to an earlier checkpoint. The file is
-    line-buffered, so each line reaches it whole as it is written.
+    taken. On a mixture the line also gives the sampler's ``epoch_weights`` when they differ
+    from those the record last wrote. ``rollback`` writes the line of a rollback to an earlier
+    checkpoint. The file is line-buffered, so each line reaches it whole as it is written.
 
     Rank 0 alone writes, so a write that fails during training does not raise: the other ranks
     would wait in the next collective for a rank 0 that had stopped. It logs an error and ends
@@ -209,7 +241,9 @@ class BatchRecord:
     def __init__(self, path: Path, pipeline: DataPipeline) -> None:
         self.path = path
         self._pipeline = pipeline
-        self._position = _position(pipeline.dataloader)
+        state = pipeline.dataloader.state_dict()
+        self._position = _position(state)
+        self._weights = _epoch_weights(state)
         self._file: IO[str] | None = _open_for_append(path)
 
     @property
@@ -248,7 +282,8 @@ class BatchRecord:
         loader = self._loader()
         if loader is None:
             return
-        before, after = self._position, _position(loader)
+        state = loader.state_dict()
+        before, after = self._position, _position(state)
         line: dict[str, Any] = {
             "event": "step",
             "step": step,
@@ -258,20 +293,26 @@ class BatchRecord:
         }
         if after["epoch"] > before["epoch"]:
             line["epoch_ends"] = _epoch_ends(loader, before, after)
+        weights = _epoch_weights(state)
+        if weights is not None and weights != self._weights:
+            line["epoch_weights"] = weights[1]
         if nan_skipped:
             line["nan_skipped"] = True
         self._write(line)
         self._position = after
+        self._weights = weights or self._weights
 
     def rollback(self, at_step: int, step: int, tokens_seen: int, checkpoint: Path | None) -> None:
         """Write the line of a rollback, after step ``at_step``, to the checkpoint of ``step``.
 
-        The position is the loader's once the checkpoint has restored it.
+        The position, and on a mixture the weights, are the loader's once the checkpoint has
+        restored it and the data phase of ``step`` applies.
         """
         loader = self._loader()
         if loader is None:
             return
-        position = _position(loader)
+        state = loader.state_dict()
+        position = _position(state)
         self._write(
             {
                 "event": "rollback",
@@ -280,9 +321,11 @@ class BatchRecord:
                 "step": step,
                 "tokens_seen": tokens_seen,
                 "position": position,
+                **_mixture_weights(loader, state),
             }
         )
         self._position = position
+        self._weights = _epoch_weights(state)
 
     def close(self) -> None:
         """Close the file; idempotent."""

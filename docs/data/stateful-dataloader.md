@@ -244,7 +244,11 @@ record:
   differs from its default), the dataset class, the number of `samples`,
   the sampler and its `seed`, `train.seq_len`, and the `global_batch` in
   sequences with the `layout` that makes it, the data-parallel size,
-  `batch_size` and `grad_accum_steps`.
+  `batch_size` and `grad_accum_steps`. For a mixture it also gives the
+  `weights` its next pass draws with, one sampling probability per source
+  after the data phases active at the step it starts from, and the
+  `epoch_weights` the sampler holds for the epoch, which a resume
+  restored (below).
 
 Then one `step` line per step: the step count after it, `tokens_seen`, and
 the positions `before` and `after` it. A step that runs into the next epoch
@@ -253,7 +257,8 @@ ended, and a step skipped for a NaN or Inf loss or gradient norm, which
 took its batches all the same, has `"nan_skipped": true`. A rollback to an
 earlier checkpoint after NaN steps (`train.nan_max_rollbacks`) writes a
 `rollback` line with the step it happened `at_step`, the `checkpoint`, and
-the step and position it goes on from. A run killed after its last
+the step and position it goes on from, and for a mixture the same
+`weights` and `epoch_weights` as a first line. A run killed after its last
 checkpoint leaves lines past it, and the run that resumes from that
 checkpoint writes those steps again after its `resume` line, so the last
 line of a step is the one that stands. Each line is written and flushed
@@ -296,8 +301,19 @@ indices += order(epoch)[start : step["after"]["position"]]
 Which rank and micro-step took each one depends on the layout; the set does
 not. A `MixtureSampler` deals its order the same way, but the order also
 depends on the weights the epoch drew with, which change from the position
-at which a data phase starts; the checkpoint's sampler state records them
-as `epoch_weights` (see [Sampler](sampler.md)).
+at which a data phase starts (see [Sampler](sampler.md)). The record
+writes them as the sampler keeps them, `epoch_weights`: pairs of a
+position and the sampling probabilities the epoch draws with from there,
+the first from position 0. A step's line gives them whenever they changed
+in the step, at the epoch's first pass, at a data phase that reweights the
+mixture, and in a new epoch, for the epoch its `after` position is in;
+otherwise the last ones written for that epoch, on a step line or in the
+`data` of the line that opened the run or the rollback, hold. A
+`MixtureSampler` of one replica over the recorded sources, loaded with an
+epoch's `epoch_weights`, gives that epoch's order, and positions name its
+samples. Two records whose lines match, weights included, trained on the
+same samples; two mixture runs that differ only in their data phases
+differ in their weights from the first line on.
 
 Two runs that record the same positions at every step trained on the same
 samples, as long as they read the same data with the same seed, which the

@@ -4,8 +4,10 @@ The setting and its refusals; a real run's record, one line per step, whose posi
 contiguous, advance by the global batch and name the samples each step trained on; no file
 with the setting off; an auto-resume and a warm start, which append their line and continue
 the positions; a 2-rank and a 4-rank run of one global batch, and a resume from 2 ranks onto
-4, on gloo; a step skipped for a NaN loss and a rollback; and the loader's epoch end, the
-manager's loaded checkpoint, a line a kill cut short and a write that fails.
+4, on gloo; a step skipped for a NaN loss and a rollback; a mixture's weights, recorded where
+a data phase changes them and restored by a resume, which with the positions name the samples
+each step trained on; and the loader's epoch end, the manager's loaded checkpoint, a line a
+kill cut short and a write that fails.
 """
 
 from __future__ import annotations
@@ -27,13 +29,13 @@ import kempnerforge.training.batch_record as batch_record
 import kempnerforge.training.entry as entry
 from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.config.checkpoint import CheckpointConfig
-from kempnerforge.config.data import DataConfig
+from kempnerforge.config.data import DataConfig, DatasetSource, TrainingPhase
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import load_config
 from kempnerforge.config.model import ModelConfig
 from kempnerforge.config.training import TrainConfig
 from kempnerforge.data.dataloader import StatefulDataLoader
-from kempnerforge.data.sampler import DistributedSampler
+from kempnerforge.data.sampler import GLOBAL_ORDER, DistributedSampler, MixtureSampler
 from kempnerforge.training.batch_record import BATCH_RECORD_FILE, BatchRecord, read_batch_record
 from kempnerforge.training.data_pipeline import DataPipeline
 from kempnerforge.training.loop import run_training_loop, text_step
@@ -51,12 +53,13 @@ STREAMING_REFUSAL = (
 )
 
 
-def _shards(root: Path, samples: int) -> Path:
+def _shards(root: Path, samples: int, first: int = 0) -> Path:
     """A token shard of ``samples`` samples of ``SEQ + 1`` tokens that count up through the
-    vocabulary, so each of the first 256 samples starts with a token of its own."""
+    vocabulary, so each of the first 256 samples starts with a token of its own, which names it.
+    With ``first``, sample ``i`` starts as sample ``first + i`` of a shard without it does."""
     data = root / "data"
     data.mkdir(parents=True, exist_ok=True)
-    tokens = np.arange(samples * (SEQ + 1)) % MODEL.vocab_size
+    tokens = (np.arange(samples * (SEQ + 1)) + first * (SEQ + 1)) % MODEL.vocab_size
     np.save(data / "shard_0.npy", tokens.astype(np.uint16))
     return data
 
@@ -286,6 +289,132 @@ class TestAResumeAppendsItsLine:
         assert (lines[0]["step"], lines[0]["position"]) == (2, {"epoch": 0, "position": 12})
         assert lines[1]["before"] == lines[0]["position"]
         assert lines[1]["after"] == {"epoch": 0, "position": 18}
+
+
+B_FIRST = 100
+"""Rows of source ``b`` of a mixture name samples from ``B_FIRST`` on, those of ``a`` below 40."""
+
+
+def _mixture_config(
+    root: Path, ckpt: Path, max_steps: int, phases: list[tuple[int, dict[str, float]]]
+) -> JobConfig:
+    """A run on a mixture of two sources of 40 samples, ``a`` and ``b``, weighted 1 each and then
+    as each ``(start_step, weights)`` phase says, in batches of 2, saving every 2 steps."""
+    sources = [
+        DatasetSource(path=str(_shards(root / "a", 40)), weight=1.0, name="a"),
+        DatasetSource(path=str(_shards(root / "b", 40, first=B_FIRST)), weight=1.0, name="b"),
+    ]
+    data = DataConfig(
+        datasets=sources,
+        phases=[TrainingPhase(start_step=step, dataset_weights=w) for step, w in phases],
+        num_workers=0,
+        pin_memory=False,
+        batch_record=True,
+    )
+    train = TrainConfig(
+        batch_size=2,
+        seq_len=SEQ,
+        max_steps=max_steps,
+        compile_model=False,
+        compute_precision="fp32",
+    )
+    return JobConfig(
+        model=MODEL,
+        train=train,
+        data=data,
+        checkpoint=CheckpointConfig(dir=str(ckpt), interval=2),
+    )
+
+
+def _mixture_samples(start: dict, epoch_weights: list) -> list[int]:
+    """The samples, by the row names ``_train`` reads, of the mixture's epoch-0 global order that
+    ``epoch_weights`` give, as a reader rebuilds it from the record: a one-replica sampler over the
+    recorded sources, with the record loaded."""
+    sampler = MixtureSampler(
+        cumulative_sizes=[0, 40, 80],
+        weights=[1.0, 1.0],
+        num_replicas=1,
+        rank=0,
+        seed=start["data"]["seed"],
+    )
+    sampler.load_state_dict({"epoch": 0, "order": GLOBAL_ORDER, "epoch_weights": epoch_weights})
+    order = sampler._epoch_order().tolist()
+    return [index if index < 40 else B_FIRST + index - 40 for index in order]
+
+
+A_ONLY, B_ONLY = {"a": 1.0, "b": 0.0}, {"a": 0.0, "b": 1.0}
+
+
+class TestAMixturesWeights:
+    def test_the_weights_are_recorded_where_a_phase_changes_them_and_name_the_samples(
+        self, tmp_path, monkeypatch
+    ):
+        """A phase at step 0 draws source a alone, and one at step 2 source b alone. The first
+        line gives the weights the first pass draws with, step 1 the epoch's record from
+        position 0, and step 3 the record with b's weights from position 4, where step 2 left
+        the data. The order those weights give, read at each step's positions, is the rows the
+        steps trained on: a's samples, then b's."""
+        ckpt = tmp_path / "ckpt"
+        config = _mixture_config(tmp_path, ckpt, 4, [(0, A_ONLY), (2, B_ONLY)])
+        rows = _train(monkeypatch, config)
+        lines = read_batch_record(ckpt / BATCH_RECORD_FILE)
+        start, steps = lines[0], _steps(lines)
+        assert start["data"]["sampler"] == "MixtureSampler"
+        assert start["data"]["weights"] == [1.0, 0.0]
+        assert "epoch_weights" not in start["data"]
+        assert [line.get("epoch_weights") for line in steps] == [
+            [[0, [1.0, 0.0]]],
+            None,
+            [[0, [1.0, 0.0]], [4, [0.0, 1.0]]],
+            None,
+        ]
+        order = _mixture_samples(start, steps[2]["epoch_weights"])
+        assert rows == [i for line in steps for i in order[slice(*_span(line))]]
+        assert all(i < 40 for i in rows[:4]) and all(i >= B_FIRST for i in rows[4:])
+
+    def test_a_resume_records_the_weights_it_restored_and_goes_on_as_the_uninterrupted_run(
+        self, tmp_path, monkeypatch
+    ):
+        """Resumed at step 2, where the phase of b starts: the resume line gives the epoch's
+        record the checkpoint restored, a's weights from position 0, and b's weights for the
+        next pass, and the steps after it record and train what the uninterrupted run's do."""
+        phases = [(0, A_ONLY), (2, B_ONLY)]
+        whole = tmp_path / "whole"
+        rows = _train(monkeypatch, _mixture_config(tmp_path, whole, 4, phases))
+        ckpt = tmp_path / "ckpt"
+        _train(monkeypatch, _mixture_config(tmp_path, ckpt, 2, phases))
+        resumed_rows = _train(monkeypatch, _mixture_config(tmp_path, ckpt, 4, phases))
+        lines = read_batch_record(ckpt / BATCH_RECORD_FILE)
+        assert [line["event"] for line in lines] == [
+            "start",
+            "step",
+            "step",
+            "resume",
+            "step",
+            "step",
+        ]
+        resume = lines[3]
+        assert resume["exact"] is True
+        assert resume["data"]["weights"] == [0.0, 1.0]
+        assert resume["data"]["epoch_weights"] == [[0, [1.0, 0.0]]]
+        uninterrupted = _steps(read_batch_record(whole / BATCH_RECORD_FILE))
+        assert lines[4:] == uninterrupted[2:]
+        assert resumed_rows == rows[4:]
+
+    def test_mixtures_whose_phases_draw_other_sources_record_other_weights(
+        self, tmp_path, monkeypatch
+    ):
+        """Two runs alike but for a phase at step 0 that draws a alone in one and b alone in the
+        other train on other samples, and their records say so from the first line."""
+        lines = {}
+        for name, weights in (("a", A_ONLY), ("b", B_ONLY)):
+            ckpt = tmp_path / name
+            _train(monkeypatch, _mixture_config(tmp_path, ckpt, 1, [(0, weights)]))
+            lines[name] = read_batch_record(ckpt / BATCH_RECORD_FILE)
+        assert lines["a"][0]["data"]["weights"] == [1.0, 0.0]
+        assert lines["b"][0]["data"]["weights"] == [0.0, 1.0]
+        assert lines["a"][1]["epoch_weights"] == [[0, [1.0, 0.0]]]
+        assert lines["b"][1]["epoch_weights"] == [[0, [0.0, 1.0]]]
 
 
 def _span(line: dict) -> tuple[int, int]:

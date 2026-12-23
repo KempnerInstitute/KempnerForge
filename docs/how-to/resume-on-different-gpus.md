@@ -180,7 +180,8 @@ Two tools show whether a resumed run continued the training it left.
   `after` of the restored step's line and each step after it starts where
   the previous one ended. Two runs, such as the uninterrupted run and the
   resumed one, trained on the same samples where their step lines hold the
-  same positions, up to the end of the epoch (see
+  same positions, and for a mixture the same weights, which the record
+  writes where they change, up to the end of the epoch (see
   [What carries over](#what-carries-over)). A streamed dataset is
   refused, since its position names no sample.
 - **The state two checkpoints hold.**
