@@ -1,6 +1,8 @@
 """``data.batch_record``: rank 0's record of the data positions each training step consumed.
 
-The setting and its refusals; a real run's record, one line per step, whose positions are
+The setting and its refusals, and a record that opens but whose first line, or the agreement
+after it, fails, which closes the file and fails the run; a real run's record, one line per
+step, whose positions are
 contiguous, advance by the global batch and name the samples each step trained on; no file
 with the setting off; an auto-resume and a warm start, which append their line and continue
 the positions; a 2-rank and a 4-rank run of one global batch, and a resume from 2 ranks onto
@@ -10,13 +12,15 @@ a data phase changes them and restored by a resume, which with the positions nam
 each step trained on, also those of a step that runs past an epoch's end just after a phase
 reweights the mixture, whose line gives the weights that epoch ended with, and whose records
 differ, between runs whose phases differ, first where the differing weights draw; and the
-loader's epoch end, the manager's loaded checkpoint, a line a kill cut short and a write that
-fails.
+loader's epoch end, the manager's loaded checkpoint, a line a kill cut short, a write that
+fails, a record that has ended, a loader swapped for one that keeps no position, a pass that
+ends inside its epoch, and a video run's sources.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import logging
 from pathlib import Path
@@ -32,12 +36,16 @@ from torch.utils.data import DataLoader, TensorDataset
 import kempnerforge.training.batch_record as batch_record
 import kempnerforge.training.entry as entry
 from kempnerforge.checkpoint.manager import CheckpointManager
+from kempnerforge.config.adapter import AdapterConfig
 from kempnerforge.config.checkpoint import CheckpointConfig
 from kempnerforge.config.data import DataConfig, DatasetSource, TrainingPhase
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import load_config
 from kempnerforge.config.model import ModelConfig
 from kempnerforge.config.training import TrainConfig
+from kempnerforge.config.video import VideoConfig
+from kempnerforge.config.vision import VisionEncoderConfig
+from kempnerforge.config.vlm import VLMConfig
 from kempnerforge.data.dataloader import StatefulDataLoader
 from kempnerforge.data.sampler import GLOBAL_ORDER, DistributedSampler, MixtureSampler
 from kempnerforge.training.batch_record import BATCH_RECORD_FILE, BatchRecord, read_batch_record
@@ -575,6 +583,42 @@ class TestAcrossDataParallelSizes:
         assert grown[4]["before"] == resume["position"]
 
 
+class _OneRankManager:
+    """What ``open_batch_record`` reads of the checkpoint manager, on one rank of a fresh start.
+
+    The agreement keeps each error it is handed in ``agreed`` and raises ``failure``, as one
+    that timed out does, or else the error it was handed, as one rank's agreement does.
+    """
+
+    loaded_checkpoint = None
+    resumed_step = None
+    resumed_from = None
+
+    def __init__(self, failure: BaseException | None = None) -> None:
+        self.failure = failure
+        self.agreed: list[BaseException | None] = []
+
+    def agree(self, error: BaseException | None, what: str = "Checkpoint save") -> None:
+        self.agreed.append(error)
+        if self.failure is not None:
+            raise self.failure
+        if error is not None:
+            raise error
+
+
+def _closed_records(monkeypatch) -> list[BatchRecord]:
+    """The records that ``BatchRecord.close`` closes from now on, in order."""
+    closed: list[BatchRecord] = []
+    close = BatchRecord.close
+
+    def recorded(self: BatchRecord) -> None:
+        close(self)
+        closed.append(self)
+
+    monkeypatch.setattr(BatchRecord, "close", recorded)
+    return closed
+
+
 class TestRefusals:
     def test_a_run_without_a_loader_is_refused_before_its_first_step(self):
         config = make_config()
@@ -603,6 +647,44 @@ class TestRefusals:
         with pytest.raises(OSError):
             run_training_loop(session)
         assert session.checkpointer.saves == []
+
+    @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs Linux's /dev/full")
+    def test_a_first_line_rank_zero_cannot_write_closes_the_file_and_fails_the_run(
+        self, tmp_path, monkeypatch
+    ):
+        """The record opens on /dev/full, where its first line fails with ENOSPC, as on a full
+        disk: rank 0 closes the file and hands the error to the agreement, which raises it."""
+        config = make_config()
+        config.data.batch_record = True
+        config.checkpoint.dir = str(tmp_path / "ckpt")
+        (tmp_path / "ckpt").mkdir()
+        (tmp_path / "ckpt" / BATCH_RECORD_FILE).symlink_to("/dev/full")
+        closed = _closed_records(monkeypatch)
+        manager = _OneRankManager()
+        pipeline = DataPipeline(dataloader=_loader(8))
+        with pytest.raises(OSError) as raised:
+            batch_record.open_batch_record(config, pipeline, manager, rank=0, step=0, tokens_seen=0)
+        assert raised.value.errno == errno.ENOSPC
+        assert manager.agreed == [raised.value]
+        assert [record.closed for record in closed] == [True]
+
+    def test_an_agreement_that_fails_after_rank_zero_opened_the_record_closes_it(
+        self, tmp_path, monkeypatch
+    ):
+        """Rank 0 opened the record and wrote its first line, and the agreement that every rank
+        got that far raises, as one that timed out does: rank 0 closes the file and raises."""
+        config = make_config()
+        config.data.batch_record = True
+        config.checkpoint.dir = str(tmp_path / "ckpt")
+        closed = _closed_records(monkeypatch)
+        manager = _OneRankManager(RuntimeError("Timed out waiting 5000ms for recv operation"))
+        pipeline = DataPipeline(dataloader=_loader(8))
+        with pytest.raises(RuntimeError, match="Timed out waiting 5000ms"):
+            batch_record.open_batch_record(config, pipeline, manager, rank=0, step=0, tokens_seen=0)
+        assert manager.agreed == [None]
+        assert [record.closed for record in closed] == [True]
+        lines = read_batch_record(tmp_path / "ckpt" / BATCH_RECORD_FILE)
+        assert [line["event"] for line in lines] == ["start"]
 
 
 def _nan_on_first_visit(steps: set[int]):
@@ -706,6 +788,18 @@ def _loader(samples: int, *, replicas: int = 1, batch_size: int = 2) -> Stateful
     return StatefulDataLoader(dataset, batch_size=batch_size, sampler=sampler, config=config)
 
 
+def _mixture_loader() -> StatefulDataLoader:
+    """A worker-free loader, in batches of 2, over a mixture of two sources of 8 indices each,
+    weighted alike, as rank 0 of 1."""
+    sampler = MixtureSampler(
+        cumulative_sizes=[0, 8, 16], weights=[1.0, 1.0], num_replicas=1, rank=0, seed=0
+    )
+    config = DataConfig(num_workers=0, pin_memory=False)
+    return StatefulDataLoader(
+        TensorDataset(torch.arange(16)), batch_size=2, sampler=sampler, config=config
+    )
+
+
 def _logged(level: int, call) -> list[str]:
     """Run ``call`` and return the messages the batch record logged at ``level`` or above."""
     records: list[logging.LogRecord] = []
@@ -772,3 +866,82 @@ class TestTheRecordsEdges:
         assert errors[0].startswith("The batch record /dev/full ends here")
         assert "writing the line of step 1 failed" in errors[0]
         record.write_step(2, 32)
+
+    def test_a_record_that_has_ended_writes_no_more_lines(self, tmp_path):
+        """No run's first line, step line or rollback line; closing it again does nothing."""
+        path = tmp_path / BATCH_RECORD_FILE
+        record = BatchRecord(path, DataPipeline(dataloader=_loader(8)))
+        record.open_run(make_config(), 0, 0, None, False)
+        record.close()
+        record.close()
+        record.open_run(make_config(), 0, 0, None, False)
+        record.write_step(1, 16)
+        record.rollback(1, 0, 0, None)
+        assert record.closed
+        assert [line["event"] for line in read_batch_record(path)] == ["start"]
+
+    def test_a_loader_swapped_for_one_without_a_position_ends_the_record(self, tmp_path):
+        """The record cannot read where such a loader is, so it logs why it ends, writes no
+        more lines and raises nothing, and training goes on without it."""
+        path = tmp_path / BATCH_RECORD_FILE
+        pipeline = DataPipeline(dataloader=_loader(8))
+        record = BatchRecord(path, pipeline)
+        record.open_run(make_config(), 0, 0, None, False)
+        pipeline.dataloader = DataLoader(TensorDataset(torch.arange(8)), batch_size=2)
+        errors = _logged(logging.ERROR, lambda: record.write_step(1, 16))
+        assert record.closed
+        assert errors == [
+            f"The batch record {path} ends here, and training goes on without it: the training "
+            "loader is now a DataLoader, which keeps no position in the epoch's sample order"
+        ]
+        record.rollback(1, 0, 0, None)
+        assert [line["event"] for line in read_batch_record(path)] == ["start"]
+
+    def test_a_pass_that_ends_inside_its_epoch_keeps_no_weights_record_for_it(self, tmp_path):
+        """A closed loader's pass ends inside the epoch, so end_epoch keeps nothing for it: the
+        step that later runs into the next epoch, whose end the record did not see, gives no
+        record for the epoch it finished."""
+        path = tmp_path / BATCH_RECORD_FILE
+        loader = _mixture_loader()
+        record = BatchRecord(path, DataPipeline(dataloader=loader))
+        next(iter(loader))
+        loader.close()
+        record.end_epoch()
+        for _ in iter(loader):
+            pass
+        next(iter(loader))
+        record.write_step(1, 20)
+        assert read_batch_record(path) == [
+            {
+                "event": "step",
+                "step": 1,
+                "tokens_seen": 20,
+                "before": {"epoch": 0, "position": 0},
+                "after": {"epoch": 1, "position": 2},
+                "epoch_ends": [16],
+                "ended_epoch_weights": [None],
+                "epoch_weights": [[0, [0.5, 0.5]]],
+            }
+        ]
+
+    def test_a_video_runs_first_line_names_its_video_dataset(self, tmp_path):
+        """Among the sources that tell its record from another run's."""
+        config = JobConfig(
+            model=ModelConfig(max_seq_len=1024),
+            train=TrainConfig(seq_len=512),
+            vision_encoder=VisionEncoderConfig(type="random", num_tokens=16),
+            adapter=AdapterConfig(),
+            vlm=VLMConfig.for_arch("joint_decoder", max_text_len=64),
+            video=VideoConfig(data_root="/data/clips", dataset_name="webvid-2M", max_samples=100),
+        )
+        path = tmp_path / BATCH_RECORD_FILE
+        record = BatchRecord(path, DataPipeline(dataloader=_loader(8)))
+        record.open_run(config, 0, 0, None, False)
+        record.close()
+        assert read_batch_record(path)[0]["data"]["sources"] == {
+            "video.data_root": "/data/clips",
+            "video.dataset_type": "webvid",
+            "video.dataset_name": "webvid-2M",
+            "video.split": "train",
+            "video.max_samples": 100,
+        }
