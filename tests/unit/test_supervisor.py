@@ -11,7 +11,6 @@ import json
 import logging
 import math
 import os
-import shutil
 import signal
 import subprocess
 from pathlib import Path
@@ -526,11 +525,13 @@ class TestARunStartedFromResumePath:
         self, tmp_path, source
     ):
         """The newest checkpoint is at train.max_steps and records the source, also once the
-        source is gone, as a worker's start compares the recorded path without reading it."""
+        source is gone from its path, moved aside here, as a worker's start compares the
+        recorded path without reading it."""
         named, overrides, lineage = _source(tmp_path)
         _save(tmp_path / "ckpt", 100, lineage)
         if source == "removed":
-            shutil.rmtree(named.parent)
+            named.parent.rename(tmp_path / "moved")
+            assert not named.exists()
         supervisor, scheduler, _ = _supervise(tmp_path, [], overrides=overrides)
         result = supervisor.run()
         assert result == SupervisorResult(True, result.reason, 0)
