@@ -215,7 +215,7 @@ class _ThrowawayGenerators:
         self.torch_cpu = torch.Generator()
 
 
-def _is_byte_tensor(value: Any) -> bool:
+def _is_byte_tensor(value: Any) -> TypeGuard[torch.Tensor]:
     """Whether ``value`` is a contiguous CPU tensor of bytes, the form an RNG state takes."""
     return (
         isinstance(value, torch.Tensor)
@@ -245,8 +245,10 @@ def _rng_problem(rng: Mapping[str, Any], scratch: _ThrowawayGenerators) -> str |
             setter(rng[stream])
         except Exception as e:
             return f"its {stream!r} stream ({type(e).__name__}: {e})"
-    cuda = rng.get("torch_cuda")
-    if "torch_cuda" in rng and not _is_byte_tensor(cuda):
+    if "torch_cuda" not in rng:
+        return None
+    cuda = rng["torch_cuda"]
+    if not _is_byte_tensor(cuda):
         kind = (
             f"a {cuda.dtype} tensor on {cuda.device}"
             if isinstance(cuda, torch.Tensor)
@@ -256,7 +258,7 @@ def _rng_problem(rng: Mapping[str, Any], scratch: _ThrowawayGenerators) -> str |
             f"its 'torch_cuda' stream, {kind}, where torch.cuda.get_rng_state() captures a "
             f"contiguous CPU tensor of bytes"
         )
-    if "torch_cuda" in rng and cuda.numel() == 0:
+    if cuda.numel() == 0:
         return "its 'torch_cuda' stream, an empty tensor, which holds no CUDA generator state"
     return None
 
