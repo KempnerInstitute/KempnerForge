@@ -137,6 +137,11 @@ def _sources(config: JobConfig) -> dict[str, Any]:
     return sources
 
 
+def _loader_state(loader: Any) -> dict[str, Any]:
+    """A ``StatefulDataLoader``'s ``state_dict``, the state each line reads."""
+    return loader.state_dict()
+
+
 def _position(state: dict[str, Any]) -> dict[str, int]:
     """The position a ``StatefulDataLoader`` state records, as a checkpoint saves it: the epoch,
     and the samples of its global order consumed in it."""
@@ -148,8 +153,9 @@ def _epoch_weights(state: dict[str, Any]) -> tuple[Any, list[Any]] | None:
     that epoch with (``epoch_weights``); None when the state holds none, as another sampler's,
     or a mixture's before the epoch's first pass, does."""
     sampler = state.get("sampler")
-    record = sampler.get("epoch_weights") if isinstance(sampler, dict) else None
-    return None if record is None else (sampler.get("epoch"), record)
+    if not isinstance(sampler, dict) or sampler.get("epoch_weights") is None:
+        return None
+    return sampler.get("epoch"), sampler["epoch_weights"]
 
 
 def _mixture_weights(loader: StatefulDataLoader, state: dict[str, Any]) -> dict[str, Any]:
@@ -241,7 +247,7 @@ class BatchRecord:
     def __init__(self, path: Path, pipeline: DataPipeline) -> None:
         self.path = path
         self._pipeline = pipeline
-        state = pipeline.dataloader.state_dict()
+        state = _loader_state(pipeline.dataloader)
         self._position = _position(state)
         self._weights = _epoch_weights(state)
         self._file: IO[str] | None = _open_for_append(path)
