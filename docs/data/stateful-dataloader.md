@@ -327,8 +327,11 @@ order, and positions name its samples: a step's samples up to each of its
 and the rest from the order of its `after` epoch's weights, those its line
 gives or else the last ones written for that epoch.
 Two records whose lines match, weights included, trained on the
-same samples; two mixture runs that differ only in their data phases
-differ in their weights from the first line on.
+same samples. Two mixture runs that differ only in their data phases
+draw the same samples until the first step that draws with weights only
+one of them has, and their records first differ at that step's line,
+which gives those weights, or at the opening line for a phase active
+when the run starts.
 
 Two runs that record the same positions at every step trained on the same
 samples, as long as they read the same data with the same seed, which the

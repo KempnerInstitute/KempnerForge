@@ -3259,13 +3259,13 @@
           "TestTheSetting(3)",
           "TestARunRecordsEachStep(3)",
           "TestAResumeAppendsItsLine(3)",
-          "TestAMixturesWeights(4)",
+          "TestAMixturesWeights(5)",
           "TestAcrossDataParallelSizes(1)",
           "TestRefusals(3)",
           "TestNanStepsAndRollbacks(2)",
           "TestTheRecordsEdges(4)"
         ],
-        "count": 23
+        "count": 24
       },
       "tests/unit/test_compare_checkpoints.py": {
         "classes": [

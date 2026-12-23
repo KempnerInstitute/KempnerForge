@@ -8,8 +8,10 @@ the positions; a 2-rank and a 4-rank run of one global batch, and a resume from 
 rollback and before a stop, and a rollback; a mixture's weights, recorded where
 a data phase changes them and restored by a resume, which with the positions name the samples
 each step trained on, also those of a step that runs past an epoch's end just after a phase
-reweights the mixture, whose line gives the weights that epoch ended with; and the loader's
-epoch end, the manager's loaded checkpoint, a line a kill cut short and a write that fails.
+reweights the mixture, whose line gives the weights that epoch ended with, and whose records
+differ, between runs whose phases differ, first where the differing weights draw; and the
+loader's epoch end, the manager's loaded checkpoint, a line a kill cut short and a write that
+fails.
 """
 
 from __future__ import annotations
@@ -453,6 +455,25 @@ class TestAMixturesWeights:
         assert rows == _replayed(lines)
         ended = [len(line.get("ended_epoch_weights", [])) for line in _steps(lines)]
         assert ended == [0] * 13 + [1, 0]
+
+    def test_runs_whose_phases_differ_later_record_alike_until_those_weights_draw(
+        self, tmp_path, monkeypatch
+    ):
+        """Two runs alike but for a phase at step 2, in one of them, that draws b alone train on
+        the same rows and record the same lines until the step after it, whose line gives b's
+        weights from position 4, where the other run's gives none; from there they train on
+        other rows."""
+        lines, rows = {}, {}
+        for name, phases in (("plain", [(0, A_ONLY)]), ("later", [(0, A_ONLY), (2, B_ONLY)])):
+            ckpt = tmp_path / name
+            rows[name] = _train(monkeypatch, _mixture_config(tmp_path, ckpt, 4, phases))
+            lines[name] = read_batch_record(ckpt / BATCH_RECORD_FILE)
+        assert lines["plain"][:3] == lines["later"][:3]
+        assert "epoch_weights" not in lines["plain"][3]
+        assert lines["later"][3]["epoch_weights"] == [[0, [1.0, 0.0]], [4, [0.0, 1.0]]]
+        assert rows["plain"][:4] == rows["later"][:4]
+        assert all(i < 40 for i in rows["plain"][4:])
+        assert all(i >= B_FIRST for i in rows["later"][4:])
 
     def test_mixtures_whose_phases_draw_other_sources_record_other_weights(
         self, tmp_path, monkeypatch
