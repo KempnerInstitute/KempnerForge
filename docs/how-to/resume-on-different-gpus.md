@@ -153,8 +153,8 @@ Without `train.global_batch_size`, `grad_accum_steps` stays as
 configured, and a change of GPU count changes the global batch with it:
 twice the GPUs train on twice the sequences per step, while the schedule
 goes on as if nothing changed. To train on another global batch on
-purpose, start a new run from the checkpoint with `checkpoint.load_path`
-and a new, empty `checkpoint.dir`. Such a warm start restores
+purpose, start a new run from the checkpoint with `checkpoint.load_path`,
+`checkpoint.resume_path` unset, and a new, empty `checkpoint.dir`. Such a warm start restores
 `train_state.pt`, so it continues the saved schedule from its saved peak
 learning rate, whatever `optimizer.lr` is now (see
 [Train state § Scheduler state](../checkpointing/train-state.md#scheduler-state)).

@@ -298,7 +298,8 @@ global batches and the settings that give each. A run that leaves
 accepted, so its own checkpoints record it too and a later resume of them
 is compared as well. A `load_path` warm start is a new run and is not
 compared, so to train on with another global batch, start one from the
-checkpoint with `load_path` and a new, empty `dir`. A checkpoint saved
+checkpoint with `load_path`, `resume_path` unset, and a new, empty `dir`.
+A checkpoint saved
 without `global_batch_size` records nothing, and its resume compares
 nothing.
 

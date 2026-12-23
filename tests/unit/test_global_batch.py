@@ -333,6 +333,11 @@ class TestAResumeKeepsTheGlobalBatch:
             "set train.global_batch_size = 256 with train.grad_accum_steps unset or 1, so that "
             "it is derived for this run's data-parallel size" in message
         )
+        assert message.endswith(
+            "To train on with another global batch, start a new run from the checkpoint: set "
+            "checkpoint.load_path to it, with checkpoint.resume_path unset, and checkpoint.dir "
+            "to a new, empty directory."
+        ), message
         mgr_mod.dcp.FileSystemReader.assert_not_called()
         mgr_mod.dcp.load.assert_not_called()
 

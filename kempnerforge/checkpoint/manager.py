@@ -3731,7 +3731,9 @@ class CheckpointManager:
 
         Raises:
             ValueError: The global batches differ; the message names both, with the
-                settings that give each.
+                settings that give each, and the warm start that trains on with another, with
+                ``checkpoint.resume_path`` unset, since the config refuses it beside
+                ``checkpoint.load_path``.
         """
         meta, error = metadata
         if meta is None:
@@ -3762,8 +3764,8 @@ class CheckpointManager:
             f"({run}). A resume keeps the global batch: set train.global_batch_size = {saved} "
             "with train.grad_accum_steps unset or 1, so that it is derived for this run's "
             "data-parallel size. To train on with another global batch, start a new run from "
-            "the checkpoint: set checkpoint.load_path to it and checkpoint.dir to a new, empty "
-            "directory."
+            "the checkpoint: set checkpoint.load_path to it, with checkpoint.resume_path unset, "
+            "and checkpoint.dir to a new, empty directory."
         )
 
     def _check_resumed_from(
