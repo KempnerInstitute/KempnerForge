@@ -210,15 +210,16 @@ def _install_fake_load_world(
     flag, then the train state rank 0 reads). The gather delivers every rank's current
     ``(global_rank, dp_coordinates, cuda_problem)``, the coordinates from ``layout`` and
     the refusal ``cuda_problems`` gives the rank's CUDA generator, None by default, and
-    records what this rank contributed and on which group. The load's agreement reports no
-    failure on any other rank. The model check hands rank 0 this rank's model as every
-    rank's, and its verdict delivers nothing to refuse.
+    records what this rank contributed and on which group. The load's agreements report no
+    failure on any other rank, and its all-reduce of whether any rank passed a loader finds
+    none but this rank's. The model check hands rank 0 this rank's model as every rank's, and
+    its verdict delivers nothing to refuse.
     """
     m.setattr(mgr_mod.dist, "is_initialized", lambda: True)
     m.setattr(mgr_mod.dist, "get_rank", lambda group=None: rank)
     m.setattr(mgr_mod.dist, "get_world_size", lambda group=None: world)
     m.setattr(mgr_mod.dist, "new_group", lambda backend=None: "GLOO_PG")
-    m.setattr(mgr_mod.dist, "all_reduce", lambda tensor, group=None: None)
+    m.setattr(mgr_mod.dist, "all_reduce", lambda tensor, op=None, group=None: None)
     ts_path = ckpt_dir / "train_state.pt"
 
     def fake_broadcast(obj_list, src=0, group=None):

@@ -19,7 +19,8 @@ ranks that saved it and on another world size with the flag. The restore tests m
 rank raises. The loader tests resume into a plain ``DataLoader``, which cannot take a
 position: on a carried position it is refused without ``checkpoint.allow_data_restart``, and
 on 2 gloo ranks a rank whose loader can take the position and one whose loader cannot, or that
-has none, refuse it together.
+has none, refuse it together, also when the loaders go to ``load`` itself, one rank handing it
+a loader and the other none.
 """
 
 from __future__ import annotations
@@ -693,6 +694,95 @@ def test_ranks_whose_loaders_differ_in_what_they_can_do_refuse_together(
         f"{kind}), so some ranks would continue the data and others start it again. Every rank "
         "must build the same kind of loader, as build_data_pipeline does."
     )
+
+
+def _load_with_and_without_a_loader(
+    rank: int, world: int, port: int, root: str, start: str, out_dir: str
+) -> None:
+    """One rank of a 2-rank gloo job that loads the 2-rank single-dataset checkpoint, rank 0
+    handing ``load`` its ``StatefulDataLoader`` and rank 1 handing it none: an auto-resume, or a
+    warm start of that checkpoint from a new ``checkpoint.dir`` (``start``). Writes, as JSON,
+    the error ``load`` raised, whether a position is still pending, the sampler ranks of the
+    states rank 0's loader loaded and the warnings logged."""
+    from kempnerforge.checkpoint.manager import CheckpointManager
+    from kempnerforge.config.checkpoint import CheckpointConfig
+
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=60)):
+        warnings: list[str] = []
+        logging.getLogger("kempnerforge").addHandler(_Collect(warnings))
+        loader = _kind_loader("single", world, rank) if rank == 0 else None
+        if start == "resume":
+            manager = _manager(root, "single", rank, world)
+            load = {"exact_resume": True}
+        else:
+            model = torch.nn.Linear(2, 2)
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+            config = CheckpointConfig(dir=str(Path(out_dir) / "warm"))
+            manager = CheckpointManager(config, model, optimizer, dp_info=(rank, world))
+            load = {"path": str(Path(root) / "single" / "step_1"), "warm_start": True}
+        mark(out_dir, rank)
+        error = None
+        try:
+            manager.load(dataloader=loader, **load)
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+        report = {
+            "error": error,
+            "pending": manager.has_pending_dataloader_state,
+            "loaded_from": None if loader is None else loader.loaded_from,
+            "warnings": [w for w in warnings if "differ in what they can do" in w],
+        }
+        write_outcome(out_dir, rank, json.dumps(report))
+
+
+MIXED = (
+    "the ranks' data loaders differ in what they can do with it (ranks [0] have a "
+    "StatefulDataLoader or StreamingDataLoader, which checks it first; ranks [1] have no "
+    "loader)"
+)
+
+
+@pytest.mark.timeout(360)
+@pytest.mark.parametrize("start", ["resume", "warm_start"])
+def test_a_load_given_a_loader_on_one_rank_and_none_on_another_applies_on_both(
+    two_rank_checkpoints, tmp_path, start
+):
+    """Rank 0 hands ``load`` its loader and rank 1 none, so rank 0 would apply the position
+    and enter the ranks' exchange of what their loaders can do, while rank 1 went on to the
+    restore. The ranks agree first that one of them applies, and both enter the exchange, rank
+    1 as a rank with no loader: an auto-resume refuses the position on both with one message,
+    keeping it pending, and a warm start starts the data at its first sample on both, with a
+    warning. Neither rank waits for the other. The ranks get 240 s to reach the load, 30 s in it
+    and 60 s to exit; the 360 s timeout covers all three and the grace period for stopping the
+    ranks."""
+    root, _ = two_rank_checkpoints
+    outcomes = run_to_outcomes(
+        _load_with_and_without_a_loader,
+        2,
+        (root, start),
+        tmp_path / "outcomes",
+        part="load with a loader on rank 0 and none on rank 1",
+        part_s=30,
+    )
+    reports = [json.loads(outcomes[rank]) for rank in range(2)]
+    assert reports[0]["loaded_from"] == [], "rank 0 took the position alone"
+    if start == "resume":
+        for report in reports:
+            assert report["error"] == (
+                f"DataPositionError: The saved data position cannot be resumed alike on every "
+                f"rank: {MIXED}, so some ranks would continue the data and others start it "
+                f"again. Every rank must build the same kind of loader, as build_data_pipeline "
+                f"does."
+            )
+            assert report["pending"] is True
+        return
+    for report in reports:
+        assert report["error"] is None
+        assert report["pending"] is False
+        assert report["warnings"] == [
+            f"The warm start's data position does not carry over to this run: {MIXED}, so the "
+            f"data starts at its first sample on every rank"
+        ]
 
 
 _RELOADS = ["weights_only", "no_train_state", "no_position"]

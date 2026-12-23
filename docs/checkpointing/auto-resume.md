@@ -184,8 +184,14 @@ position rather than applying it. `run_training` hands the position to the
 loader with `ckpt_mgr.apply_dataloader_state(data.dataloader)` right after
 it builds the data, before the first batch, on every rank, with a loader
 or without one: the ranks first share what their loaders can do with the
-position, and refuse it together when those differ. A run assembled from
-these pieces must make the same call: while a kept position waits for it
+position, and refuse it together when those differ. A load handed the
+loader itself, `ckpt_mgr.load(dataloader=...)`, applies the position
+during the load instead. The ranks first agree whether any rank handed it
+one: if only some did, every rank enters that exchange, the others as
+ranks with no loader, so the ranks refuse the position together, or, after
+a warm start, all begin the data at its first sample, and none waits for
+another. A run assembled from these pieces must make the same call: while
+a kept position waits for it
 (`CheckpointManager.has_pending_dataloader_state`) and the run has a data
 loader, `run_training_loop` raises a `RuntimeError` that names
 `apply_dataloader_state` before its first step, since the loader would

@@ -118,7 +118,7 @@ from kempnerforge.data.dataloader import (
     StatefulDataLoader,
     StreamingDataLoader,
 )
-from kempnerforge.distributed.utils import agree_across_ranks, run_keeping_own_error
+from kempnerforge.distributed.utils import agree_across_ranks, any_rank, run_keeping_own_error
 
 logger = logging.getLogger(__name__)
 
@@ -3060,7 +3060,10 @@ class CheckpointManager:
             dataloader: Stateful dataloader to restore. Without one, the saved data
                 position is kept until ``apply_dataloader_state`` takes it (see
                 ``has_pending_dataloader_state``). Each load first drops a position an
-                earlier load kept.
+                earlier load kept. Ranks that pass a loader and ranks that pass none agree
+                first, and then every rank applies the position, those without a loader as
+                having none, so they refuse it or start the data again together (see
+                ``_applies_now``).
             exclude_keys: State to skip: the DCP keys ``"model"`` and
                 ``"optimizer"`` (e.g. ``["optimizer"]`` for fine-tuning), or
                 ``["optimizer", "train_state"]`` for a weights-only warm start
@@ -3506,7 +3509,7 @@ class CheckpointManager:
                 self._pending_dataloader_warm_start = warm_start
                 self._pending_dataloader_carried = carried
             self._pending_dataloader_missing = not held_position
-            if dataloader is not None:
+            if self._applies_now(dataloader):
                 self.apply_dataloader_state(dataloader)
             restored: list[tuple[int, int, dict[str, Any]]] = []
             restore_error = _attempt(
@@ -4056,6 +4059,25 @@ class CheckpointManager:
         first sample.
         """
         return self._pending_dataloader_state is not None
+
+    def _applies_now(self, dataloader: Any) -> bool:
+        """Whether ``load()`` applies the data position now, the same on every rank.
+
+        A load given a ``dataloader`` applies the position to it at once, and one given none
+        keeps it for ``apply_dataloader_state``. Ranks can pass different arguments, and while a
+        position is pending ``apply_dataloader_state`` enters the ranks' exchange of what their
+        loaders can do (``_position_refusals``), so the ranks first agree, in one all-reduce on
+        the gloo group, whether any rank passed a loader. If one did, every rank applies, a
+        rank that passed none with no loader, which the exchange refuses beside another
+        rank's loader, or restarts the data with it after a warm start or with
+        ``checkpoint.allow_data_restart``; if none did, every rank keeps the position. Whether
+        a position is pending comes from the broadcast train state, the same on every rank;
+        with none pending, ``apply_dataloader_state`` takes no collective, so there is nothing
+        to agree on and a rank given a loader applies alone.
+        """
+        if self._pending_dataloader_state is None:
+            return dataloader is not None
+        return any_rank(dataloader is not None, self._sync_group)
 
     def apply_dataloader_state(self, dataloader: Any) -> None:
         """Apply any dataloader state stashed during load().
