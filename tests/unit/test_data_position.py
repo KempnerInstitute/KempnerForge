@@ -20,7 +20,8 @@ rank raises. The loader tests resume into a plain ``DataLoader``, which cannot t
 position: on a carried position it is refused without ``checkpoint.allow_data_restart``, and
 on 2 gloo ranks a rank whose loader can take the position and one whose loader cannot, or that
 has none, refuse it together, also when the loaders go to ``load`` itself, one rank handing it
-a loader and the other none.
+a loader and the other none. A loader that takes a position without checking it and refuses
+it as it takes it restarts the data after a warm start and stops a resume.
 """
 
 from __future__ import annotations
@@ -636,6 +637,45 @@ def test_a_loader_without_load_state_dict_says_the_data_starts_again(
     assert (
         f"{lead}: a DataLoader has no load_state_dict, so the data starts at its first sample"
     ) in caplog.text
+    assert not manager.has_pending_dataloader_state
+
+
+class _TakesUnchecked:
+    """A loader that takes a saved position without checking it first, as a custom
+    ``data_fn``'s may, and refuses this one as it takes it, with ``DataPositionError``."""
+
+    def __init__(self) -> None:
+        self.offered: list[dict] = []
+
+    def load_state_dict(self, state: dict) -> None:
+        self.offered.append(state)
+        raise DataPositionError("the saved position is past this loader's 64 samples")
+
+
+@pytest.mark.parametrize("start", ["warm_start", "resume"])
+def test_a_position_a_loader_refuses_as_it_takes_it_restarts_only_a_warm_starts_data(
+    tmp_path, caplog, monkeypatch, start
+):
+    """After a warm start, whose position need not fit the new run, the data starts at its
+    first sample, with a warning that says why; on a resume the refusal stops the run. The
+    position is offered once and is not kept pending either way."""
+    _, state = _run(_Indices(4_096), 1, 4, steps=10)
+    _save_loader_state(tmp_path / "saved", state)
+    manager = _restore(tmp_path, warm_start=start == "warm_start")
+    monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+    loader = _TakesUnchecked()
+    with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
+        if start == "resume":
+            with pytest.raises(DataPositionError, match="past this loader's 64 samples"):
+                manager.apply_dataloader_state(loader)
+        else:
+            manager.apply_dataloader_state(loader)
+    restarted = (
+        "The warm start's data position does not carry over to this run, so the data starts "
+        "at its first sample: the saved position is past this loader's 64 samples"
+    )
+    assert (restarted in caplog.text) == (start == "warm_start")
+    assert [offered["global_position"] for offered in loader.offered] == [40]
     assert not manager.has_pending_dataloader_state
 
 
