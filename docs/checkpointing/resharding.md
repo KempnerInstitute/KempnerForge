@@ -325,8 +325,10 @@ before mixtures used one global order on any data-parallel size, after
 a switch of `data.hf_streaming` or a change to a stream, and with a
 loader other than `StatefulDataLoader` and `StreamingDataLoader`,
 passed to `CheckpointManager` directly, which does not check that
-rank 0's state fits its rank. To go on anyway, with the data restarted
-while the model, optimizer and schedule continue, set both:
+rank 0's state fits its rank, or has no `load_state_dict` to take it, as
+a plain `DataLoader` that a `data_fn` returns. To go on anyway, with the
+data restarted while the model, optimizer and schedule continue, set
+both:
 
 ```toml
 [checkpoint]

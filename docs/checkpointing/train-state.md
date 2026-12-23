@@ -171,8 +171,14 @@ resume with a `DataPositionError`, unless
 first sample with a warning (see
 [Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
 Only `StatefulDataLoader` and `StreamingDataLoader` take it, since they
-check the fit; another loader's state is refused the same way, or
-dropped with `checkpoint.allow_data_restart`.
+check the fit; another loader's state, and a loader without
+`load_state_dict` that cannot take a position, such as a plain
+`DataLoader` a `data_fn` returns, are refused the same way, or dropped
+with `checkpoint.allow_data_restart`. On any resume the ranks first share
+what their loaders can do with the position, before any rank takes or
+drops it: loaders that differ in that across ranks are refused on every
+rank, or start the data at its first sample on every rank after a warm
+start or with `checkpoint.allow_data_restart`.
 
 See
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size)

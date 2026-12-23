@@ -216,8 +216,7 @@ def build_data(
         error = exc
     ckpt_mgr.agree(error, "Data pipeline build")
     assert data is not None
-    if data.dataloader is not None:
-        ckpt_mgr.apply_dataloader_state(data.dataloader)
+    ckpt_mgr.apply_dataloader_state(data.dataloader)
     eval_dataloader = build_eval_dataloader(config, runtime)
     phases = build_phase_state(config, data, step)
     return data, eval_dataloader, phases

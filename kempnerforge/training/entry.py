@@ -872,8 +872,7 @@ def run_training(
         data = _agreed_data_pipeline(
             config, runtime, data_fn or build_data_pipeline, tokens_per_image, ckpt_mgr.agree
         )
-        if data.dataloader is not None:
-            ckpt_mgr.apply_dataloader_state(data.dataloader)
+        ckpt_mgr.apply_dataloader_state(data.dataloader)
 
         eval_dataloader = build_eval_dataloader(config, runtime)
         phases = build_phase_state(config, data, step)

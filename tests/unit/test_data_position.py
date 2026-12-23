@@ -16,7 +16,10 @@ its check refused where a refusal would only restart the data. The RNG tests sav
 4 gloo ranks with rank 1's Python RNG state then set to None: every rank refuses it, on the
 ranks that saved it and on another world size with the flag. The restore tests make rank
 1's restore of its loader or its RNG streams fail after every check has passed, and every
-rank raises.
+rank raises. The loader tests resume into a plain ``DataLoader``, which cannot take a
+position: on a carried position it is refused without ``checkpoint.allow_data_restart``, and
+on 2 gloo ranks a rank whose loader can take the position and one whose loader cannot, or that
+has none, refuse it together.
 """
 
 from __future__ import annotations
@@ -570,6 +573,126 @@ def test_a_failed_gather_keeps_a_ranks_own_error_and_logs_a_refusal_that_does_no
     else:
         assert caught.value.__notes__ == [f"{CHECK_NOT_AGREED}RuntimeError: {failure}"]
         assert logged == []
+
+
+def _plain_loader() -> torch.utils.data.DataLoader:
+    """A plain PyTorch ``DataLoader``, as a ``data_fn`` may return, with no ``load_state_dict``."""
+    return torch.utils.data.DataLoader(_Indices(64), batch_size=4)
+
+
+@pytest.mark.parametrize("allow_data_restart", [False, True], ids=["refused", "restart"])
+def test_a_loader_without_load_state_dict_cannot_take_a_carried_position(
+    tmp_path, caplog, monkeypatch, allow_data_restart
+):
+    """A position that ``checkpoint.ignore_rank_state_mismatch`` carried onto a changed
+    topology, and a plain ``DataLoader``, which cannot take it: the data would start again
+    while the weights continue, the restart the flag does not allow alone. The resume is
+    refused, naming the loader and ``checkpoint.allow_data_restart``, and the position stays
+    pending, so the training loop would refuse to start too; with that setting the data
+    starts at its first sample, with a warning."""
+    _, state = _run(_Indices(4_096), 1, 4, steps=10)
+    _save_loader_state(tmp_path / "saved", state)
+    manager = _restore_on_a_changed_topology(tmp_path, allow_data_restart)
+    monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+    if not allow_data_restart:
+        with pytest.raises(DataPositionError) as refused:
+            manager.apply_dataloader_state(_plain_loader())
+        assert str(refused.value).startswith(
+            "The saved data position does not carry over to this run: a DataLoader has no "
+            "load_state_dict, so it cannot take the saved position."
+        )
+        assert "checkpoint.allow_data_restart = true" in str(refused.value)
+        assert manager.has_pending_dataloader_state
+        return
+    with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
+        manager.apply_dataloader_state(_plain_loader())
+    assert (
+        "The saved data position does not carry over to the changed topology: a DataLoader "
+        "has no load_state_dict, so the data starts at its first sample "
+        "(checkpoint.allow_data_restart=true)"
+    ) in caplog.text
+    assert not manager.has_pending_dataloader_state
+
+
+@pytest.mark.parametrize(
+    ("start", "lead"),
+    [
+        ("resume", "The saved data position is not restored"),
+        ("warm_start", "The warm start's data position does not carry over to this run"),
+    ],
+)
+def test_a_loader_without_load_state_dict_says_the_data_starts_again(
+    tmp_path, caplog, monkeypatch, start, lead
+):
+    """On the topology that saved it, or after a warm start, a plain ``DataLoader`` starts the
+    data at its first sample, as it always has, and now says so."""
+    _, state = _run(_Indices(4_096), 1, 4, steps=10)
+    _save_loader_state(tmp_path / "saved", state)
+    manager = _restore(tmp_path, warm_start=start == "warm_start")
+    monkeypatch.setattr(logging.getLogger("kempnerforge"), "propagate", True)
+    with caplog.at_level(logging.WARNING, logger="kempnerforge.checkpoint.manager"):
+        manager.apply_dataloader_state(_plain_loader())
+    assert (
+        f"{lead}: a DataLoader has no load_state_dict, so the data starts at its first sample"
+    ) in caplog.text
+    assert not manager.has_pending_dataloader_state
+
+
+def _apply_with_loaders_that_differ(
+    rank: int, world: int, port: int, root: str, other: str, out_dir: str
+) -> None:
+    """One rank of a 2-rank gloo job that auto-resumes the 2-rank single-dataset checkpoint,
+    with a ``StatefulDataLoader`` on rank 0 and, on rank 1, a plain ``DataLoader`` (``other``
+    is ``plain``) or no loader (``none``). Writes how ``apply_dataloader_state`` ended on this
+    rank."""
+    with gloo_group(rank, world, port, timeout=timedelta(seconds=60)):
+        manager = _manager(root, "single", rank, world)
+        manager.load(exact_resume=True)
+        loader = _kind_loader("single", world, rank)
+        if rank == 1:
+            loader = _plain_loader() if other == "plain" else None
+        mark(out_dir, rank)
+        try:
+            manager.apply_dataloader_state(loader)
+            outcome = "applied"
+        except Exception as e:
+            outcome = f"{type(e).__name__}: {e}"
+        write_outcome(out_dir, rank, outcome)
+
+
+@pytest.mark.timeout(360)
+@pytest.mark.parametrize(
+    ("other", "kind"),
+    [
+        ("plain", "a loader without load_state_dict, which cannot take a position"),
+        ("none", "no loader"),
+    ],
+)
+def test_ranks_whose_loaders_differ_in_what_they_can_do_refuse_together(
+    two_rank_checkpoints, tmp_path, other, kind
+):
+    """Rank 0's loader checks a position and rank 1's cannot take one, or rank 1 has none: the
+    ranks share what their loaders can do before either takes or drops the position, so rank
+    0 does not wait alone in the check of the position, and both refuse it with one message
+    naming each rank's loader. The ranks get 240 s to reach the apply, 30 s in it and 60 s to
+    exit; the 360 s timeout covers all three and the grace period for stopping the ranks."""
+    root, _ = two_rank_checkpoints
+    outcomes = run_to_outcomes(
+        _apply_with_loaders_that_differ,
+        2,
+        (root, other),
+        tmp_path / "outcomes",
+        part="apply_dataloader_state with loaders that differ",
+        part_s=30,
+    )
+    assert outcomes[0] == outcomes[1], outcomes
+    assert outcomes[0] == (
+        "DataPositionError: The saved data position cannot be resumed alike on every rank: the "
+        "ranks' data loaders differ in what they can do with it (ranks [0] have a "
+        f"StatefulDataLoader or StreamingDataLoader, which checks it first; ranks [1] have "
+        f"{kind}), so some ranks would continue the data and others start it again. Every rank "
+        "must build the same kind of loader, as build_data_pipeline does."
+    )
 
 
 _RELOADS = ["weights_only", "no_train_state", "no_position"]

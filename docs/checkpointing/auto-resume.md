@@ -182,8 +182,10 @@ if resume or config.checkpoint.load_path:
 The load runs before the data pipeline exists, so it keeps the saved data
 position rather than applying it. `run_training` hands the position to the
 loader with `ckpt_mgr.apply_dataloader_state(data.dataloader)` right after
-it builds the data, before the first batch. A run assembled from these
-pieces must make the same call: while a kept position waits for it
+it builds the data, before the first batch, on every rank, with a loader
+or without one: the ranks first share what their loaders can do with the
+position, and refuse it together when those differ. A run assembled from
+these pieces must make the same call: while a kept position waits for it
 (`CheckpointManager.has_pending_dataloader_state`) and the run has a data
 loader, `run_training_loop` raises a `RuntimeError` that names
 `apply_dataloader_state` before its first step, since the loader would

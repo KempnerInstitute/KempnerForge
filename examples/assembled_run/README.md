@@ -18,11 +18,12 @@ once the loader is built:
 
 ```python
 data = build_data_pipeline(config, runtime)
-if data.dataloader is not None:
-    ckpt_mgr.apply_dataloader_state(data.dataloader)
+ckpt_mgr.apply_dataloader_state(data.dataloader)
 ```
 
-Leave that call out and the model, optimizer and scheduler would resume while
+Every rank makes the call, with a loader or without one, since the ranks first
+share what their loaders can do with the position. Leave it out and the model,
+optimizer and scheduler would resume while
 the loader started over, so the run would train again on batches it has
 already seen. `run_training_loop` refuses such a run: before its first step it
 raises a `RuntimeError` that names `apply_dataloader_state`.

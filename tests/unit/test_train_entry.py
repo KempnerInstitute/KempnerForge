@@ -1609,8 +1609,14 @@ class TestRunTraining:
         from kempnerforge.training.entry import run_training
 
         class Restoring(FakeCheckpointManager):
+            """The manager's own apply_dataloader_state, with the report of what this one rank's
+            loader can do with the position that it makes first."""
+
+            _position_refusals = CheckpointManager._position_refusals
+
             def __init__(self) -> None:
                 super().__init__()
+                self._rank = 0
                 self._pending_dataloader_state: dict | None = {"position": 7}
                 self._pending_dataloader_warm_start = False
                 self._pending_dataloader_carried = False

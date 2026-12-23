@@ -696,6 +696,52 @@ def _unusable_rank_state(ckpt_dir: Path, error: ValueError) -> str:
     )
 
 
+_LOADER_KIND_TEXT = {
+    "none": "no loader",
+    "no_state": "a loader without load_state_dict, which cannot take a position",
+    "unchecked": "a loader that takes a position without checking it",
+    "checked": "a StatefulDataLoader or StreamingDataLoader, which checks it first",
+}
+
+
+def _loader_kind(dataloader: Any) -> str:
+    """What ``dataloader`` can do with a saved data position, a key of ``_LOADER_KIND_TEXT``.
+
+    ``none`` for no loader, ``no_state`` for one without ``load_state_dict``, such as a plain
+    PyTorch ``DataLoader``, ``checked`` for a ``StatefulDataLoader`` or ``StreamingDataLoader``,
+    which check a position before taking it, and ``unchecked`` for any other.
+    """
+    if dataloader is None:
+        return "none"
+    if not hasattr(dataloader, "load_state_dict"):
+        return "no_state"
+    if isinstance(dataloader, (StatefulDataLoader, StreamingDataLoader)):
+        return "checked"
+    return "unchecked"
+
+
+def _some_ranks(ranks: Sequence[int]) -> str:
+    """``ranks`` for a message: the first eight, and how many more there are."""
+    shown = ", ".join(str(rank) for rank in ranks[:8])
+    more = f" and {len(ranks) - 8} more" if len(ranks) > 8 else ""
+    return f"[{shown}]{more}"
+
+
+def _mixed_loaders(kinds: Mapping[int, str]) -> str | None:
+    """The ranks of each kind of loader in ``kinds``, every rank's, when there is more than
+    one kind, in the order of each kind's lowest rank; None when every rank's loader is of one
+    kind."""
+    if len(set(kinds.values())) < 2:
+        return None
+    groups: dict[str, list[int]] = {}
+    for rank in sorted(kinds):
+        groups.setdefault(kinds[rank], []).append(rank)
+    return "; ".join(
+        f"ranks {_some_ranks(ranks)} have {_LOADER_KIND_TEXT[kind]}"
+        for kind, ranks in groups.items()
+    )
+
+
 def _data_restart_refusal(reason: str, where: str = "") -> str:
     """The refusal of a resume that ``checkpoint.ignore_rank_state_mismatch`` let through and
     that would start the data again at its first sample, naming why and the setting that allows
@@ -707,6 +753,16 @@ def _data_restart_refusal(reason: str, where: str = "") -> str:
         f"checkpoint.ignore_rank_state_mismatch does not do on its own: set "
         f"checkpoint.allow_data_restart = true for that."
     )
+
+
+def _restart_lead(warm_start: bool, carried: bool = True) -> str:
+    """How a warning that a saved data position restarts the data opens: after a warm start,
+    on a position carried onto a changed topology, or on any other resume."""
+    if warm_start:
+        return "The warm start's data position does not carry over to this run"
+    if carried:
+        return "The saved data position does not carry over to the changed topology"
+    return "The saved data position is not restored"
 
 
 @contextlib.contextmanager
@@ -3970,8 +4026,22 @@ class CheckpointManager:
         ``load()`` and before the loader's first batch; ``run_training_loop`` raises if a
         position is still pending when it starts and the session has a data loader.
 
-        No-op if no state is pending, or if the loader does not support
-        ``load_state_dict`` (e.g., a plain torch DataLoader). A
+        No-op if no state is pending. Otherwise every rank reports what its loader can do
+        with a position, after the check below where its loader makes one, and the ranks
+        share their reports in one gather (``_position_refusals``) before any rank takes or
+        drops the position; every rank reaches it, since every rank keeps a position or none
+        does. Loaders that differ in that across ranks would leave some ranks continuing the data
+        and others starting it again, so every rank refuses the position with a
+        ``DataPositionError`` naming the ranks of each kind, keeping it pending, unless the
+        data may restart, after a ``warm_start`` load or on a carried position with
+        ``checkpoint.allow_data_restart``, where every rank starts at its first sample, with a
+        warning. A loader without ``load_state_dict``, such as a plain PyTorch
+        ``DataLoader`` a ``data_fn`` returns, cannot take the position, so the data starts at
+        its first sample, with a warning; on a position carried onto a changed topology, which
+        ``checkpoint.ignore_rank_state_mismatch`` lets through, that is the restart the flag
+        does not allow alone, so every rank refuses it as a position no loader can place,
+        unless ``checkpoint.allow_data_restart`` is set. With no loader, as in a run on random
+        tokens, the position is dropped. A
         ``StatefulDataLoader`` or ``StreamingDataLoader`` checks the position on
         every rank first (``check_state``), and the ranks share their verdicts
         before any rank applies it, since a rank's view of the data, such as a
@@ -3983,9 +4053,7 @@ class CheckpointManager:
         names ``checkpoint.allow_data_restart``. After a ``warm_start`` load, and
         on such a flag resume with ``checkpoint.allow_data_restart`` set, every
         rank starts the data at its first sample instead, with a warning that
-        names the ranks that cannot place it and why. Whether the ranks share
-        verdicts follows from the broadcast train state and the loader's type
-        alone, so every rank reaches that collective or none does. On such a flag
+        names the ranks that cannot place it and why. On such a flag
         resume only these two loaders take the saved position, since they check
         that it fits the new layout; another loader's state may be rank 0's own,
         so every rank refuses it, as a position no loader can place, or with
@@ -4020,24 +4088,54 @@ class CheckpointManager:
                 )
                 logger.warning(f"The restored checkpoint holds no data position, so {start}")
             return
-        state, self._pending_dataloader_state = self._pending_dataloader_state, None
-        carried, self._pending_dataloader_carried = self._pending_dataloader_carried, False
+        state = self._pending_dataloader_state
+        carried = self._pending_dataloader_carried
         warm_start = self._pending_dataloader_warm_start
-        if dataloader is None or not hasattr(dataloader, "load_state_dict"):
-            return
         restart = carried and self.config.allow_data_restart
-        if not isinstance(dataloader, (StatefulDataLoader, StreamingDataLoader)):
+        kind = _loader_kind(dataloader)
+        refusals, kinds, world = self._position_refusals(
+            dataloader, kind, state, refusal_raises=not (warm_start or restart)
+        )
+        mixed = _mixed_loaders(kinds)
+        if mixed is not None and not (warm_start or restart):
+            raise DataPositionError(
+                f"The saved data position cannot be resumed alike on every rank: the ranks' "
+                f"data loaders differ in what they can do with it ({mixed}), so some ranks "
+                f"would continue the data and others start it again. Every rank must build the "
+                f"same kind of loader, as build_data_pipeline does."
+            )
+        name = type(dataloader).__name__
+        if carried and not restart and kind in ("no_state", "unchecked"):
+            raise DataPositionError(
+                _data_restart_refusal(
+                    f"a {name} has no load_state_dict, so it cannot take the saved position"
+                    if kind == "no_state"
+                    else f"a {name} does not check that a saved position fits its rank, and "
+                    f"the saved one may be one rank's own, which does not fit the others"
+                )
+            )
+        self._pending_dataloader_state = None
+        self._pending_dataloader_carried = False
+        if mixed is not None:
+            logger.warning(
+                f"{_restart_lead(warm_start)}: the ranks' data loaders differ in what they can "
+                f"do with it ({mixed}), so the data starts at its first sample on every rank"
+                f"{'' if warm_start else ' (checkpoint.allow_data_restart=true)'}"
+            )
+            return
+        if kind == "none":
+            return
+        if kind == "no_state":
+            logger.warning(
+                f"{_restart_lead(warm_start, carried)}: a {name} has no load_state_dict, so "
+                f"the data starts at its first sample"
+                f"{' (checkpoint.allow_data_restart=true)' if carried else ''}"
+            )
+            return
+        if kind == "unchecked":
             if carried:
-                kind = type(dataloader).__name__
-                if not restart:
-                    raise DataPositionError(
-                        _data_restart_refusal(
-                            f"a {kind} does not check that a saved position fits its rank, and "
-                            f"the saved one may be one rank's own, which does not fit the others"
-                        )
-                    )
                 logger.warning(
-                    f"Dropping the saved data position on the changed topology: a {kind} may "
+                    f"Dropping the saved data position on the changed topology: a {name} may "
                     f"keep one rank's own position, which does not fit the other ranks, so the "
                     f"data starts at its first sample (checkpoint.allow_data_restart=true)"
                 )
@@ -4054,9 +4152,6 @@ class CheckpointManager:
             if not restarted:
                 logger.info("Applied stashed dataloader state")
             return
-        refusals, world = self._position_refusals(
-            dataloader, state, refusal_raises=not (warm_start or restart)
-        )
         if refusals:
             mine = refusals.get(self._rank)
             first = min(refusals)
@@ -4084,18 +4179,20 @@ class CheckpointManager:
         logger.info("Applied stashed dataloader state")
 
     def _position_refusals(
-        self, dataloader: Any, state: dict[str, Any], *, refusal_raises: bool
-    ) -> tuple[dict[int, str], int]:
-        """Why each rank's loader cannot place ``state``, gathered on every rank.
+        self, dataloader: Any, kind: str, state: dict[str, Any], *, refusal_raises: bool
+    ) -> tuple[dict[int, str], dict[int, str], int]:
+        """What each rank's loader can do with ``state``, and why one that checks it cannot
+        place it, gathered on every rank.
 
-        Every rank checks the position against its own loader with ``check_state``,
-        which changes nothing. A rank's view of the data, such as a data file's
-        size, can differ from another's, so the ranks gather their verdicts before
-        any rank applies a position. A check that fails some other way is gathered
-        too, so every rank raises together. Collective on the dedicated gloo group;
-        ``apply_dataloader_state`` calls it whenever a position is pending for one of
-        the loaders that check it, which the broadcast train state and the
-        configured loader decide alike on every rank. ``refusal_raises`` says whether
+        Every rank reports ``kind``, its loader's ``_loader_kind``, and a rank whose loader
+        checks positions, a ``StatefulDataLoader`` or ``StreamingDataLoader``, first checks
+        the position against it with ``check_state``, which changes nothing. A rank's view
+        of the data, such as a data file's size, can differ from another's, and so can its
+        loader, as one a ``data_fn`` builds, so the ranks gather their kinds and verdicts
+        before any rank takes or drops a position. A check that fails some other way is
+        gathered too, so every rank raises together. Collective on the dedicated gloo group;
+        ``apply_dataloader_state`` calls it whenever a position is pending, which the
+        broadcast train state decides alike on every rank. ``refusal_raises`` says whether
         a refusal raises ``DataPositionError``, as on a resume, rather than restarting
         the data. If the gather itself raises, as on a rank that waited in it past the
         group's timeout, a rank whose check failed, or refused where ``refusal_raises``,
@@ -4105,8 +4202,9 @@ class CheckpointManager:
         is false logs why as a warning in its own log first.
 
         Returns:
-            Global rank -> why its loader cannot place the position (empty when
-            every rank's can), and the number of ranks that checked.
+            Global rank -> why its loader cannot place the position (empty when every
+            rank's can, or checks none); global rank -> its loader's kind; and the number of
+            ranks that reported.
 
         Raises:
             Exception: On a rank whose check failed other than with
@@ -4121,7 +4219,8 @@ class CheckpointManager:
         refusal: DataPositionError | None = None
         verdict: tuple[str, str] | None = None
         try:
-            dataloader.check_state(state)
+            if kind == "checked":
+                dataloader.check_state(state)
         except DataPositionError as e:
             verdict = ("refused", str(e))
             if refusal_raises:
@@ -4129,12 +4228,14 @@ class CheckpointManager:
         except Exception as e:
             failure = e
             verdict = ("failed", f"{type(e).__name__}: {_error_text(e)}")
-        verdicts: dict[int, tuple[str, str] | None] = {self._rank: verdict}
+        reports: dict[int, tuple[str, tuple[str, str] | None]] = {self._rank: (kind, verdict)}
         if dist.is_initialized():
             gathered: list[Any] = [None] * dist.get_world_size(self._sync_group)
             try:
                 run_keeping_own_error(
-                    lambda: dist.all_gather_object(gathered, verdict, group=self._sync_group),
+                    lambda: dist.all_gather_object(
+                        gathered, (kind, verdict), group=self._sync_group
+                    ),
                     failure if failure is not None else refusal,
                     "Checking the saved data position",
                 )
@@ -4147,9 +4248,10 @@ class CheckpointManager:
                         extra={"every_rank": True},
                     )
                 raise
-            verdicts = dict(enumerate(gathered))
+            reports = dict(enumerate(gathered))
         if failure is not None:
             raise failure
+        verdicts = {rank: report[1] for rank, report in reports.items()}
         failed = {rank: v[1] for rank, v in verdicts.items() if v is not None and v[0] == "failed"}
         if failed:
             first = min(failed)
@@ -4158,7 +4260,8 @@ class CheckpointManager:
                 f"rank {first}: {failed[first]}"
             )
         refusals = {rank: v[1] for rank, v in verdicts.items() if v is not None}
-        return refusals, len(verdicts)
+        kinds = {rank: report[0] for rank, report in reports.items()}
+        return refusals, kinds, len(reports)
 
     def _resolve_load_path(self, path: str | None = None) -> Path | None:
         """Resolve the checkpoint path to load from.
