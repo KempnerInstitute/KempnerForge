@@ -3270,13 +3270,14 @@
       },
       "tests/unit/test_compare_checkpoints.py": {
         "classes": [
-          "TestOneProcess(6)",
-          "TestTolerances(3)",
-          "TestTheTrainStateAndMetadata(6)",
-          "TestTheScript(12)",
+          "TestOneProcess(9)",
+          "TestTolerances(4)",
+          "TestTheTrainStateAndMetadata(12)",
+          "TestTheScript(18)",
+          "TestPipelineStages(3)",
           "TestAcrossRanks(1)"
         ],
-        "count": 28
+        "count": 47
       }
     },
     "integration": {

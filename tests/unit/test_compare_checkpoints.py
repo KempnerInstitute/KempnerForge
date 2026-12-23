@@ -2,12 +2,18 @@
 
 Checkpoints written in this process: two saves of one state match; a changed element is
 reported with its key and largest absolute difference; an optimizer entry, a tensor in one
-checkpoint only, a shape and a dtype; tolerances; the train state and ``metadata.json``
-compared without the fields that describe the layout or the saving run, a streamed
-dataset's position rank by rank, and a position saved before ``global_position`` was
-recorded by its batch count, replica count and saved batch size as saved, never normalized
-to samples, since a resume reads such a count in batches of its own batch size; the exit
-codes, a read error's included, ``--json`` and digests.
+checkpoint only, a shape and a dtype, a value where the other holds a tensor, an entry beside
+the model and optimizer, and a missing ``metadata.json``; tolerances, and bool tensors; the
+train state and ``metadata.json`` compared without the fields that describe the layout or the
+saving run, a streamed dataset's position rank by rank, or rank 0's without each rank's, and
+a position saved before ``global_position`` was recorded by its batch count, replica count
+and saved batch size as saved, never normalized to samples, since a resume reads such a count
+in batches of its own batch size, or by a mixture's count of samples; a train state without
+a loader state, NaN, and a value JSON does not hold; the exit codes, a read error's included,
+``--json`` and digests, and the refusals of a file that is no digest of this version, of a
+``metadata.json`` that cannot be read and of a ``train_state.pt`` another user owns; and
+checkpoints saved in pipeline stages, compared stage by stage, against another layout, and
+with a stage whose save did not complete.
 On gloo, the same state saved on 2 and on 4 ranks compares equal, and one changed element of
 a model tensor or of an optimizer moment, or a changed step, is reported with exit 1.
 """
@@ -18,6 +24,8 @@ import copy
 import dataclasses
 import io
 import json
+import os
+import re
 import subprocess
 import sys
 import warnings
@@ -102,18 +110,46 @@ def _state() -> tuple[dict, dict, dict, dict]:
     return model, optimizer, train_state, metadata
 
 
-def _checkpoint(path: Path, change: Change | None = None, *, train_state: bool = True) -> Path:
-    """Write ``_state()``, changed by ``change``, as a checkpoint step directory in one process."""
+def _checkpoint(
+    path: Path,
+    change: Change | None = None,
+    *,
+    train_state: bool = True,
+    metadata_json: bool = True,
+    others: dict | None = None,
+) -> Path:
+    """Write ``_state()``, changed by ``change``, as a checkpoint step directory in one process,
+    with the DCP entries ``others`` beside the model and optimizer."""
     model, optimizer, state, metadata = copy.deepcopy(_state())
     if change is not None:
         change(model, optimizer, state, metadata)
     path.mkdir(parents=True)
+    entries = {"model": model, "optimizer": optimizer, **(others or {})}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        dcp.save({"model": model, "optimizer": optimizer}, checkpoint_id=str(path), no_dist=True)
+        dcp.save(entries, checkpoint_id=str(path), no_dist=True)
     if train_state:
         torch.save(state, path / "train_state.pt")
-    (path / "metadata.json").write_text(json.dumps(metadata))
+    if metadata_json:
+        (path / "metadata.json").write_text(json.dumps(metadata))
+    return path
+
+
+def _staged(path: Path, change: Change | None = None) -> Path:
+    """Write ``_state()``, changed by ``change``, as a checkpoint of 2 pipeline stages: stage 0
+    holds model tensor ``w`` and the optimizer state in ``pp0/``, stage 1 tensor ``b`` in
+    ``pp1/``, and ``metadata.json`` records the degree."""
+    model, optimizer, state, metadata = copy.deepcopy(_state())
+    if change is not None:
+        change(model, optimizer, state, metadata)
+    path.mkdir(parents=True)
+    stages = [{"model": {"w": model["w"]}, "optimizer": optimizer}, {"model": {"b": model["b"]}}]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for stage, entries in enumerate(stages):
+            dcp.save(entries, checkpoint_id=str(path / f"pp{stage}"), no_dist=True)
+    torch.save(state, path / "train_state.pt")
+    (path / "metadata.json").write_text(json.dumps({**metadata, "pp": 2}))
     return path
 
 
@@ -147,16 +183,15 @@ def _streamed(counts: tuple[int, int]) -> Change:
     return change
 
 
-def _older_position(batches: int, replicas: int, batch_size: int | None) -> Change:
+def _older_position(batches: int, replicas: int | None, batch_size: int | None) -> Change:
     """A change to a loader state as a version that predates ``global_position`` saved it: rank
-    0's ``batches_yielded`` on ``replicas`` ranks, with its ``batch_size`` when one is given."""
+    0's ``batches_yielded`` on ``replicas`` ranks, with no sampler state when ``replicas`` is
+    None, and with its ``batch_size`` when one is given."""
 
     def change(_model, _optimizer, state, _metadata):
-        loader = {
-            "epoch": 0,
-            "batches_yielded": batches,
-            "sampler": {"epoch": 0, "seed": 0, "num_replicas": replicas, "rank": 0},
-        }
+        loader: dict = {"epoch": 0, "batches_yielded": batches}
+        if replicas is not None:
+            loader["sampler"] = {"epoch": 0, "seed": 0, "num_replicas": replicas, "rank": 0}
         if batch_size is not None:
             loader["batch_size"] = batch_size
         state["dataloader"] = loader
@@ -273,12 +308,17 @@ class TestOneProcess:
             model["b"] = torch.zeros(9)
             model["w"] = model["w"].double()
 
-        result = compare_checkpoints(
-            _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
-        )
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b", change)
+        result = compare_checkpoints(a, b)
         assert result.differences == [
             {"key": "model.b", "kind": "shape", "a": [8], "b": [9]},
             {"key": "model.w", "kind": "dtype", "a": "float32", "b": "float64"},
+        ]
+        code, out = _run(str(a), str(b))
+        assert code == 1
+        assert out.splitlines()[2:4] == [
+            "model.b: shape [8] in A, [9] in B",
+            "model.w: dtype float32 in A, float64 in B",
         ]
 
     def test_a_missing_train_state_is_reported(self, tmp_path):
@@ -287,6 +327,50 @@ class TestOneProcess:
         assert compare_checkpoints(a, b).differences == [
             {"key": "train_state.pt", "kind": "only_in_a"}
         ]
+
+    def test_a_missing_metadata_json_is_reported_unless_both_lack_it(self, tmp_path):
+        a = _checkpoint(tmp_path / "a")
+        b = _checkpoint(tmp_path / "b", metadata_json=False)
+        c = _checkpoint(tmp_path / "c", metadata_json=False)
+        assert compare_checkpoints(a, b).differences == [
+            {"key": "metadata.json", "kind": "only_in_a"}
+        ]
+        result = compare_checkpoints(b, c)
+        assert result.match
+        assert result.compared["metadata"] == 0
+
+    def test_a_value_where_the_other_holds_a_tensor_is_reported_as_another_type(self, tmp_path):
+        def as_value(model, *_):
+            model["scale"] = 2.0
+
+        def as_tensor(model, *_):
+            model["scale"] = torch.tensor(2.0)
+
+        a, b = _checkpoint(tmp_path / "a", as_value), _checkpoint(tmp_path / "b", as_tensor)
+        assert compare_checkpoints(a, b).differences == [
+            {
+                "key": "model.scale",
+                "kind": "type",
+                "a": "a value that is not a tensor",
+                "b": "float32 []",
+            }
+        ]
+        code, out = _run(str(a), str(b))
+        assert code == 1
+        assert "model.scale: a value that is not a tensor in A, float32 [] in B" in out
+
+    def test_an_entry_beside_the_model_and_optimizer_is_compared_as_another_entry(self, tmp_path):
+        a = _checkpoint(tmp_path / "a", others={"extra": {"w": torch.zeros(2, 3)}})
+        b = _checkpoint(tmp_path / "b", others={"extra": {"w": torch.ones(2, 3)}})
+        result = compare_checkpoints(a, b)
+        assert result.compared["other"] == 1
+        assert result.differences == [
+            {"key": "extra.w", "kind": "value", "numel": 6, "differing": 6, "max_abs_diff": 1.0}
+        ]
+        assert (
+            "Compared 2 model tensors, 6 optimizer entries, 1 other entries"
+            in _run(str(a), str(b))[1]
+        )
 
 
 class TestTolerances:
@@ -306,6 +390,15 @@ class TestTolerances:
             "differing": 1,
             "max_abs_diff": float("inf"),
         }
+
+    def test_a_bool_tensor_is_compared_bitwise_with_a_tolerance_or_without(self):
+        """Its largest difference is 1 when any element differs."""
+        x = torch.tensor([True, False, True])
+        y = torch.tensor([True, True, True])
+        expected = {"numel": 3, "differing": 1, "max_abs_diff": 1.0}
+        assert tensor_difference(x, y) == expected
+        assert tensor_difference(x, y, atol=1.0) == expected
+        assert tensor_difference(x, x.clone(), rtol=0.5) is None
 
     def test_a_tolerance_applies_to_the_checkpoints_tensors(self, tmp_path):
         def nudge(model, *_):
@@ -381,15 +474,18 @@ class TestTheTrainStateAndMetadata:
         }
 
     @pytest.mark.parametrize(
-        "batch_size", [None, 2], ids=["without_a_batch_size", "with_a_batch_size"]
+        ("replicas", "batch_size"),
+        [(2, None), (2, 2), (None, None)],
+        ids=["without_a_batch_size", "with_a_batch_size", "without_a_sampler_state"],
     )
-    def test_an_older_position_counted_in_batches_is_compared(self, tmp_path, batch_size):
+    def test_an_older_position_counted_in_batches_is_compared(self, tmp_path, replicas, batch_size):
         """A loader state saved before global_position was recorded counts one rank's batches,
         which is its position: 3 and 4 batches on 2 ranks resume at different samples. The
-        count is compared as saved, with a saved batch size or without one."""
-        a = _checkpoint(tmp_path / "a", _older_position(3, 2, batch_size))
-        same = _checkpoint(tmp_path / "same", _older_position(3, 2, batch_size))
-        b = _checkpoint(tmp_path / "b", _older_position(4, 2, batch_size))
+        count is compared as saved, with a saved batch size or without one, and without a
+        sampler state."""
+        a = _checkpoint(tmp_path / "a", _older_position(3, replicas, batch_size))
+        same = _checkpoint(tmp_path / "same", _older_position(3, replicas, batch_size))
+        b = _checkpoint(tmp_path / "b", _older_position(4, replicas, batch_size))
         assert compare_checkpoints(a, same).match
         result = compare_checkpoints(a, b)
         assert result.differences == [
@@ -438,6 +534,107 @@ class TestTheTrainStateAndMetadata:
             }
         ]
 
+    @pytest.mark.parametrize("ranks", ["no_per_rank_state", "no_data_parallel_rank"])
+    def test_a_stream_position_without_each_ranks_position_is_rank_zeros(self, tmp_path, ranks):
+        """Saved without the per-rank envelope, or with loader states that do not record their
+        data-parallel rank, a stream's position is rank 0's batch count alone."""
+
+        def counted(count: int) -> Change:
+            streamed = _streamed((count, count))
+
+            def change(model, optimizer, state, metadata):
+                streamed(model, optimizer, state, metadata)
+                if ranks == "no_per_rank_state":
+                    del state[PER_RANK_KEY]
+                    return
+                for entry in state[PER_RANK_KEY]["ranks"].values():
+                    entry["dataloader"] = {
+                        k: v for k, v in entry["dataloader"].items() if k != "data_parallel_rank"
+                    }
+
+            return change
+
+        a = _checkpoint(tmp_path / "a", counted(3))
+        b = _checkpoint(tmp_path / "b", counted(4))
+        assert compare_checkpoints(a, b).differences == [
+            {"key": "train_state.dataloader.batches_yielded", "kind": "value", "a": 3, "b": 4}
+        ]
+
+    def test_an_older_mixture_position_is_its_count_of_samples(self, tmp_path):
+        """A mixture's loader state saved before global_position was recorded counts
+        samples_consumed, compared as saved; its batch count and batch size are then listed as
+        not compared."""
+
+        def older(samples: int, batches: int, batch_size: int) -> Change:
+            def change(_model, _optimizer, state, _metadata):
+                state["dataloader"] = {
+                    "epoch": 0,
+                    "samples_consumed": samples,
+                    "batches_yielded": batches,
+                    "batch_size": batch_size,
+                    "sampler": {"epoch": 0, "seed": 0, "num_replicas": 2, "rank": 0},
+                }
+
+            return change
+
+        a = _checkpoint(tmp_path / "a", older(12, 6, 2))
+        same = _checkpoint(tmp_path / "same", older(12, 3, 4))
+        b = _checkpoint(tmp_path / "b", older(14, 7, 2))
+        result = compare_checkpoints(a, same)
+        assert result.match
+        assert [entry["key"] for entry in result.not_compared if entry["differs"]] == [
+            "train_state.dataloader.batch_size",
+            "train_state.dataloader.batches_yielded",
+        ]
+        assert compare_checkpoints(a, b).differences == [
+            {"key": "train_state.dataloader.samples_consumed", "kind": "value", "a": 12, "b": 14}
+        ]
+
+    def test_a_train_state_without_a_loader_state_is_compared_as_saved(self, tmp_path):
+        """A run without a stateful loader saves no data position: against one with a
+        position, that record is only in A and each field of the position only in B."""
+
+        def no_loader(_model, _optimizer, state, _metadata):
+            state["dataloader"] = None
+
+        a = _checkpoint(tmp_path / "a", no_loader)
+        same = _checkpoint(tmp_path / "same", no_loader)
+        b = _checkpoint(tmp_path / "b")
+        assert compare_checkpoints(a, same).match
+        assert compare_checkpoints(a, b).differences == [
+            {"key": "train_state.dataloader", "kind": "only_in_a"},
+            {"key": "train_state.dataloader.dataset_length", "kind": "only_in_b"},
+            {"key": "train_state.dataloader.epoch", "kind": "only_in_b"},
+            {"key": "train_state.dataloader.global_position", "kind": "only_in_b"},
+            {"key": "train_state.dataloader.sampler.epoch", "kind": "only_in_b"},
+            {"key": "train_state.dataloader.sampler.seed", "kind": "only_in_b"},
+        ]
+
+    def test_nan_matches_nan_and_another_object_compares_by_its_repr(self, tmp_path):
+        """A record of the run that is NaN in both matches; one that JSON does not hold, such
+        as a dtype, is compared by its repr."""
+
+        def records(loss: float, dtype: torch.dtype) -> Change:
+            def change(_model, _optimizer, state, _metadata):
+                state["last_loss"] = loss
+                state["autocast_dtype"] = dtype
+
+            return change
+
+        a = _checkpoint(tmp_path / "a", records(float("nan"), torch.bfloat16))
+        same = _checkpoint(tmp_path / "same", records(float("nan"), torch.bfloat16))
+        b = _checkpoint(tmp_path / "b", records(2.5, torch.float16))
+        assert compare_checkpoints(a, same).match
+        assert compare_checkpoints(a, b).differences == [
+            {
+                "key": "train_state.autocast_dtype",
+                "kind": "value",
+                "a": "torch.bfloat16",
+                "b": "torch.float16",
+            },
+            {"key": "train_state.last_loss", "kind": "value", "a": "nan", "b": 2.5},
+        ]
+
 
 class TestTheScript:
     def test_json_holds_the_verdict_the_counts_and_each_difference(self, tmp_path):
@@ -478,6 +675,16 @@ class TestTheScript:
             (("--digest", "{a}", "{a}"), "--digest takes one checkpoint and no tolerance"),
             (("{a}", "{a}", "--atol", "-1"), "atol must be a number >= 0, got -1.0"),
             (("{a}", "{a}", "--rtol", "x"), "argument --rtol: invalid float value"),
+            (
+                ("{record}", "{a}"),
+                '{record} is a file but not a checkpoint digest: it has no "format": '
+                '"kempnerforge.checkpoint_digest"',
+            ),
+            (
+                ("{newer}", "{a}"),
+                "{newer} is a digest of version 2, and this version reads version 1",
+            ),
+            (("--digest", "{text}"), "{text} is not a checkpoint step directory"),
         ],
         ids=[
             "missing",
@@ -487,17 +694,52 @@ class TestTheScript:
             "digest-and-b",
             "negative",
             "not-a-number",
+            "json-but-not-a-digest",
+            "digest-of-a-newer-version",
+            "digest-of-a-file",
         ],
     )
     def test_a_usage_error_exits_2(self, tmp_path, capsys, argv, message):
         a = _checkpoint(tmp_path / "a")
         (tmp_path / "empty").mkdir()
         (tmp_path / "text").write_text("not JSON")
+        (tmp_path / "record.json").write_text(json.dumps({"step": 3}))
+        newer = {"format": "kempnerforge.checkpoint_digest", "version": 2}
+        (tmp_path / "newer.json").write_text(json.dumps(newer))
         paths = {"a": a, "missing": tmp_path / "missing", "empty": tmp_path / "empty"}
-        paths["text"] = tmp_path / "text"
+        paths.update(text=tmp_path / "text", record=tmp_path / "record.json")
+        paths["newer"] = tmp_path / "newer.json"
         code, _ = _run(*(arg.format(**paths) for arg in argv))
         assert code == 2
-        assert message in capsys.readouterr().err
+        assert message.format(**paths) in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("damage", "message"),
+        [
+            ("not-json", "{path} is not valid JSON: Expecting"),
+            ("not-an-object", "{path} holds list, not an object"),
+        ],
+    )
+    def test_a_metadata_json_that_cannot_be_read_exits_2(self, tmp_path, capsys, damage, message):
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b")
+        path = b / "metadata.json"
+        path.write_text("{" if damage == "not-json" else "[1]")
+        with pytest.raises(CheckpointCompareError, match="metadata.json"):
+            compare_checkpoints(a, b)
+        assert _run(str(a), str(b))[0] == 2
+        assert message.format(path=path.resolve()) in capsys.readouterr().err
+
+    def test_a_train_state_another_user_owns_is_refused_unread(self, tmp_path, capsys, monkeypatch):
+        """``train_state.pt`` is a pickle, so the comparison refuses one another user owns, as
+        a load does, and exits 2."""
+        a, b = _checkpoint(tmp_path / "a"), _checkpoint(tmp_path / "b")
+        uid = os.getuid()
+        monkeypatch.setattr(os, "getuid", lambda: uid + 12345)
+        refusal = f"Refusing to load {(a / 'train_state.pt').resolve()}: owned by uid={uid}"
+        with pytest.raises(CheckpointCompareError, match=re.escape(refusal)):
+            compare_checkpoints(a, b)
+        assert _run(str(a), str(b))[0] == 2
+        assert refusal in capsys.readouterr().err
 
     @pytest.mark.parametrize("damage", ["lost-shard", "damaged-train-state"])
     def test_a_checkpoint_that_cannot_be_read_exits_2(self, tmp_path, damage):
@@ -531,13 +773,67 @@ class TestTheScript:
         assert _run(str(a), str(digest))[0] == 0
         code, out = _run(str(digest), str(b), "--json")
         assert code == 1
-        assert [(d["key"], d["kind"]) for d in json.loads(out)["differences"]] == [
-            ("model.w", "digest")
-        ]
+        differences = json.loads(out)["differences"]
+        assert [(d["key"], d["kind"]) for d in differences] == [("model.w", "digest")]
+        sha_a, sha_b = differences[0]["a"], differences[0]["b"]
+        assert (
+            f"model.w: the values differ (SHA-256 {sha_a[:12]} in A, {sha_b[:12]} in B)"
+            in (_run(str(digest), str(b))[1])
+        )
         assert _run(str(digest), str(b), "--atol", "1")[0] == 2
         assert "a digest does not hold" in capsys.readouterr().err
         with pytest.raises(CheckpointCompareError, match="a digest does not hold"):
             compare_checkpoints(digest, b, rtol=0.1)
+
+
+FLAT = "saved without pipeline parallelism, with one DCP index at its top"
+TWO_STAGES = "saved with pipeline parallelism at pp=2, with one DCP index per stage in pp0/ to pp1/"
+
+
+class TestPipelineStages:
+    def test_staged_checkpoints_compare_each_stages_entries_by_name(self, tmp_path):
+        def change(model, *_):
+            model["w"][1, 2] = 1.5
+
+        a, b = _staged(tmp_path / "a"), _staged(tmp_path / "b", change)
+        assert compare_checkpoints(a, _staged(tmp_path / "same")).match
+        result = compare_checkpoints(a, b)
+        assert result.differences == [
+            {
+                "key": "pp0/model.w",
+                "kind": "value",
+                "numel": 32,
+                "differing": 1,
+                "max_abs_diff": 0.5,
+            }
+        ]
+        assert (result.compared["model"], result.compared["optimizer"]) == (2, 6)
+
+    def test_checkpoints_of_other_pipeline_layouts_are_reported_and_their_entries_not_compared(
+        self, tmp_path
+    ):
+        a, b = _checkpoint(tmp_path / "a"), _staged(tmp_path / "b")
+        result = compare_checkpoints(a, b)
+        assert result.differences == [
+            {"key": "layout", "kind": "layout", "a": FLAT, "b": TWO_STAGES},
+            {"key": "metadata.pp", "kind": "only_in_b"},
+        ]
+        assert (result.compared["model"], result.compared["optimizer"]) == (0, 0)
+        code, out = _run(str(a), str(b))
+        assert code == 1
+        assert f"layout: {FLAT} in A, {TWO_STAGES} in B, so their entries are not compared" in out
+
+    def test_a_stage_whose_save_did_not_complete_cannot_be_compared(self, tmp_path, capsys):
+        a, b = _staged(tmp_path / "a"), _staged(tmp_path / "b")
+        (b / "pp1" / ".metadata").unlink()
+        refusal = (
+            f"{b.resolve() / 'pp1'} holds no DCP index (.metadata): the save of that stage did "
+            "not complete"
+        )
+        with pytest.raises(CheckpointCompareError, match=re.escape(refusal)):
+            compare_checkpoints(a, b)
+        assert _run(str(a), str(b))[0] == 2
+        assert refusal in capsys.readouterr().err
 
 
 MODEL = ModelConfig(dim=16, n_layers=1, n_heads=2, vocab_size=32, max_seq_len=16)
