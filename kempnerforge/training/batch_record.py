@@ -9,7 +9,11 @@ checkpoint of the step saves. The loader counts a batch when a step takes it, so
 its workers prefetched and no step took is not in the record. A step that runs into the next
 epoch also lists where each epoch it finished ended (``epoch_ends``), and a step skipped for a
 NaN or Inf loss or gradient norm, which took its batches all the same, is marked
-``nan_skipped``.
+``nan_skipped``. The step attempt whose NaN or Inf brings the run of them to
+``train.nan_max_consecutive`` neither trains nor counts as a step, since the loop then rolls
+back or stops, but it took its batches too: its ``nan_attempt`` line gives the step count it
+was attempted at (``at_step``) and the positions before and after it, and is written before
+the rollback or the stop.
 
 The data order is deterministic: an epoch's global order follows from the sampler's seed, the
 epoch and the dataset, and for a mixture from the weights it drew the epoch with, never from
@@ -230,8 +234,10 @@ class BatchRecord:
     before the step is where the record's previous line left the data, and the position after
     it is the loader's when the line is written, so the loop calls it before any later batch is
     taken. On a mixture the line also gives the sampler's ``epoch_weights`` when they differ
-    from those the record last wrote. ``rollback`` writes the line of a rollback to an earlier
-    checkpoint. The file is line-buffered, so each line reaches it whole as it is written.
+    from those the record last wrote. ``write_nan_attempt`` writes the line of a step attempt
+    that the loop rolls back or stops after, the same way. ``rollback`` writes the line of a
+    rollback to an earlier checkpoint. The file is line-buffered, so each line reaches it whole
+    as it is written.
 
     Rank 0 alone writes, so a write that fails during training does not raise: the other ranks
     would wait in the next collective for a rank 0 that had stopped. It logs an error and ends
@@ -285,25 +291,39 @@ class BatchRecord:
 
         ``nan_skipped`` marks a step the loop skipped for a NaN or Inf loss or gradient norm.
         """
+        line: dict[str, Any] = {"event": "step", "step": step, "tokens_seen": tokens_seen}
+        self._write_taken(line, {"nan_skipped": True} if nan_skipped else {})
+
+    def write_nan_attempt(self, at_step: int, tokens_seen: int) -> None:
+        """Write the line of the step attempt at step ``at_step`` that the loop rolls back or stops
+        after, with the run's ``tokens_seen``, before it does.
+
+        Its NaN or Inf loss or gradient norm made the run of them reach
+        ``train.nan_max_consecutive``, so it trains nothing and does not count as a step, but it
+        took its batches, so the line gives the positions before and after them, as a step's
+        line does.
+        """
+        line = {"event": "nan_attempt", "at_step": at_step, "tokens_seen": tokens_seen}
+        self._write_taken(line, {})
+
+    def _write_taken(self, line: dict[str, Any], tail: dict[str, Any]) -> None:
+        """Write ``line`` with the positions before and after the batches it took, then ``tail``.
+
+        Between them come ``epoch_ends`` when the batches ran into the next epoch, and on a
+        mixture the sampler's ``epoch_weights`` when they differ from those last written.
+        """
         loader = self._loader()
         if loader is None:
             return
         state = loader.state_dict()
         before, after = self._position, _position(state)
-        line: dict[str, Any] = {
-            "event": "step",
-            "step": step,
-            "tokens_seen": tokens_seen,
-            "before": before,
-            "after": after,
-        }
+        line.update(before=before, after=after)
         if after["epoch"] > before["epoch"]:
             line["epoch_ends"] = _epoch_ends(loader, before, after)
         weights = _epoch_weights(state)
         if weights is not None and weights != self._weights:
             line["epoch_weights"] = weights[1]
-        if nan_skipped:
-            line["nan_skipped"] = True
+        line.update(tail)
         self._write(line)
         self._position = after
         self._weights = weights or self._weights
@@ -360,7 +380,8 @@ class BatchRecord:
         try:
             self._file.write(json.dumps(line) + "\n")
         except OSError as error:
-            self._stop(f"writing the line of step {line['step']} failed: {error}")
+            step = line.get("step", line.get("at_step"))
+            self._stop(f"writing the line of step {step} failed: {error}")
 
     def _stop(self, reason: str) -> None:
         """End the record, logging why."""

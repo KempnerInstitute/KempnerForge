@@ -1354,7 +1354,8 @@ def run_training_loop(
     With ``data.batch_record``, rank 0 appends to ``batch_record.jsonl`` in
     ``checkpoint.dir`` a line that opens the run's part of the record, then one
     line per step, a step skipped for a NaN or Inf loss included, written as the
-    step ends, and a line for each rollback (see
+    step ends, a line for the attempt whose NaN or Inf makes the loop roll back or
+    stop, written before it does, and a line for each rollback (see
     ``kempnerforge.training.batch_record``). Every rank agrees that rank 0 opened
     the record before the first step, so one that cannot fails the run on every
     rank.
@@ -1474,6 +1475,8 @@ def run_training_loop(
                     )
                 )
                 if stop:
+                    if record is not None:
+                        record.write_nan_attempt(step, tokens_seen)
                     rolled_back = None
                     if tc.nan_max_rollbacks:
                         rolled_back = _roll_back(session, step)

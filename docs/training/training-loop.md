@@ -150,7 +150,10 @@ every periodic tick below except the shutdown check, but the LR
 schedule advances, the freeze stages and data phases due at the new
 step are applied, and a pending shutdown writes the emergency
 checkpoint, if every rank's weights are finite, and stops the loop. The
-step that trips `rollback_recommended` runs its `on_nan_step` hooks,
+step that trips `rollback_recommended` runs its `on_nan_step` hooks
+and, with `data.batch_record`, writes its `nan_attempt` line, which gives
+the batches it took (see
+[Stateful dataloader § Recording what each step trained on](../data/stateful-dataloader.md#recording-what-each-step-trained-on)),
 then stops before any of that, or, while `train.nan_max_rollbacks`
 allows, rolls back to an earlier checkpoint, as an auto-resume would
 load it, with the learning rate cut, and goes on from its step (see
@@ -309,8 +312,9 @@ the checkpoint before it. The check adds nothing to the vote's one
 all-reduce per step.
 
 A step skipped for a NaN / Inf loss runs only the batch record row, which
-marks its line `nan_skipped`, and the shutdown row, through the same
-`_shutdown_if_requested` helper. The checkpoint tick does not
+marks its line `nan_skipped` (the attempt that trips the rollback or the
+stop writes a `nan_attempt` line instead, above), and the shutdown row,
+through the same `_shutdown_if_requested` helper. The checkpoint tick does not
 save a skipped step, so its shutdown writes its own emergency checkpoint,
 but only after an all-reduced check that every rank's parameters are
 finite: if a bad update has left NaN in them, it logs an ERROR and saves

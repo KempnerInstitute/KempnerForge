@@ -4,7 +4,8 @@ The setting and its refusals; a real run's record, one line per step, whose posi
 contiguous, advance by the global batch and name the samples each step trained on; no file
 with the setting off; an auto-resume and a warm start, which append their line and continue
 the positions; a 2-rank and a 4-rank run of one global batch, and a resume from 2 ranks onto
-4, on gloo; a step skipped for a NaN loss and a rollback; a mixture's weights, recorded where
+4, on gloo; a step skipped for a NaN loss, the attempt that reaches the NaN limit, before a
+rollback and before a stop, and a rollback; a mixture's weights, recorded where
 a data phase changes them and restored by a resume, which with the positions name the samples
 each step trained on; and the loader's epoch end, the manager's loaded checkpoint, a line a
 kill cut short and a write that fails.
@@ -551,8 +552,10 @@ class TestNanStepsAndRollbacks:
         self, tmp_path, monkeypatch
     ):
         """NaN on the first visit of the iterations at steps 2 and 3: step 3 is skipped and
-        recorded, the second NaN in a row rolls back to step 2, whose position the next step
-        starts from, and the run goes on to step 5."""
+        recorded, and the attempt at step 3, the second NaN in a row, is recorded as a
+        nan_attempt with the batches it took before the rollback to step 2, whose position the
+        next step starts from, and the run goes on to step 5. Every row a forward pass ran on is
+        named by a step or attempt line, in order."""
         data, ckpt = _shards(tmp_path, 60), tmp_path / "ckpt"
         config = _config(
             data,
@@ -562,27 +565,64 @@ class TestNanStepsAndRollbacks:
             nan_max_consecutive=2,
             nan_max_rollbacks=1,
         )
-        _train(monkeypatch, config, step_fn=_nan_on_first_visit({2, 3}))
+        rows = _train(monkeypatch, config, step_fn=_nan_on_first_visit({2, 3}))
         lines = read_batch_record(ckpt / BATCH_RECORD_FILE)
-        events = [(line["event"], line.get("step"), line.get("nan_skipped")) for line in lines]
+        events = [
+            (line["event"], line.get("step", line.get("at_step")), line.get("nan_skipped"))
+            for line in lines
+        ]
         assert events == [
             ("start", 0, None),
             ("step", 1, None),
             ("step", 2, None),
             ("step", 3, True),
+            ("nan_attempt", 3, None),
             ("rollback", 2, None),
             ("step", 3, None),
             ("step", 4, None),
             ("step", 5, None),
         ]
-        skipped, rollback, redone = lines[3], lines[4], lines[5]
+        skipped, attempt, rollback, redone = lines[3], lines[4], lines[5], lines[6]
         assert skipped["before"] == lines[2]["after"]
         assert skipped["tokens_seen"] == lines[2]["tokens_seen"] == 96
+        assert attempt == {
+            "event": "nan_attempt",
+            "at_step": 3,
+            "tokens_seen": 96,
+            "before": {"epoch": 0, "position": 18},
+            "after": {"epoch": 0, "position": 24},
+        }
+        assert attempt["before"] == skipped["after"]
         assert rollback["at_step"] == 3
         assert rollback["checkpoint"] == str((ckpt / "step_2").resolve())
         assert rollback["position"] == lines[2]["after"] == {"epoch": 0, "position": 12}
         assert redone["before"] == rollback["position"]
-        assert [_span(line) for line in lines[5:]] == [(12, 18), (18, 24), (24, 30)]
+        assert [_span(line) for line in lines[6:]] == [(12, 18), (18, 24), (24, 30)]
+        took = [line for line in lines if line["event"] in ("step", "nan_attempt")]
+        assert rows == [i for line in took for i in _named(line, 60, lines[0]["data"]["seed"])]
+
+    @pytest.mark.parametrize("rollbacks", [0, 1], ids=["no_rollback", "nothing_to_roll_back_to"])
+    def test_the_attempt_that_stops_the_run_is_recorded(self, tmp_path, monkeypatch, rollbacks):
+        """train.nan_max_consecutive = 1 and a NaN on the first step: the run stops at once,
+        with rollbacks off, or with one allowed and no checkpoint to roll back to. The record
+        holds the attempt and the batch it took, which a step line would not show, written
+        before the stop."""
+        data, ckpt = _shards(tmp_path, 60), tmp_path / "ckpt"
+        config = _config(
+            data, ckpt, max_steps=5, nan_max_consecutive=1, nan_max_rollbacks=rollbacks
+        )
+        rows = _train(monkeypatch, config, step_fn=_nan_on_first_visit({0}))
+        lines = read_batch_record(ckpt / BATCH_RECORD_FILE)
+        assert [line["event"] for line in lines] == ["start", "nan_attempt"]
+        assert lines[1] == {
+            "event": "nan_attempt",
+            "at_step": 0,
+            "tokens_seen": 0,
+            "before": {"epoch": 0, "position": 0},
+            "after": {"epoch": 0, "position": 2},
+        }
+        assert rows == _named(lines[1], 60, lines[0]["data"]["seed"])
+        assert len(rows) == 2
 
 
 def _loader(samples: int, *, replicas: int = 1, batch_size: int = 2) -> StatefulDataLoader:

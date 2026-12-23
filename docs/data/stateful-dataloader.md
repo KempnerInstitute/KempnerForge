@@ -254,11 +254,17 @@ Then one `step` line per step: the step count after it, `tokens_seen`, and
 the positions `before` and `after` it. A step that runs into the next epoch
 also lists `epoch_ends`, the position at which each epoch it finished
 ended, and a step skipped for a NaN or Inf loss or gradient norm, which
-took its batches all the same, has `"nan_skipped": true`. A rollback to an
-earlier checkpoint after NaN steps (`train.nan_max_rollbacks`) writes a
-`rollback` line with the step it happened `at_step`, the `checkpoint`, and
-the step and position it goes on from, and for a mixture the same
-`weights` and `epoch_weights` as a first line. A run killed after its last
+took its batches all the same, has `"nan_skipped": true`. The attempt
+whose NaN or Inf brings the run of them to `train.nan_max_consecutive`
+neither trains nor counts as a step, since the loop then rolls back or
+stops, but it took its batches too: its line, written before the rollback
+or the stop, is a `nan_attempt` line with the step count it was attempted
+`at_step`, `tokens_seen`, and the positions `before` and `after` it. A
+rollback to an earlier checkpoint after NaN steps
+(`train.nan_max_rollbacks`) writes a `rollback` line with the step it
+happened `at_step`, the `checkpoint`, and the step and position it goes on
+from, and for a mixture the same `weights` and `epoch_weights` as a first
+line. A run killed after its last
 checkpoint leaves lines past it, and the run that resumes from that
 checkpoint writes those steps again after its `resume` line, so the last
 line of a step is the one that stands. Each line is written and flushed
