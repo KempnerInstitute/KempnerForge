@@ -52,7 +52,15 @@ the same comparison to Python code.
   the sampler's epoch, seed and, for a mixture, its weights (see
   [Stateful dataloader](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
   For a streamed dataset it is each data-parallel rank's epoch and batch
-  count, from the per-rank state.
+  count, from the per-rank state. A checkpoint saved before the loader
+  recorded `global_position` counts the part of the epoch one rank
+  consumed, which the resume continues: its `batches_yielded` and the
+  sampler's `num_replicas` are compared as saved, or, when it records its
+  `batch_size` too, the samples all ranks consumed,
+  `batches_yielded × batch_size × num_replicas`, are compared as its
+  `global_position`, so the same position saved on another layout matches. A mixture's
+  per-rank `samples_consumed` from an earlier version is compared with
+  `num_replicas`.
 - **`metadata.json`**, field by field.
 
 DCP keeps each tensor as the chunks the saving ranks held, and reads it
@@ -74,7 +82,7 @@ difference in them does not count:
 | Field | Why |
 |-------|-----|
 | `train_state.rng`, `train_state.per_rank` | Each rank's RNG streams and loader state, one entry per saving rank |
-| `train_state.dataloader.batch_size`, `batches_yielded`, `base_seed_rng_state`; `train_state.dataloader.sampler.num_replicas`, `rank` | The loader's micro-batch, its count in this layout's batches, and the CPU RNG state its workers' seeds came from (see [Worker RNG](../data/stateful-dataloader.md#worker-rng)) |
+| `train_state.dataloader.batch_size`, `batches_yielded`, `base_seed_rng_state`; `train_state.dataloader.sampler.num_replicas`, `rank` | The loader's micro-batch, its count in this layout's batches, and the CPU RNG state its workers' seeds came from (see [Worker RNG](../data/stateful-dataloader.md#worker-rng)); in a checkpoint saved before `global_position` was recorded, the count and `num_replicas` are the position, and are compared (above) |
 | `dp_size`, `batch_size`, `grad_accum_steps` of `global_batch`, in both files | A resume on another layout changes them while `global_batch_size` stays (see [Resume on another GPU count or GPU model](../how-to/resume-on-different-gpus.md)) |
 | `wandb_run_id`, `mlflow_run_id`, `metadata.json`'s `tracking` | The tracking runs that saved the checkpoint |
 | `resumed_from`, in both files | The checkpoint a run started from with `checkpoint.resume_path`, which only that run's checkpoints record (see [Auto-resume § Starting a new run from a named checkpoint](auto-resume.md#starting-a-new-run-from-a-named-checkpoint)) |

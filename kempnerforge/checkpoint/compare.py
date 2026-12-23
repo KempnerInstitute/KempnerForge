@@ -19,7 +19,9 @@ pipeline degree only.
 Some fields describe the layout or the run that saved a checkpoint rather than the state it
 holds, and are listed as not compared, with whether they differ: each rank's RNG streams and
 loader state (``rng`` and the per-rank envelope), the loader's batch size, batch count and base
-seed state, the sampler's replica count and rank, the runs of the tracking backends, the
+seed state, the sampler's replica count and rank (except in a loader state saved before
+``global_position`` was recorded, whose count and replica count are its position, see
+``_per_rank_position``), the runs of the tracking backends, the
 checkpoint a run started from with ``checkpoint.resume_path`` (``resumed_from``), and the
 data-parallel size, ``batch_size`` and ``grad_accum_steps`` of the global batch record, which a
 resume on another layout changes while ``global_batch_size`` stays.
@@ -155,7 +157,9 @@ def _data_position(state: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, 
     A map-style loader's position, the epoch and ``global_position``, with the dataset length
     and the sampler's seed, order and weights, counts samples of the epoch's global order, the
     same on any layout. A stream's position is each data-parallel rank's epoch and batch count,
-    which the per-rank envelope holds, so it is compared rank by rank with rank 0's stream.
+    which the per-rank envelope holds, so it is compared rank by rank with rank 0's stream. A
+    map-style position saved before ``global_position`` was recorded counts one rank's part of
+    the epoch, and is compared as ``_per_rank_position`` says.
     """
     loader = state["dataloader"]
     if not isinstance(loader, Mapping):
@@ -172,7 +176,44 @@ def _data_position(state: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, 
         positions = _stream_positions(state.get(PER_RANK_KEY))
         if positions:
             kept["data_parallel_ranks"] = positions
+    elif "global_position" not in loader:
+        _per_rank_position(loader, kept, left, prefix)
     return {"dataloader": kept}, left
+
+
+def _is_count(value: Any) -> bool:
+    """Whether ``value`` is a whole number of zero or more, not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _per_rank_position(
+    loader: Mapping[str, Any], kept: dict[str, Any], left: dict[str, str], prefix: str
+) -> None:
+    """Compare the position of a map-style loader state saved before ``global_position``.
+
+    Such a state counts the part of the epoch one of ``num_replicas`` ranks consumed: a
+    mixture's ``samples_consumed``, in the per-rank order of an earlier version, or
+    ``batches_yielded``, in batches of the loader's ``batch_size``, which the oldest states do
+    not record. ``StatefulDataLoader.load_state_dict`` resumes either at that count of this
+    rank's order, so the count and the sampler's ``num_replicas`` are compared rather than
+    listed: ``kept`` takes them from ``left``. Only ``batches_yielded`` with a ``batch_size``
+    and a ``num_replicas`` gives the samples all ranks consumed, ``batches_yielded x
+    batch_size x num_replicas``, which is compared as ``global_position``, as a newer state
+    records it, so the same position saved on another layout matches; the three stay listed.
+    """
+    sampler = loader.get("sampler")
+    replicas = sampler.get("num_replicas") if isinstance(sampler, Mapping) else None
+    batches = loader.get("batches_yielded")
+    in_batches = "samples_consumed" not in loader and "batches_yielded" in loader
+    if in_batches and all(_is_count(v) for v in (batches, loader.get("batch_size"), replicas)):
+        kept["global_position"] = batches * loader["batch_size"] * replicas
+        return
+    if in_batches:
+        kept["batches_yielded"] = batches
+        left.pop(f"{prefix}.batches_yielded", None)
+    if isinstance(sampler, Mapping) and "num_replicas" in sampler:
+        kept["sampler"]["num_replicas"] = replicas
+        left.pop(f"{prefix}.sampler.num_replicas", None)
 
 
 def _stream_positions(envelope: Any) -> dict[str, list[Any]]:
