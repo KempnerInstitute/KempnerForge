@@ -87,12 +87,17 @@ class BatchStream:
     case so the step bodies don't each re-implement them. The loader is read
     off the pipeline on every access, so swapping ``pipeline.dataloader``
     takes effect on the next step instead of leaving a stale snapshot.
+    ``on_epoch_end``, when set, is called each time a pass of the loader ends,
+    before the next one starts, while the loader's sampler still holds what the
+    ended pass drew with; ``run_training_loop`` sets it to the batch record's
+    ``end_epoch``.
     """
 
     def __init__(self, pipeline: DataPipeline) -> None:
         self.pipeline = pipeline
         self._iter: Any = None
         self._source: Any = None
+        self.on_epoch_end: Callable[[], None] | None = None
 
     @property
     def dataloader(self) -> Any:
@@ -157,6 +162,8 @@ class BatchStream:
             return next(self._iter)
         except StopIteration:
             pass
+        if self.on_epoch_end is not None:
+            self.on_epoch_end()
         self._iter = iter(self.dataloader)
         self._source = self.dataloader
         try:
@@ -1444,6 +1451,8 @@ def run_training_loop(
         record = open_batch_record(
             config, data, ckpt_mgr, rank=runtime.rank, step=step, tokens_seen=tokens_seen
         )
+        if record is not None:
+            session.batches.on_epoch_end = record.end_epoch
         while step < tc.max_steps:
             session.batches.ensure_started()
 
@@ -1618,6 +1627,7 @@ def run_training_loop(
                 completed_normally = True
 
     finally:
+        session.batches.on_epoch_end = None
         if record is not None:
             record.close()
         if prof is not None:

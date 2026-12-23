@@ -1222,7 +1222,7 @@
     "kempnerforge/training/loop.py": {
       "classes": {
         "BatchStream": {
-          "purpose": "Dataloader + live iterator with epoch restart; reset() hands the restart to the loader's restart() when it has one; close() stops the loader's workers through its close(), or shutdown_workers for a plain DataLoader"
+          "purpose": "Dataloader + live iterator with epoch restart; reset() hands the restart to the loader's restart() when it has one; close() stops the loader's workers through its close(), or shutdown_workers for a plain DataLoader; on_epoch_end, when set, is called as each pass of the loader ends, before the next starts, and run_training_loop sets it to the batch record's end_epoch"
         },
         "StepResult": {
           "purpose": "Loss, grad norm, positions run, text-token count, per-source token and loss tensors, and a VLM step's documents, image and text tokens and encoder images from one step"
@@ -1232,7 +1232,7 @@
         }
       },
       "functions": [
-        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended; with train.nan_max_rollbacks the ranks first agree on rollback_recommended over the control group, and while a rollback is left the loop rolls back instead of stopping; before the first step it raises ValueError when a rollback could cut the rate through a scheduler without base_lrs; and when train.global_batch_size is set but data-parallel size x batch_size x grad_accum_steps differs from it, naming resolve_global_batch; with data.batch_record, it refuses before the first step a loader that is not a StatefulDataLoader (check_batch_record), and opens the record (open_batch_record), in which rank 0 writes a line per step, a NaN-skipped step marked, a nan_attempt line for the attempt that makes the loop roll back or stop, written before it does, and one per rollback)",
+        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended; with train.nan_max_rollbacks the ranks first agree on rollback_recommended over the control group, and while a rollback is left the loop rolls back instead of stopping; before the first step it raises ValueError when a rollback could cut the rate through a scheduler without base_lrs; and when train.global_batch_size is set but data-parallel size x batch_size x grad_accum_steps differs from it, naming resolve_global_batch; with data.batch_record, it refuses before the first step a loader that is not a StatefulDataLoader (check_batch_record), and opens the record (open_batch_record), in which rank 0 writes a line per step, a NaN-skipped step marked, a nan_attempt line for the attempt that makes the loop roll back or stop, written before it does, and one per rollback, and which BatchStream.on_epoch_end tells of each epoch end)",
         "select_step_fn(config) -> StepFn",
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",
@@ -1297,9 +1297,10 @@
           ],
           "methods": [
             "open_run(config, step, tokens_seen, checkpoint, exact) (the line that opens the run's part: start, or resume with the checkpoint and whether it was an exact resume; the step, tokens_seen and position the run starts from, the data sources, dataset class, sample count, sampler, seed and seq_len, the global batch and the layout that makes it, and for a mixture the probabilities its next pass draws with (weights) and the epoch's epoch_weights record the loader holds, a resume's restored one; raises OSError)",
-            "write_step(step, tokens_seen, nan_skipped) (the step's line: before is where the previous line left the data, after the loader's position; epoch_ends when the step runs into the next epoch; epoch_weights, for a mixture, when the sampler's record for the epoch of the after position differs from the last one written, as at the epoch's first pass, a data phase that reweights it, or a new epoch; nan_skipped for a step skipped for a NaN/Inf loss)",
+            "write_step(step, tokens_seen, nan_skipped) (the step's line: before is where the previous line left the data, after the loader's position; epoch_ends when the step runs into the next epoch, with, for a mixture, ended_epoch_weights, the epoch_weights record each epoch it finished ended with, one per entry, as end_epoch kept it; epoch_weights, for a mixture, when the sampler's record for the epoch of the after position differs from the last one written, as at the epoch's first pass, a data phase that reweights it, or a new epoch; nan_skipped for a step skipped for a NaN/Inf loss)",
             "write_nan_attempt(at_step, tokens_seen) (the nan_attempt line of the step attempt whose NaN/Inf reaches train.nan_max_consecutive, written before the loop rolls back or stops: the step count it was attempted at and the positions before and after the batches it took, as a step's line gives them; it trains nothing and does not count as a step)",
             "rollback(at_step, step, tokens_seen, checkpoint) (the line of a NaN rollback, at the position the checkpoint restored, with a mixture's weights and epoch_weights as an opening line gives them)",
+            "end_epoch() (the loop's BatchStream.on_epoch_end: on a mixture, once a pass has ended its epoch, keeps the sampler's epoch_weights record for that epoch, which the next epoch's first pass replaces, for the line of the step that ran into the next epoch; a pass that ended inside its epoch keeps nothing)",
             "close() (idempotent)"
           ]
         }
@@ -3258,13 +3259,13 @@
           "TestTheSetting(3)",
           "TestARunRecordsEachStep(3)",
           "TestAResumeAppendsItsLine(3)",
-          "TestAMixturesWeights(3)",
+          "TestAMixturesWeights(4)",
           "TestAcrossDataParallelSizes(1)",
           "TestRefusals(3)",
           "TestNanStepsAndRollbacks(2)",
           "TestTheRecordsEdges(4)"
         ],
-        "count": 22
+        "count": 23
       },
       "tests/unit/test_compare_checkpoints.py": {
         "classes": [

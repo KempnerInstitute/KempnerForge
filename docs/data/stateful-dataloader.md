@@ -253,7 +253,8 @@ record:
 Then one `step` line per step: the step count after it, `tokens_seen`, and
 the positions `before` and `after` it. A step that runs into the next epoch
 also lists `epoch_ends`, the position at which each epoch it finished
-ended, and a step skipped for a NaN or Inf loss or gradient norm, which
+ended, and on a mixture `ended_epoch_weights`, the weights each of those
+epochs ended with (below), and a step skipped for a NaN or Inf loss or gradient norm, which
 took its batches all the same, has `"nan_skipped": true`. The attempt
 whose NaN or Inf brings the run of them to `train.nan_max_consecutive`
 neither trains nor counts as a step, since the loop then rolls back or
@@ -314,10 +315,18 @@ the first from position 0. A step's line gives them whenever they changed
 in the step, at the epoch's first pass, at a data phase that reweights the
 mixture, and in a new epoch, for the epoch its `after` position is in;
 otherwise the last ones written for that epoch, on a step line or in the
-`data` of the line that opened the run or the rollback, hold. A
-`MixtureSampler` of one replica over the recorded sources, loaded with an
-epoch's `epoch_weights`, gives that epoch's order, and positions name its
-samples. Two records whose lines match, weights included, trained on the
+`data` of the line that opened the run or the rollback, hold. A step that
+runs into the next epoch also gives, in `ended_epoch_weights`, the weights
+each epoch it finished ended with, one per entry of `epoch_ends`: a data
+phase that starts just before an epoch's end reweights its last samples,
+and the sampler keeps only the current epoch's weights, so the record
+reads each one as its epoch ends. A `MixtureSampler` of one replica over
+the recorded sources, loaded with an epoch's weights, gives that epoch's
+order, and positions name its samples: a step's samples up to each of its
+`epoch_ends` come from the order of the matching `ended_epoch_weights`,
+and the rest from the order of its `after` epoch's weights, those its line
+gives or else the last ones written for that epoch.
+Two records whose lines match, weights included, trained on the
 same samples; two mixture runs that differ only in their data phases
 differ in their weights from the first line on.
 

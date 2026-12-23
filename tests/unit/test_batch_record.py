@@ -7,8 +7,9 @@ the positions; a 2-rank and a 4-rank run of one global batch, and a resume from 
 4, on gloo; a step skipped for a NaN loss, the attempt that reaches the NaN limit, before a
 rollback and before a stop, and a rollback; a mixture's weights, recorded where
 a data phase changes them and restored by a resume, which with the positions name the samples
-each step trained on; and the loader's epoch end, the manager's loaded checkpoint, a line a
-kill cut short and a write that fails.
+each step trained on, also those of a step that runs past an epoch's end just after a phase
+reweights the mixture, whose line gives the weights that epoch ended with; and the loader's
+epoch end, the manager's loaded checkpoint, a line a kill cut short and a write that fails.
 """
 
 from __future__ import annotations
@@ -327,10 +328,10 @@ def _mixture_config(
     )
 
 
-def _mixture_samples(start: dict, epoch_weights: list) -> list[int]:
-    """The samples, by the row names ``_train`` reads, of the mixture's epoch-0 global order that
-    ``epoch_weights`` give, as a reader rebuilds it from the record: a one-replica sampler over the
-    recorded sources, with the record loaded."""
+def _mixture_samples(start: dict, epoch_weights: list, epoch: int = 0) -> list[int]:
+    """The samples, by the row names ``_train`` reads, of the mixture's global order in ``epoch``
+    that ``epoch_weights`` give, as a reader rebuilds it from the record: a one-replica sampler
+    over the recorded sources, with the record loaded."""
     sampler = MixtureSampler(
         cumulative_sizes=[0, 40, 80],
         weights=[1.0, 1.0],
@@ -338,9 +339,31 @@ def _mixture_samples(start: dict, epoch_weights: list) -> list[int]:
         rank=0,
         seed=start["data"]["seed"],
     )
-    sampler.load_state_dict({"epoch": 0, "order": GLOBAL_ORDER, "epoch_weights": epoch_weights})
+    sampler.load_state_dict({"epoch": epoch, "order": GLOBAL_ORDER, "epoch_weights": epoch_weights})
     order = sampler._epoch_order().tolist()
     return [index if index < 40 else B_FIRST + index - 40 for index in order]
+
+
+def _replayed(lines: list[dict]) -> list[int]:
+    """The rows a mixture run's record names, step by step, as the docs say to replay it: each
+    epoch's order from the weights the record gives for it, a finished epoch's from the line
+    that ran past its end (``ended_epoch_weights``), the last epoch's from its line's
+    ``epoch_weights`` or else the last ones written for that epoch."""
+    start = lines[0]
+    latest: dict[int, list] = {}
+    if "epoch_weights" in start["data"]:
+        latest[start["position"]["epoch"]] = start["data"]["epoch_weights"]
+    rows: list[int] = []
+    for line in _steps(lines):
+        epoch, first = line["before"]["epoch"], line["before"]["position"]
+        ended = line.get("ended_epoch_weights", [])
+        for end, weights in zip(line.get("epoch_ends", []), ended, strict=True):
+            rows += _mixture_samples(start, weights, epoch)[first:end]
+            epoch, first = epoch + 1, 0
+        if "epoch_weights" in line:
+            latest[line["after"]["epoch"]] = line["epoch_weights"]
+        rows += _mixture_samples(start, latest[epoch], epoch)[first : line["after"]["position"]]
+    return rows
 
 
 A_ONLY, B_ONLY = {"a": 1.0, "b": 0.0}, {"a": 0.0, "b": 1.0}
@@ -401,6 +424,35 @@ class TestAMixturesWeights:
         uninterrupted = _steps(read_batch_record(whole / BATCH_RECORD_FILE))
         assert lines[4:] == uninterrupted[2:]
         assert resumed_rows == rows[4:]
+
+    def test_a_step_into_the_next_epoch_records_the_weights_the_epoch_ended_with(
+        self, tmp_path, monkeypatch
+    ):
+        """80 samples in batches of 2, 3 a step, a alone until a phase of b alone at step 13:
+        the next step takes epoch 0's last 2 samples, which b's weights draw from position 78,
+        and then 4 of epoch 1. Its line gives the record epoch 0 ended with, a's weights from
+        position 0 and b's from 78, beside epoch 1's, and the replay the docs describe names
+        the rows every step trained on, those of the step across the epoch's end included."""
+        ckpt = tmp_path / "ckpt"
+        config = _mixture_config(tmp_path, ckpt, 15, [(0, A_ONLY), (13, B_ONLY)])
+        config = dataclasses.replace(
+            config, train=dataclasses.replace(config.train, grad_accum_steps=3)
+        )
+        rows = _train(monkeypatch, config)
+        lines = read_batch_record(ckpt / BATCH_RECORD_FILE)
+        crossing = _steps(lines)[13]
+        assert (crossing["step"], crossing["before"], crossing["after"]) == (
+            14,
+            {"epoch": 0, "position": 78},
+            {"epoch": 1, "position": 4},
+        )
+        assert crossing["epoch_ends"] == [80]
+        assert crossing["ended_epoch_weights"] == [[[0, [1.0, 0.0]], [78, [0.0, 1.0]]]]
+        assert crossing["epoch_weights"] == [[0, [0.0, 1.0]]]
+        assert all(i < 40 for i in rows[:78]) and all(i >= B_FIRST for i in rows[78:])
+        assert rows == _replayed(lines)
+        ended = [len(line.get("ended_epoch_weights", [])) for line in _steps(lines)]
+        assert ended == [0] * 13 + [1, 0]
 
     def test_mixtures_whose_phases_draw_other_sources_record_other_weights(
         self, tmp_path, monkeypatch

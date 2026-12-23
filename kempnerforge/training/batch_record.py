@@ -26,8 +26,13 @@ the probabilities its next pass draws with (``weights``) and the epoch's record 
 one a resume restored (``epoch_weights``, pairs of a position and the probabilities the epoch
 draws with from it), and a step's line gives ``epoch_weights`` whenever the record of the epoch
 its ``after`` position is in changed in the step: at the epoch's first pass, at a data phase
-that reweights the mixture, and in a new epoch. Positions of a mixture name samples of the
-order those weights give.
+that reweights the mixture, and in a new epoch. A step that runs into the next epoch also
+gives, for each epoch it finished, the record that epoch ended with (``ended_epoch_weights``,
+one per entry of ``epoch_ends``), which its first pass may have changed, as when a data phase
+reweights the mixture just before the epoch's last samples: the sampler drops an epoch's
+record at the next epoch's first pass, so the loop's ``BatchStream`` hands it to the record
+(``end_epoch``) as each epoch ends. Positions of a mixture name samples of the order those
+weights give.
 
 Every run appends to the file. Its first line opens the run's part of the record: ``start`` for
 a run that loaded no checkpoint and ``resume`` for one that did, with the step, token count and
@@ -234,10 +239,11 @@ class BatchRecord:
     before the step is where the record's previous line left the data, and the position after
     it is the loader's when the line is written, so the loop calls it before any later batch is
     taken. On a mixture the line also gives the sampler's ``epoch_weights`` when they differ
-    from those the record last wrote. ``write_nan_attempt`` writes the line of a step attempt
-    that the loop rolls back or stops after, the same way. ``rollback`` writes the line of a
-    rollback to an earlier checkpoint. The file is line-buffered, so each line reaches it whole
-    as it is written.
+    from those the record last wrote, and on a step that ran into the next epoch the record
+    each epoch it finished ended with, which ``end_epoch`` keeps as the epoch ends.
+    ``write_nan_attempt`` writes the line of a step attempt that the loop rolls back or stops
+    after, the same way. ``rollback`` writes the line of a rollback to an earlier checkpoint.
+    The file is line-buffered, so each line reaches it whole as it is written.
 
     Rank 0 alone writes, so a write that fails during training does not raise: the other ranks
     would wait in the next collective for a rank 0 that had stopped. It logs an error and ends
@@ -256,6 +262,7 @@ class BatchRecord:
         state = _loader_state(pipeline.dataloader)
         self._position = _position(state)
         self._weights = _epoch_weights(state)
+        self._ended: dict[int, list[Any]] = {}
         self._file: IO[str] | None = _open_for_append(path)
 
     @property
@@ -306,11 +313,31 @@ class BatchRecord:
         line = {"event": "nan_attempt", "at_step": at_step, "tokens_seen": tokens_seen}
         self._write_taken(line, {})
 
+    def end_epoch(self) -> None:
+        """Keep the weights record a mixture's sampler holds for the epoch whose pass just ended.
+
+        The loop's ``BatchStream`` calls it each time a pass of the training loader ends, before
+        the next pass starts. Once the epoch has ended, the sampler holds the record that epoch
+        ended with until the next epoch's first pass replaces it, so the record is kept here
+        for the line of the step that ran into the next epoch (``ended_epoch_weights``). A pass
+        that ended inside its epoch, as when the loader was closed, and another sampler's, keep
+        nothing.
+        """
+        loader = self._loader()
+        if loader is None or not isinstance(loader.sampler, MixtureSampler):
+            return
+        state = loader.state_dict()
+        record = _epoch_weights(state)
+        if record is not None and record[0] < state["epoch"]:
+            self._ended[record[0]] = record[1]
+
     def _write_taken(self, line: dict[str, Any], tail: dict[str, Any]) -> None:
         """Write ``line`` with the positions before and after the batches it took, then ``tail``.
 
-        Between them come ``epoch_ends`` when the batches ran into the next epoch, and on a
-        mixture the sampler's ``epoch_weights`` when they differ from those last written.
+        Between them come ``epoch_ends`` when the batches ran into the next epoch, with, on a
+        mixture, the record each epoch they finished ended with (``ended_epoch_weights``, as
+        ``end_epoch`` kept it, None for an epoch whose end it did not see), and on a mixture
+        the sampler's ``epoch_weights`` when they differ from those last written.
         """
         loader = self._loader()
         if loader is None:
@@ -320,6 +347,10 @@ class BatchRecord:
         line.update(before=before, after=after)
         if after["epoch"] > before["epoch"]:
             line["epoch_ends"] = _epoch_ends(loader, before, after)
+            if isinstance(loader.sampler, MixtureSampler):
+                finished = range(before["epoch"], after["epoch"])
+                line["ended_epoch_weights"] = [self._ended.get(epoch) for epoch in finished]
+        self._ended = {}
         weights = _epoch_weights(state)
         if weights is not None and weights != self._weights:
             line["epoch_weights"] = weights[1]
@@ -352,6 +383,7 @@ class BatchRecord:
         )
         self._position = position
         self._weights = _epoch_weights(state)
+        self._ended = {}
 
     def close(self) -> None:
         """Close the file; idempotent."""
