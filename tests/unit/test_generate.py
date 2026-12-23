@@ -376,6 +376,29 @@ class TestGenerateScriptOverrides:
             script.main()
         assert seen == ["/ckpt"]
 
+    @pytest.mark.parametrize("layer", ["toml", "command-line"])
+    def test_the_resume_path_of_a_training_config_is_ignored(self, monkeypatch, tmp_path, layer):
+        """``checkpoint.resume_path`` names the checkpoint a training run starts from, and the
+        config refuses it beside the ``checkpoint.load_path`` generation loads, so generation
+        unsets it."""
+        script = _generate_script()
+        seen = []
+
+        def _load_model(config, device, dtype):
+            seen.append((config.checkpoint.load_path, config.checkpoint.resume_path))
+            raise _Loaded
+
+        monkeypatch.setattr(script, "_load_model", _load_model)
+        config = tmp_path / "train.toml"
+        named = "/runs/a/step_150"
+        config.write_text(f'[checkpoint]\nresume_path = "{named}"\n' if layer == "toml" else "")
+        resume = [f"--checkpoint.resume_path={named}"] if layer == "command-line" else []
+        argv = ["generate.py", str(config), *resume, "--checkpoint.load_path=/ckpt"]
+        monkeypatch.setattr(sys, "argv", [*argv, "--prompt", "Hi"])
+        with pytest.raises(_Loaded):
+            script.main()
+        assert seen == [("/ckpt", None)]
+
     def test_a_space_separated_override_is_refused_before_the_model_loads(self, monkeypatch):
         """argparse also leaves the value after an unknown key, and load_config refuses the
         pair instead of loading the key as true."""

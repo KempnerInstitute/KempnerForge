@@ -38,6 +38,7 @@ from kempnerforge.distributed.utils import (
     data_parallel_groups,
     dp_all_reduce_,
     dp_mean,
+    get_dp_info,
     new_control_group,
 )
 from kempnerforge.metrics.logger import get_logger
@@ -48,6 +49,11 @@ from kempnerforge.model.vlm import inner_transformer
 from kempnerforge.profiling.profiler import print_profiler_summary
 from kempnerforge.resilience.health import NaNDetector, check_nccl_health, params_are_finite
 from kempnerforge.resilience.signal_handler import ShutdownHandler
+from kempnerforge.training.batch_record import (
+    BatchRecord,
+    check_batch_record,
+    open_batch_record,
+)
 from kempnerforge.training.data_pipeline import (
     DataPipeline,
     PhaseState,
@@ -59,7 +65,12 @@ from kempnerforge.training.freeze import apply_freeze_specs, freeze_meta_at_step
 from kempnerforge.training.grad import maybe_no_sync
 from kempnerforge.training.hooks import HookRunner, NaNStepContext, StepContext
 from kempnerforge.training.optimizer import evaluation_point, module_learning_rates
-from kempnerforge.training.runtime import PipelineBundle, RuntimeContext, pp_group
+from kempnerforge.training.runtime import (
+    PipelineBundle,
+    RuntimeContext,
+    global_batch_record,
+    pp_group,
+)
 
 if TYPE_CHECKING:
     from kempnerforge.model.transformer import Transformer
@@ -76,12 +87,17 @@ class BatchStream:
     case so the step bodies don't each re-implement them. The loader is read
     off the pipeline on every access, so swapping ``pipeline.dataloader``
     takes effect on the next step instead of leaving a stale snapshot.
+    ``on_epoch_end``, when set, is called each time a pass of the loader ends,
+    before the next one starts, while the loader's sampler still holds what the
+    ended pass drew with; ``run_training_loop`` sets it to the batch record's
+    ``end_epoch``.
     """
 
     def __init__(self, pipeline: DataPipeline) -> None:
         self.pipeline = pipeline
         self._iter: Any = None
         self._source: Any = None
+        self.on_epoch_end: Callable[[], None] | None = None
 
     @property
     def dataloader(self) -> Any:
@@ -146,6 +162,8 @@ class BatchStream:
             return next(self._iter)
         except StopIteration:
             pass
+        if self.on_epoch_end is not None:
+            self.on_epoch_end()
         self._iter = iter(self.dataloader)
         self._source = self.dataloader
         try:
@@ -739,9 +757,15 @@ def checkpoint_extra(
     step the uninterrupted run stops at; a checkpoint without it resumes at zero.
     ``nan_rollbacks``, the rollbacks the run has made, is saved the same way, so a
     resumed run makes no more than ``train.nan_max_rollbacks`` in all.
+    ``global_batch``, saved when ``train.global_batch_size`` is set, records it with the
+    accumulation the run derived from it (see ``global_batch_record``), which a resume
+    compares with its own global batch (see ``restore_checkpoint``).
     """
     extra: dict = {"phase_idx": phases.next_idx} if phases.phases else {}
     extra["plugins"] = list(config.plugins)
+    global_batch = global_batch_record(config.train)
+    if global_batch is not None:
+        extra["global_batch"] = global_batch
     if documents_seen is not None:
         extra["documents_seen"] = documents_seen
     if consecutive_nans:
@@ -1255,6 +1279,34 @@ def _roll_back(session: TrainingSession, step: int) -> tuple[int, int] | None:
     return resumed, tokens_seen
 
 
+def _check_the_global_batch(session: TrainingSession) -> None:
+    """Refuse a run whose accumulation does not give the ``train.global_batch_size`` it sets.
+
+    ``setup_distributed`` derives ``train.grad_accum_steps`` from it once the mesh exists (see
+    ``resolve_global_batch``). A run assembled without that step would train on another global
+    batch, and its checkpoints would record one it never trained on. Every rank reads the same
+    config and mesh, so every rank raises or none does.
+
+    Raises:
+        ValueError: ``global_batch_size`` is set and is not the data-parallel size times
+            ``batch_size`` times ``grad_accum_steps``.
+    """
+    tc = session.config.train
+    if tc.global_batch_size is None:
+        return
+    _, dp_size = get_dp_info(session.runtime.device_mesh)
+    trained = dp_size * tc.batch_size * tc.grad_accum_steps
+    if trained != tc.global_batch_size:
+        raise ValueError(
+            f"train.global_batch_size = {tc.global_batch_size}, but this run trains on "
+            f"{trained} sequences per step (data-parallel size {dp_size} x train.batch_size "
+            f"{tc.batch_size} x train.grad_accum_steps {tc.grad_accum_steps}): its "
+            "grad_accum_steps was not derived from the global batch. Call "
+            "kempnerforge.training.runtime.resolve_global_batch(config, device_mesh) once the "
+            "device mesh exists and before any build phase, as setup_distributed does."
+        )
+
+
 def run_training_loop(
     session: TrainingSession, *, step: int = 0, tokens_seen: int = 0
 ) -> tuple[int, int]:
@@ -1300,7 +1352,20 @@ def run_training_loop(
     exists on every rank or on none, pipeline stages included, so every rank
     raises together. Next it raises ``ValueError`` when a rollback could cut
     the learning rate through a scheduler without ``base_lrs`` (see
-    ``_check_the_cut_applies``), which every rank builds alike.
+    ``_check_the_cut_applies``), which every rank builds alike, and when
+    ``train.global_batch_size`` is set but the accumulation does not give it, as
+    in a run assembled without ``setup_distributed`` (see
+    ``_check_the_global_batch``), and when ``data.batch_record`` is set and the
+    run's loader is not a ``StatefulDataLoader`` (see ``check_batch_record``).
+
+    With ``data.batch_record``, rank 0 appends to ``batch_record.jsonl`` in
+    ``checkpoint.dir`` a line that opens the run's part of the record, then one
+    line per step, a step skipped for a NaN or Inf loss included, written as the
+    step ends, a line for the attempt whose NaN or Inf makes the loop roll back or
+    stop, written before it does, and a line for each rollback (see
+    ``kempnerforge.training.batch_record``). Every rank agrees that rank 0 opened
+    the record before the first step, so one that cannot fails the run on every
+    rank.
 
     A run that starts at step 0 inside a ``dyn_ckpt_window`` that starts at 0
     saves step 0 before its first step, unless ``session.checkpointer``
@@ -1331,6 +1396,8 @@ def run_training_loop(
             "manager after load() and before the loader's first batch, as run_training does."
         )
     _check_the_cut_applies(session)
+    _check_the_global_batch(session)
+    check_batch_record(config, data.dataloader)
 
     logger.info(
         f"Starting training: step={step}, max_steps={tc.max_steps}, "
@@ -1378,8 +1445,14 @@ def run_training_loop(
     if owns_control_group:
         session.control_group = new_control_group(config.distributed.nccl_timeout_sec)
     session._vote_seconds, session._vote_count = 0.0, 0
+    record: BatchRecord | None = None
 
     try:
+        record = open_batch_record(
+            config, data, ckpt_mgr, rank=runtime.rank, step=step, tokens_seen=tokens_seen
+        )
+        if record is not None:
+            session.batches.on_epoch_end = record.end_epoch
         while step < tc.max_steps:
             session.batches.ensure_started()
 
@@ -1411,6 +1484,8 @@ def run_training_loop(
                     )
                 )
                 if stop:
+                    if record is not None:
+                        record.write_nan_attempt(step, tokens_seen)
                     rolled_back = None
                     if tc.nan_max_rollbacks:
                         rolled_back = _roll_back(session, step)
@@ -1423,10 +1498,15 @@ def run_training_loop(
                         )
                     if rolled_back is None:
                         break
+                    at_step = step
                     step, tokens_seen = rolled_back
+                    if record is not None:
+                        record.rollback(at_step, step, tokens_seen, ckpt_mgr.loaded_checkpoint)
                     phases = session.phases
                     continue
                 step += 1
+                if record is not None:
+                    record.write_step(step, tokens_seen, nan_skipped=True)
                 _apply_step_transitions(session, step)
                 _advance_lr_schedule(session)
                 if _shutdown_if_requested(
@@ -1442,6 +1522,8 @@ def run_training_loop(
 
             step += 1
             tokens_seen += tokens_in_step
+            if record is not None:
+                record.write_step(step, tokens_seen)
             if documents_in_step is not None:
                 session.documents_seen = (session.documents_seen or 0) + documents_in_step
 
@@ -1545,6 +1627,9 @@ def run_training_loop(
                 completed_normally = True
 
     finally:
+        session.batches.on_epoch_end = None
+        if record is not None:
+            record.close()
         if prof is not None:
             prof.stop()
             if runtime.rank == 0:

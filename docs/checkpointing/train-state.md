@@ -87,7 +87,8 @@ ownership check refuses, it broadcasts why in place of the state: it
 raises its own error, and every other rank raises a `RuntimeError`
 naming it at once, instead of waiting in the broadcast until the
 process-group timeout. On an exact resume (the training entry's auto-resume
-of the run's own checkpoint, `load(..., exact_resume=True)`) each rank
+of the run's own checkpoint, or its start from the checkpoint
+`checkpoint.resume_path` names, `load(..., exact_resume=True)`) each rank
 then restores **its own** entry from `per_rank["ranks"]`, keyed by
 global rank. Any other load (a `load_path` warm start,
 `scripts/eval.py`) restores the single-copy `rng`/`dataloader` keys
@@ -125,36 +126,67 @@ envelope records each rank's payload:
   capture plus, when its loader is stateful, its `dataloader` state
   (on every rank or none).
 
-The whole envelope is checked before any rank selects its entry: a
-missing, extra or incomplete entry (no full `rng` capture, an RNG
-stream such as `torch_cuda` or `dataloader` state on only some ranks)
-refuses the resume. The check reads only what every rank shares (the
-broadcast envelope, the world size, the gathered current layout), so
-all ranks restore, refuse, keep the data position or discard together.
-To proceed past a refusal, set
-`checkpoint.ignore_rank_state_mismatch = true`. Model, optimizer,
-scheduler and step still resume, no rank restores saved RNG state, so
-the random streams restart fresh, and a warning names what was kept and
-what was dropped. What happens to the data position depends on the
-refusal:
+The whole envelope is checked first on the topology that saved it,
+before any rank selects its entry: a missing, extra or incomplete entry
+(no full `rng` capture, an RNG stream such as `torch_cuda` or
+`dataloader` state on only some ranks), a malformed field or layout, an
+RNG capture that its rank's restore would refuse, or a newer schema
+version refuses the resume on every rank, with
+`checkpoint.ignore_rank_state_mismatch` or without, since no topology
+could restore it. Every rank's `python`, `numpy` and `torch_cpu`
+captures are set on throwaway generators of their kind, which refuse
+what the live ones would, so the check changes no stream. A `torch_cuda`
+capture must be a contiguous CPU tensor of bytes that is not empty, the
+size of rank 0's, on every process. Where CUDA is available, each
+process also sets every rank's `torch_cuda` capture on a throwaway
+generator of its current CUDA device, which refuses what
+`torch.cuda.set_rng_state` would, and the ranks share what their CUDA
+generators found in the gather of their data-parallel coordinates, so a
+capture any rank's generator refuses is refused on every rank, before
+the topology is compared. A process without CUDA never restores a CUDA
+stream, so it checks only that form and size: a capture of that form
+that only a CUDA generator would refuse passes there. The error names the checkpoint, what is wrong and the
+way to go on without that state: a warm start, with
+`checkpoint.load_path` set to the checkpoint, `checkpoint.resume_path`
+unset, since the config refuses it beside `load_path`, and a
+`checkpoint.dir` that holds no checkpoint, which restores rank 0's
+single copy (below) on every rank. Only a sound envelope is compared with this run's world
+size and data-parallel layout. The check reads only what every rank
+shares (the broadcast envelope, the world size, the gathered current
+layout and CUDA verdicts), so all ranks restore, refuse or keep the data
+position together, before any rank restores loader or RNG state. The ranks then
+agree that each one's restore of its loader position and of its RNG
+streams succeeded, so a restore that fails on one rank alone, such as a
+CUDA capture that rank's torch refuses, raises on every rank instead of
+leaving the others waiting in their next collective.
 
-- **A changed world size or data-parallel layout**: when the envelope
-  is sound on the topology that saved it, every rank keeps the data
-  position the saved rank 0 reached, `per_rank["ranks"][0]["dataloader"]`.
-  With a `DistributedSampler` that position counts the samples all
-  data-parallel ranks consumed, so it means the same on every rank.
-  A stream's count is one data-parallel rank's, so on the saved
-  data-parallel size each rank keeps the entry whose stream state
-  records its own `data_parallel_rank`. Every rank's loader checks the
-  position and the ranks agree before any rank applies it: every rank
-  applies it where it fits the new layout, and otherwise every rank
-  starts at its first sample with a warning (see
-  [Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
-  Only `StatefulDataLoader` and `StreamingDataLoader` take it, since
-  they check the fit; another loader's state is dropped.
-- **A malformed or incomplete envelope**, or one written by a newer
-  schema version: the loader state is discarded as well, and the data
-  restarts from its first sample.
+A changed world size or data-parallel layout raises
+`RankStateMismatchError`, the one refusal that
+`checkpoint.ignore_rank_state_mismatch = true` lets a resume go past.
+Model, optimizer, scheduler and step still resume, no rank restores
+saved RNG state, so the random streams restart fresh, and a warning
+names what was kept and what was dropped. Every rank keeps the data
+position the saved rank 0 reached, `per_rank["ranks"][0]["dataloader"]`.
+With a `DistributedSampler` that position counts the samples all
+data-parallel ranks consumed, so it means the same on every rank. A
+stream's count is one data-parallel rank's, so on the saved
+data-parallel size each rank keeps the entry whose stream state records
+its own `data_parallel_rank`. Every rank's loader checks the position
+and the ranks agree before any rank applies it: every rank applies it
+where it fits the new layout, and otherwise every rank refuses the
+resume with a `DataPositionError`, unless
+`checkpoint.allow_data_restart = true` lets every rank start at its
+first sample with a warning (see
+[Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
+Only `StatefulDataLoader` and `StreamingDataLoader` take it, since they
+check the fit; another loader's state, and a loader without
+`load_state_dict` that cannot take a position, such as a plain
+`DataLoader` a `data_fn` returns, are refused the same way, or dropped
+with `checkpoint.allow_data_restart`. On any resume the ranks first share
+what their loaders can do with the position, before any rank takes or
+drops it: loaders that differ in that across ranks are refused on every
+rank, or start the data at its first sample on every rank after a warm
+start or with `checkpoint.allow_data_restart`.
 
 See
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size)
@@ -167,7 +199,8 @@ Compatibility:
   as before. Such a checkpoint cannot show whether the topology
   changed, so with `checkpoint.ignore_rank_state_mismatch = true` an
   auto-resume treats it as changed: rank 0's data position carries over
-  where the loader can place it, and the RNG streams restart.
+  where the loader can place it, and is refused where it cannot unless
+  `checkpoint.allow_data_restart = true`, and the RNG streams restart.
 - **New checkpoint, old reader**: the single-copy keys (rank 0's)
   are still written beside the envelope, so pre-envelope readers
   keep loading. Their documented limitation is unchanged: they
@@ -325,6 +358,9 @@ can be threaded through `extra`:
 # training/loop.py::checkpoint_extra
 extra = {"phase_idx": phases.next_idx} if phases.phases else {}
 extra["plugins"] = list(config.plugins)
+global_batch = global_batch_record(config.train)
+if global_batch is not None:
+    extra["global_batch"] = global_batch
 if config.metrics.wandb_run_id:
     extra["wandb_run_id"] = config.metrics.wandb_run_id
 if config.metrics.mlflow_run_id:
@@ -352,7 +388,7 @@ On load, `restore_train_state` strips out the "standard" keys
 
 ```python
 step, tokens_seen, extra = ckpt_mgr.load(path=..., scheduler=scheduler)
-if resume_path is not None:
+if own_checkpoint is not None:  # an auto-resume of the run's own checkpoint
     if extra.get("wandb_run_id"):
         config.metrics.wandb_run_id = extra["wandb_run_id"]
     if extra.get("mlflow_run_id"):
@@ -370,14 +406,41 @@ KempnerForge uses this for:
   checkpoint saved with another list, unless
   `checkpoint.ignore_plugins_mismatch` is set (see
   [Registry § The plugins config key](../configuration/registry.md#the-plugins-config-key)).
+- `global_batch`: saved only by a run that sets `train.global_batch_size`,
+  or that resumed a checkpoint recording it and so took the recorded value
+  on, as `{"global_batch_size": 256, "dp_size": 4, "batch_size": 4,
+  "grad_accum_steps": 16}`: the requested global batch in sequences, the
+  accumulation the run derived from it, and the data-parallel size and
+  `batch_size` it divided by. The save also records it in
+  `metadata.json`. An auto-resume compares its own global batch with
+  `global_batch_size` there before reading any state, and refuses another
+  one, whatever its data-parallel size (see
+  [Auto-resume](auto-resume.md#where-its-called)).
+- `resumed_from`: saved by a run started from `checkpoint.resume_path`,
+  in every checkpoint it writes, as `{"path": "/runs/a/step_150",
+  "step": 150}`: the checkpoint the run started from, with links
+  followed, and its step. The save adds it from
+  `CheckpointManager.resumed_from`, whatever the caller's `extra` holds,
+  and also records it in `metadata.json`. An exact resume of such a
+  checkpoint carries it on into the checkpoints it saves, and while
+  `resume_path` stays set, a later start refuses a checkpoint in
+  `checkpoint.dir` whose `metadata.json` records another source or none
+  (see
+  [Auto-resume § Starting a new run from a named checkpoint](auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
+  A warm start from it does not carry it on. Only the source the run
+  started from is recorded: when that source was itself started from a
+  `resume_path`, its own checkpoints record its source, so the chain can
+  be followed from one `metadata.json` to the next.
 - `wandb_run_id`: so an auto-resumed run appends to the same W&B run
   rather than starting a new one. A `checkpoint.load_path` warm start
-  does not restore it, since it is a new run with runs of its own.
+  does not restore it, nor does the first start from
+  `checkpoint.resume_path`, since each is a new run with runs of its own.
 - `mlflow_run_id`: the same for MLflow; on resume, steps up to the last
   `train/loss` step the run already holds are not logged again (best
   effort: if reading the run's history fails, nothing is skipped). A
   warm start instead tags its new run with this id, as
-  `kempnerforge.warm_start.source_run_id`. The checkpoint's
+  `kempnerforge.warm_start.source_run_id`, and a start from
+  `checkpoint.resume_path` as `kempnerforge.resumed_from.source_run_id`. The checkpoint's
   `metadata.json` also records the live run as plain JSON, for tools
   that read it without loading this file.
 - `consecutive_nans`: the NaN detector's count of NaN steps in a row,

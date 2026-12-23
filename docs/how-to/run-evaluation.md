@@ -91,6 +91,12 @@ is the training script minus the optimizer:
 
 - Same `load_config` + `init_distributed` + `build_parallel_model`
   path, so FSDP / TP configurations work unchanged
+- Ignores `checkpoint.resume_path`, which names the checkpoint a
+  training run starts from: the script unsets it before the config is
+  built, since the config refuses it beside `checkpoint.load_path`, so
+  a training config or command that sets it evaluates unchanged with
+  `--checkpoint.load_path=` (see
+  [Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint))
 - Loads the checkpoint via `CheckpointManager(...)` with
   `exclude_keys=["optimizer"]` — model + RNG only
 - Runs `run_eval(model, dataloader, loss_fn, device, eval_steps)` and

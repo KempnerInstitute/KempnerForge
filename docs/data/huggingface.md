@@ -117,10 +117,11 @@ samples, so a streaming run keeps its data-parallel size, batch size and
 `num_workers` across resumes. Moving the same files to another directory
 is fine; a new version of the dataset or of `datasets` can shift the
 replay unnoticed. A `checkpoint.load_path` warm start starts the stream at
-its first document instead of raising, and so does an auto-resume onto
-another data-parallel size with
-`checkpoint.ignore_rank_state_mismatch = true`, which without the flag
-is refused before the position is applied (see
+its first document instead of raising. An auto-resume onto another
+data-parallel size is refused on every rank, with
+`checkpoint.ignore_rank_state_mismatch = true` or without; only with
+`checkpoint.allow_data_restart = true` as well does it start the stream at
+its first document (see
 [Resharding](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)).
 Hugging Face's own
 `IterableDataset.state_dict()` is not used: it drops the examples in the

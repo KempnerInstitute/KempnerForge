@@ -174,6 +174,48 @@ class TestEvalScriptCheckpoint:
 
         assert loads == [{"path": str(run / "step_20"), "exclude_keys": ["optimizer"]}]
 
+    @pytest.mark.parametrize("layer", ["toml", "command-line"])
+    def test_eval_ignores_the_resume_path_of_a_training_config(self, tmp_path, monkeypatch, layer):
+        """``checkpoint.resume_path`` names the checkpoint a training run starts from, and the
+        config refuses it beside ``checkpoint.load_path``, which names the one to evaluate, so
+        eval unsets it: the training config and command evaluate unchanged."""
+        script = _eval_script()
+        run = tmp_path / "run"
+        _saved(run / "step_10", train_state=True)
+        config_path = tmp_path / "train.toml"
+        named = "/runs/a/step_150"
+        config_path.write_text(
+            f'[checkpoint]\nresume_path = "{named}"\n' if layer == "toml" else ""
+        )
+        seen: list = []
+
+        class RecordingManager:
+            def __init__(self, config, *args, **kwargs) -> None:
+                seen.append(config.resume_path)
+
+            def load(self, **kwargs):
+                seen.append(kwargs["path"])
+                raise _Picked
+
+        monkeypatch.setattr(script, "get_world_info", lambda: (0, 0, 1))
+        monkeypatch.setattr(script, "init_distributed", lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            script, "build_parallel_model", lambda *args, **kwargs: torch.nn.Linear(2, 2)
+        )
+        monkeypatch.setattr(script, "CheckpointManager", RecordingManager)
+        argv = [
+            str(config_path),
+            *([f"--checkpoint.resume_path={named}"] if layer == "command-line" else []),
+            f"--checkpoint.load_path={run / 'step_10'}",
+            f"--eval.dataset_path={tmp_path}",
+        ]
+        monkeypatch.setattr(sys, "argv", ["eval.py", *argv])
+
+        with pytest.raises(_Picked):
+            script.main()
+
+        assert seen == [None, str(run / "step_10")]
+
     def test_eval_takes_a_bf16_gradient_reduce_on_one_gpu(self, tmp_path, monkeypatch):
         """A training config that reduces gradients in bf16 evaluates on one GPU: eval reduces
         no gradient, so it skips the training-only refusal."""

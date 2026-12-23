@@ -99,10 +99,10 @@ and the position:
 It also keeps the dataset length and `batches_yielded`, the position in
 whole batches of this loader's size, for versions that predate the
 position: this rank's batches in the epoch in a run that never changed
-size, and the position divided by the global batch, rounded down, after a
-resize. And it keeps `base_seed_rng_state`, the CPU generator state the
-loader's iterator drew its workers' base seed from (see
-[Worker RNG](#worker-rng)).
+size, and the position divided by `batch_size × num_replicas`, one
+micro-batch on every data-parallel rank, rounded down, after a resize.
+And it keeps `base_seed_rng_state`, the CPU generator state the loader's
+iterator drew its workers' base seed from (see [Worker RNG](#worker-rng)).
 
 `load_state_dict` first closes the loader, so workers started before the
 load stop and the next `__iter__` starts new ones from the loaded state.
@@ -173,8 +173,12 @@ earlier, before any rank applies a position, unless
 per-rank state was recorded cannot show the change, so without the flag its
 position meets the rules above and raises where it cannot carry over. With
 the flag, every rank applies the position the saved rank 0 reached by the
-rules above and, where it cannot carry over, starts the data at its first
-sample with a warning, as a warm start does (see
+rules above and, where it cannot carry over, every rank raises
+`DataPositionError`, naming the reason and `checkpoint.allow_data_restart`:
+the flag lets the weights move to the new layout, not the data start
+again. With `checkpoint.allow_data_restart = true` too, every rank starts
+the data at its first sample with a warning instead, as a warm start does
+(see
 [Resharding § Scaling a run to a different world size](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)).
 
 ## Save and restore
@@ -198,6 +202,161 @@ e.g. `{'epoch': 7, 'batch_size': 4, 'dataset_length': 1000000, 'global_position'
 and `__iter__` re-applies the position on resume, so training picks up at
 the same sample rather than at batch 0. See
 [Checkpointing § Train state](../checkpointing/train-state.md#dataloader-state).
+
+## Recording what each step trained on
+
+With `data.batch_record = true`, rank 0 appends one JSON line per training
+step to `batch_record.jsonl` in `checkpoint.dir`, with the position the
+step started and ended at. The position is the one `state_dict()` gives a
+checkpoint, the epoch and `global_position`, so the line of step `N` ends
+where the data position of `step_N` stands. The loader counts a batch when
+the step takes it, so batches its workers prefetched for later steps are
+not counted. The setting is off by default, and then no file is written
+and the loop reads nothing.
+
+A run on one rank, with 3 micro-steps of 2 sequences of 8 tokens a step
+over a dataset of 20 samples, records:
+
+```json
+{"event": "start", "step": 0, "tokens_seen": 0, "position": {"epoch": 0, "position": 0}, "data": {"sources": {"data.dataset_path": "/data/tokens"}, "dataset": "MemoryMappedDataset", "samples": 20, "sampler": "DistributedSampler", "seed": 42, "seq_len": 8}, "global_batch": 6, "layout": {"dp_size": 1, "batch_size": 2, "grad_accum_steps": 3}}
+{"event": "step", "step": 1, "tokens_seen": 48, "before": {"epoch": 0, "position": 0}, "after": {"epoch": 0, "position": 6}}
+{"event": "step", "step": 2, "tokens_seen": 96, "before": {"epoch": 0, "position": 6}, "after": {"epoch": 0, "position": 12}}
+{"event": "step", "step": 3, "tokens_seen": 144, "before": {"epoch": 0, "position": 12}, "after": {"epoch": 0, "position": 18}}
+{"event": "step", "step": 4, "tokens_seen": 192, "before": {"epoch": 0, "position": 18}, "after": {"epoch": 1, "position": 4}, "epoch_ends": [20]}
+```
+
+Step 4 trained on samples 18 and 19 of epoch 0's order, then 0 to 3 of
+epoch 1's.
+
+Each run appends to the file, and its first line opens its part of the
+record:
+
+- `start`, for a run that loaded no checkpoint, or `resume`, for one that
+  did, with the `checkpoint` it loaded and `exact`: `true` for an
+  auto-resume of the run's own checkpoint, on another layout with
+  `checkpoint.ignore_rank_state_mismatch` too, and for a new run's start
+  from `checkpoint.resume_path`, and `false` for a `checkpoint.load_path`
+  warm start. Either gives the `step`, `tokens_seen`
+  and `position` the run starts from.
+- The same line says what tells this record from another run's: the
+  settings that name the data (`data.dataset_path`, the `[[data.datasets]]`
+  sources, the Hugging Face dataset or the `[video]` dataset, each where it
+  differs from its default), the dataset class, the number of `samples`,
+  the sampler and its `seed`, `train.seq_len`, and the `global_batch` in
+  sequences with the `layout` that makes it, the data-parallel size,
+  `batch_size` and `grad_accum_steps`. For a mixture it also gives the
+  `weights` its next pass draws with, one sampling probability per source
+  after the data phases active at the step it starts from, and the
+  `epoch_weights` the sampler holds for the epoch, which a resume
+  restored (below).
+
+Then one `step` line per step: the step count after it, `tokens_seen`, and
+the positions `before` and `after` it. A step that runs into the next epoch
+also lists `epoch_ends`, the position at which each epoch it finished
+ended, and on a mixture `ended_epoch_weights`, the weights each of those
+epochs ended with (below), and a step skipped for a NaN or Inf loss or gradient norm, which
+took its batches all the same, has `"nan_skipped": true`. The attempt
+whose NaN or Inf brings the run of them to `train.nan_max_consecutive`
+neither trains nor counts as a step, since the loop then rolls back or
+stops, but it took its batches too: its line, written before the rollback
+or the stop, is a `nan_attempt` line with the step count it was attempted
+`at_step`, `tokens_seen`, and the positions `before` and `after` it. A
+rollback to an earlier checkpoint after NaN steps
+(`train.nan_max_rollbacks`) writes a `rollback` line with the step it
+happened `at_step`, the `checkpoint`, and the step and position it goes on
+from, and for a mixture the same `weights` and `epoch_weights` as a first
+line. A run killed after its last
+checkpoint leaves lines past it, and the run that resumes from that
+checkpoint writes those steps again after its `resume` line, so the last
+line of a step is the one that stands. Each line is written and flushed
+as its step ends, before the step's checkpoint is saved; a line that a
+kill cut short stays on a line of its own, and `read_batch_record` skips
+it with a warning.
+
+Positions name samples because an epoch's global order depends on the
+sampler's seed, the epoch and the dataset, never on the number of ranks
+(see [Resuming on another data-parallel size](#resuming-on-another-data-parallel-size)).
+For a `DistributedSampler`, a sampler of one replica over a dataset of the
+recorded length yields the whole order, and a step's samples are its
+positions in it:
+
+```python
+from kempnerforge.data.sampler import DistributedSampler
+from kempnerforge.training.batch_record import read_batch_record
+
+lines = read_batch_record("/checkpoints/my_run/batch_record.jsonl")
+last = max(i for i, line in enumerate(lines) if line.get("step") == 1000 and line["event"] == "step")
+data = next(line["data"] for line in reversed(lines[:last]) if "data" in line)
+
+
+def order(epoch: int) -> list[int]:
+    sampler = DistributedSampler(range(data["samples"]), num_replicas=1, rank=0, seed=data["seed"])
+    sampler.set_epoch(epoch)
+    return list(sampler)
+
+
+step = lines[last]
+epoch, start = step["before"]["epoch"], step["before"]["position"]
+indices = []
+for end in step.get("epoch_ends", []):
+    indices += order(epoch)[start:end]
+    epoch, start = epoch + 1, 0
+indices += order(epoch)[start : step["after"]["position"]]
+```
+
+`dataset[i]` for each of `indices` is a sequence step 1000 trained on.
+Which rank and micro-step took each one depends on the layout; the set does
+not. A `MixtureSampler` deals its order the same way, but the order also
+depends on the weights the epoch drew with, which change from the position
+at which a data phase starts (see [Sampler](sampler.md)). The record
+writes them as the sampler keeps them, `epoch_weights`: pairs of a
+position and the sampling probabilities the epoch draws with from there,
+the first from position 0. A step's line gives them whenever they changed
+in the step, at the epoch's first pass, at a data phase that reweights the
+mixture, and in a new epoch, for the epoch its `after` position is in;
+otherwise the last ones written for that epoch, on a step line or in the
+`data` of the line that opened the run or the rollback, hold. A step that
+runs into the next epoch also gives, in `ended_epoch_weights`, the weights
+each epoch it finished ended with, one per entry of `epoch_ends`: a data
+phase that starts just before an epoch's end reweights its last samples,
+and the sampler keeps only the current epoch's weights, so the record
+reads each one as its epoch ends. A `MixtureSampler` of one replica over
+the recorded sources, loaded with an epoch's weights, gives that epoch's
+order, and positions name its samples: a step's samples up to each of its
+`epoch_ends` come from the order of the matching `ended_epoch_weights`,
+and the rest from the order of its `after` epoch's weights, those its line
+gives or else the last ones written for that epoch.
+Two records whose lines match, weights included, trained on the
+same samples. Two mixture runs that differ only in their data phases
+draw the same samples until the first step that draws with weights only
+one of them has, and their records first differ at that step's line,
+which gives those weights, or at the opening line for a phase active
+when the run starts.
+
+Two runs that record the same positions at every step trained on the same
+samples, as long as they read the same data with the same seed, which the
+opening lines show. Within an epoch that holds on any data-parallel size
+with the same global batch. The end of an epoch drops the samples that do
+not fill a micro-step on every rank, which depends on the data-parallel
+size and `batch_size`, so the `epoch_ends` of two layouts can differ and
+their later steps read other samples (see
+[Resuming on another data-parallel size](#resuming-on-another-data-parallel-size)).
+
+Rank 0 alone writes, after one agreement at startup that it opened the
+file, so a `checkpoint.dir` it cannot write to fails the run on every rank
+before the first step. A write that fails later logs an error and ends the
+record, and training goes on: raising on rank 0 would leave the other ranks
+waiting in the next collective. The training loop refuses the setting,
+before its first step, on a run whose loader is not a
+`StatefulDataLoader`, such as one that trains on random tokens. A streamed
+dataset (`data.hf_streaming = true`) is refused when the config is built:
+its position is each data-parallel rank's count of batches in its own part
+of the stream, which names no sample, and a stream resumes only on the
+data-parallel size that saved it, so recording the counts, with a gather
+on every step, would show nothing a checkpoint does not already hold.
+
+To compare the state two checkpoints hold, tensor by tensor, see
+[Comparing checkpoints](../checkpointing/compare.md).
 
 ## Streaming loader
 
@@ -229,8 +388,9 @@ of a Hub dataset with the same shard count, or a new version of
 replay. A map-style position meeting a stream, or the reverse, raises too.
 Each rank checks the stream as it sees it, the sizes of its data files
 included, and the ranks share their verdicts before any rank replays, so a
-rank whose copy of a file differs stops every rank, not only itself, or under
-the flag onto another layout restarts every rank's stream.
+rank whose copy of a file differs stops every rank, not only itself, also
+under the flag onto another layout, where `checkpoint.allow_data_restart`
+restarts every rank's stream instead.
 A `checkpoint.load_path` warm start does not raise: it logs the reason and
 every rank starts its stream at the first document (see
 [Auto-resume](../checkpointing/auto-resume.md#where-its-called)). A
@@ -270,8 +430,10 @@ An auto-resume that `checkpoint.ignore_rank_state_mismatch` lets onto
 another layout of the same data-parallel size gives each rank the position
 its own data-parallel rank saved, found by the `data_parallel_rank` saved
 with it, so it is exact in every pass too. On another data-parallel size
-the saved positions have no counterpart, and every rank starts its stream
-at the first document, with a warning.
+the saved positions have no counterpart, so every rank refuses the resume,
+naming the changed data-parallel size, unless
+`checkpoint.allow_data_restart` starts every rank's stream at the first
+document, with a warning.
 
 A `checkpoint.load_path` warm start gives every rank rank 0's position
 instead, which is exact only while every rank started its current pass on

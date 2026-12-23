@@ -18,11 +18,12 @@ once the loader is built:
 
 ```python
 data = build_data_pipeline(config, runtime)
-if data.dataloader is not None:
-    ckpt_mgr.apply_dataloader_state(data.dataloader)
+ckpt_mgr.apply_dataloader_state(data.dataloader)
 ```
 
-Leave that call out and the model, optimizer and scheduler would resume while
+Every rank makes the call, with a loader or without one, since the ranks first
+share what their loaders can do with the position. Leave it out and the model,
+optimizer and scheduler would resume while
 the loader started over, so the run would train again on batches it has
 already seen. `run_training_loop` refuses such a run: before its first step it
 raises a `RuntimeError` that names `apply_dataloader_state`.
@@ -83,6 +84,9 @@ code; the names after it are the core pieces it orders.
    `model.flash_attention_impl` activated when it is set, before the
    process group starts, and the model is built on the runtime's device and
    mesh, its initial weights drawn from the RNGs seeded with `train.seed`.
+   With `train.global_batch_size` set, `train.grad_accum_steps` is derived
+   from the mesh's data-parallel size here, before any phase reads it, and
+   `run_training_loop` refuses a run in which it was not.
 3. **The shutdown handler before the first build phase, and retired last**
    (`train`; `ShutdownHandler`). A `SIGTERM` or `SIGUSR1` during the build does
    not kill the process: the loop saves the emergency checkpoint at its first
@@ -102,8 +106,11 @@ code; the names after it are the core pieces it orders.
    and the optimizer has to hold those.
 7. **The checkpoint manager after the model and the optimizer, and `claim_dir`
    before the restore and any save** (`resume`; `build_checkpoint_manager`,
-   `CheckpointManager.claim_dir`). The manager holds both, and saves and loads
-   their state; the claim keeps two live runs out of one `checkpoint.dir`.
+   `check_resume_path_nesting`, `CheckpointManager.claim_dir`). The manager
+   holds both, and saves and loads their state; the claim keeps two live runs
+   out of one `checkpoint.dir`. Before the claim, a `checkpoint.resume_path` and
+   a `checkpoint.dir` that lie inside one another are refused, so a refused
+   start writes nothing into the run it would start from.
 8. **The restore after the model, the optimizer and the scheduler** (`resume`;
    `restore_checkpoint`). It restores their state and the RNGs', refuses a
    checkpoint that does not fit the built model before reading any of its

@@ -222,7 +222,11 @@ Both live in
 [`TrainConfig`](../configuration/config-sections.md).
 `TrainConfig.__post_init__` requires `grad_clip_norm > 0` — there is no
 "disable clipping" escape hatch; `1.0` is a near-free safety margin
-and what every shipped config uses.
+and what every shipped config uses. In place of `grad_accum_steps`,
+`global_batch_size` sets the sequences per optimizer step, and the
+training setup derives `grad_accum_steps` from it for the run's
+data-parallel size (see
+[Validation rules § Global batch size at setup](../configuration/validation-rules.md#global-batch-size-at-setup)).
 
 ## See also
 

@@ -858,6 +858,38 @@ class TestCheckpointConfig:
     def test_takes_each_export_dtype(self, dtype) -> None:
         assert CheckpointConfig(export_dtype=dtype).export_dtype == dtype
 
+    def test_allow_data_restart_is_off_by_default(self) -> None:
+        assert CheckpointConfig().allow_data_restart is False
+
+    def test_allow_data_restart_loads_with_the_flag_it_qualifies(self, tmp_path) -> None:
+        """A TOML or the command line sets it beside ``ignore_rank_state_mismatch``."""
+        toml = tmp_path / "ckpt.toml"
+        toml.write_text("[checkpoint]\nignore_rank_state_mismatch = true\n")
+        cli = ["--checkpoint.allow_data_restart=true"]
+        assert load_config(str(toml), cli_args=cli).checkpoint.allow_data_restart is True
+        toml.write_text(
+            "[checkpoint]\nignore_rank_state_mismatch = true\nallow_data_restart = true\n"
+        )
+        assert load_config(str(toml), cli_args=[]).checkpoint.allow_data_restart is True
+
+    def test_allow_data_restart_needs_ignore_rank_state_mismatch(self, tmp_path) -> None:
+        """Only a resume that the flag lets through reads it, so it is refused without the flag,
+        at construction, from a TOML and once a command line clears the flag."""
+        needs = "checkpoint.allow_data_restart lets a resume that"
+        with pytest.raises(ValueError, match=needs):
+            CheckpointConfig(allow_data_restart=True)
+        toml = tmp_path / "ckpt.toml"
+        toml.write_text(
+            "[checkpoint]\nignore_rank_state_mismatch = true\nallow_data_restart = true\n"
+        )
+        with pytest.raises(ValueError, match=needs):
+            load_config(str(toml), cli_args=["--checkpoint.ignore_rank_state_mismatch=false"])
+        unset = [
+            "--checkpoint.ignore_rank_state_mismatch=false",
+            "--checkpoint.allow_data_restart=false",
+        ]
+        assert load_config(str(toml), cli_args=unset).checkpoint.allow_data_restart is False
+
 
 class TestSchedulerConfig:
     def test_rejects_negative_warmup(self):

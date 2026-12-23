@@ -1,8 +1,8 @@
 # Checkpointing
 
 Distributed checkpoints via `torch.distributed.checkpoint` (DCP):
-what's saved, how resharding works, auto-resume rules, and
-HuggingFace interchange.
+what's saved, how resharding works, auto-resume rules, HuggingFace
+interchange, and comparing two checkpoints.
 
 ```{toctree}
 :maxdepth: 1
@@ -12,6 +12,7 @@ resharding
 train-state
 auto-resume
 hf-conversion
+compare
 ```
 
 ## At a glance
@@ -84,12 +85,18 @@ It holds `step` and `tokens_seen`, plus the run's `optimizer.weight_decay_scope`
 (VLM runs add `vlm_freeze`, and `lr_multipliers` with the `lr_module_patterns` of its
 modules and the module of each optimizer param group, `lr_group_modules`, when
 `optimizer.lr_multipliers` lists any), the run's `plugins` list as `plugins` (see
-[Train state](train-state.md)), and under pipeline parallelism the degree as `pp` (see
-[Resharding § PP](resharding.md#pp-the-one-special-case)). A load reads it on rank 0,
-once, for the checks of those records and the checkpoint's layout. A checkpoint without the
-file records none of them: the `plugins` and VLM freeze comparisons are skipped with a
-warning, and the training entry refuses to restore its optimizer state, since the
-weight-decay scope it was saved under is unknown (see
+[Train state](train-state.md)), with `train.global_batch_size` set the global batch and
+the accumulation derived from it as `global_batch` (see
+[Train state § The `extra` dict](train-state.md#the-extra-dict)), under pipeline
+parallelism the degree as `pp` (see
+[Resharding § PP](resharding.md#pp-the-one-special-case)), and in a run started from
+`checkpoint.resume_path` the checkpoint it started from and its step as `resumed_from` (see
+[Auto-resume § Starting a new run from a named checkpoint](auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
+A load reads it on rank 0, once, for the checks of those records and the checkpoint's
+layout. A checkpoint without the
+file records none of them: the `plugins`, global batch and VLM freeze comparisons are
+skipped with a warning, and the training entry refuses to restore its optimizer state,
+since the weight-decay scope it was saved under is unknown (see
 [Optimizers](../training/optimizers.md)). When a logging backend
 has a live run at save time it also holds a `tracking` list, one entry per backend:
 
@@ -172,6 +179,10 @@ the step, the token count or the logging runs can read it without loading the ch
   back to the newest `step_N` whose save completed).
 - [`scripts/convert_checkpoint.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/convert_checkpoint.py)
   — `dcp-to-hf` and `hf-to-dcp` CLI.
+- [`scripts/compare_checkpoints.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/scripts/compare_checkpoints.py):
+  compares two checkpoints entry by entry, however they were sharded, through
+  [`kempnerforge/checkpoint/compare.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/checkpoint/compare.py)
+  (see [Comparing checkpoints](compare.md)).
 
 ## Read next
 
@@ -181,6 +192,9 @@ the step, the token count or the logging runs can read it without loading the ch
   [Resharding](resharding.md) if you're changing GPU count.
 - **Exporting for inference or HF checkpoints**:
   [HF conversion](hf-conversion.md).
+- **Checking that two checkpoints hold the same state**:
+  [Comparing checkpoints](compare.md).
 - **Config knobs**:
   [Configuration § CheckpointConfig](../configuration/config-sections.md)
-  (search for `interval`, `dyn_ckpt_window`, `async_mode`, `keep_last_n`, `load_path`).
+  (search for `interval`, `dyn_ckpt_window`, `async_mode`, `keep_last_n`, `load_path`,
+  `resume_path`).

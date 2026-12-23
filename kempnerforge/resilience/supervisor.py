@@ -9,7 +9,9 @@ resumes from the newest checkpoint in ``checkpoint.dir`` through auto-resume
 in the list; a job still pending ``pending_limit_sec`` after its submission is cancelled and
 submitted again with the next smaller count. The supervisor stops when a worker ends with the
 newest checkpoint at ``train.max_steps``, whatever its end state, when the worker ends any
-other way, or after ``max_restarts`` resubmissions.
+other way, or after ``max_restarts`` resubmissions. For a run started with
+``checkpoint.resume_path``, the newest checkpoint counts only when it records that source, as
+a worker's start checks it; otherwise the supervisor stops and submits nothing.
 
 Every SLURM command goes through one runner, ``run_slurm`` unless a test passes a fake
 scheduler. As FASRC asks of a program that submits and watches jobs, the supervisor reads job
@@ -27,6 +29,7 @@ import subprocess
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import load_config
@@ -240,15 +243,47 @@ def fixed_size_reason(config: JobConfig) -> str | None:
     return None
 
 
+def _newest_checkpoint(config: JobConfig) -> Path | None:
+    """The checkpoint that auto-resume would load from ``checkpoint.dir``.
+
+    None when there is none.
+    """
+    num_stages = config.distributed.pp if config.distributed.pp > 1 else None
+    return resolve_resume_path(config.checkpoint.dir, num_stages)
+
+
 def newest_checkpoint_step(config: JobConfig) -> int | None:
     """The step of the checkpoint that auto-resume would load from ``checkpoint.dir``.
 
     None when there is none, or when its directory is not named ``step_N``.
     """
-    num_stages = config.distributed.pp if config.distributed.pp > 1 else None
-    path = resolve_resume_path(config.checkpoint.dir, num_stages)
+    path = _newest_checkpoint(config)
     match = re.fullmatch(r"step_(\d+)", path.name) if path is not None else None
     return int(match.group(1)) if match else None
+
+
+def lineage_refusal(config: JobConfig) -> str | None:
+    """Why a worker's start would refuse the checkpoint in ``checkpoint.dir`` as another run's.
+
+    A run started with ``checkpoint.resume_path`` resumes its own newest checkpoint once it has
+    saved one, and a worker's start refuses it unless its ``metadata.json`` records the source
+    the setting names, links followed (see ``kempnerforge.checkpoint.manager.lineage_refusal``,
+    which this calls). This makes the same check, so the supervisor counts no other run's
+    checkpoint toward ``train.max_steps``. The recorded path is compared, not read, so a run
+    whose source has since been removed still passes. None when the setting is unset, when
+    ``checkpoint.dir`` holds no checkpoint, which the worker then starts from the source, or
+    when the checkpoint records the source.
+    """
+    from kempnerforge.checkpoint.manager import lineage_refusal as checkpoint_lineage_refusal
+
+    source = config.checkpoint.resume_path
+    if not source:
+        return None
+    path = _newest_checkpoint(config)
+    if path is None:
+        return None
+    expected = str(Path(str(source)).resolve())
+    return checkpoint_lineage_refusal(path, expected, config.checkpoint.dir)
 
 
 def _exit_code(status: JobState) -> str:
@@ -320,7 +355,10 @@ class Supervisor:
     ``PREEMPTED``, ``NODE_FAIL`` or ``BOOT_FAIL`` is submitted again at ``nodes[0]``, and so is
     one that completes within ``TIME_LIMIT_MARGIN_SEC`` of its time limit, up to
     ``max_restarts`` times in all; the step-down does not count. ``run`` reports the run
-    finished when a job ends, in any state, with the newest checkpoint at ``train.max_steps``.
+    finished when a job ends, in any state, with the newest checkpoint at ``train.max_steps``,
+    and for a run started with ``checkpoint.resume_path`` only when that checkpoint records
+    the source (``lineage_refusal``); one that does not stops the supervisor before it submits
+    anything, or once the job ends, since a worker would refuse it at startup.
     Short of that it stops when the job completes well before its time limit, on ``SIGUSR1`` or
     on the NaN check, or with a limit ``sacct`` gives no number for, and when it ends in any
     other state, failed, timed out or cancelled, and leaves the run as it is.
@@ -426,7 +464,10 @@ class Supervisor:
     def run(self) -> SupervisorResult:
         """Watch the worker until the run finishes, fails, or uses up its restarts.
 
-        A run whose newest checkpoint already reached ``train.max_steps`` submits nothing.
+        A run whose newest checkpoint already reached ``train.max_steps`` submits nothing. A
+        run started with ``checkpoint.resume_path`` whose newest checkpoint does not record
+        that source, which a worker's start refuses as another run's, submits nothing either,
+        and is not finished; the same check comes before the decision after each job ends.
         A failed ``sbatch`` stops the supervisor, since it may have queued the job anyway. A
         failed ``sacct`` is read again at the next check, and SLURM giving no state for the
         job for an hour, and for three checks in a row, stops the supervisor. A job whose
@@ -436,6 +477,13 @@ class Supervisor:
         max_steps = self._config.train.max_steps
         try:
             if self._job is None:
+                refusal = lineage_refusal(self._config)
+                if refusal is not None:
+                    return self._result(
+                        False,
+                        f"Submitted nothing, since a worker would refuse the checkpoint in "
+                        f"checkpoint.dir at startup: {refusal}",
+                    )
                 step = newest_checkpoint_step(self._config)
                 if step is not None and step >= max_steps:
                     return self._result(
@@ -465,6 +513,19 @@ class Supervisor:
                     self._waiting_since = None
                     self._stepping_down_to = None
                     continue
+                refusal = lineage_refusal(self._config)
+                if refusal is not None:
+                    ended = (
+                        "completed"
+                        if status.state == "COMPLETED"
+                        else f"ended {status.state}{_exit_code(status)}"
+                    )
+                    return self._result(
+                        False,
+                        f"Job {job.job_id} {ended}, but the supervisor does not count the run "
+                        f"finished or submit it again, since a worker would refuse the "
+                        f"checkpoint in checkpoint.dir at startup: {refusal}",
+                    )
                 step = newest_checkpoint_step(self._config)
                 if step is not None and step >= max_steps:
                     ended = (

@@ -26,14 +26,19 @@ resume under a changed topology raises on every rank. Setting
 ``checkpoint.ignore_rank_state_mismatch`` resumes it anyway: step, model,
 optimizer and scheduler resume onto the new topology and the random streams
 restart fresh, while the saved data position carries over where every rank's
-loader can place it on the new layout, and every rank restarts at the first
-sample where one cannot. That position is the one the saved rank 0 reached,
-which a ``StatefulDataLoader`` counts across all data-parallel ranks, or for a
-stream on the saved data-parallel size the one each data-parallel rank saved
-for its own part. An envelope the flag lets through for another reason
-(unreadable or incomplete) restores neither loader nor RNG state. A checkpoint
-saved before per-rank state was recorded cannot show whether the topology
-changed, so under the flag it resumes as if it had.
+loader can place it on the new layout. Where one cannot, every rank refuses
+the resume, unless ``checkpoint.allow_data_restart`` lets every rank start
+the data at its first sample. That position is the one the saved rank 0
+reached, which a ``StatefulDataLoader`` counts across all data-parallel ranks,
+or for a stream on the saved data-parallel size the one each data-parallel
+rank saved for its own part. The flag covers that change alone: an envelope
+that is malformed, such as one whose RNG capture for some rank its restore
+would refuse, incomplete or of a newer schema version is refused on every
+rank, with the flag or without. A checkpoint saved before per-rank state was
+recorded cannot show whether the topology changed, so under the flag it
+resumes as if it had. Every rank restores its own part of the train state and
+its loader's position, and the ranks agree that each restore succeeded, so a
+restore that fails on one rank stops every rank together.
 """
 
 from __future__ import annotations
@@ -99,6 +104,7 @@ from kempnerforge.checkpoint.state import (
     build_per_rank_envelope,
     build_train_state,
     capture_rank_state,
+    cuda_rng_problem,
     dp_coordinates,
     restore_train_state,
     saved_data_position,
@@ -112,7 +118,7 @@ from kempnerforge.data.dataloader import (
     StatefulDataLoader,
     StreamingDataLoader,
 )
-from kempnerforge.distributed.utils import agree_across_ranks, run_keeping_own_error
+from kempnerforge.distributed.utils import agree_across_ranks, any_rank, run_keeping_own_error
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +130,7 @@ _NEVER_STEPPED_KEY = "optimizer_never_stepped"
 _NEVER_STEPPED_PREFIX = f"{_NEVER_STEPPED_KEY}."
 _OPTIM_PREFIX = "optimizer."
 _MODEL_PREFIX = "model."
+_RESUMED_FROM_KEY = "resumed_from"
 _UNRECORDED_WEIGHT_DECAY_SCOPE = "exclude_norms_and_biases"
 _TRANSIENT_REMOVE_ERRNOS = frozenset({errno.ENOTEMPTY, errno.EBUSY, errno.ENOENT})
 _REMOVE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4)
@@ -624,16 +631,194 @@ def _recorded_step(meta: Mapping[str, Any]) -> int | None:
     return step
 
 
+def _lineage_record(value: object) -> dict[str, Any] | None:
+    """``value`` as a ``resumed_from`` record, ``{"path": str, "step": int}``; None if it is not.
+
+    The copy holds those two keys alone, so a save can always write it to ``metadata.json``.
+    """
+    if not isinstance(value, dict):
+        return None
+    path, step = value.get("path"), value.get("step")
+    if not isinstance(path, str) or not path:
+        return None
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        return None
+    return {"path": path, "step": step}
+
+
+def lineage_refusal(
+    ckpt_dir: Path,
+    expected: str,
+    checkpoint_dir: str,
+    metadata: _MetadataOutcome | None = None,
+) -> str | None:
+    """Why ``ckpt_dir`` does not continue the run that ``checkpoint.resume_path`` started, or None.
+
+    A run started with ``checkpoint.resume_path`` records the checkpoint it started from in
+    the ``metadata.json`` of every checkpoint it saves, as ``resumed_from`` (see
+    ``CheckpointManager.resumed_from``). Each later start of the run resumes its own newest
+    checkpoint, ``ckpt_dir`` in ``checkpoint_dir``, which must record ``expected``, the
+    checkpoint the setting names, links followed: one that records another source, or none,
+    continues another run, and one whose ``metadata.json`` cannot be read cannot show which.
+    The paths compare as recorded, so the source need not exist any more. ``metadata`` is a
+    read of ``ckpt_dir``'s ``metadata.json`` that the caller made (see ``_metadata_outcome``),
+    which this reads when it is None. A load refuses what this returns on every rank (see
+    ``CheckpointManager._check_resumed_from``), and the supervisor checks it before it counts
+    a run finished.
+
+    Returns:
+        The refusal, naming the checkpoint, both sources and what to change; None when the
+        checkpoint records ``expected``.
+    """
+    meta, error = _metadata_outcome(ckpt_dir) if metadata is None else metadata
+    setting = f"checkpoint.resume_path = {expected!r}"
+    new_run = f"To start a new run from {expected}, set checkpoint.dir to a new, empty directory."
+    if meta is None:
+        return (
+            f"Cannot check that {ckpt_dir} continues the run started from {setting}: "
+            f"{error}. Restore its {_METADATA_FILE} as the save wrote it, or unset "
+            f"checkpoint.resume_path to resume {ckpt_dir} without the check. {new_run}"
+        )
+    record = meta.get(_RESUMED_FROM_KEY)
+    lineage = _lineage_record(record)
+    if lineage is not None and lineage["path"] == expected:
+        return None
+    if record is None:
+        found = "records no source, so its run was not started from checkpoint.resume_path"
+        resume = "To resume that run, unset checkpoint.resume_path."
+    elif lineage is None:
+        found = f"records {_RESUMED_FROM_KEY} = {record!r}, which names no source"
+        resume = f"To resume {ckpt_dir} as it is, unset checkpoint.resume_path."
+    else:
+        found = f"continues a run started from {lineage['path']!r}"
+        resume = (
+            f"To resume that run, set checkpoint.resume_path = {lineage['path']!r}, or unset it."
+        )
+    return (
+        f"{setting}, but {ckpt_dir}, the checkpoint this run resumes from checkpoint.dir = "
+        f"{checkpoint_dir!r}, {found} ({_RESUMED_FROM_KEY} in its {_METADATA_FILE}). "
+        f"{resume} {new_run}"
+    )
+
+
+def _global_batch_text(record: Mapping[str, Any], sequences: int) -> str:
+    """A global batch of ``sequences`` as the settings ``record`` gives it with, for an error."""
+    requested = record.get("global_batch_size")
+    lead = (
+        f"train.global_batch_size unset: {sequences}"
+        if requested is None
+        else f"train.global_batch_size {requested}"
+    )
+    return (
+        f"{lead} = data-parallel size {record.get('dp_size')} x train.batch_size "
+        f"{record.get('batch_size')} x train.grad_accum_steps {record.get('grad_accum_steps')}"
+    )
+
+
 def _fresh_optimizer_route(ckpt_dir: Path) -> str:
-    """How to continue from ``ckpt_dir`` with a fresh optimizer, as a refusal names it."""
+    """How to continue from ``ckpt_dir`` with a fresh optimizer, as a refusal names it.
+
+    The route unsets ``checkpoint.resume_path``, which the config refuses beside
+    ``checkpoint.load_path`` and ``checkpoint.exclude_from_loading``.
+    """
     return (
         f"continue from the checkpoint with a fresh optimizer: "
         f"checkpoint.load_path={str(ckpt_dir)!r} with "
         f'checkpoint.exclude_from_loading=["optimizer"] (add "train_state" to also restart the '
-        f"step, schedule and data position) and a checkpoint.dir that holds no checkpoint, "
-        f"since training auto-resumes from a checkpoint there in place of load_path, optimizer "
-        f"state included."
+        f"step, schedule and data position), with checkpoint.resume_path unset, and a "
+        f"checkpoint.dir that holds no checkpoint, since training auto-resumes from a "
+        f"checkpoint there in place of load_path, optimizer state included."
     )
+
+
+def _unusable_rank_state(ckpt_dir: Path, error: ValueError) -> str:
+    """The refusal of an exact resume whose per-rank state cannot be restored on any topology.
+
+    ``error`` says why: the envelope is malformed, incomplete or of a newer schema version.
+    ``checkpoint.ignore_rank_state_mismatch`` does not cover that, so the refusal names the warm
+    start that goes on without the per-rank state, with ``checkpoint.resume_path`` unset, since
+    the config refuses it beside ``checkpoint.load_path``.
+    """
+    return (
+        f"Cannot resume {ckpt_dir}: its per-rank dataloader/RNG state cannot be restored "
+        f"({error}). checkpoint.ignore_rank_state_mismatch covers only a changed world size or "
+        f"data-parallel layout of sound per-rank state, so every rank stops, with the flag or "
+        f"without. To go on without that state, start a new run from the checkpoint: "
+        f"checkpoint.load_path={str(ckpt_dir)!r}, with checkpoint.resume_path unset, and a "
+        f"checkpoint.dir that holds no checkpoint, since training auto-resumes from a "
+        f"checkpoint there in place of load_path. That warm start restores the model, "
+        f"optimizer, scheduler and step, and rank 0's single copy of the data position and RNG "
+        f"state on every rank."
+    )
+
+
+_LOADER_KIND_TEXT = {
+    "none": "no loader",
+    "no_state": "a loader without load_state_dict, which cannot take a position",
+    "unchecked": "a loader that takes a position without checking it",
+    "checked": "a StatefulDataLoader or StreamingDataLoader, which checks it first",
+}
+
+
+def _loader_kind(dataloader: Any) -> str:
+    """What ``dataloader`` can do with a saved data position, a key of ``_LOADER_KIND_TEXT``.
+
+    ``none`` for no loader, ``no_state`` for one without ``load_state_dict``, such as a plain
+    PyTorch ``DataLoader``, ``checked`` for a ``StatefulDataLoader`` or ``StreamingDataLoader``,
+    which check a position before taking it, and ``unchecked`` for any other.
+    """
+    if dataloader is None:
+        return "none"
+    if not hasattr(dataloader, "load_state_dict"):
+        return "no_state"
+    if isinstance(dataloader, (StatefulDataLoader, StreamingDataLoader)):
+        return "checked"
+    return "unchecked"
+
+
+def _some_ranks(ranks: Sequence[int]) -> str:
+    """``ranks`` for a message: the first eight, and how many more there are."""
+    shown = ", ".join(str(rank) for rank in ranks[:8])
+    more = f" and {len(ranks) - 8} more" if len(ranks) > 8 else ""
+    return f"[{shown}]{more}"
+
+
+def _mixed_loaders(kinds: Mapping[int, str]) -> str | None:
+    """The ranks of each kind of loader in ``kinds``, every rank's, when there is more than
+    one kind, in the order of each kind's lowest rank; None when every rank's loader is of one
+    kind."""
+    if len(set(kinds.values())) < 2:
+        return None
+    groups: dict[str, list[int]] = {}
+    for rank in sorted(kinds):
+        groups.setdefault(kinds[rank], []).append(rank)
+    return "; ".join(
+        f"ranks {_some_ranks(ranks)} have {_LOADER_KIND_TEXT[kind]}"
+        for kind, ranks in groups.items()
+    )
+
+
+def _data_restart_refusal(reason: str, where: str = "") -> str:
+    """The refusal of a resume that ``checkpoint.ignore_rank_state_mismatch`` let through and
+    that would start the data again at its first sample, naming why and the setting that allows
+    it."""
+    return (
+        f"The saved data position does not carry over to this run{where}: "
+        f"{reason.rstrip('.')}. Resuming anyway would start the data again at its first sample "
+        f"while the model, optimizer and schedule continue, which "
+        f"checkpoint.ignore_rank_state_mismatch does not do on its own: set "
+        f"checkpoint.allow_data_restart = true for that."
+    )
+
+
+def _restart_lead(warm_start: bool, carried: bool = True) -> str:
+    """How a warning that a saved data position restarts the data opens: after a warm start,
+    on a position carried onto a changed topology, or on any other resume."""
+    if warm_start:
+        return "The warm start's data position does not carry over to this run"
+    if carried:
+        return "The saved data position does not carry over to the changed topology"
+    return "The saved data position is not restored"
 
 
 @contextlib.contextmanager
@@ -1692,6 +1877,9 @@ class CheckpointManager:
         self._restored_extra: dict[str, Any] = {}
         self._restored_optimizer = False
         self._resumed_step: int | None = None
+        self._accepted_global_batch: int | None = None
+        self._resumed_from: dict[str, Any] | None = None
+        self._loaded_checkpoint: Path | None = None
         self._pending_finalize: tuple[int, Path] | None = None
         self._inflight_dir: Path | None = None
         self._tracking_source: TrackingSource | None = None
@@ -2451,44 +2639,71 @@ class CheckpointManager:
         layout = coords if all(dp is not None for dp in coords.values()) else None
         return build_per_rank_envelope(entries, world_size=self._world_size, data_parallel=layout)
 
-    def _gather_dp_layout(self) -> dict[int, tuple[int, int]] | None:
-        """This run's global rank -> ``(dp_rank, dp_size)``, or None if unknown.
+    def _gather_rank_checks(
+        self, envelope: Any
+    ) -> tuple[dict[int, tuple[int, int]] | None, dict[int, str | None]]:
+        """This run's data-parallel layout, and what each rank's CUDA generator makes of the
+        envelope's ``torch_cuda`` captures.
 
         Collective on the dedicated gloo group: each rank knows only its own
-        coordinates, and the envelope check needs the whole layout so every
-        rank reaches the same verdict.
+        coordinates, and only a rank's own CUDA generator can say whether it
+        takes a saved capture, while the envelope check needs every rank's of
+        both so every rank reaches the same verdict. One gather carries both.
+        A rank's CUDA check (``cuda_rng_problem``) sets every saved rank's
+        capture on a throwaway generator where CUDA is available, never raises,
+        and is None elsewhere.
+
+        Returns:
+            Global rank -> ``(dp_rank, dp_size)``, or None if unknown; and global
+            rank -> why its CUDA generator refused a capture, or None.
         """
-        mine = (self._rank, self._dp_info)
+        mine = (self._rank, self._dp_info, cuda_rng_problem(envelope, self._rank))
         gathered: list[Any] = [mine]
         if dist.is_initialized():
             gathered = [None] * self._world_size
             dist.all_gather_object(gathered, mine, group=self._sync_group)
-        coords = {int(rank): dp for rank, dp in gathered}
-        return coords if all(dp is not None for dp in coords.values()) else None
+        coords = {int(rank): dp for rank, dp, _ in gathered}
+        problems = {int(rank): problem for rank, _, problem in gathered}
+        layout = coords if all(dp is not None for dp in coords.values()) else None
+        return layout, problems
 
-    def _per_rank_view(self, train_state: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def _per_rank_view(
+        self, train_state: dict[str, Any], ckpt_dir: Path
+    ) -> tuple[dict[str, Any], bool]:
         """This rank's view of the broadcast train state on an exact resume.
 
         A checkpoint with a per-rank envelope: the view replaces the legacy
         single-copy ``rng``/``dataloader`` keys (always rank 0's) with this
         rank's own entry, selected by global rank. With an envelope it gathers
-        the current data-parallel layout (a collective), so every rank must
-        call it. ``load()`` calls it after the train-state broadcast, which
-        every rank must reach, and after the checks of the broadcast state,
-        which every rank passes or fails together; whether to gather depends
-        on the broadcast state alone, so no rank waits in the gather for one
-        that failed earlier in ``load()``. A topology or schema mismatch refuses
-        the load unless ``checkpoint.ignore_rank_state_mismatch`` downgrades
-        it to a warning (see ``_resume_past_mismatch``). The envelope check
-        reads only state every rank shares, so all ranks restore, refuse, keep
-        the data position or discard together. A legacy checkpoint (no
-        envelope) keeps its old behavior, rank 0's single copy restoring on
-        every rank, unless that flag is set (see ``_resume_without_rank_state``).
+        the current data-parallel layout and each rank's check of the saved
+        CUDA RNG captures in one collective (see ``_gather_rank_checks``), so
+        every rank must call it. ``load()`` calls it after the train-state
+        broadcast, which every rank must reach, and after the checks of the
+        broadcast state, which every rank passes or fails together; whether to
+        gather depends on the broadcast state alone, so no rank waits in the
+        gather for one that failed earlier in ``load()``. A sound envelope saved on another
+        world size or data-parallel layout refuses the load unless
+        ``checkpoint.ignore_rank_state_mismatch`` downgrades it to a warning
+        (see ``_resume_past_mismatch``). An envelope that is malformed,
+        incomplete or of a newer schema version refuses it with the flag or
+        without, naming ``ckpt_dir`` and the warm start that goes on without
+        that state (see ``_unusable_rank_state``). The envelope check reads only
+        state every rank shares, so all ranks restore, refuse or keep the data
+        position together, before any rank restores loader or RNG state. A
+        legacy checkpoint (no envelope) keeps its old behavior, rank 0's single
+        copy restoring on every rank, unless that flag is set (see
+        ``_resume_without_rank_state``).
 
         Returns:
             The view, and whether its ``dataloader`` state is a saved data
             position carried onto a changed topology (see
             ``saved_data_position``) rather than this rank's own state.
+
+        Raises:
+            RankStateMismatchError: A sound envelope saved on another world size or
+                data-parallel layout, without ``checkpoint.ignore_rank_state_mismatch``.
+            ValueError: An envelope that is malformed, incomplete or of a newer schema
+                version, with the flag or without.
         """
         envelope = train_state.get(PER_RANK_KEY)
         if envelope is None:
@@ -2501,52 +2716,52 @@ class CheckpointManager:
                 )
             return train_state, False
         view = {k: v for k, v in train_state.items() if k not in ("rng", "dataloader")}
-        layout = self._gather_dp_layout()
+        layout, cuda_problems = self._gather_rank_checks(envelope)
         try:
             entry = select_rank_state(
-                envelope, rank=self._rank, world_size=self._world_size, data_parallel=layout
+                envelope,
+                rank=self._rank,
+                world_size=self._world_size,
+                data_parallel=layout,
+                cuda_problems=cuda_problems,
             )
-        except ValueError as e:
+        except RankStateMismatchError as e:
             if not self.config.ignore_rank_state_mismatch:
                 raise
             return self._resume_past_mismatch(view, envelope, e)
+        except ValueError as e:
+            raise ValueError(_unusable_rank_state(ckpt_dir, e)) from e
         view["rng"] = entry["rng"]
         if "dataloader" in entry:
             view["dataloader"] = entry["dataloader"]
         return view, False
 
     def _resume_past_mismatch(
-        self, view: dict[str, Any], envelope: Any, error: ValueError
+        self, view: dict[str, Any], envelope: Any, error: RankStateMismatchError
     ) -> tuple[dict[str, Any], bool]:
-        """The view when ``checkpoint.ignore_rank_state_mismatch`` lets a refused resume through.
+        """The view when ``checkpoint.ignore_rank_state_mismatch`` lets a changed topology through.
 
-        A changed world size or data-parallel layout (``RankStateMismatchError``)
-        keeps the data position when the envelope is sound on the topology that
-        saved it: the view holds the saved loader state this rank resumes from,
-        rank 0's, or for a stream on the saved data-parallel size the one its own
-        data-parallel rank saved (see ``saved_data_position``), which
-        ``apply_dataloader_state`` resumes on every rank where the loaders can
-        place it on this layout and restarts on every rank where one cannot. Any
-        other refusal drops the loader state too. No RNG state is restored either
-        way, so the random streams restart from this run's seeds. Whether a
-        position is kept depends only on the broadcast envelope, an error every
-        rank met alike and the configured layout, so every rank keeps or drops it
-        together.
+        ``select_rank_state`` raises ``RankStateMismatchError`` only for an
+        envelope that is sound on the topology that saved it, so the data
+        position is kept: the view holds the saved loader state this rank
+        resumes from, rank 0's, or for a stream on the saved data-parallel size
+        the one its own data-parallel rank saved (see ``saved_data_position``),
+        which ``apply_dataloader_state`` resumes on every rank where the loaders
+        can place it on this layout. Where one cannot, every rank refuses the
+        resume, unless ``checkpoint.allow_data_restart`` lets every rank start
+        the data at its first sample. No RNG state is restored, so the random
+        streams restart from this run's seeds. Whether a position is kept depends
+        only on the broadcast envelope and the configured layout, so every rank
+        keeps it or none does.
         """
-        position = None
-        reason = str(error)
-        if isinstance(error, RankStateMismatchError):
-            reason = error.mismatch
-            try:
-                position = saved_data_position(envelope, self._dp_info)
-            except ValueError as e:
-                reason = str(e)
+        reason = error.mismatch
+        position = saved_data_position(envelope, self._dp_info)
         if position is None:
             logger.warning(
-                f"Discarding saved per-rank dataloader/RNG state because "
-                f"checkpoint.ignore_rank_state_mismatch=true: {reason}. Data order and "
-                f"random streams restart fresh; model/optimizer/scheduler/step "
-                f"still resume."
+                f"Resuming on a changed topology because checkpoint.ignore_rank_state_mismatch="
+                f"true: {reason}. The checkpoint holds no data position. Dropped: every "
+                f"rank's saved RNG state, so the random streams restart from this run's "
+                f"seeds. Model, optimizer, scheduler and step resume."
             )
             return view, False
         view["dataloader"] = position
@@ -2569,8 +2784,9 @@ class CheckpointManager:
         whether the world size or data-parallel layout changed, so the flag
         resumes it as if they had: the view keeps rank 0's single-copy data
         position, which ``apply_dataloader_state`` resumes on every rank where
-        the loader can place it on this layout and restarts where it cannot, and
-        drops rank 0's RNG state, so the random streams restart from this run's
+        the loader can place it on this layout and refuses where it cannot,
+        unless ``checkpoint.allow_data_restart`` restarts the data, and drops
+        rank 0's RNG state, so the random streams restart from this run's
         seeds. Reads only the broadcast train state, so every rank resumes alike.
         """
         view = {k: v for k, v in train_state.items() if k != "rng"}
@@ -2715,12 +2931,16 @@ class CheckpointManager:
 
         ``extra["vlm_freeze"]``, when present, is recorded in ``metadata.json`` as given:
         ``canonical_freeze_meta`` has already sorted and deduplicated it, so the comparison
-        on load does not depend on order. ``extra["plugins"]``, when present, is recorded
-        there too, for ``load`` to compare before reading any state.
+        on load does not depend on order. ``extra["plugins"]`` and ``extra["global_batch"]``,
+        when present, are recorded there too, for ``load`` to compare before reading any
+        state. A run started from ``checkpoint.resume_path`` records its lineage in both files
+        as ``resumed_from`` (see ``resumed_from``), whatever ``extra`` holds.
 
         ``per_rank`` is the envelope ``save()`` gathered from every rank; omitting it writes
         a legacy train state carrying rank 0's loader/RNG state only.
         """
+        if self._resumed_from is not None:
+            extra = {**(extra or {}), _RESUMED_FROM_KEY: dict(self._resumed_from)}
         train_state = build_train_state(
             step=step,
             tokens_seen=tokens_seen,
@@ -2731,7 +2951,7 @@ class CheckpointManager:
         )
         _replace_file(ckpt_dir / _TRAIN_STATE_FILE, partial(torch.save, train_state))
         meta: dict[str, Any] = {"step": step, "tokens_seen": tokens_seen}
-        for key in ("vlm_freeze", "plugins"):
+        for key in ("vlm_freeze", "plugins", "global_batch", _RESUMED_FROM_KEY):
             if extra is not None and key in extra:
                 meta[key] = extra[key]
         text = self._sidecar_text(meta)
@@ -2825,6 +3045,8 @@ class CheckpointManager:
         warm_start: bool = False,
         exact_resume: bool = False,
         plugins_expected: list[str] | None = None,
+        global_batch_expected: Mapping[str, Any] | None = None,
+        resumed_from: str | None = None,
     ) -> tuple[int, int, dict[str, Any]]:
         """Load a checkpoint and restore all state.
 
@@ -2838,7 +3060,10 @@ class CheckpointManager:
             dataloader: Stateful dataloader to restore. Without one, the saved data
                 position is kept until ``apply_dataloader_state`` takes it (see
                 ``has_pending_dataloader_state``). Each load first drops a position an
-                earlier load kept.
+                earlier load kept. Ranks that pass a loader and ranks that pass none agree
+                first, and then every rank applies the position, those without a loader as
+                having none, so they refuse it or start the data again together (see
+                ``_applies_now``).
             exclude_keys: State to skip: the DCP keys ``"model"`` and
                 ``"optimizer"`` (e.g. ``["optimizer"]`` for fine-tuning), or
                 ``["optimizer", "train_state"]`` for a weights-only warm start
@@ -2874,15 +3099,23 @@ class CheckpointManager:
                 ``apply_dataloader_state``, then starts the data at its first
                 sample with a warning, instead of raising ``DataPositionError``.
             exact_resume: True only when the run resumes from its own
-                checkpoint (auto-resume). Each rank then restores its own
+                checkpoint (auto-resume), or starts from the checkpoint
+                ``checkpoint.resume_path`` names, which it continues as its own (see
+                ``resumed_from``). Each rank then restores its own
                 dataloader/RNG state from the per-rank envelope, which must
                 match this run's world size and data-parallel layout unless
                 ``checkpoint.ignore_rank_state_mismatch`` is set: a changed
                 topology, or a checkpoint with no per-rank state, then keeps
                 the saved data position where the loader can place it and
-                restarts the random streams. Every
+                restarts the random streams. Where no loader can place it, the
+                resume stops, unless ``checkpoint.allow_data_restart`` starts the
+                data at its first sample (see ``apply_dataloader_state``). An
+                envelope that is malformed, incomplete or of a newer schema
+                version is refused with the flag or without. Every
                 rank must pass the same value. Such a load that restores a train
-                state records its step as ``resumed_step``. False (a ``load_path`` warm
+                state records its step as ``resumed_step``, unless it loads the checkpoint
+                ``checkpoint.resume_path`` names, another run's, and the lineage its saves
+                carry as the property ``resumed_from``. False (a ``load_path`` warm
                 start, evaluation, any other load) restores the single-copy
                 ``rng``/``dataloader`` keys (rank 0's) on every rank with no
                 topology check. The weights-only ``exclude_keys`` pair reads no
@@ -2901,6 +3134,25 @@ class CheckpointManager:
                 checkpoint's ``metadata.json`` records before any state is read (see
                 ``_check_plugins``). Every rank must pass the same value. A weights-only
                 warm start, which reads no train state, is not compared.
+            global_batch_expected: The run's ``train.global_batch_size`` (None when unset),
+                ``batch_size`` and ``grad_accum_steps``, under those names, which a resume
+                passes. The run's global batch, ``global_batch_size`` when it is set and
+                otherwise the product of the other two with the data-parallel size, is
+                compared with the global batch the checkpoint's ``metadata.json`` records
+                before any state is read (see ``_check_global_batch``). Every rank must pass
+                the same value. A weights-only warm start, which reads no train state, is
+                not compared. A global batch the comparison accepts is kept as
+                ``accepted_global_batch``.
+            resumed_from: For a run with ``checkpoint.resume_path``, on an exact resume, the
+                checkpoint that setting names, as rank 0 resolved it, links followed; every
+                rank must pass the same value. When the load settles on that checkpoint,
+                which happens only while ``checkpoint.dir`` holds none, the run starts there:
+                its lineage, ``{"path": resumed_from, "step": <the step loaded>}``, becomes
+                ``resumed_from`` and every later save records it. When it settles on another,
+                a checkpoint of the run's own, that checkpoint's ``metadata.json`` must
+                record the same source, or every rank refuses before any state is read (see
+                ``_check_resumed_from``). None, the default, compares nothing, and an exact
+                resume then carries on the lineage its checkpoint records, if any.
 
         Returns:
             Tuple of (step, tokens_seen, extra) where extra contains any
@@ -2912,12 +3164,18 @@ class CheckpointManager:
                 ``train_state.pt``. Raised before any state is loaded.
             ValueError: ``exclude_keys`` is not a list of distinct DCP keys, names
                 ``"train_state"`` outside ``["optimizer", "train_state"]``, or is that
-                pair with ``exact_resume``, raised before the path is resolved; the
+                pair with ``exact_resume``, or ``resumed_from`` comes without
+                ``exact_resume``, raised before the path is resolved; with ``resumed_from``,
+                the checkpoint is another one than it names and records another source or
+                none (see ``_check_resumed_from``); the
                 checkpoint was saved under another weight-decay scope, LR multipliers or
-                patterns of their modules (see ``__init__``), or with another ``plugins``
-                list (see ``plugins_expected``); or, on an exact resume, its per-rank state
-                does not fit this run's topology and
-                ``checkpoint.ignore_rank_state_mismatch`` is off (see ``exact_resume``).
+                patterns of their modules (see ``__init__``), with another ``plugins``
+                list (see ``plugins_expected``), or with another global batch than
+                ``global_batch_expected`` gives; or, on an exact resume, its per-rank state
+                is malformed, as an RNG capture its rank's restore would refuse, incomplete
+                or of a newer schema version, or does not fit this run's topology and
+                ``checkpoint.ignore_rank_state_mismatch`` is off (see ``exact_resume``),
+                before any rank restores loader or RNG state.
                 Also, for a load that reads DCP shards, before any is read: the checkpoint
                 was saved under pipeline parallelism and this run has none, or another
                 pipeline degree (see ``pp_size`` in ``__init__``). Each message names both
@@ -2966,10 +3224,17 @@ class CheckpointManager:
         read that fails on one stage, which DCP reports to that stage's ranks alone, raises on
         every rank at once. A load of the model without optimizer state, of a model whose
         modules derive buffers from the other state, reads the DCP index for them under one
-        more such all-reduce (see ``_agreed_dcp_keys``).
+        more such all-reduce (see ``_agreed_dcp_keys``). A load that restores a train state
+        ends with one more: each rank restores its step, scheduler and RNG streams, and the
+        ranks agree that every rank's restore succeeded, so one that fails on a single rank,
+        as on a CUDA RNG state that rank's torch refuses, raises on every rank (see
+        ``agree``), and no rank goes on to wait for it in a later collective.
         """
         self._restored_optimizer = False
         self._resumed_step = None
+        self._accepted_global_batch = None
+        self._resumed_from = None
+        self._loaded_checkpoint = None
         self._pending_dataloader_state = None
         self._pending_dataloader_warm_start = False
         self._pending_dataloader_carried = False
@@ -2982,6 +3247,11 @@ class CheckpointManager:
                 "which exclude_keys=['optimizer', 'train_state'] skips: a weights-only warm "
                 "start begins a new run at step 0. Load it with exact_resume=False, or drop "
                 "'train_state' from exclude_keys to resume."
+            )
+        if resumed_from is not None and not exact_resume:
+            raise ValueError(
+                f"resumed_from={resumed_from!r} names the checkpoint a run started with "
+                "checkpoint.resume_path continues exactly, so it needs exact_resume=True"
             )
         will_load_dcp = (
             exclude_keys is None or "model" not in exclude_keys or "optimizer" not in exclude_keys
@@ -3013,13 +3283,24 @@ class CheckpointManager:
             )
 
         metadata: _MetadataOutcome | None = None
-        if vlm_freeze_expected is not None and load_train_state:
+        starts_run = resumed_from is not None and ckpt_dir == Path(resumed_from)
+        if resumed_from is not None and not starts_run:
             metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
+            self._check_resumed_from(metadata, ckpt_dir, resumed_from)
+        if vlm_freeze_expected is not None and load_train_state:
+            if metadata is None:
+                metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
             self._check_vlm_freeze(metadata, ckpt_dir, vlm_freeze_expected)
         if plugins_expected is not None and load_train_state:
             if metadata is None:
                 metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
             self._check_plugins(metadata, ckpt_dir, plugins_expected)
+        if global_batch_expected is not None and load_train_state:
+            if metadata is None:
+                metadata = self._broadcast_metadata(ckpt_dir, metadata_read)
+            self._accepted_global_batch = self._check_global_batch(
+                metadata, ckpt_dir, global_batch_expected
+            )
 
         load_model = exclude_keys is None or "model" not in exclude_keys
         optimizer_requested = exclude_keys is None or "optimizer" not in exclude_keys
@@ -3219,7 +3500,7 @@ class CheckpointManager:
             held_position = "dataloader" in train_state
             carried = False
             if exact_resume:
-                train_state, carried = self._per_rank_view(train_state)
+                train_state, carried = self._per_rank_view(train_state, ckpt_dir)
             if "dataloader" in train_state:
                 position = train_state["dataloader"]
                 if dataloader is not None:
@@ -3228,18 +3509,30 @@ class CheckpointManager:
                 self._pending_dataloader_warm_start = warm_start
                 self._pending_dataloader_carried = carried
             self._pending_dataloader_missing = not held_position
-            if dataloader is not None:
+            if self._applies_now(dataloader):
                 self.apply_dataloader_state(dataloader)
-            step, tokens_seen, extra = restore_train_state(
-                train_state,
-                scheduler=scheduler,
-                dataloader=dataloader,
-                lr_multipliers=self._lr_multipliers,
+            restored: list[tuple[int, int, dict[str, Any]]] = []
+            restore_error = _attempt(
+                lambda: restored.append(
+                    restore_train_state(
+                        train_state,
+                        scheduler=scheduler,
+                        dataloader=dataloader,
+                        lr_multipliers=self._lr_multipliers,
+                    )
+                )
             )
+            self.agree(restore_error, "Restoring the train state")
+            step, tokens_seen, extra = restored[0]
             if scheduler is not None and "scheduler" in train_state and taken_scheduled:
                 _rate_taken_groups(self.optimizer, scheduler, taken_scheduled)
             if exact_resume:
-                self._resumed_step = step
+                self._resumed_step = None if starts_run else step
+                self._resumed_from = (
+                    {"path": resumed_from, "step": step}
+                    if starts_run and resumed_from is not None
+                    else self._carried_lineage(extra, ckpt_dir)
+                )
             logger.info(f"Resumed from step {step}, {tokens_seen:,} tokens seen")
         else:
             step, tokens_seen, extra = 0, 0, {}
@@ -3258,6 +3551,7 @@ class CheckpointManager:
             logger.info(f"{dcp_dir} holds no optimizer state; the optimizer starts fresh")
         self._restored_extra = dict(extra)
         self._restored_optimizer = load_optim
+        self._loaded_checkpoint = ckpt_dir
         return step, tokens_seen, extra
 
     def _train_state_exists(self, path: Path) -> bool:
@@ -3437,6 +3731,98 @@ class CheckpointManager:
             "build no part of the model, set checkpoint.ignore_plugins_mismatch = true."
         )
 
+    def _check_global_batch(
+        self, metadata: _MetadataOutcome, ckpt_dir: Path, expected: Mapping[str, Any]
+    ) -> int | None:
+        """Refuse a checkpoint saved with another global batch than the run's.
+
+        A run that sets ``train.global_batch_size`` records it in ``metadata.json`` as
+        ``global_batch``, with the accumulation it derived (see ``checkpoint_extra``). The
+        run's global batch is ``expected``'s ``global_batch_size`` when it is set, and
+        otherwise the product of its ``batch_size`` and ``grad_accum_steps`` with the
+        data-parallel size, ``dp_info``'s, or the world size for a manager built without it.
+        ``metadata`` is what ``_broadcast_metadata`` returned on every rank, so every rank
+        raises or goes on together, and rank 0 alone warns. A checkpoint that records no
+        global batch, as one saved without ``train.global_batch_size``, is not compared; one
+        whose ``metadata.json`` cannot be read, or whose record holds no positive
+        ``global_batch_size``, is not compared either, with a warning.
+
+        Returns:
+            The recorded global batch, in sequences, when it equals the run's; None when
+            nothing was compared.
+
+        Raises:
+            ValueError: The global batches differ; the message names both, with the
+                settings that give each, and the warm start that trains on with another, with
+                ``checkpoint.resume_path`` unset, since the config refuses it beside
+                ``checkpoint.load_path``.
+        """
+        meta, error = metadata
+        if meta is None:
+            if self._rank == 0:
+                logger.warning(f"The global batch is not compared with {ckpt_dir}: {error}")
+            return None
+        record = meta.get("global_batch")
+        if record is None:
+            return None
+        saved = record.get("global_batch_size") if isinstance(record, dict) else None
+        if isinstance(saved, bool) or not isinstance(saved, int) or saved <= 0:
+            if self._rank == 0:
+                logger.warning(
+                    f"The global batch is not compared with {ckpt_dir}: its "
+                    f"{_METADATA_FILE} records global_batch = {record!r}"
+                )
+            return None
+        dp_size = self._dp_info[1] if self._dp_info is not None else self._world_size
+        current = expected.get("global_batch_size")
+        if current is None:
+            current = dp_size * expected["batch_size"] * expected["grad_accum_steps"]
+        if saved == current:
+            return saved
+        run = _global_batch_text({**expected, "dp_size": dp_size}, current)
+        raise ValueError(
+            f"{ckpt_dir} was saved with a global batch of {saved} sequences "
+            f"({_global_batch_text(record, saved)}), but this run's is {current} sequences "
+            f"({run}). A resume keeps the global batch: set train.global_batch_size = {saved} "
+            "with train.grad_accum_steps unset or 1, so that it is derived for this run's "
+            "data-parallel size. To train on with another global batch, start a new run from "
+            "the checkpoint: set checkpoint.load_path to it, with checkpoint.resume_path unset, "
+            "and checkpoint.dir to a new, empty directory."
+        )
+
+    def _check_resumed_from(
+        self, metadata: _MetadataOutcome, ckpt_dir: Path, expected: str
+    ) -> None:
+        """Refuse a checkpoint that does not continue the run started from ``expected``.
+
+        ``lineage_refusal`` says why, from ``metadata``, what ``_broadcast_metadata`` returned
+        on every rank, so every rank raises or goes on together.
+
+        Raises:
+            ValueError: The checkpoint records another source or none, or its record cannot
+                be read. The message names the checkpoint, both sources and what to change.
+        """
+        refusal = lineage_refusal(ckpt_dir, expected, str(self.config.dir), metadata)
+        if refusal is not None:
+            raise ValueError(refusal)
+
+    def _carried_lineage(self, extra: Mapping[str, Any], ckpt_dir: Path) -> dict[str, Any] | None:
+        """The lineage the train state of an exact resume records, for this run's saves to carry.
+
+        None for a checkpoint that records none. One that records something other than a
+        ``{"path": str, "step": int}`` record is not carried, with a warning on rank 0.
+        """
+        record = extra.get(_RESUMED_FROM_KEY)
+        if record is None:
+            return None
+        lineage = _lineage_record(record)
+        if lineage is None and self._rank == 0:
+            logger.warning(
+                f"{ckpt_dir} records {_RESUMED_FROM_KEY} = {record!r}, which names no source "
+                "checkpoint, so this run's checkpoints do not record it"
+            )
+        return lineage
+
     def _check_vlm_freeze(
         self,
         metadata: _MetadataOutcome,
@@ -3582,9 +3968,10 @@ class CheckpointManager:
             f"checkpoint's optimizer and scheduler state belong to the groups it was saved with. "
             f"Resume with the saved values, or start from its weights alone under the new ones: "
             f"checkpoint.load_path={str(ckpt_dir)!r} with "
-            f'checkpoint.exclude_from_loading=["optimizer", "train_state"], which restarts the '
-            f"step, schedule and data position, and a checkpoint.dir that holds no checkpoint, "
-            f"since training auto-resumes from a checkpoint there in place of load_path."
+            f'checkpoint.exclude_from_loading=["optimizer", "train_state"] (which restarts '
+            f"the step, schedule and data position), with checkpoint.resume_path unset, and a "
+            f"checkpoint.dir that holds no checkpoint, since training auto-resumes from a "
+            f"checkpoint there in place of load_path."
         )
 
     @property
@@ -3605,14 +3992,57 @@ class CheckpointManager:
         return self._restored_optimizer
 
     @property
+    def accepted_global_batch(self) -> int | None:
+        """The global batch, in sequences, that the last ``load()`` compared and accepted.
+
+        It is the one the checkpoint's ``metadata.json`` records, equal to the run's (see
+        ``_check_global_batch``). None before a load, and after a load that compared none: one
+        without ``global_batch_expected``, a weights-only load, and a load of a checkpoint that
+        records no global batch or whose record could not be read. Every rank reads the same
+        value, since every rank decides from rank 0's read of ``metadata.json``.
+        """
+        return self._accepted_global_batch
+
+    @property
+    def resumed_from(self) -> dict[str, Any] | None:
+        """The lineage of a run started with ``checkpoint.resume_path``, which its saves record.
+
+        ``{"path": <the checkpoint it started from, links followed>, "step": <its step>}``,
+        which every later ``save()`` writes to ``metadata.json`` and ``train_state.pt`` as
+        ``resumed_from``. The last ``load()`` sets it, on an exact resume that restores a
+        train state: the load of the checkpoint its ``resumed_from`` argument names starts
+        it, and any other carries on the one its checkpoint records, if any. None before a
+        load, after any other load, and for a run that did not start from
+        ``checkpoint.resume_path``. Every rank reads the same value, since every rank decides
+        from rank 0's broadcasts.
+        """
+        return None if self._resumed_from is None else dict(self._resumed_from)
+
+    @property
+    def loaded_checkpoint(self) -> Path | None:
+        """The checkpoint directory the last ``load()`` restored state from.
+
+        None before a load, after one that found no checkpoint, and after one that raised.
+        It is the directory rank 0 resolved, after the fallback of an exact resume to the
+        newest complete step (see ``_agreed_load_dir``), so every rank reads the same path.
+        A load of any kind sets it, a weights-only warm start included; ``resumed_step``, or
+        ``resumed_from`` for a start from ``checkpoint.resume_path``, tells an exact resume
+        from the others.
+        """
+        return self._loaded_checkpoint
+
+    @property
     def resumed_step(self) -> int | None:
         """The step of the train state the last ``load()`` restored on an exact resume.
 
         None before a load, and after a load that resumed no step: a warm start or any other
         load without ``exact_resume``, a weights-only load, a load of a checkpoint without
-        ``train_state.pt``, and one that found no checkpoint. Every rank reads the same value,
-        since every rank loads the checkpoint rank 0 resolves and takes the step from the train
-        state rank 0 broadcasts. ``run_training_loop`` does not save step 0 again when it is 0.
+        ``train_state.pt``, and one that found no checkpoint. None too after the load that
+        starts a run from ``checkpoint.resume_path`` (see ``load``'s ``resumed_from``): that
+        checkpoint is another run's, so a save of its step into this run's ``checkpoint.dir``
+        rewrites none of the shards loaded. Every rank reads the same value, since every rank
+        loads the checkpoint rank 0 resolves and takes the step from the train state rank 0
+        broadcasts. ``run_training_loop`` does not save step 0 again when it is 0.
         """
         return self._resumed_step
 
@@ -3630,6 +4060,25 @@ class CheckpointManager:
         """
         return self._pending_dataloader_state is not None
 
+    def _applies_now(self, dataloader: Any) -> bool:
+        """Whether ``load()`` applies the data position now, the same on every rank.
+
+        A load given a ``dataloader`` applies the position to it at once, and one given none
+        keeps it for ``apply_dataloader_state``. Ranks can pass different arguments, and while a
+        position is pending ``apply_dataloader_state`` enters the ranks' exchange of what their
+        loaders can do (``_position_refusals``), so the ranks first agree, in one all-reduce on
+        the gloo group, whether any rank passed a loader. If one did, every rank applies, a
+        rank that passed none with no loader, which the exchange refuses beside another
+        rank's loader, or restarts the data with it after a warm start or with
+        ``checkpoint.allow_data_restart``; if none did, every rank keeps the position. Whether
+        a position is pending comes from the broadcast train state, the same on every rank;
+        with none pending, ``apply_dataloader_state`` takes no collective, so there is nothing
+        to agree on and a rank given a loader applies alone.
+        """
+        if self._pending_dataloader_state is None:
+            return dataloader is not None
+        return any_rank(dataloader is not None, self._sync_group)
+
     def apply_dataloader_state(self, dataloader: Any) -> None:
         """Apply any dataloader state stashed during load().
 
@@ -3640,34 +4089,57 @@ class CheckpointManager:
         ``load()`` and before the loader's first batch; ``run_training_loop`` raises if a
         position is still pending when it starts and the session has a data loader.
 
-        No-op if no state is pending, or if the loader does not support
-        ``load_state_dict`` (e.g., a plain torch DataLoader). A
+        No-op if no state is pending. Otherwise every rank reports what its loader can do
+        with a position, after the check below where its loader makes one, and the ranks
+        share their reports in one gather (``_position_refusals``) before any rank takes or
+        drops the position; every rank reaches it, since every rank keeps a position or none
+        does. Loaders that differ in that across ranks would leave some ranks continuing the data
+        and others starting it again, so every rank refuses the position with a
+        ``DataPositionError`` naming the ranks of each kind, keeping it pending, unless the
+        data may restart, after a ``warm_start`` load or on a carried position with
+        ``checkpoint.allow_data_restart``, where every rank starts at its first sample, with a
+        warning. A loader without ``load_state_dict``, such as a plain PyTorch
+        ``DataLoader`` a ``data_fn`` returns, cannot take the position, so the data starts at
+        its first sample, with a warning; on a position carried onto a changed topology, which
+        ``checkpoint.ignore_rank_state_mismatch`` lets through, that is the restart the flag
+        does not allow alone, so every rank refuses it as a position no loader can place,
+        unless ``checkpoint.allow_data_restart`` is set. With no loader, as in a run on random
+        tokens, the position is dropped. A
         ``StatefulDataLoader`` or ``StreamingDataLoader`` checks the position on
         every rank first (``check_state``), and the ranks share their verdicts
         before any rank applies it, since a rank's view of the data, such as a
         data file's size, can differ from another's: every rank applies the
         position, or none does. A position that some rank's loader cannot place
-        raises ``DataPositionError`` on every rank on a resume; after a
-        ``warm_start`` load, or an exact resume that
-        ``checkpoint.ignore_rank_state_mismatch`` let onto a changed topology or
-        past a checkpoint with no per-rank state, every rank starts the data at
-        its first sample instead, with a warning that names the ranks that cannot
-        place it and why. Whether the ranks share verdicts follows from the
-        broadcast train state and the loader's type alone, so every rank reaches
-        that collective or none does. On such a flag resume only these two
-        loaders take the saved position, since they check that it fits the new
-        layout; another loader's state may be rank 0's own, so it is dropped with
-        a warning and the data starts at its first sample. A restored checkpoint
-        that holds no data position, such as a streaming checkpoint saved before
-        streaming positions were recorded, leaves a stateful loader at its first
-        sample, with a warning.
+        raises ``DataPositionError`` on every rank on a resume, also on an exact
+        resume that ``checkpoint.ignore_rank_state_mismatch`` let onto a changed
+        topology or past a checkpoint with no per-rank state, where the error
+        names ``checkpoint.allow_data_restart``. After a ``warm_start`` load, and
+        on such a flag resume with ``checkpoint.allow_data_restart`` set, every
+        rank starts the data at its first sample instead, with a warning that
+        names the ranks that cannot place it and why. On such a flag
+        resume only these two loaders take the saved position, since they check
+        that it fits the new layout; another loader's state may be rank 0's own,
+        so every rank refuses it, as a position no loader can place, or with
+        ``checkpoint.allow_data_restart`` drops it with a warning and starts the
+        data at its first sample. A restored checkpoint that holds no data
+        position, such as a streaming checkpoint saved before streaming positions
+        were recorded, leaves a stateful loader at its first sample, with a
+        warning.
 
         If sharing the verdicts itself fails, as on a rank that waited in it past
         the group's timeout, a rank whose check failed, or refused where a refusal
         raises, still raises its own error, with that failure in a note (see
         ``run_keeping_own_error``). After a ``warm_start`` load, or on a carried
-        position, a rank whose check refused logs why as a warning in its own log,
-        then raises that failure, as a rank whose check passed does.
+        position that ``checkpoint.allow_data_restart`` lets restart, a rank whose
+        check refused logs why as a warning in its own log, then raises that
+        failure, as a rank whose check passed does.
+
+        Once every rank goes on to apply the position, the ranks agree that each one's
+        ``load_state_dict`` succeeded (see ``agree``), so a load that fails on one rank
+        alone, unexpectedly or as a loader that does not check positions refuses one,
+        raises on every rank: that rank's own error, and a ``RuntimeError`` naming it on the
+        others. A warm start's ``DataPositionError`` from a loader that does not check
+        positions still starts that rank's data at its first sample, with a warning.
         """
         missing, self._pending_dataloader_missing = self._pending_dataloader_missing, False
         if self._pending_dataloader_state is None:
@@ -3679,34 +4151,70 @@ class CheckpointManager:
                 )
                 logger.warning(f"The restored checkpoint holds no data position, so {start}")
             return
-        state, self._pending_dataloader_state = self._pending_dataloader_state, None
-        carried, self._pending_dataloader_carried = self._pending_dataloader_carried, False
+        state = self._pending_dataloader_state
+        carried = self._pending_dataloader_carried
         warm_start = self._pending_dataloader_warm_start
-        if dataloader is None or not hasattr(dataloader, "load_state_dict"):
+        restart = carried and self.config.allow_data_restart
+        kind = _loader_kind(dataloader)
+        refusals, kinds, world = self._position_refusals(
+            dataloader, kind, state, refusal_raises=not (warm_start or restart)
+        )
+        mixed = _mixed_loaders(kinds)
+        if mixed is not None and not (warm_start or restart):
+            raise DataPositionError(
+                f"The saved data position cannot be resumed alike on every rank: the ranks' "
+                f"data loaders differ in what they can do with it ({mixed}), so some ranks "
+                f"would continue the data and others start it again. Every rank must build the "
+                f"same kind of loader, as build_data_pipeline does."
+            )
+        name = type(dataloader).__name__
+        if carried and not restart and kind in ("no_state", "unchecked"):
+            raise DataPositionError(
+                _data_restart_refusal(
+                    f"a {name} has no load_state_dict, so it cannot take the saved position"
+                    if kind == "no_state"
+                    else f"a {name} does not check that a saved position fits its rank, and "
+                    f"the saved one may be one rank's own, which does not fit the others"
+                )
+            )
+        self._pending_dataloader_state = None
+        self._pending_dataloader_carried = False
+        if mixed is not None:
+            logger.warning(
+                f"{_restart_lead(warm_start)}: the ranks' data loaders differ in what they can "
+                f"do with it ({mixed}), so the data starts at its first sample on every rank"
+                f"{'' if warm_start else ' (checkpoint.allow_data_restart=true)'}"
+            )
             return
-        if not isinstance(dataloader, (StatefulDataLoader, StreamingDataLoader)):
+        if kind == "none":
+            return
+        if kind == "no_state":
+            logger.warning(
+                f"{_restart_lead(warm_start, carried)}: a {name} has no load_state_dict, so "
+                f"the data starts at its first sample"
+                f"{' (checkpoint.allow_data_restart=true)' if carried else ''}"
+            )
+            return
+        if kind == "unchecked":
             if carried:
                 logger.warning(
-                    f"Dropping the saved data position on the changed topology: a "
-                    f"{type(dataloader).__name__} may keep one rank's own position, which does "
-                    f"not fit the other ranks, so the data starts at its first sample"
+                    f"Dropping the saved data position on the changed topology: a {name} may "
+                    f"keep one rank's own position, which does not fit the other ranks, so the "
+                    f"data starts at its first sample (checkpoint.allow_data_restart=true)"
                 )
                 return
-            try:
-                dataloader.load_state_dict(state)
-            except DataPositionError as e:
-                if not warm_start:
-                    raise
+            error = _attempt(dataloader.load_state_dict, state)
+            restarted = warm_start and isinstance(error, DataPositionError)
+            if restarted:
                 logger.warning(
                     f"The warm start's data position does not carry over to this run, so the "
-                    f"data starts at its first sample: {e}"
+                    f"data starts at its first sample: {error}"
                 )
-                return
-            logger.info("Applied stashed dataloader state")
+                error = None
+            self.agree(error, "Restoring the data position")
+            if not restarted:
+                logger.info("Applied stashed dataloader state")
             return
-        refusals, world = self._position_refusals(
-            dataloader, state, refusal_raises=not (warm_start or carried)
-        )
         if refusals:
             mine = refusals.get(self._rank)
             first = min(refusals)
@@ -3718,32 +4226,36 @@ class CheckpointManager:
                     f"the data starts at its first sample on every rank: {reason}"
                 )
                 return
-            if carried:
+            if restart:
                 logger.warning(
                     f"The saved data position does not carry over to the changed topology"
                     f"{where}, so the data starts at its first sample on every rank "
-                    f"(checkpoint.ignore_rank_state_mismatch=true): {reason}"
+                    f"(checkpoint.allow_data_restart=true): {reason}"
                 )
                 return
+            if carried:
+                raise DataPositionError(_data_restart_refusal(reason, where))
             if mine is not None:
                 raise DataPositionError(mine)
             raise DataPositionError(f"The saved data position cannot be resumed{where}: {reason}")
-        dataloader.load_state_dict(state)
+        self.agree(_attempt(dataloader.load_state_dict, state), "Restoring the data position")
         logger.info("Applied stashed dataloader state")
 
     def _position_refusals(
-        self, dataloader: Any, state: dict[str, Any], *, refusal_raises: bool
-    ) -> tuple[dict[int, str], int]:
-        """Why each rank's loader cannot place ``state``, gathered on every rank.
+        self, dataloader: Any, kind: str, state: dict[str, Any], *, refusal_raises: bool
+    ) -> tuple[dict[int, str], dict[int, str], int]:
+        """What each rank's loader can do with ``state``, and why one that checks it cannot
+        place it, gathered on every rank.
 
-        Every rank checks the position against its own loader with ``check_state``,
-        which changes nothing. A rank's view of the data, such as a data file's
-        size, can differ from another's, so the ranks gather their verdicts before
-        any rank applies a position. A check that fails some other way is gathered
-        too, so every rank raises together. Collective on the dedicated gloo group;
-        ``apply_dataloader_state`` calls it whenever a position is pending for one of
-        the loaders that check it, which the broadcast train state and the
-        configured loader decide alike on every rank. ``refusal_raises`` says whether
+        Every rank reports ``kind``, its loader's ``_loader_kind``, and a rank whose loader
+        checks positions, a ``StatefulDataLoader`` or ``StreamingDataLoader``, first checks
+        the position against it with ``check_state``, which changes nothing. A rank's view
+        of the data, such as a data file's size, can differ from another's, and so can its
+        loader, as one a ``data_fn`` builds, so the ranks gather their kinds and verdicts
+        before any rank takes or drops a position. A check that fails some other way is
+        gathered too, so every rank raises together. Collective on the dedicated gloo group;
+        ``apply_dataloader_state`` calls it whenever a position is pending, which the
+        broadcast train state decides alike on every rank. ``refusal_raises`` says whether
         a refusal raises ``DataPositionError``, as on a resume, rather than restarting
         the data. If the gather itself raises, as on a rank that waited in it past the
         group's timeout, a rank whose check failed, or refused where ``refusal_raises``,
@@ -3753,8 +4265,9 @@ class CheckpointManager:
         is false logs why as a warning in its own log first.
 
         Returns:
-            Global rank -> why its loader cannot place the position (empty when
-            every rank's can), and the number of ranks that checked.
+            Global rank -> why its loader cannot place the position (empty when every
+            rank's can, or checks none); global rank -> its loader's kind; and the number of
+            ranks that reported.
 
         Raises:
             Exception: On a rank whose check failed other than with
@@ -3769,7 +4282,8 @@ class CheckpointManager:
         refusal: DataPositionError | None = None
         verdict: tuple[str, str] | None = None
         try:
-            dataloader.check_state(state)
+            if kind == "checked":
+                dataloader.check_state(state)
         except DataPositionError as e:
             verdict = ("refused", str(e))
             if refusal_raises:
@@ -3777,12 +4291,14 @@ class CheckpointManager:
         except Exception as e:
             failure = e
             verdict = ("failed", f"{type(e).__name__}: {_error_text(e)}")
-        verdicts: dict[int, tuple[str, str] | None] = {self._rank: verdict}
+        reports: dict[int, tuple[str, tuple[str, str] | None]] = {self._rank: (kind, verdict)}
         if dist.is_initialized():
             gathered: list[Any] = [None] * dist.get_world_size(self._sync_group)
             try:
                 run_keeping_own_error(
-                    lambda: dist.all_gather_object(gathered, verdict, group=self._sync_group),
+                    lambda: dist.all_gather_object(
+                        gathered, (kind, verdict), group=self._sync_group
+                    ),
                     failure if failure is not None else refusal,
                     "Checking the saved data position",
                 )
@@ -3795,9 +4311,10 @@ class CheckpointManager:
                         extra={"every_rank": True},
                     )
                 raise
-            verdicts = dict(enumerate(gathered))
+            reports = dict(enumerate(gathered))
         if failure is not None:
             raise failure
+        verdicts = {rank: report[1] for rank, report in reports.items()}
         failed = {rank: v[1] for rank, v in verdicts.items() if v is not None and v[0] == "failed"}
         if failed:
             first = min(failed)
@@ -3806,7 +4323,8 @@ class CheckpointManager:
                 f"rank {first}: {failed[first]}"
             )
         refusals = {rank: v[1] for rank, v in verdicts.items() if v is not None}
-        return refusals, len(verdicts)
+        kinds = {rank: report[0] for rank, report in reports.items()}
+        return refusals, kinds, len(reports)
 
     def _resolve_load_path(self, path: str | None = None) -> Path | None:
         """Resolve the checkpoint path to load from.

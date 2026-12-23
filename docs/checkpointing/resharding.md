@@ -114,7 +114,8 @@ stage alone. To continue from the weights with
 a fresh optimizer instead, set `checkpoint.load_path` to the
 checkpoint with `checkpoint.exclude_from_loading = ["optimizer"]` (add
 `"train_state"` to also restart the step, schedule and data
-position), in a `checkpoint.dir` that holds no checkpoint yet. An
+position) and `checkpoint.resume_path` unset, in a `checkpoint.dir`
+that holds no checkpoint yet. An
 auto-resume onto PP usually changes the world size or the
 data-parallel layout, and then it also needs
 `checkpoint.ignore_rank_state_mismatch` (see
@@ -237,9 +238,12 @@ position and the RNG streams are not DCP state. `train_state.pt` holds
 one payload of them per rank
 ([Train state](train-state.md#per-rank-state-schema-v1)), and an
 auto-resume is an *exact* resume: each rank restores the payload its
-own rank saved, its RNG streams and its loader's state. Those payloads
-fit only the topology that saved them, so an auto-resume refuses to
-start when the topology moved:
+own rank saved, its RNG streams and its loader's state. So is the start
+of a new run from `checkpoint.resume_path`
+([Auto-resume § Starting a new run from a named checkpoint](auto-resume.md#starting-a-new-run-from-a-named-checkpoint)),
+and what this section says of an auto-resume holds for it too. Those
+payloads fit only the topology that saved them, so an auto-resume
+refuses to start when the topology moved:
 
 - a different world size, or
 - a different data-parallel layout at the same world size, which is
@@ -269,15 +273,29 @@ the mismatch, what was kept and what was dropped:
 |-------|-------------------|
 | `step`, `tokens_seen` | continue |
 | Model, optimizer, scheduler | continue, resharded by DCP onto the new topology |
-| Dataloader position | continues where it carries over (below), from the saved rank 0's position, or for a stream on the saved data-parallel size from each data-parallel rank's own; otherwise restarts from the first sample on every rank, with a warning |
+| Dataloader position | continues where it carries over (below), from the saved rank 0's position, or for a stream on the saved data-parallel size from each data-parallel rank's own; otherwise every rank refuses the resume, unless `checkpoint.allow_data_restart` restarts the data from the first sample on every rank, with a warning |
 | RNG streams | restart from the run's seeds |
+
+The flag covers a changed topology of sound per-rank state, nothing
+else. Per-rank state that is malformed, such as an RNG capture that its
+rank's restore would refuse, incomplete or of a newer schema
+version than the code reads cannot be restored on any topology, so
+every rank refuses it with the flag or without, before any rank
+restores loader or RNG state. The error names the checkpoint, what is
+wrong and the way to go on without that state: a warm start, with
+`checkpoint.load_path` set to the checkpoint, `checkpoint.resume_path`
+unset, since the config refuses it beside `load_path`, and a
+`checkpoint.dir` that holds no checkpoint, which restores rank 0's
+single copy of the data position and RNG state on every rank (see
+[Train state](train-state.md#per-rank-state-schema-v1)).
 
 The data position kept is the one the saved rank 0 reached, except a
 stream's (below), and every rank's loader applies it by the loader's
 own rule
 ([Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
 Every rank checks the position before any rank applies it, and the
-ranks agree: they all keep it, or all restart the data, also where one
+ranks agree: they all keep it, or all refuse, or with
+`checkpoint.allow_data_restart` all restart the data, also where one
 rank's view of the data, such as a data file's size, differs.
 A map-style dataset's position (`data.dataset_path`, an in-memory
 Hugging Face dataset, a VLM dataset or a weighted mixture,
@@ -290,23 +308,38 @@ goes unread, beside the partial batch `drop_last` drops (see
 [Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
 Two positions carry over only on the saved data-parallel size: a
 streamed dataset (`data.hf_streaming`), and a checkpoint saved before
-the loader recorded its batch size. On another data-parallel size their data
-restarts from the first sample, with a warning that names the reason,
-and the resume goes on, since the flag opted in. A mixture checkpoint
-saved before mixtures used one global order restarts its data the same
-way on any data-parallel size. A stream resumed this
-way on the saved data-parallel size continues each data-parallel rank
-from the count that rank saved, so it resumes exactly in every pass
+the loader recorded its batch size. A stream resumed with the flag on
+the saved data-parallel size continues each data-parallel rank from the
+count that rank saved, so it resumes exactly in every pass
 ([Stateful dataloader § Several ranks](../data/stateful-dataloader.md#several-ranks)).
 The data order does not depend on the RNG streams: the samplers and
 the stream shuffle with the data seed and the epoch.
 
-Two cases keep no data position. A loader other than
-`StatefulDataLoader` and `StreamingDataLoader`, passed to
-`CheckpointManager` directly, does not check that rank 0's state fits
-its rank, so that state is dropped with a warning. An envelope that the
-flag lets through for another reason, unreadable or incomplete, keeps
-neither the data position nor the RNG state.
+Where the position cannot carry over, the resume would train the
+saved weights on data started again from the first sample, so the flag
+alone does not let it go on: every rank raises `DataPositionError`
+together, before any rank applies a position, naming the reason and
+`checkpoint.allow_data_restart`. That happens to the two positions
+above on another data-parallel size, to a mixture checkpoint saved
+before mixtures used one global order on any data-parallel size, after
+a switch of `data.hf_streaming` or a change to a stream, and with a
+loader other than `StatefulDataLoader` and `StreamingDataLoader`,
+passed to `CheckpointManager` directly, which does not check that
+rank 0's state fits its rank, or has no `load_state_dict` to take it, as
+a plain `DataLoader` that a `data_fn` returns. To go on anyway, with the
+data restarted while the model, optimizer and schedule continue, set
+both:
+
+```toml
+[checkpoint]
+ignore_rank_state_mismatch = true
+allow_data_restart = true
+```
+
+Every rank then starts the data at its first sample, with a warning
+that names the reason. `allow_data_restart` changes nothing else. Only
+a resume that `ignore_rank_state_mismatch` lets through reads it, so a
+config that sets it without that flag is refused when it is loaded.
 
 A checkpoint saved before per-rank state was recorded holds no envelope
 to compare, so it cannot show whether the topology changed. Without the
@@ -314,7 +347,7 @@ flag every rank applies rank 0's data position and RNG streams, and a
 position that cannot carry over stops the resume with a
 `DataPositionError`; with the flag the resume goes on as if the topology
 changed, even on the topology that saved it, with rank 0's data
-position by the rule above and fresh RNG streams.
+position by the rules above and fresh RNG streams.
 
 Resharding model and optimizer state never needs the flag; it is
 untouched by the per-rank state. Nor do the loads that are not an
@@ -348,9 +381,10 @@ since each of the 16 ranks saved streams of its own. A weighted
 mixture continues the same way, in its epoch's global order. With a
 streamed dataset, a checkpoint saved before the loader recorded its
 batch size, or a mixture checkpoint saved before mixtures used one
-global order, the data restarts from its first sample, with a warning.
-Without that last flag the resume stops instead, naming the saved and
-current world sizes.
+global order, the resume stops, naming the reason, unless
+`--checkpoint.allow_data_restart=true` restarts the data from its first
+sample, with a warning. Without `ignore_rank_state_mismatch` the resume
+stops in any case, naming the saved and current world sizes.
 
 The larger `train.max_steps` takes effect from step 5001, the first
 resumed step: the scheduler continues from step 5000 with the saved base
@@ -359,9 +393,21 @@ decay of `7b.toml` now runs to step 20000. Step 5001 trains at about
 2.82e-4, where the 5000-step schedule had decayed to its floor of 3.0e-5,
 and rank 0 warns with both LRs.
 
-The other thing that changes is the effective batch size: 4× the DP
-ranks means 4× the batch per step. Adjust `grad_accum_steps` downward
-if you need to keep the global batch size constant.
+The other thing that changes is the global batch: `7b.toml` sets
+`grad_accum_steps = 4`, so 4× the data-parallel ranks train on 4× the
+sequences per step, 2048 instead of 512. To keep it, set
+`train.global_batch_size` on both commands and let the training setup
+derive `grad_accum_steps` from the data-parallel size: with
+`--train.global_batch_size=512 --train.grad_accum_steps=1`, where the 1
+replaces the TOML's 4 and counts as unset, the 16-GPU run takes 4
+micro-steps of 8 sequences per rank and the 64-GPU run 1, so both train
+on 512 sequences per step. The resume compares the 512 the checkpoint
+records with its own global batch before reading any state, and refuses
+one that differs, such as a 64-GPU resume started without the setting
+(see [Auto-resume](auto-resume.md#where-its-called)). A data-parallel
+size that does not divide the global batch into whole micro-steps fails
+at startup, naming the operands (see
+[Validation rules § Global batch size at setup](../configuration/validation-rules.md#global-batch-size-at-setup)).
 
 ## See also
 
@@ -373,3 +419,6 @@ if you need to keep the global batch size constant.
   that adds parameters or changes `pp`.
 - [Device mesh](../distributed/device-mesh.md): the mesh construction
   that determines the target shard layout.
+- [Resume on another GPU count or GPU model](../how-to/resume-on-different-gpus.md):
+  the settings for each move, the learning rate and held-out evaluation
+  across it, and what to expect on H100 and H200.

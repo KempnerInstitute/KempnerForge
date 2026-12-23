@@ -124,6 +124,11 @@ File:
 [`kempnerforge/config/training.py`](https://github.com/KempnerInstitute/KempnerForge/blob/main/kempnerforge/config/training.py).
 
 - `batch_size`, `seq_len`, `max_steps`, `grad_accum_steps`, `nan_max_consecutive` all positive.
+- `global_batch_size`, when set, is positive and a multiple of `batch_size`: every
+  data-parallel rank runs whole micro-batches of `batch_size` sequences, so a global batch
+  that `batch_size` does not divide fits no data-parallel size. The error names both values
+  and the nearest multiples. The division by the data-parallel size waits for the device
+  mesh (see [Global batch size at setup](#global-batch-size-at-setup)).
 - `grad_clip_norm > 0`.
 - `nan_action ∈ {"warn", "skip", "raise"}`; the TOML and CLI loader rejects any other value
   first, through the field's `Literal`.
@@ -203,6 +208,11 @@ File:
   monotonically increasing (and unique).
 - `anneal_start_step ≥ 0`.
 - `phases` and `anneal_start_step > 0` are mutually exclusive.
+- `batch_record` and `hf_streaming` are mutually exclusive: a stream's
+  position is each data-parallel rank's count of batches in its own part
+  of the stream, which names no sample to record (see
+  [The batch record without a stateful loader](#the-batch-record-without-a-stateful-loader)
+  for the check the training loop adds).
 
 `JobConfig.validate` refuses `datasets` and mixture weights on a VLM run
 ([A mixture on a VLM run](#a-mixture-on-a-vlm-run)), weights for a mixture
@@ -286,6 +296,23 @@ File:
     `"disabled"` every save is written synchronously and nothing would
     read it. `--checkpoint.wait_timeout_sec=None` unsets it on the
     command line.
+- If `resume_path` is set:
+  - `load_path` is unset, since the two start a new run from a
+    checkpoint in two ways, an exact resume and a warm start;
+  - `exclude_from_loading` is empty, since an exact resume loads all of
+    the checkpoint.
+
+  `scripts/eval.py` and `scripts/generate.py`, which name the checkpoint
+  they load with `load_path` and start no training run, unset
+  `resume_path` before the config is built, so a training config that
+  sets it evaluates and generates unchanged. The checks of the path
+  itself need the filesystem and run when training starts (see
+  [`checkpoint.resume_path` at startup](#checkpointresume_path-at-startup)).
+- If `allow_data_restart` is set, `ignore_rank_state_mismatch` is set
+  too: only a resume that flag lets through reads it, to start the data
+  at its first sample where the saved position does not carry over (see
+  [Resharding § Scaling a run to a different world size](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)).
+  `--checkpoint.allow_data_restart=false` unsets it on the command line.
 - If `dyn_ckpt_window` is set:
   - `dyn_ckpt_window.start >= 0`.
   - `dyn_ckpt_window.stop >= dyn_ckpt_window.start`.
@@ -421,6 +448,9 @@ built, after the per-dataclass checks, and `JobConfig.validate` runs again:
   [`OptimizerConfig`](#optimizerconfig)).
 - `attention_backend = "flex"` needs `train.seq_len ≥ 128` (see
   [`ModelConfig`](#modelconfig)).
+- `train.global_batch_size` is refused with `distributed.pp > 1`: under pipeline
+  parallelism `train.grad_accum_steps` is the schedule's microbatch count, so it is not
+  derived from the global batch.
 - `model.model_type` must name a registered model, and the built-in one
   on a VLM or pipeline-parallel run (see [Model type](#model-type)).
 - On an MoE model, `model.moe.type` and `model.moe.router` must name a
@@ -1125,6 +1155,98 @@ does not depend on it (see
 [Model § Flash-attention implementations](../architecture/model.md#flash-attention-implementations)).
 Otherwise the implementation is activated once per process; with
 `None` nothing is checked or activated.
+
+### Global batch size at setup
+
+```
+train.global_batch_size is not None && (
+    train.global_batch_size / (data-parallel size × train.batch_size) is below 1
+    || ... is not a whole number
+    || train.grad_accum_steps ∉ {1, that quotient}
+)  →  ValueError
+```
+
+Checked by `kempnerforge.training.runtime.resolve_global_batch`, which
+`setup_distributed` calls once the process group and the device mesh
+exist and before any build phase, since only the mesh gives the
+data-parallel size: `get_dp_info` multiplies `dp_replicate` by
+`dp_shard`, so ranks that differ only in `tp`, `ep` or `pp` count once,
+and the world size is never used. Each error names
+`train.global_batch_size`, the data-parallel size and `train.batch_size`,
+and says what to change; every rank reads the same config and mesh, so
+every rank raises it. Otherwise `train.grad_accum_steps` becomes the
+quotient, which rank 0 logs as
+`train.global_batch_size 256 = data-parallel size 4 x train.batch_size 4 x train.grad_accum_steps 16`.
+A `grad_accum_steps` of 1, its default, counts as unset, since the
+config cannot tell it from one never written; any other value must
+equal the quotient, so the two settings never disagree silently. To use
+`global_batch_size` with a TOML that sets `grad_accum_steps`, remove it
+from the TOML or pass `--train.grad_accum_steps=1`.
+
+A resume, but not a `checkpoint.load_path` warm start, refuses a
+checkpoint saved with `global_batch_size` set when this run's global
+batch in sequences differs, before any state is read, naming both (see
+[Auto-resume](../checkpointing/auto-resume.md)). A run that leaves the
+setting unset takes the recorded value on when its resume is accepted.
+
+`run_training_loop` checks the same equation before its first step, and
+raises `ValueError`, naming `resolve_global_batch`, when
+`train.global_batch_size` is set and differs from the data-parallel size
+× `train.batch_size` × `train.grad_accum_steps`: a run assembled without
+`setup_distributed` would otherwise train on the configured
+accumulation, and its checkpoints would record a global batch it never
+trained on.
+
+### `checkpoint.resume_path` at startup
+
+```
+checkpoint.resume_path is set && (
+    it lies inside checkpoint.dir, or checkpoint.dir inside it
+    || checkpoint.dir holds no checkpoint && it is no complete step directory
+       with a train_state.pt (missing, a latest link, a run's directory, a cut
+       save, an hf-to-dcp import)
+    || checkpoint.dir holds no checkpoint && the step its metadata.json records
+       >= train.max_steps
+    || checkpoint.dir holds a checkpoint whose metadata.json does not record
+       it as resumed_from
+)  →  ValueError
+```
+
+Checked by `restore_checkpoint` before any state is read, since only the
+filesystem tells: rank 0 checks the path, links followed, and broadcasts
+what it found, so every rank raises the same error, which names
+`checkpoint.resume_path`, the path and what to change. `run_training`
+makes the first check earlier, before it claims `checkpoint.dir`
+(`check_resume_path_nesting`), so a start it refuses writes nothing into
+the source's directory. A complete step directory is one that
+[`is_complete_checkpoint`](../checkpointing/index.md#a-complete-save)
+accepts. A source at or past `train.max_steps` would train no step and
+save no checkpoint, so the error names both and says to raise
+`train.max_steps`; a later start of the run resumes its own checkpoints,
+whatever their step. The last check runs in `CheckpointManager.load` on the
+checkpoint it settles on, on every rank from rank 0's read of its
+`metadata.json`: a run started from `resume_path` records the source in
+each of its checkpoints, and a later start may resume only a checkpoint
+of that lineage (see
+[Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
+
+### The batch record without a stateful loader
+
+```
+data.batch_record && the run's training loader is not a StatefulDataLoader  →  ValueError
+```
+
+Checked by `run_training_loop` before the first step, and by
+`kempnerforge.training.batch_record.open_batch_record`, since only the
+built pipeline tells: a run with no data source trains on random tokens
+and has no loader, and a custom data pipeline can build another kind of
+loader. The record reads the position a `StatefulDataLoader` keeps in the
+epoch's global sample order (see
+[Stateful dataloader § Recording what each step trained on](../data/stateful-dataloader.md#recording-what-each-step-trained-on)).
+Every rank builds the same kind of loader from the config, so every rank
+raises together. Rank 0 then opens the record, and every rank agrees that
+it did, so a `checkpoint.dir` rank 0 cannot write to fails the run on
+every rank before the first step too.
 
 ### A rollback cut without scheduler base rates
 

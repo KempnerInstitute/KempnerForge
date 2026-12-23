@@ -24,6 +24,7 @@ from kempnerforge.checkpoint.manager import CheckpointManager
 from kempnerforge.checkpoint.state import RankStateMismatchError
 from kempnerforge.config.registry import registry
 from kempnerforge.config.schema import AsyncCheckpointMode, CheckpointConfig, ModelConfig
+from kempnerforge.data.dataloader import DataPositionError
 from kempnerforge.distributed.parallel import apply_fsdp2
 from kempnerforge.model.transformer import Transformer
 from kempnerforge.training.optimizer import build_optimizer
@@ -810,11 +811,12 @@ class TestPerRankState:
         An exact resume refuses on all ranks. With the override every rank
         resumes, restarts its RNG streams and keeps the saved rank 0's data
         position, which goes only to a loader that checks it fits the new
-        layout: this cursor loader may hold one rank's own cursor, so every
-        rank drops the position with a warning. Never a per-rank mix. A load
-        that is not a resume restores rank 0's single copy on every rank, as
-        before. The ``kempnerforge`` logger stops propagation once configured,
-        so the test lets records reach ``caplog``.
+        layout: this cursor loader may hold one rank's own cursor, so with the
+        override alone every rank refuses the position, and with
+        ``checkpoint.allow_data_restart`` every rank drops it with a warning.
+        Never a per-rank mix. A load that is not a resume restores rank 0's
+        single copy on every rank, as before. The ``kempnerforge`` logger stops
+        propagation once configured, so the test lets records reach ``caplog``.
 
         The checkpoint is saved as dp x 2 (rank -> rank // 2) and resumed as
         2 x dp (rank -> rank % half), so with 4 ranks only ranks 0 and 3 keep
@@ -866,6 +868,12 @@ class TestPerRankState:
         lenient = CheckpointConfig(
             dir=shared_tmp_dir, keep_last_n=3, ignore_rank_state_mismatch=True
         )
+        strict_data = CheckpointManager(lenient, model, opt, dp_info=current_dp)
+        with pytest.raises(DataPositionError, match="checkpoint.allow_data_restart = true"):
+            strict_data.load(path=path, dataloader=loader, exact_resume=True)
+        assert loader.restored is None
+
+        lenient = replace(lenient, allow_data_restart=True)
         mgr = CheckpointManager(lenient, model, opt, dp_info=current_dp)
         self._seed_all(7)
         fresh = self._draw()
@@ -973,17 +981,17 @@ class TestPerRankState:
             return read(reader)
 
         layout_gathers: list[int] = []
-        gather_layout = CheckpointManager._gather_dp_layout
+        gather_layout = CheckpointManager._gather_rank_checks
 
-        def counting_gather(manager):
+        def counting_gather(manager, envelope):
             layout_gathers.append(rank)
-            return gather_layout(manager)
+            return gather_layout(manager, envelope)
 
         expected = OSError if rank == last else RuntimeError
         reason = "index unreadable" if rank == last else rf"on ranks \[{last}\]"
         with (
             patch.object(mgr_mod.dcp.FileSystemReader, "read_metadata", read_metadata),
-            patch.object(CheckpointManager, "_gather_dp_layout", counting_gather),
+            patch.object(CheckpointManager, "_gather_rank_checks", counting_gather),
             pytest.raises(expected, match=reason),
         ):
             mgr.load(path=path, dataloader=_CursorLoader(cursor=-1), exact_resume=True)

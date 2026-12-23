@@ -115,7 +115,7 @@
       ],
       "classes": {
         "TrainConfig": {
-          "purpose": "Training hyperparameters (steps, batch, seq_len, compute_precision, the precision training runs in, whose deprecated old name mixed_precision the loader still reads, loss, grad accum, NaN detector action and threshold, automatic NaN rollbacks (nan_max_rollbacks, nan_rollback_depth, nan_rollback_lr_factor; 0 rollbacks by default, refused with nan_action='raise'), forced-exit timeout, unset to fit the launch script's signal lead)",
+          "purpose": "Training hyperparameters (steps, batch, seq_len, compute_precision, the precision training runs in, whose deprecated old name mixed_precision the loader still reads, loss, grad accum, global_batch_size, the sequences per optimizer step over all data-parallel ranks (unset by default; set, a positive multiple of batch_size from which the training setup derives grad_accum_steps), NaN detector action and threshold, automatic NaN rollbacks (nan_max_rollbacks, nan_rollback_depth, nan_rollback_lr_factor; 0 rollbacks by default, refused with nan_action='raise'), forced-exit timeout, unset to fit the launch script's signal lead)",
           "properties": [
             "param_dtype",
             "is_fp8",
@@ -128,7 +128,8 @@
         "tests/unit/test_config.py::TestTrainConfig",
         "tests/unit/test_compute_precision.py::TestComputePrecision",
         "tests/unit/test_compute_precision.py::TestTheOldNameInPython",
-        "tests/unit/test_compute_precision.py::TestShippedFilesUseTheNewName"
+        "tests/unit/test_compute_precision.py::TestShippedFilesUseTheNewName",
+        "tests/unit/test_global_batch.py::TestTheSetting"
       ]
     },
     "kempnerforge/config/optimizer.py": {
@@ -166,14 +167,17 @@
           "purpose": "Step-triggered phase with dataset weight overrides and LR scaling for data annealing"
         },
         "DataConfig": {
-          "purpose": "Data pipeline (dataset_path, HF dataset, tokenizer, packing, mixing, phases, annealing)",
+          "purpose": "Data pipeline (dataset_path, HF dataset, tokenizer, packing, mixing, phases, annealing, batch_record, rank 0's line per training step of the data position it consumed, off by default and refused with hf_streaming)",
           "methods": [
             "mixture_weight_fields() -> list[str] (the phase and anneal settings that reweight a mixture, which JobConfig.validate refuses on a run without one)",
             "unknown_mixture_weight_keys() -> dict[str, list[str]] (per weight setting, its keys that name no source; JobConfig.validate refuses them)",
             "duplicate_mixture_names() -> dict[str, list[int]] (each mixture name two or more sources go by, with their indices; JobConfig.validate refuses them)"
           ]
         }
-      }
+      },
+      "tested_by": [
+        "tests/unit/test_batch_record.py::TestTheSetting"
+      ]
     },
     "kempnerforge/config/eval.py": {
       "classes": {
@@ -210,9 +214,12 @@
       ],
       "classes": {
         "CheckpointConfig": {
-          "purpose": "Checkpointing (dir, interval, keep, async mode, wait_timeout_sec: the bound on each wait for an async write, a finite number of seconds > 0 or None for no bound, refused with async_mode='disabled')"
+          "purpose": "Checkpointing (dir, interval, keep, async mode, wait_timeout_sec: the bound on each wait for an async write, a finite number of seconds > 0 or None for no bound, refused with async_mode='disabled'; resume_path: a complete checkpoint step directory a new run continues exactly, saving its own checkpoints to dir, refused with load_path or a non-empty exclude_from_loading; allow_data_restart: lets a resume that ignore_rank_state_mismatch lets through start the data at its first sample where the saved position does not carry over, refused without that flag)"
         }
-      }
+      },
+      "tested_by": [
+        "tests/unit/test_resume_path.py::TestTheSetting"
+      ]
     },
     "kempnerforge/config/metrics.py": {
       "classes": {
@@ -234,7 +241,7 @@
           "purpose": "Top-level config aggregating all sub-configs, cross-section validation",
           "methods": [
             "validate(world_size) (first runs each section's own checks again, and those of the dataclasses it holds: check() where the class has one, else __post_init__; then check())",
-            "check() (the cross-section rules __post_init__ runs once a VLM run has its default adapter; sets nothing, so validate runs it again)",
+            "check() (the cross-section rules __post_init__ runs once a VLM run has its default adapter, train.global_batch_size refused with distributed.pp > 1 among them; sets nothing, so validate runs it again)",
             "_check_model_type() (refuses a model.model_type nothing registers, and any but CORE_MODEL_TYPE with [vlm] or distributed.pp > 1; runs in __post_init__ and again in validate)",
             "_check_moe_names() (on an MoE model, refuses a model.moe.type or model.moe.router nothing registers under moe or router, core's CORE_MOE_TYPES and CORE_ROUTERS passing; checks model.moe.latent_dim with MoEConfig.validate_latent_dim; refuses any model.moe.type but CORE_MOE_TYPE with MoMa; runs in __post_init__ and again in validate)",
             "_check_sliding_window() (refuses model.sliding_window with [vlm]; runs in __post_init__ and again in validate)",
@@ -286,7 +293,8 @@
         "tests/unit/test_video_config.py::TestJobConfigVideoWiring",
         "tests/unit/test_config.py::TestCrossAttentionUnderTensorParallelism",
         "tests/unit/test_config.py::TestMoMaUnderTensorParallelism",
-        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn"
+        "tests/unit/test_vlm_arch_resolution.py::TestParallelismOptIn",
+        "tests/unit/test_global_batch.py::TestTheSetting"
       ]
     },
     "kempnerforge/config/vlm.py": {
@@ -1172,13 +1180,17 @@
         }
       },
       "functions": [
-        "setup_distributed(config) -> RuntimeContext (validates the config, refuses sdpa_backend=flash with masks on CUDA and activates model.flash_attention_impl, all before the process group starts)",
+        "setup_distributed(config) -> RuntimeContext (validates the config, refuses sdpa_backend=flash with masks on CUDA and activates model.flash_attention_impl, all before the process group starts; once the mesh exists, resolve_global_batch derives train.grad_accum_steps from train.global_batch_size when it is set)",
+        "resolve_grad_accum_steps(global_batch_size, dp_size, batch_size) -> int (global_batch_size / (dp_size * batch_size); refuses a non-positive operand and a quotient below 1 or not whole, naming every operand and what to change)",
+        "resolve_global_batch(config, device_mesh) -> int | None (None, changing nothing, with train.global_batch_size unset; otherwise sets train.grad_accum_steps for the data-parallel size get_dp_info gives, never the world size, refuses a grad_accum_steps other than 1 or the derived value, and logs the resolution for rank 0)",
+        "global_batch_record(train) -> dict | None (what a checkpoint records as global_batch: the requested global_batch_size, the derived grad_accum_steps, batch_size and the data-parallel size; None when global_batch_size is unset)",
         "apply_flash_attention_impl(model, device) (None does nothing; otherwise refuses with RuntimeError a process without CUDA, a name PyTorch does not list, a GPU the kernels do not support and a missing module, naming how to install it, then activates it with torch.nn.attention.activate_flash_attention_impl once per process; training, scripts/eval.py and scripts/generate.py call it)",
         "pp_group(runtime) -> ProcessGroup"
       ],
       "tested_by": [
         "tests/unit/test_train_entry.py",
-        "tests/unit/test_flash_attention_impl.py"
+        "tests/unit/test_flash_attention_impl.py",
+        "tests/unit/test_global_batch.py"
       ]
     },
     "kempnerforge/training/data_pipeline.py": {
@@ -1210,7 +1222,7 @@
     "kempnerforge/training/loop.py": {
       "classes": {
         "BatchStream": {
-          "purpose": "Dataloader + live iterator with epoch restart; reset() hands the restart to the loader's restart() when it has one; close() stops the loader's workers through its close(), or shutdown_workers for a plain DataLoader"
+          "purpose": "Dataloader + live iterator with epoch restart; reset() hands the restart to the loader's restart() when it has one; close() stops the loader's workers through its close(), or shutdown_workers for a plain DataLoader; on_epoch_end, when set, is called as each pass of the loader ends, before the next starts, and run_training_loop sets it to the batch record's end_epoch"
         },
         "StepResult": {
           "purpose": "Loss, grad norm, positions run, text-token count, per-source token and loss tensors, and a VLM step's documents, image and text tokens and encoder images from one step"
@@ -1220,12 +1232,13 @@
         }
       },
       "functions": [
-        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended; with train.nan_max_rollbacks the ranks first agree on rollback_recommended over the control group, and while a rollback is left the loop rolls back instead of stopping; before the first step it raises ValueError when a rollback could cut the rate through a scheduler without base_lrs)",
+        "run_training_loop(session, step, tokens_seen) -> tuple[int, int] (raises RuntimeError before anything else when the session has a loader and the checkpointer still holds a data position that load kept and apply_dataloader_state never applied; for a run that starts at step 0 inside a dyn_ckpt_window from 0, saves step 0 before its first step unless the checkpointer's resumed_step is 0, which logs at INFO that step 0 is not saved again; each step skipped for a NaN/Inf loss or gradient norm runs the on_nan_step hooks once its gradients are cleared, before the stop on rollback_recommended; with train.nan_max_rollbacks the ranks first agree on rollback_recommended over the control group, and while a rollback is left the loop rolls back instead of stopping; before the first step it raises ValueError when a rollback could cut the rate through a scheduler without base_lrs; and when train.global_batch_size is set but data-parallel size x batch_size x grad_accum_steps differs from it, naming resolve_global_batch; with data.batch_record, it refuses before the first step a loader that is not a StatefulDataLoader (check_batch_record), and opens the record (open_batch_record), in which rank 0 writes a line per step, a NaN-skipped step marked, a nan_attempt line for the attempt that makes the loop roll back or stop, written before it does, and one per rollback, and which BatchStream.on_epoch_end tells of each epoch end)",
         "select_step_fn(config) -> StepFn",
         "text_step(session, step) -> StepResult",
         "vlm_step(session, step) -> StepResult",
         "pipeline_step(session, step) -> StepResult",
-        "checkpoint_extra(config, step, phases, documents_seen, consecutive_nans, nan_rollbacks) -> dict",
+        "checkpoint_extra(config, step, phases, documents_seen, consecutive_nans, nan_rollbacks) -> dict (with train.global_batch_size set, global_batch_record as global_batch)",
+        "_check_the_global_batch(session) (run_training_loop's refusal of a global_batch_size the accumulation does not give, as in a run assembled without setup_distributed)",
         "_apply_stage_specs(model, specs, pattern_map) -> dict (one FreezeStage: refreshes the FSDP2 dtypes of what it unfreezes and resets a compiled model when it unfreezes parameters)",
         "_schedule_rates(scheduler) -> list[float | Tensor] | None (a LambdaLR's rate for each param group at its step, base rate times lambda at last_epoch; None for another scheduler, a LambdaLR subclass with its own get_lr included)",
         "_start_lr_schedule(session, step) (every param group starts at the rate this run's schedule gives the scheduler's step times the active lr_scale, restored optimizer or not, so a resume that changes train.max_steps, a scheduler setting or a phase lr_scale runs its first step on it; warns with the step and both rates when that differs from the checkpoint's, unless it starts at or past max_steps; with a scheduler _schedule_rates gives no rate for, a restored optimizer keeps its rate and any other starts at the scheduler's last rate times lr_scale)",
@@ -1269,7 +1282,46 @@
         "tests/unit/test_train_entry.py::TestResumeFromStepZero",
         "tests/unit/test_nan_rollback.py::TestRollbacksOffByDefault",
         "tests/unit/test_nan_rollback.py::TestRollBack",
-        "tests/unit/test_shutdown_agreement.py::TestRollbackOnEveryRank"
+        "tests/unit/test_shutdown_agreement.py::TestRollbackOnEveryRank",
+        "tests/unit/test_global_batch.py::TestTheRecordACheckpointKeeps",
+        "tests/unit/test_global_batch.py::TestTheLoopChecksTheResolution",
+        "tests/unit/test_batch_record.py"
+      ]
+    },
+    "kempnerforge/training/batch_record.py": {
+      "classes": {
+        "BatchRecord": {
+          "purpose": "Rank 0's append-only record of the data positions each training step consumed: one JSON line per step in batch_record.jsonl in checkpoint.dir, line-buffered; each position is the epoch and global_position of StatefulDataLoader.state_dict, as a checkpoint saves it, so batches the workers prefetched are not counted; a write that fails during training logs an error and ends the record instead of raising, since the other ranks would wait in the next collective",
+          "properties": [
+            "closed"
+          ],
+          "methods": [
+            "open_run(config, step, tokens_seen, checkpoint, exact) (the line that opens the run's part: start, or resume with the checkpoint and whether it was an exact resume; the step, tokens_seen and position the run starts from, the data sources, dataset class, sample count, sampler, seed and seq_len, the global batch and the layout that makes it, and for a mixture the probabilities its next pass draws with (weights) and the epoch's epoch_weights record the loader holds, a resume's restored one; raises OSError)",
+            "write_step(step, tokens_seen, nan_skipped) (the step's line: before is where the previous line left the data, after the loader's position; epoch_ends when the step runs into the next epoch, with, for a mixture, ended_epoch_weights, the epoch_weights record each epoch it finished ended with, one per entry, as end_epoch kept it; epoch_weights, for a mixture, when the sampler's record for the epoch of the after position differs from the last one written, as at the epoch's first pass, a data phase that reweights it, or a new epoch; nan_skipped for a step skipped for a NaN/Inf loss)",
+            "write_nan_attempt(at_step, tokens_seen) (the nan_attempt line of the step attempt whose NaN/Inf reaches train.nan_max_consecutive, written before the loop rolls back or stops: the step count it was attempted at and the positions before and after the batches it took, as a step's line gives them; it trains nothing and does not count as a step)",
+            "rollback(at_step, step, tokens_seen, checkpoint) (the line of a NaN rollback, at the position the checkpoint restored, with a mixture's weights and epoch_weights as an opening line gives them)",
+            "end_epoch() (the loop's BatchStream.on_epoch_end: on a mixture, once a pass has ended its epoch, keeps the sampler's epoch_weights record for that epoch, which the next epoch's first pass replaces, for the line of the step that ran into the next epoch; a pass that ended inside its epoch keeps nothing)",
+            "close() (idempotent)"
+          ]
+        }
+      },
+      "functions": [
+        "open_batch_record(config, pipeline, checkpointer, rank, step, tokens_seen) -> BatchRecord | None (None with data.batch_record off and on every rank but 0; every rank checks the loader, then agrees through checkpointer.agree that rank 0 opened the file and wrote the opening line, resume when checkpointer.loaded_checkpoint is set, exact when resumed_step or resumed_from (a start from checkpoint.resume_path) is set)",
+        "check_batch_record(config, loader) (ValueError when data.batch_record is set and the loader is not a StatefulDataLoader: none, as on random tokens, or another kind; every rank raises together)",
+        "read_batch_record(path) -> list[dict] (each line parsed; a line a kill cut short is skipped with a warning)",
+        "_sources(config) -> dict (the [data] source settings that differ from their defaults, a mixture as one table per source, a [video] run's dataset settings)",
+        "_identity(config, loader) -> dict (data, global_batch and layout of the opening line)",
+        "_epoch_ends(loader, before, after) -> list[int] (StatefulDataLoader.epoch_end from where the step started, then whole epochs)",
+        "_open_for_append(path) -> IO (line-buffered append, creating the directory; ends a last line a kill cut short first)",
+        "_loader_state(loader) -> dict (the StatefulDataLoader's state_dict each line reads)",
+        "_epoch_weights(state) -> (epoch, record) | None (a mixture sampler state's epoch and its epoch_weights record; None for another sampler or before the epoch's first pass)",
+        "_mixture_weights(loader, state) -> dict (for a MixtureSampler, weights, the probabilities its next pass draws with, and epoch_weights when the sampler holds a record; empty for another sampler)"
+      ],
+      "globals": [
+        "BATCH_RECORD_FILE"
+      ],
+      "tested_by": [
+        "tests/unit/test_batch_record.py"
       ]
     },
     "kempnerforge/training/entry.py": {
@@ -1278,7 +1330,12 @@
         "run_training(config, step_fn=None, hooks=None)",
         "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
-        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int]",
+        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (the first of: auto-resume of a checkpoint in checkpoint.dir, an exact resume of checkpoint.resume_path, a load_path warm start, a fresh start; an exact resume, either of the first two, passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected, and a load_path warm start passes none; a resume that leaves train.global_batch_size unset takes the accepted_global_batch, so its checkpoints record it; only an auto-resume restores the tracking run ids; with resume_path set it passes the source as resumed_from; rank 0 tags the MLflow run of a resume_path start or a warm start with its source through _tag_new_run)",
+        "check_resume_path_nesting(config) (a checkpoint.resume_path and a checkpoint.dir that lie inside one another refused on every rank, through _resume_source with nesting_only; run_training and examples/assembled_run call it before claim_dir, so a refused start writes nothing into the source; nothing when resume_path is unset)",
+        "_resume_source(config, own_checkpoint, num_stages, nesting_only=False) -> str | None (checkpoint.resume_path with links followed, None when unset; rank 0 checks it and broadcasts the outcome, so every rank raises the same ValueError for a path that cannot start the run, before any state is read)",
+        "_resume_source_refusal(config, source, own_checkpoint, num_stages, nesting_only=False) -> str | None (rank 0's refusal: a source inside checkpoint.dir or checkpoint.dir inside it, and with nesting_only nothing more; while checkpoint.dir holds no checkpoint, one that does not exist, a latest link, a run's directory, one is_complete_checkpoint rejects, or one without train_state.pt, or one whose metadata.json records a step at or past train.max_steps)",
+        "_step_dir_in(run_dir) -> Path | None (the step directory latest names in a run's directory, else its newest step_N; None for a directory that holds neither)",
+        "_tag_new_run(config, extra, source, setting) (rank 0, for a new run started from checkpoint source: setting 'load_path', a warm start, or 'resume_path'; logs the saved tracking runs it does not continue and, with MLflow on, adds kempnerforge.warm_start.* or kempnerforge.resumed_from.* tags naming the checkpoint and the MLflow run that saved it to metrics.mlflow_tags, a configured tag winning)",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
         "_apply_effective_freeze(model, vlm_cfg, step) (vlm.freeze and every FreezeStage up to step, at a fresh start and on a resume)",
         "_agreed_data_pipeline(config, runtime, data_fn, tokens_per_image, agree) -> DataPipeline (every rank reports its data build, partition check and check_phase_weights to the checkpoint manager's agreement before any rank goes on)"
@@ -1300,7 +1357,14 @@
         "tests/unit/test_train_entry.py::TestADataPipelineErrorFailsEveryRank",
         "tests/unit/test_nan_rollback.py::TestRollBack",
         "tests/unit/test_fp8.py::TestFloat8TensorParallelPipeline",
-        "tests/unit/test_train_entry.py::TestBuildModel"
+        "tests/unit/test_train_entry.py::TestBuildModel",
+        "tests/unit/test_global_batch.py::TestAResumeKeepsTheGlobalBatch",
+        "tests/unit/test_global_batch.py::TestAResumeAcrossAResize",
+        "tests/unit/test_global_batch.py::TestTheTrainingLoopRunsTheDerivedMicroSteps",
+        "tests/unit/test_resume_path.py::TestThePathIsCheckedAtStartup",
+        "tests/unit/test_resume_path.py::TestAnExactResumeOnTwoRanks",
+        "tests/unit/test_resume_path.py::TestAnExactResumeOnAnotherTopology",
+        "tests/unit/test_resume_path.py::TestTheNewRunThroughRunTraining"
       ]
     },
     "kempnerforge/data/dataset.py": {
@@ -1380,6 +1444,7 @@
             "restart() (records for BatchStream.reset that the next iter() starts again at the position; the live iterator runs on until then; without persistent workers the saved base seed state is None meanwhile)",
             "__len__()",
             "_consumed()",
+            "epoch_end(position) -> int (where the epoch ends for a pass that reaches position: after the last batch every data-parallel rank fills, the position state_dict records once the epoch's last batch is taken; the batch record's epoch_ends)",
             "state_dict() (with base_seed_rng_state, the CPU RNG state its iterator drew the workers' base seed from)",
             "load_state_dict(state) (closes first; the next iterator draws its base seed from the saved state, except where a loader without persistent workers starts the next epoch; a position saved with such a loader's restart pending stays put, so the resume starts the same empty pass; a state without it warns where that matters)",
             "check_state(state) (raises the DataPositionError load_state_dict would, changing nothing)",
@@ -1441,7 +1506,8 @@
         "tests/unit/test_dataloader_shutdown.py",
         "tests/unit/test_dataloader_seed.py",
         "tests/unit/test_dataloader_iter.py",
-        "tests/integration/test_dataloader_pin_memory_shutdown.py"
+        "tests/integration/test_dataloader_pin_memory_shutdown.py",
+        "tests/unit/test_batch_record.py::TestTheRecordsEdges"
       ]
     },
     "kempnerforge/data/sampler.py": {
@@ -1465,6 +1531,7 @@
             "set_epoch(epoch)",
             "set_position(position)",
             "samples_after(position)",
+            "probabilities (property: the sampling probabilities the next pass draws with, after the temperature; the batch record writes them)",
             "update_weights(weights, temperature)",
             "check_weights(weights)",
             "__iter__()",
@@ -1700,7 +1767,7 @@
     "kempnerforge/checkpoint/state.py": {
       "classes": {
         "RankStateMismatchError": {
-          "purpose": "ValueError for per-rank state saved under another world size or data-parallel layout; every rank raises it together, mismatch holds what changed without the way out, and checkpoint.ignore_rank_state_mismatch resumes past it keeping the data position"
+          "purpose": "ValueError for per-rank state, sound on the topology that saved it, saved under another world size or data-parallel layout; every rank raises it together, mismatch holds what changed without the way out, and checkpoint.ignore_rank_state_mismatch resumes past it, and past no other refusal of the envelope, keeping the data position"
         }
       },
       "functions": [
@@ -1711,7 +1778,8 @@
         "capture_rank_state(dataloader) -> dict (this rank's RNG capture and loader state)",
         "dp_coordinates(value) -> (dp_rank, dp_size) | None (a valid pair of ints with 0 <= dp_rank < dp_size, else None)",
         "build_per_rank_envelope(entries, world_size, data_parallel) -> dict (versioned envelope of every rank's payload and the data-parallel layout)",
-        "select_rank_state(envelope, rank, world_size, data_parallel) -> dict (this rank's payload; ValueError for an unsound envelope, RankStateMismatchError for another world size or layout, the same verdict on every rank)",
+        "select_rank_state(envelope, rank, world_size, data_parallel, cuda_problems) -> dict (this rank's payload; checks the envelope on the topology that saved it first: ValueError for a malformed, incomplete or newer-version envelope on any topology, malformed including an RNG capture that its rank's restore would refuse, found by setting every rank's python, numpy and torch_cpu captures on throwaway generators, checking a torch_cuda capture is a CPU tensor of bytes, not empty, the size of rank 0's, which is all a process without CUDA checks, and raising the first refusal in cuda_problems, each rank's cuda_rng_problem as the manager gathers it, then RankStateMismatchError for another world size or layout, the same verdict on every rank)",
+        "cuda_rng_problem(envelope, rank) -> str | None (where CUDA is available, sets every saved rank's torch_cuda capture of the right form on one throwaway generator of the current CUDA device and returns the first refusal, naming the saved rank and this rank; None where CUDA is not available; never raises, so every rank can share it in a collective)",
         "saved_data_position(envelope, data_parallel) -> dict | None (the saved loader state a rank resumes from on another topology, checked on the topology that saved it: rank 0's, or for a stream on the saved data-parallel size the one its own data-parallel rank saved)",
         "_scheduler_state_for(scheduler, saved, saved_modules, lr_multipliers) -> dict (lays a LambdaLR state out by module for other param groups; a module with no saved group runs at the saved peak times its multiplier)"
       ],
@@ -1729,7 +1797,7 @@
     "kempnerforge/checkpoint/manager.py": {
       "classes": {
         "CheckpointManager": {
-          "purpose": "DCP-based distributed checkpoint save/load/cleanup manager. Cross-arch VLM freeze-metadata validation, rank-0-authoritative train_state existence broadcast (NFS/Lustre stat() race), ownership-gated train_state.pt load. Per-rank loader/RNG envelope: an exact resume restores each rank's own entry and refuses a changed world size or data-parallel layout on every rank; checkpoint.ignore_rank_state_mismatch resumes past the refusal, keeping the saved data position (rank 0's, or for a stream on the saved data-parallel size each data-parallel rank's own) where every rank's loader can place it, else restarting the data on every rank, and restarting the RNG streams",
+          "purpose": "DCP-based distributed checkpoint save/load/cleanup manager. Cross-arch VLM freeze-metadata validation, rank-0-authoritative train_state existence broadcast (NFS/Lustre stat() race), ownership-gated train_state.pt load. Per-rank loader/RNG envelope: an exact resume restores each rank's own entry and refuses a changed world size or data-parallel layout on every rank; checkpoint.ignore_rank_state_mismatch resumes past that refusal alone, keeping the saved data position (rank 0's, or for a stream on the saved data-parallel size each data-parallel rank's own) where every rank's loader can place it, else refusing on every rank unless checkpoint.allow_data_restart restarts the data on every rank, and restarting the RNG streams; a malformed (an RNG capture its rank's restore would refuse included), incomplete or newer-version envelope is refused on every rank, flag or not; each rank's restore of its train state and of its loader's position ends in an agreement, so one that fails on a single rank raises on every rank",
           "methods": [
             "save(step, tokens_seen, scheduler, dataloader, extra)",
             "has_pending_save (property: an async save to drain or a latest commit to make)",
@@ -1737,15 +1805,23 @@
             "wait()",
             "flush_pending_save()",
             "peek_saved_step(path) -> int | None (this rank's read of a candidate's metadata.json step; None when absent, unreadable, not a JSON object or not a non-negative integer; load does not use it)",
-            "load(path, scheduler, dataloader, exclude_keys, vlm_freeze_expected, fresh_if_unheld, warm_start, exact_resume, plugins_expected)",
-            "_per_rank_view(train_state) -> (view, carried) (on an exact resume, this rank's own envelope entry over the single-copy keys; a mismatch refuses unless ignore_rank_state_mismatch, and a checkpoint with no envelope restores rank 0's copy unless that flag is set)",
-            "_resume_past_mismatch(view, envelope, error) -> (view, carried) (with ignore_rank_state_mismatch: a changed topology keeps the saved data position if the envelope is sound where it was saved, rank 0's or for a stream on the saved data-parallel size its own data-parallel rank's, else drops it; never restores RNG)",
+            "load(path, scheduler, dataloader, exclude_keys, vlm_freeze_expected, fresh_if_unheld, warm_start, exact_resume, plugins_expected, global_batch_expected, resumed_from) (resumed_from, with exact_resume: the checkpoint checkpoint.resume_path names; a load that settles on it starts the run's lineage, and one of another checkpoint must find it recorded, see _check_resumed_from; the restore of the train state, step, scheduler and RNG streams, ends in an agreement on the gloo group, so a restore that fails on one rank raises on every rank; while a position is pending, the ranks agree whether any passed a dataloader, see _applies_now, and if one did every rank applies it, so ranks that pass a loader and ranks that pass none refuse or restart together)",
+            "_applies_now(dataloader) -> bool (whether load applies the data position now, alike on every rank: while a position is pending, one all-reduce on the gloo group of whether any rank passed a loader, so every rank enters apply_dataloader_state's exchange or none does, a rank without a loader as having none; with none pending, whether this rank passed one)",
+            "accepted_global_batch (property: the global batch the last load compared and accepted, None when it compared none; restore_checkpoint gives it to a resume that leaves train.global_batch_size unset)",
+            "resumed_from (property: the lineage of a run started from checkpoint.resume_path, {path, step}, which every save writes to metadata.json and train_state.pt as resumed_from; set by an exact resume, from the load of the named checkpoint or carried on from the one loaded; None otherwise)",
+            "loaded_checkpoint (property: the directory the last load restored state from, rank 0's resolution after an exact resume's fallback, the same on every rank; None before a load and after one that found no checkpoint or raised; the batch record's resume line names it)",
+            "_per_rank_view(train_state, ckpt_dir) -> (view, carried) (on an exact resume, this rank's own envelope entry over the single-copy keys; a changed topology refuses unless ignore_rank_state_mismatch, a malformed, incomplete or newer-version envelope, a torch_cuda capture any rank's CUDA generator refuses included, refuses on every rank flag or not, before the topology is compared, naming ckpt_dir and the load_path warm start, and a checkpoint with no envelope restores rank 0's copy unless that flag is set)",
+            "_gather_rank_checks(envelope) -> (layout | None, cuda_problems) (one gather on the gloo group of every rank's (dp_rank, dp_size) and its cuda_rng_problem verdict on the envelope's torch_cuda captures, which select_rank_state reads alike on every rank)",
+            "_resume_past_mismatch(view, envelope, error) -> (view, carried) (with ignore_rank_state_mismatch, on a RankStateMismatchError, which only a sound envelope raises: keeps the saved data position, rank 0's or for a stream on the saved data-parallel size its own data-parallel rank's; never restores RNG)",
             "_resume_without_rank_state(train_state) -> (view, carried) (with ignore_rank_state_mismatch, a checkpoint with no per-rank state resumes as if the topology changed: rank 0's data position kept, its RNG dropped)",
             "_read_saved_keys(dcp_dir) -> (keys, restored_on_any_rank) (this rank's DCP keys; with a scope or multipliers an all-reduce on the gloo group tells every rank whether any rank's index holds optimizer state)",
             "_optimizer_saved_on_any_rank(error, holds) -> bool (that all-reduce: a rank whose read failed re-raises its error, the others raise naming it; if the all-reduce itself fails, a rank whose read failed still raises its error, with that failure in a note)",
             "_agreed_dcp_keys(dcp_dir) -> dict (this rank's DCP keys, read under one all-reduce on the gloo group, so a rank whose read fails raises on every rank; the derived-buffer read of a load without optimizer state)",
             "_broadcast_metadata(ckpt_dir, read) -> (meta, error) (rank 0 shares the read _agreed_load_dir made, or reads metadata.json, and broadcasts the object or why it could not; the layout, scope, multipliers and group-layout checks all decide from one read per load)",
             "_check_plugins(metadata, ckpt_dir, expected) (every rank refuses another plugins list before any state is read, unless checkpoint.ignore_plugins_mismatch)",
+            "_check_global_batch(metadata, ckpt_dir, expected) (every rank refuses, before any state is read, a checkpoint whose metadata.json global_batch differs from the run's global batch: global_batch_size when set, else batch_size x grad_accum_steps x the manager's data-parallel size; a checkpoint with no record is not compared, an unreadable or invalid one with a warning on rank 0; returns the recorded value it accepted, which load keeps as accepted_global_batch)",
+            "_check_resumed_from(metadata, ckpt_dir, expected) (every rank refuses, before any state is read, a checkpoint whose metadata.json records another resumed_from source than expected, none, or cannot be read: lineage_refusal's message, naming the checkpoint, both sources and what to change)",
+            "_carried_lineage(extra, ckpt_dir) -> dict | None (the resumed_from record an exact resume's train state holds; one that names no source is dropped with a warning on rank 0)",
             "_check_vlm_freeze(metadata, ckpt_dir, expected) (every rank compares the recorded VLM freeze with the expectation, a function of the step taking the recorded step, from rank 0's read; refuses a mismatch unless checkpoint.ignore_freeze_mismatch; an absent or unreadable record, or one without a step, is not compared, with a rank-0 warning)",
             "_broadcast_train_state(path) -> dict (rank 0 reads train_state.pt and broadcasts the state or why it could not; rank 0 re-raises its error, every other rank raises a RuntimeError naming it)",
             "_check_weight_decay_scope(metadata, ckpt_dir) (every rank refuses a mismatch, an unreadable record or a checkpoint without metadata.json, which is never taken for the legacy scope)",
@@ -1756,13 +1832,13 @@
             "_gather_rank_states(dataloader, error) -> (envelope | None, error | None) (every rank's loader/RNG payload, gathered on the gloo group into the per-rank envelope; a rank whose capture fails enters the gather with no payload; if the gather itself fails, a rank with error, what its part of the save raised so far, or else with its capture's error still raises it, with that failure in a note)",
             "_check_model_fits(dcp_state, every_rank, dcp_dir, restaged, saved_keys, planner) (before any tensor is read: every rank sends rank 0 its index and its model entries' global shapes, keyed as DCP's load planner reads the state the load's _NeverSteppedStatePlanner leaves it from that index, with every EP rank's expert names; rank 0 reads each index once and refuses, for every rank alike, model tensors no rank loads, of another size, or that a rank loads and the index lacks; a rank that cannot list its entries sends why, as rank 0 does when comparing fails, and every rank raises; if the gather or the broadcast itself fails, a rank with an error, rank 0's refusal included, still raises it, with that failure in a note; checkpoint.ignore_extra_model_tensors leaves the extra ones unread with a warning, and a refusal names it only when the indexes hold every tensor the ranks load at its size)",
             "_model_misfit_error(gathered, known, lone_stage) -> Exception | None (rank 0's verdict for _check_model_fits)",
-            "apply_dataloader_state(dataloader) (every rank checks the position and the ranks share their verdicts before any rank applies it; a position some rank cannot place raises DataPositionError on every rank on a resume and starts the data fresh on every rank, with a warning, on a warm start or a carried position; a carried position goes only to a StatefulDataLoader or StreamingDataLoader)",
-            "_position_refusals(dataloader, state, *, refusal_raises) -> (refusals, world) (each rank's check_state verdict, gathered on every rank on the gloo group; a check that fails another way raises on every rank; if the gather itself fails, a rank whose check failed, or refused where refusal_raises (a resume, not a warm start or a carried position), still raises that error, with that failure in a note; after a warm start or on a carried position, a rank whose check refused logs why as a warning in its own log (every_rank), then raises that failure)",
+            "apply_dataloader_state(dataloader) (whenever a position is pending, the ranks first share what their loaders can do with it, in _position_refusals' gather, before any rank takes or drops it: loaders that differ across ranks are refused on every rank, keeping the position pending, or after a warm start or with checkpoint.allow_data_restart start the data on every rank; a loader without load_state_dict, such as a plain DataLoader, starts the data at its first sample with a warning, and a carried position into it, or into another loader that does not check positions, is refused on every rank naming checkpoint.allow_data_restart; then every rank checks the position and the ranks share their verdicts before any rank applies it; a position some rank cannot place raises DataPositionError on every rank on a resume, a carried position included, naming checkpoint.allow_data_restart, and starts the data fresh on every rank, with a warning, on a warm start or on a carried position with checkpoint.allow_data_restart; once every rank goes on to apply it, the ranks agree that each load_state_dict succeeded, so one that fails on a single rank raises on every rank)",
+            "_position_refusals(dataloader, kind, state, *, refusal_raises) -> (refusals, kinds, world) (each rank's loader kind and, for a loader that checks positions, its check_state verdict, gathered on every rank on the gloo group whenever a position is pending; a check that fails another way raises on every rank; if the gather itself fails, a rank whose check failed, or refused where refusal_raises (a resume, not a warm start or a carried position), still raises that error, with that failure in a note; after a warm start or on a carried position, a rank whose check refused logs why as a warning in its own log (every_rank), then raises that failure)",
             "claim_dir() (rank 0 claims <dir>/.owner through claim_checkpoint_dir, then removes the temp files of saves killed mid-write (_remove_stale_temp_files); every rank agrees on the outcome)",
             "release_dir() (marks the <dir>/.owner record this rank's claim_dir wrote released, at a clean exit)",
             "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts every param group on its schedule and warns when a restored rate differs, and with a scheduler that does not set its rates as LambdaLR does keeps a restored optimizer's rate)",
             "restored_extra (property: the extra keys the last load restored)",
-            "resumed_step (property: the step of the train state the last load restored on an exact resume, None before a load and after any other; every load first drops it; run_training_loop does not save step 0 again when it is 0)",
+            "resumed_step (property: the step of the train state the last load restored on an exact resume, None before a load and after any other, the load that starts a run from checkpoint.resume_path included, since that checkpoint is another run's; every load first drops it; run_training_loop does not save step 0 again when it is 0)",
             "has_pending_dataloader_state (property: whether the last load kept a data position that apply_dataloader_state has not taken, since each load first drops one an earlier load kept; run_training_loop raises while it is and the session has a loader)",
             "_resolve_load_path(path)",
             "_agreed_load_dir(path, fall_back) -> (Path | None, SavedLayout | None, rank 0's metadata read | None) (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest complete step_N beside it when that one is not complete, reads its metadata.json once for the whole load and its saved layout, and broadcasts the directory and the layout or its error)",
@@ -1777,6 +1853,7 @@
       "functions": [
         "_weights_route(ckpt_dir) -> str (the dcp-to-hf, hf-to-dcp and load_path route a layout refusal names)",
         "_load_train_state(path) -> dict (ownership-gated torch.load with weights_only=False)",
+        "_lineage_record(value) -> dict | None (value as a resumed_from record, {path: str, step: int}, copied with those two keys alone; None when it is not one)",
         "_replace_file(path, content) (text, or a writer such as partial(torch.save, obj), into .<name>.<hex>.tmp beside path, flushed and fsynced, then os.replace; train_state.pt and metadata.json both go through it, and the caller syncs the directory: _commit_latest before latest moves, _record after an amend)",
         "_sync_dir(directory) (best-effort fsync of a directory: a refusal such as EINVAL or ENOTSUP is logged at debug, any other error as a warning; never raises)",
         "_sync_checkpoint_dirs(ckpt_dir) (_sync_dir of each pp{k} stage directory, then the step directory, before _commit_latest moves latest to it, since neither DCP's shards and .metadata rename nor rank 0's train_state.pt and metadata.json renames sync their directory)",
@@ -1804,7 +1881,10 @@
         "_keep_stage_settings(template_groups, loaded, where) (each loaded stage group keeps its own group's settings alone, as a load without PP reads them through its keys; refuses a saved group that lacks one, the legacy keys _fit_saved_optimizer dropped excepted)",
         "_check_stage_state_saved(names, saved_keys, left_out, where) (refuses a stage parameter outside left_out with neither saved optimizer state nor a never-stepped record, as a checkpoint written before that record holds for one that never stepped, before the read that would fail on that stage alone)",
         "_params_the_save_left_out(fqns, saved_keys, layout) -> set[str] (named parameters with neither saved optimizer state nor a never-stepped record, compared by global expert names under expert parallelism)",
-        "_restore_left_out(optim_state, template_groups, left_out, where) (empty state for them, in the saved group of their group's other parameters, every EP rank's experts included, or an empty saved group in its place; refuses a name the saved groups list; load() agrees on its outcome across ranks)"
+        "_restore_left_out(optim_state, template_groups, left_out, where) (empty state for them, in the saved group of their group's other parameters, every EP rank's experts included, or an empty saved group in its place; refuses a name the saved groups list; load() agrees on its outcome across ranks)",
+        "_loader_kind(dataloader) -> str (a key of _LOADER_KIND_TEXT: none, no_state for a loader without load_state_dict such as a plain DataLoader, checked for a StatefulDataLoader or StreamingDataLoader, unchecked for any other)",
+        "_mixed_loaders(kinds) -> str | None (the ranks of each kind of loader, in the order of each kind's lowest rank, when the ranks' loaders differ in kind; None when they do not)",
+        "lineage_refusal(ckpt_dir, expected, checkpoint_dir, metadata=None) -> str | None (why a checkpoint in checkpoint.dir does not continue the run checkpoint.resume_path = expected started: its metadata.json records another resumed_from source, none, or cannot be read; None when it records expected; the load's lineage check and the supervisor's both use it)"
       ],
       "tested_by": [
         "tests/unit/test_checkpoint.py::TestWeightDecayScopeOnResume",
@@ -1845,7 +1925,13 @@
         "tests/unit/test_checkpoint_resharding.py",
         "tests/unit/test_checkpoint_publish.py::TestAFinishedAsyncSaveIsPublished",
         "tests/unit/test_checkpoint.py::TestResumedStep",
-        "tests/unit/test_nan_rollback.py::TestRewind"
+        "tests/unit/test_nan_rollback.py::TestRewind",
+        "tests/unit/test_global_batch.py::TestAResumeKeepsTheGlobalBatch",
+        "tests/unit/test_global_batch.py::TestARunWithoutTheSettingOnAnotherLayout",
+        "tests/unit/test_global_batch.py::TestOnlyRankZeroWarns",
+        "tests/unit/test_resume_path.py::TestTheManagerChecksTheLineage",
+        "tests/unit/test_resume_path.py::TestAnUnsoundSource",
+        "tests/unit/test_batch_record.py::TestTheRecordsEdges"
       ]
     },
     "kempnerforge/checkpoint/layout.py": {
@@ -1879,6 +1965,49 @@
         "tests/unit/test_pipeline_checkpoint_layouts.py",
         "tests/unit/test_resilience.py::TestResumePathResolution",
         "tests/unit/test_checkpoint.py::TestAsyncLatestSymlinkSafety"
+      ]
+    },
+    "kempnerforge/checkpoint/compare.py": {
+      "classes": {
+        "Comparison": {
+          "purpose": "Outcome of compare_checkpoints: each difference (value, digest, shape, dtype, type, only_in_a, only_in_b, layout), the counts of model tensors, optimizer entries, other entries, train state and metadata.json fields compared, and the fields not compared, which describe the layout or the saving run, with whether each differs",
+          "properties": [
+            "match"
+          ],
+          "methods": [
+            "to_json() -> dict",
+            "report() -> str (each difference with its key and a tensor's largest absolute difference, the fields not compared that differ, then a summary and the verdict)"
+          ]
+        },
+        "CheckpointCompareError": {
+          "purpose": "ValueError for a comparison that cannot run: a path that is neither a checkpoint step directory nor a digest, a negative tolerance, or a tolerance with a digest"
+        },
+        "_IndexReader": {
+          "purpose": "FileSystemReader that reads its directory's DCP index once and keeps it, so entries are read one at a time without reading it again"
+        },
+        "_Checkpoint": {
+          "purpose": "A step directory whose DCP entries are read one at a time with dcp.load in one process, whole whatever layout saved them (a pp<k>/ stage's under that prefix), with train_state.pt through the manager's ownership-checked load and metadata.json"
+        },
+        "_Digest": {
+          "purpose": "A checkpoint as digest_checkpoint recorded it"
+        }
+      },
+      "functions": [
+        "compare_checkpoints(a, b, atol, rtol) -> Comparison (each DCP entry by name, a tensor by shape, dtype and value, bitwise unless a tolerance is given, any other entry by equality; then the train state and metadata.json fields; two pipeline layouts are reported and their entries not compared; CheckpointCompareError for what cannot be compared)",
+        "digest_checkpoint(path) -> dict (SHA-256 of each tensor's bytes with its shape and dtype, every other entry's value, the compared train state and metadata.json fields, and a digest of each field not compared; compare_checkpoints takes it in place of a checkpoint)",
+        "tensor_difference(x, y, atol, rtol) -> dict | None (numel, differing elements and the largest absolute difference; bitwise, or torch.isclose in float64 with NaN matching NaN; in chunks of 16M elements)",
+        "tensor_digest(tensor) -> dict (shape, dtype and SHA-256 of the bytes)",
+        "train_state_view(state) -> (compared, digests of the rest) (every field but rng, per_rank, the tracking run ids, the resumed_from lineage and the layout fields of the loader, its sampler and the global_batch record; the data position by epoch, global_position, dataset length and the sampler's seed and weights, a stream's per data-parallel rank, and one saved before global_position was recorded by its count, replica count and any batch size beside a count of batches, as saved, see _per_rank_position)",
+        "metadata_view(meta) -> (compared, digests of the rest) (every field but tracking, the resumed_from lineage and the layout fields of the global_batch record)",
+        "_per_rank_position(loader, kept, left, prefix) (a map-style loader state saved before global_position counts one rank's part of the epoch: batches_yielded, with the batch_size saved beside it if any, or a mixture's samples_consumed, is compared as saved with the sampler's num_replicas, all taken out of the fields not compared; never normalized to samples, since StatefulDataLoader.load_state_dict reads a count of batches in its own batch size, so the same samples counted in other batch sizes resume at other samples)"
+      ],
+      "globals": [
+        "DIGEST_FORMAT",
+        "DIGEST_VERSION"
+      ],
+      "tested_by": [
+        "tests/unit/test_compare_checkpoints.py",
+        "tests/unit/test_resume_path.py::TestTheNewRunThroughRunTraining"
       ]
     },
     "kempnerforge/checkpoint/async_save.py": {
@@ -2128,7 +2257,7 @@
       ]
     },
     "kempnerforge/resilience/supervisor.py": {
-      "purpose": "Supervisor for a preemptible partition: submits the training job, reads its state with sacct once per poll interval (600 s default, refuses under 60 s, FASRC's limit for a program that watches jobs), and resubmits it at the first node count after PREEMPTED, NODE_FAIL or BOOT_FAIL, or a COMPLETED within TIME_LIMIT_MARGIN_SEC (900 s) of its time limit (sacct's ElapsedRaw and TimelimitRaw, read in the same call), stepping down through the node counts while a job stays pending past the limit; reports the run finished when a job ends in any state with the newest checkpoint at train.max_steps; short of that it stops on a COMPLETED well before the limit or with a limit sacct gives no number for (a SIGUSR1 or NaN stop), on any other end state, or after max_restarts; every SLURM command goes through one runner",
+      "purpose": "Supervisor for a preemptible partition: submits the training job, reads its state with sacct once per poll interval (600 s default, refuses under 60 s, FASRC's limit for a program that watches jobs), and resubmits it at the first node count after PREEMPTED, NODE_FAIL or BOOT_FAIL, or a COMPLETED within TIME_LIMIT_MARGIN_SEC (900 s) of its time limit (sacct's ElapsedRaw and TimelimitRaw, read in the same call), stepping down through the node counts while a job stays pending past the limit; reports the run finished when a job ends in any state with the newest checkpoint at train.max_steps, and for a run started with checkpoint.resume_path only when that checkpoint records the source, as a worker's start checks it (lineage_refusal), stopping with neither a finish nor a submission otherwise; short of that it stops on a COMPLETED well before the limit or with a limit sacct gives no number for (a SIGUSR1 or NaN stop), on any other end state, or after max_restarts; every SLURM command goes through one runner",
       "classes": {
         "Supervisor": {
           "purpose": "Supervisor(script, config_path, overrides, nodes, max_restarts=10, pending_limit_sec=3600, poll_interval_sec=600, sbatch_args=(), job_id=None, slurm=None, clock, sleep); loads the config as the worker does; refuses nodes empty or not decreasing, a poll interval under 60 s, and several node counts for a run that cannot change size (data that resumes only on the saved data-parallel size, or checkpoint.ignore_rank_state_mismatch unset); a job given as job_id is watched first and never stepped down",
@@ -2136,7 +2265,7 @@
             "job_id"
           ],
           "methods": [
-            "run() -> SupervisorResult (submits nothing when the newest checkpoint already reached train.max_steps; a failed sbatch stops it, a failed sacct or scancel is tried again at the next check, a CANCELLED read after a step-down's failed scancel counts as that cancel, and no state for an hour and three checks in a row stops it)"
+            "run() -> SupervisorResult (submits nothing when the newest checkpoint already reached train.max_steps; before that decision and after each job ends, a run started with checkpoint.resume_path whose newest checkpoint does not record the source stops, not finished, submitting nothing; a failed sbatch stops it, a failed sacct or scancel is tried again at the next check, a CANCELLED read after a step-down's failed scancel counts as that cancel, and no state for an hour and three checks in a row stops it)"
           ]
         },
         "SupervisorResult": {
@@ -2163,7 +2292,9 @@
       "functions": [
         "run_slurm(argv) -> str (runs the command without this process's SLURM_* variables except SLURM_CONF, so the supervisor job's request does not reach the worker's srun; SlurmError on a start failure, a 300 s timeout or a nonzero exit)",
         "fixed_size_reason(config) -> str | None (why the data position resumes only on the data-parallel size that saved it, following build_data_pipeline: a data.hf_streaming stream; None for a single dataset, a [[data.datasets]] mixture (one global order since #802), a VLM run or no data)",
-        "newest_checkpoint_step(config) -> int | None (the step_N that resolve_resume_path picks in checkpoint.dir)"
+        "_newest_checkpoint(config) -> Path | None (the checkpoint resolve_resume_path picks in checkpoint.dir)",
+        "newest_checkpoint_step(config) -> int | None (the step_N that resolve_resume_path picks in checkpoint.dir)",
+        "lineage_refusal(config) -> str | None (why a worker's start would refuse the newest checkpoint in checkpoint.dir as another run's: with checkpoint.resume_path set, its metadata.json must record the source, links followed, as resumed_from (kempnerforge.checkpoint.manager.lineage_refusal); None when the setting is unset, the directory holds no checkpoint, or the checkpoint records the source; the recorded path is compared, not opened, so a removed source still passes)"
       ],
       "tested_by": [
         "tests/unit/test_supervisor.py"
@@ -2181,7 +2312,7 @@
       ]
     },
     "scripts/eval.py": {
-      "purpose": "Standalone evaluation — load model + checkpoint, compute loss/perplexity",
+      "purpose": "Standalone evaluation: load model + checkpoint, compute loss/perplexity; lays --checkpoint.resume_path=None (UNSET_RESUME_PATH) over the command line, so a training config that sets resume_path evaluates unchanged with --checkpoint.load_path",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_eval_script.py",
@@ -2190,12 +2321,13 @@
       ]
     },
     "scripts/generate.py": {
-      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer; a standard MoE model's model.dim that --dtype cannot run (ModelConfig.check_grouped_mm_dims) is refused before the model loads",
+      "purpose": "Text generation: load model, sample from prompts, interactive REPL; --window_cache decodes a windowed model in model.sliding_window slots per layer; a standard MoE model's model.dim that --dtype cannot run (ModelConfig.check_grouped_mm_dims) is refused before the model loads; lays --checkpoint.resume_path=None (UNSET_RESUME_PATH) over the command line, so a training config that sets resume_path generates unchanged with --checkpoint.load_path",
       "entry": "main()",
       "tested_by": [
         "tests/unit/test_ep_checkpoint.py::TestUnfixedCheckpoint",
         "tests/unit/test_flash_attention_impl.py::TestTheSetupsActivateIt",
-        "tests/unit/test_generate.py::TestGenerateScriptGroupedGemmDims"
+        "tests/unit/test_generate.py::TestGenerateScriptGroupedGemmDims",
+        "tests/unit/test_generate.py::TestGenerateScriptOverrides"
       ]
     },
     "scripts/convert_checkpoint.py": {
@@ -2212,6 +2344,13 @@
         "tests/unit/test_convert_checkpoint.py",
         "tests/unit/test_ep_checkpoint.py::TestExportFromAnEPCheckpoint",
         "tests/unit/test_pipeline_checkpoint_layouts.py::TestAcrossRanks"
+      ]
+    },
+    "scripts/compare_checkpoints.py": {
+      "purpose": "Checkpoint comparison CLI over kempnerforge.checkpoint.compare: A B [--atol X] [--rtol Y] [--json], or --digest A; A and B are step directories or digests; one CPU process without a distributed launch; exits 0 when they match, 1 when anything differs, 2 on a usage error or an error reading a checkpoint",
+      "entry": "main()",
+      "tested_by": [
+        "tests/unit/test_compare_checkpoints.py"
       ]
     },
     "scripts/prepare_data.py": {
@@ -2290,7 +2429,7 @@
           "TestTrainConfig(32)",
           "TestOptimizerConfig(11)",
           "TestDistributedConfig(15)",
-          "TestCheckpointConfig(28)",
+          "TestCheckpointConfig(31)",
           "TestSchedulerConfig(7)",
           "TestDataConfig(9)",
           "TestMetricsConfig(4)",
@@ -2310,7 +2449,7 @@
           "TestValidateChecksEachSectionAgain(4)",
           "TestValidateChecksTheCrossSectionRulesAgain(5)"
         ],
-        "count": 384
+        "count": 387
       },
       "tests/unit/test_compute_precision.py": {
         "classes": [
@@ -2460,6 +2599,7 @@
           "TestStepDown(7)",
           "TestMaxRestarts(3)",
           "TestStops(20)",
+          "TestARunStartedFromResumePath(9)",
           "TestTimeLimit(9)",
           "TestPollingPolicy(8)",
           "TestFixedSize(12)",
@@ -2468,7 +2608,7 @@
           "TestSlurmCommands(11)",
           "TestSuperviseScript(6)"
         ],
-        "count": 93
+        "count": 102
       },
       "tests/unit/test_slurm_scripts.py": {
         "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, an srun script unless it is already set, so a lead set at submit time reaches the srun ranks but not singlenode.sh's, which keep torchrun's 30, and under each the default forced-exit timer fires before the launcher can kill the ranks",
@@ -2477,17 +2617,19 @@
       "tests/unit/test_checkpoint_per_rank.py": {
         "classes": [
           "TestPerRankEnvelopeSchema(17)",
-          "TestEnvelopeValidatedBeforeSelection(6)",
+          "TestEnvelopeValidatedBeforeSelection(10)",
+          "TestCudaCapturesWhereCudaIsAvailable(2)",
+          "TestTheCudaCheckWithAStandInGenerator(6)",
           "TestGatherMustCoverTheWorld(2)",
           "TestAFailedCaptureFailsEveryRank(6)",
           "TestFourRankSaveLoad(6)",
-          "TestLegacyAndTopology(10)",
+          "TestLegacyAndTopology(12)",
           "TestDataParallelLayout(12)",
           "TestLoadsThatAreNotAResume(2)",
           "TestWeightsOnlyWarmStart(3)",
           "TestMidSaveInterruption(1)"
         ],
-        "count": 65
+        "count": 79
       },
       "tests/unit/test_observability.py": {
         "classes": [
@@ -2654,11 +2796,11 @@
           "TestSampling(6)",
           "TestGenerate(13)",
           "TestWindowCache(3)",
-          "TestGenerateScriptOverrides(2)",
+          "TestGenerateScriptOverrides(3)",
           "TestGenerateScriptWindowCache(2)",
           "TestGenerateScriptGroupedGemmDims(3)"
         ],
-        "count": 32
+        "count": 33
       },
       "tests/unit/test_convert_checkpoint.py": {
         "classes": [
@@ -3049,8 +3191,8 @@
         "count": 7
       },
       "tests/unit/test_data_position.py": {
-        "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; a load that restores no position (weights only, a step without train_state.pt, a train state without one) after one that kept a position leaves none pending, and a loader applied after it starts at its first sample; a resume through run_training_loop and a real CheckpointManager: without apply_dataloader_state it raises before its hooks and its first step, with it the data continues, and a run without a loader starts with the position pending; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture continuing its global order at the exact position, and the saved layout restoring each rank's own state; check_state's verdicts; a gather of the checks that fails: on 2 gloo ranks with rank 0 late past the group timeout, rank 1's failed or refused check raised as its own error with the gather's failure in a note, and in one process after a resume, a warm start and a carried position (ignore_rank_state_mismatch on a changed world size): a failed check kept after each, a refusal kept on the resume, and after the other two a refusal logged as a warning that the rank-0 log filter passes on rank 1, then the gather's failure raised",
-        "count": 30
+        "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; a load that restores no position (weights only, a step without train_state.pt, a train state without one) after one that kept a position leaves none pending, and a loader applied after it starts at its first sample; a resume through run_training_loop and a real CheckpointManager: without apply_dataloader_state it raises before its hooks and its first step, with it the data continues, and a run without a loader starts with the position pending; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture continuing its global order at the exact position, and the saved layout restoring each rank's own state; check_state's verdicts; a gather of the checks that fails: on 2 gloo ranks with rank 0 late past the group timeout, rank 1's failed or refused check raised as its own error with the gather's failure in a note, and in one process after a resume, a warm start and a carried position (ignore_rank_state_mismatch on a changed world size) without and with allow_data_restart: a failed check kept after each, a refusal kept on the resume and the carried position without allow_data_restart, and after the other two a refusal logged as a warning that the rank-0 log filter passes on rank 1, then the gather's failure raised; gloo auto-resume with ignore_rank_state_mismatch of a 4-rank checkpoint whose envelope lacks a rank, holds a non-dict loader state or claims a newer version, on the 4 ranks that saved it and on 2: every rank refuses together with one message naming the checkpoint, the defect and the load_path warm start, before any rank loads a position or restores RNG; and of a position saved on 1 rank that cannot carry over to 2 (saved before the batch size was recorded, a mixture's per-rank order, a stream's in a map-style run): every rank refuses together naming allow_data_restart, and with it every rank starts the data at its first sample with a warning; gloo auto-resume of a 2-rank and a 4-rank checkpoint whose rank 1 saved a Python RNG state of None: refused on every rank together as malformed per-rank state, on the ranks that saved it and on another world size with ignore_rank_state_mismatch, before any rank loads a position or restores RNG; and on 2 gloo ranks, a restore of rank 1's loader position or RNG streams that fails after every check has passed raises on every rank, rank 1's own error and on rank 0 one naming rank 1; a position carried onto a changed topology into a plain DataLoader, which has no load_state_dict: refused naming allow_data_restart with the position kept pending, and with it the data starts at its first sample with a warning; on the saved topology and after a warm start the plain DataLoader starts the data with a warning; and on 2 gloo ranks a StatefulDataLoader on rank 0 and a plain DataLoader or no loader on rank 1 refuse the position together, with one message naming each rank's loader, rather than rank 0 waiting alone in the check of the position, also when rank 0 hands load its loader and rank 1 none: an auto-resume refuses on both with the position kept pending, and a warm start starts the data on both with a warning; and a loader that takes a position without checking it and refuses it as it takes it: after a warm start the data starts at its first sample with a warning, and a resume stops",
+        "count": 40
       },
       "tests/unit/test_mixture_global_order.py": {
         "note": "Module-level pytest functions (no Test* classes): a mixture's global order is the same at any number of ranks, also through a weight change; a resume saved on 4 ranks continues the uninterrupted run on 2 and 8, also after a weight change and in a later epoch, and on 3 and 7 from a position they do not divide, also after a weight change; a position with no full batch left starts the next epoch; a mixture position in the per-rank order of an earlier version (a per-rank count, a weight record without the order marker) is refused on any size with the ways out; the named weights-only warm start is a valid config; a single dataset's state is unchanged, and it takes an older per-rank count on the saving size; the sampler defaults to one rank without a process group",
@@ -3061,8 +3203,8 @@
         "count": 19
       },
       "tests/unit/test_streaming_resume.py": {
-        "note": "Module-level pytest functions (no Test* classes): streaming replay resume (0 and 2 workers), later epoch with workers, CheckpointManager round trip, changed-stream and source-file checks, map/stream refusals, replay past the end, warm start and missing-position warnings, later-pass warning on another rank's position, replay past a shorter part warning in every rank's log, mid-pass restart with workers, replay progress, check_state's verdicts; gloo CheckpointManager auto-resume with ignore_rank_state_mismatch of a stream saved as dp 2 x tp 2: each data-parallel rank's own position on the saved data-parallel size, a restart on every rank on another, a restart on every rank when one rank sees a data file at another size, every rank raising together without the flag, and every rank stopping when one rank's check fails another way; a warm start on 2 ranks restarting every rank when one rank sees a data file at another size; a process with a live stream with workers exits; close() stops the workers and keeps the stream position; a resume continuing the CPU RNG and the iterator's base seed (0 and 2 workers), a pass restarted midway drawing a new base seed that a resume keeps, a stream saved after a BatchStream.reset resuming as the run restarts the pass (0 and 2 workers), a reset whose pass runs to its end keeping the workers' base seed, a load into a running stream starting new workers from the loaded state, and a position saved without the base seed state resuming as before, warning once the stream started",
-        "count": 29
+        "note": "Module-level pytest functions (no Test* classes): streaming replay resume (0 and 2 workers), later epoch with workers, CheckpointManager round trip, changed-stream and source-file checks, map/stream refusals, replay past the end, warm start and missing-position warnings, later-pass warning on another rank's position, replay past a shorter part warning in every rank's log, mid-pass restart with workers, replay progress, check_state's verdicts; gloo CheckpointManager auto-resume with ignore_rank_state_mismatch of a stream saved as dp 2 x tp 2: each data-parallel rank's own position on the saved data-parallel size, on another data-parallel size every rank refusing together, naming allow_data_restart, and with allow_data_restart every rank restarting, likewise when one rank sees a data file at another size, every rank raising together without the flag, and every rank stopping when one rank's check fails another way; a warm start on 2 ranks restarting every rank when one rank sees a data file at another size; a process with a live stream with workers exits; close() stops the workers and keeps the stream position; a resume continuing the CPU RNG and the iterator's base seed (0 and 2 workers), a pass restarted midway drawing a new base seed that a resume keeps, a stream saved after a BatchStream.reset resuming as the run restarts the pass (0 and 2 workers), a reset whose pass runs to its end keeping the workers' base seed, a load into a running stream starting new workers from the loaded state, and a position saved without the base seed state resuming as before, warning once the stream started",
+        "count": 31
       },
       "tests/unit/test_dataloader_shutdown.py": {
         "note": "Module-level pytest functions (no Test* classes): a script, and a fork or spawn multiprocessing child, that returns, raises or takes the multiprocessing logger with a live iterator exits; close() through the sentinel, its kill fallback, the kept position and idempotence; the exit hook closing a loader whose workers are alive and leaving a loader without workers, or one another process started; the hook's order after every start of workers and the finalizer's priority; shutdown_workers on a plain DataLoader; the pin-memory thread stopping, left behind when stuck, and left alone when already stopped",
@@ -3083,6 +3225,59 @@
           "TestRewind(13)"
         ],
         "count": 34
+      },
+      "tests/unit/test_global_batch.py": {
+        "classes": [
+          "TestResolveGradAccumSteps(9)",
+          "TestTheSetting(7)",
+          "TestResolveGlobalBatch(6)",
+          "TestEveryRankAgrees(2)",
+          "TestTheRecordACheckpointKeeps(3)",
+          "TestAResumeKeepsTheGlobalBatch(11)",
+          "TestARunWithoutTheSettingOnAnotherLayout(1)",
+          "TestOnlyRankZeroWarns(2)",
+          "TestAResumeAcrossAResize(1)",
+          "TestTheLoopChecksTheResolution(2)",
+          "TestTheTrainingLoopRunsTheDerivedMicroSteps(2)"
+        ],
+        "count": 46
+      },
+      "tests/unit/test_resume_path.py": {
+        "classes": [
+          "TestTheSetting(5)",
+          "TestThePathIsCheckedAtStartup(13)",
+          "TestAnUnsoundSource(1)",
+          "TestTheNewRunIsTagged(1)",
+          "TestTheManagerChecksTheLineage(10)",
+          "TestAnExactResumeOnTwoRanks(1)",
+          "TestAnExactResumeOnAnotherTopology(1)",
+          "TestTheNewRunThroughRunTraining(8)"
+        ],
+        "count": 40
+      },
+      "tests/unit/test_batch_record.py": {
+        "classes": [
+          "TestTheSetting(3)",
+          "TestARunRecordsEachStep(3)",
+          "TestAResumeAppendsItsLine(3)",
+          "TestAMixturesWeights(5)",
+          "TestAcrossDataParallelSizes(1)",
+          "TestRefusals(5)",
+          "TestNanStepsAndRollbacks(2)",
+          "TestTheRecordsEdges(8)"
+        ],
+        "count": 30
+      },
+      "tests/unit/test_compare_checkpoints.py": {
+        "classes": [
+          "TestOneProcess(9)",
+          "TestTolerances(4)",
+          "TestTheTrainStateAndMetadata(12)",
+          "TestTheScript(18)",
+          "TestPipelineStages(3)",
+          "TestAcrossRanks(1)"
+        ],
+        "count": 47
       }
     },
     "integration": {

@@ -112,69 +112,111 @@ private function behind it that also says why not. Two fallbacks:
    holds.
 
 If neither path finds anything, the function returns `None` and
-training starts from step 0, or from `checkpoint.load_path` when one is
-set. When `step_N` directories exist but none
-holds a complete save, it says so at ERROR level.
+training starts from `checkpoint.resume_path` or `checkpoint.load_path`
+when one is set, else from step 0. When `step_N` directories exist but
+none holds a complete save, it says so at ERROR level.
 
 ## Where it's called
 
 `training/entry.py::restore_checkpoint` calls this **once**, right after creating the
 `CheckpointManager`; with a process group, rank 0 calls it and broadcasts the
-path, or the error it raised, to every rank:
+path, or the error it raised, to every rank. It then checks `checkpoint.resume_path`,
+if set, the same way (see
+[Starting a new run from a named checkpoint](#starting-a-new-run-from-a-named-checkpoint)):
 
 ```python
 num_stages = config.distributed.pp if config.distributed.pp > 1 else None
 if dist.is_initialized():
-    resume_path = _resume_path_on_rank_zero(config.checkpoint.dir, num_stages)
+    own_checkpoint = _resume_path_on_rank_zero(config.checkpoint.dir, num_stages)
 else:
-    resume_path = resolve_resume_path(config.checkpoint.dir, num_stages)
+    own_checkpoint = resolve_resume_path(config.checkpoint.dir, num_stages)
+source = _resume_source(config, own_checkpoint, num_stages)  # checkpoint.resume_path, or None
+resume = own_checkpoint
+if resume is None and source is not None:
+    resume = Path(source)
 step, tokens_seen = 0, 0
-if resume_path and config.checkpoint.load_path:
-    logger.warning(...)  # rank 0, unless load_path is resume_path: load_path is not used
-if resume_path or config.checkpoint.load_path:
+if own_checkpoint and config.checkpoint.load_path:
+    logger.warning(...)  # rank 0, unless load_path is own_checkpoint: load_path is not used
+if resume or config.checkpoint.load_path:
     warm_start_exclude = (
-        (config.checkpoint.exclude_from_loading or None) if resume_path is None else None
+        (config.checkpoint.exclude_from_loading or None) if resume is None else None
     )
     vlm_freeze_expected = partial(freeze_meta_at_step, config=config.vlm)  # VLM, not weights-only
+    global_batch_expected = (
+        {
+            "global_batch_size": config.train.global_batch_size,
+            "batch_size": config.train.batch_size,
+            "grad_accum_steps": config.train.grad_accum_steps,
+        }
+        if resume is not None
+        else None
+    )
     with _trainable_for_the_run(model, config) as unfrozen_later:
         step, tokens_seen, ckpt_extra_loaded = ckpt_mgr.load(
-            path=str(resume_path) if resume_path else None,
+            path=str(resume) if resume is not None else None,
             scheduler=scheduler,
-            warm_start=resume_path is None,
+            warm_start=resume is None,
             exclude_keys=warm_start_exclude,
             vlm_freeze_expected=vlm_freeze_expected,
             fresh_if_unheld=unfrozen_later,
-            exact_resume=resume_path is not None,
+            exact_resume=resume is not None,
+            plugins_expected=list(config.plugins),
+            global_batch_expected=global_batch_expected,
+            resumed_from=source,
         )
-    if resume_path:
+    if own_checkpoint is not None:
         if ckpt_extra_loaded.get("wandb_run_id"):
             config.metrics.wandb_run_id = ckpt_extra_loaded["wandb_run_id"]
         if ckpt_extra_loaded.get("mlflow_run_id"):
             config.metrics.mlflow_run_id = ckpt_extra_loaded["mlflow_run_id"]
-    elif rank_zero:
-        _tag_warm_start_run(config, ckpt_extra_loaded)
+    elif source is not None and rank_zero:  # a new run from checkpoint.resume_path
+        _tag_new_run(config, ckpt_extra_loaded, Path(source), "resume_path")
+    elif rank_zero:  # a load_path warm start
+        load_path = Path(os.path.realpath(str(config.checkpoint.load_path)))
+        _tag_new_run(config, ckpt_extra_loaded, load_path, "load_path")
+    if resume is not None:
+        if ckpt_mgr.accepted_global_batch is not None and config.train.global_batch_size is None:
+            config.train.global_batch_size = ckpt_mgr.accepted_global_batch
 ```
 
 The load runs before the data pipeline exists, so it keeps the saved data
 position rather than applying it. `run_training` hands the position to the
 loader with `ckpt_mgr.apply_dataloader_state(data.dataloader)` right after
-it builds the data, before the first batch. A run assembled from these
-pieces must make the same call: while a kept position waits for it
+it builds the data, before the first batch, on every rank, with a loader
+or without one: the ranks first share what their loaders can do with the
+position, and refuse it together when those differ. A load handed the
+loader itself, `ckpt_mgr.load(dataloader=...)`, applies the position
+during the load instead. The ranks first agree whether any rank handed it
+one: if only some did, every rank enters that exchange, the others as
+ranks with no loader, so the ranks refuse the position together, or, after
+a warm start, all begin the data at its first sample, and none waits for
+another. A run assembled from these pieces must make the same call: while
+a kept position waits for it
 (`CheckpointManager.has_pending_dataloader_state`) and the run has a data
 loader, `run_training_loop` raises a `RuntimeError` that names
 `apply_dataloader_state` before its first step, since the loader would
 start at its first sample and train again on batches the saved run read.
 
-So two things can trigger a resume:
+So three things can trigger a resume, the first that applies winning:
 
-- **`resume_path` found**: auto-resume; user passed nothing. It
-  continues the run, its MLflow and W&B runs included.
+- **A checkpoint in `checkpoint.dir`** (`own_checkpoint` above):
+  auto-resume; user passed nothing. It continues the run, its MLflow
+  and W&B runs included.
+- **`config.checkpoint.resume_path` set**: an exact resume of that
+  checkpoint into a new run, used only while `checkpoint.dir` holds no
+  checkpoint. It loads and checks the checkpoint as an auto-resume of
+  it would, but logs to new MLflow and W&B runs, its MLflow run tagged
+  with the checkpoint it started from (see
+  [Starting a new run from a named checkpoint](#starting-a-new-run-from-a-named-checkpoint)).
 - **`config.checkpoint.load_path` set**: a warm start from that
   path, used only while `checkpoint.dir` holds no checkpoint. Useful
   for loading pretrained weights, fine-tuning from a specific
   checkpoint, or debugging. It is a new run, so it logs to new MLflow
   and W&B runs, and its MLflow run is tagged with the checkpoint it
   started from ([MLflow § Run ID and resume](../metrics-and-profiling/mlflow.md#run-id-and-resume)).
+
+With none of them, the run starts fresh at step 0. The config refuses
+`resume_path` together with `load_path`.
 
 A warm start restores the saved data position where it carries over to
 the new run: a single pre-tokenized, eager Hugging Face or VLM dataset
@@ -198,18 +240,27 @@ state was recorded applies rank 0's position on every rank and raises
 `DataPositionError` where it cannot carry over. With
 `checkpoint.ignore_rank_state_mismatch` set, a resume onto another world
 size or layout, and any resume of a checkpoint saved before per-rank
-state was recorded, even on the topology that saved it, treats the data
-position as a warm start does, except that a stream on the saved
+state was recorded, even on the topology that saved it, carries the data
+position over as a warm start does, except that a stream on the saved
 data-parallel size resumes each data-parallel rank from the position it
-saved, and restarts the RNG streams. Per-rank
-state that is unreadable or incomplete even on the topology that saved
-it is the exception: the flag keeps no data position from it, so the
-data starts at its first sample. The flag does not cover a position
-that does not fit on the topology that saved per-rank state: it still
-raises `DataPositionError` (see
+saved, and restarts the RNG streams. Unlike a warm start, it does not
+start the data at its first sample where the position cannot carry
+over: every rank raises `DataPositionError`, naming the reason and
+`checkpoint.allow_data_restart`, and only with that setting too does
+every rank start the data at its first sample, with a warning. The flag
+covers a changed topology alone. Per-rank state that is unreadable or
+malformed, such as an RNG capture that a rank's restore would refuse,
+incomplete or of a newer schema version is refused on every rank with
+the flag or without, before any rank restores loader or RNG state,
+naming the checkpoint and the warm start that goes on without that
+state; and a position that does not fit on the topology that saved
+per-rank state still raises `DataPositionError`. The ranks agree that
+each one's restore succeeded, so a restore that fails on one rank stops
+every rank together (see
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size)).
 
-If both are set, `resume_path` wins (auto-resume takes precedence
+If `dir` holds a checkpoint and `load_path` is set, the checkpoint in
+`dir` wins (auto-resume takes precedence
 over the static config). This is deliberate: SLURM requeues should
 always pick up where they left off, not re-load the initial
 `load_path` every time. Rank 0 logs a warning that names both paths,
@@ -221,17 +272,42 @@ nothing, since the resume then does what it asks): see
 `load_path` warm start, so when a resume wins it is dropped with
 `load_path` and a weights-only warm start becomes a full resume, which
 the same warning states. Use an empty `dir` to guarantee the warm start.
-Per-rank dataloader/RNG state follows it too: only the auto-resume is
-an exact resume, where each rank restores its own state and a changed
+Per-rank dataloader/RNG state follows it too: only the auto-resume, and
+a start from `resume_path`, are exact resumes, where each rank restores
+its own state and a changed
 world size or data-parallel layout is refused; a `load_path` warm
 start restores rank 0's single copy on every rank on any topology, and
 a weights-only one (below) restores neither
 (see [Train state](train-state.md#per-rank-state-schema-v1)). To
 auto-resume onto a different topology anyway, set
 `checkpoint.ignore_rank_state_mismatch`: the data position then carries
-over where the loader can place it on the new layout, and the RNG
-streams restart. See
+over where the loader can place it on the new layout, the resume stops
+where it cannot unless `checkpoint.allow_data_restart` restarts the
+data, and the RNG streams restart. See
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size).
+
+A run that sets `train.global_batch_size` records it in each checkpoint's
+`metadata.json` and `train_state.pt`, as `global_batch`, with the
+`grad_accum_steps` it derived (see
+[Train state § The `extra` dict](train-state.md#the-extra-dict)). An
+auto-resume of such a checkpoint, or a start from it with `resume_path`,
+compares its own global batch in
+sequences with the record before reading any state: the configured
+`global_batch_size` when it is set, otherwise `batch_size ×
+grad_accum_steps ×` its data-parallel size. Equal, it resumes, and a run
+that sets `global_batch_size` does so on any data-parallel size that
+divides it into whole micro-steps, with `grad_accum_steps` derived for
+that size (and `checkpoint.ignore_rank_state_mismatch`, as any resume on
+another topology needs); different, every rank refuses, naming both
+global batches and the settings that give each. A run that leaves
+`global_batch_size` unset takes the recorded value on when its resume is
+accepted, so its own checkpoints record it too and a later resume of them
+is compared as well. A `load_path` warm start is a new run and is not
+compared, so to train on with another global batch, start one from the
+checkpoint with `load_path`, `resume_path` unset, and a new, empty `dir`.
+A checkpoint saved
+without `global_batch_size` records nothing, and its resume compares
+nothing.
 
 A training checkpoint also holds `train_state.pt`, and `load_path` restores
 it: the step, token count, LR schedule, dataloader position and RNG state
@@ -262,6 +338,120 @@ back to included, so every rank compares the same record. Any other warm
 start, like a resume, compares the run's `plugins` list with the one
 `metadata.json` records before reading any state, and refuses another list
 unless `checkpoint.ignore_plugins_mismatch` is set.
+
+## Starting a new run from a named checkpoint
+
+`checkpoint.resume_path` names a complete checkpoint step directory, such
+as `/runs/a/step_150`, that a new run continues exactly. The new run
+writes its own checkpoints to `checkpoint.dir`, so several runs can start
+from one checkpoint, each in a directory of its own, without a copy of
+the checkpoint in each:
+
+```bash
+uv run torchrun --nproc_per_node=4 scripts/train.py configs/train/my_run.toml \
+    --checkpoint.resume_path=/runs/a/step_150 \
+    --checkpoint.dir=/runs/b
+```
+
+Every start of a run takes the first of these that applies:
+
+1. `checkpoint.dir` holds a checkpoint: auto-resume from it, as above.
+   `resume_path` is used only for the run's first start, as `load_path`
+   is.
+2. `resume_path` is set: an exact resume of the checkpoint it names.
+3. `load_path` is set: a warm start from it.
+4. A fresh start at step 0.
+
+The start from `resume_path` makes the same load, with the same checks,
+as an auto-resume of that checkpoint: each rank restores its own RNG
+streams and data position from the per-rank state, a changed world size
+or data-parallel layout is refused unless
+`checkpoint.ignore_rank_state_mismatch` is set, the global batch is
+compared with the one the checkpoint records, and the model, optimizer,
+scheduler and train state load in full. Two things differ:
+
+- **Tracking runs.** The ids of the runs that saved the source are not
+  restored: the new run logs to new W&B and MLflow runs, unless
+  `metrics.wandb_run_id` or `metrics.mlflow_run_id` names one, and its
+  own checkpoints record them, so its later starts continue them. As on
+  a warm start, rank 0 names the runs it does not continue and, with
+  MLflow on, tags the new MLflow run with the source,
+  `kempnerforge.resumed_from.checkpoint`, and the MLflow run that saved
+  it, `kempnerforge.resumed_from.source_run_id`
+  ([MLflow § Run ID and resume](../metrics-and-profiling/mlflow.md#run-id-and-resume)).
+- **Lineage.** Every checkpoint the new run saves records where the run
+  started, in `metadata.json` and `train_state.pt`, as `resumed_from`:
+
+  ```json
+  {"step": 200, "resumed_from": {"path": "/runs/a/step_150", "step": 150}}
+  ```
+
+  `path` is the source step directory, with links followed, as rank 0
+  resolved it, and `step` the step the run started at. A later start
+  that auto-resumes one of these checkpoints, or an automatic rollback to
+  one, carries the record on into the checkpoints it saves, whether
+  `resume_path` is still set or not. Only the source the run started
+  from is recorded. A source that was itself started from a
+  `resume_path` records its own source in its checkpoints, so a chain of
+  runs can be followed from one `metadata.json` to the next, as long as
+  those checkpoints are kept.
+
+Each refusal below is raised on every rank, before any tensor is read,
+and names the setting, the path and what to change:
+
+- When the config is built: `resume_path` together with
+  `checkpoint.load_path`, or with a non-empty
+  `checkpoint.exclude_from_loading`, since an exact resume loads all of
+  the checkpoint.
+- On every start: a `resume_path` inside `checkpoint.dir`, the run's own
+  directory, which auto-resume loads from and whose older checkpoints its
+  retention removes, or a `checkpoint.dir` inside `resume_path`.
+  `run_training` checks these two with `check_resume_path_nesting` before
+  it claims `checkpoint.dir` (see
+  [One run per checkpoint directory](#one-run-per-checkpoint-directory)),
+  so a start they refuse writes nothing into the source's directory; a
+  run assembled from the training entry's pieces calls it before
+  `claim_dir` as well.
+- On the first start, a `resume_path` that is not a complete checkpoint
+  step directory: one that does not exist; a run's `latest` link, which
+  moves to each checkpoint that run saves (name the step directory it
+  points to); a run's checkpoint directory, with a `latest` link or
+  `step_N` directories (name one of its step directories); a step
+  directory that is not a complete save by the rule of
+  [`is_complete_checkpoint`](index.md#a-complete-save), such as one whose
+  save was cut short; and one without `train_state.pt`, such as an
+  `hf-to-dcp` import, which has no step, schedule, data position or RNG
+  state to continue (set `load_path` to it instead to start from its
+  weights). Also a source whose step, as its `metadata.json` records it,
+  is at or past `train.max_steps`: the run would train no step and save
+  no checkpoint, so the error says to raise `train.max_steps`.
+- On a later start, while `resume_path` stays set: a checkpoint in
+  `checkpoint.dir` whose `metadata.json` records another source, or
+  none, or cannot be read. The directory then holds another run, and the
+  error names both sources: set `resume_path` to the recorded one, or
+  unset it, to resume that run, or set `checkpoint.dir` to a new, empty
+  directory to start a new run from the named checkpoint. A run never
+  goes on from another checkpoint than the one it names.
+
+Rank 0 checks the path and broadcasts what it found, and the lineage
+check reads the `metadata.json` rank 0 broadcasts, so every rank refuses
+or goes on alike.
+
+**The source stays untouched.** The new run's saves, its `latest` link,
+its retention (`keep_last_n`), the sweep of temp files after it claims
+its directory and an automatic rollback act on its own `checkpoint.dir`
+alone, and neither directory may lie inside the other, which is checked
+before the claim, so nothing of the new run writes to, removes or
+relinks anything in the source's directory. The run that saved the
+source may go on training, and its retention may remove the source step
+later: the new run's later starts resume its own checkpoints and only
+compare the path they record.
+
+**Under the [supervisor](../resilience/supervisor.md)**, which submits
+each job with the same arguments, the first job starts from
+`resume_path`, and later jobs auto-resume the run's own checkpoints,
+which pass the lineage check. A job stopped before the run's first save
+starts from `resume_path` again.
 
 ## Symlink updates
 
@@ -484,7 +674,9 @@ committed and the save still succeeds on every rank.
   not save step 0 again, and logs that at INFO, since that save would
   rewrite in place the DCP shards of the checkpoint it just loaded. A
   `step_0` without `train_state.pt` restores no train state, so the run
-  still saves step 0 again.
+  still saves step 0 again. So does a new run started from another
+  run's `step_0` with `resume_path`: its save goes to its own
+  `checkpoint.dir`, which holds none of the source's shards.
 - **`latest` points at a removed or damaged checkpoint**: if the link's
   target is gone, the resolver goes straight to the `step_N` scan; if
   the target is there but is not a complete save, it warns, naming
@@ -540,6 +732,11 @@ committed and the save still succeeds on every rank.
 - **Fresh checkpoint dir, `load_path` set** — `load_path` is used
   (the else branch). Training starts from the step in that
   checkpoint.
+- **`resume_path` set and `dir` already has a checkpoint**: the
+  checkpoint in `dir` is resumed when its `metadata.json` records the
+  checkpoint `resume_path` names as `resumed_from`, and refused on every
+  rank otherwise (see
+  [Starting a new run from a named checkpoint](#starting-a-new-run-from-a-named-checkpoint)).
 - **Multi-node NFS vs local disk** — the `latest` symlink lives on
   disk along with the shards. For a shared filesystem (Lustre, NFS)
   this just works. For local scratch, every node needs its own copy
@@ -565,26 +762,33 @@ makes this same rewind within the run: it points `latest` at the
 checkpoint it returns to and moves the newer `step_*` directories into
 `checkpoints/rolled_back/<k>/`.
 
-Or start a new checkpoint directory from it, which leaves the
-original run untouched:
+Or start a new run from it in a checkpoint directory of its own, which
+leaves the original run untouched:
 
 ```toml
 [checkpoint]
 dir = "checkpoints_from_5000"
-load_path = "checkpoints/step_5000"
+resume_path = "checkpoints/step_5000"
 ```
 
-`load_path` is used only while `dir` holds no checkpoint. With
-`exclude_from_loading` empty it restores the full state of step 5000,
+`resume_path` is used only while `dir` holds no checkpoint. It continues
+step 5000 exactly, each rank with its own data position and RNG streams,
 and requeues of the new run resume from its own checkpoints in the new
-`dir`. The new run logs to new MLflow and W&B runs, the MLflow one
-tagged with the checkpoint it started from
+`dir` (see
+[Starting a new run from a named checkpoint](#starting-a-new-run-from-a-named-checkpoint)).
+`load_path` in its place warm starts from step 5000: with
+`exclude_from_loading` empty it restores the full state of step 5000 too,
+but rank 0's data position and RNG streams on every rank, and compares
+neither the topology nor the global batch. Either way the new run logs to
+new MLflow and W&B runs, its MLflow run tagged with the checkpoint it
+started from
 ([MLflow § Run ID and resume](../metrics-and-profiling/mlflow.md#run-id-and-resume)),
 while rewinding `latest` as above continues the original runs, where
 MLflow drops the rerun's steps up to the last `train/loss` step the run
-already holds. Setting `load_path` to `step_5000` while `dir` stays
-`checkpoints` does not roll back: the run resumes from the newest
-checkpoint there, and rank 0 warns that `load_path` is not used.
+already holds. Neither setting rolls back while `dir` stays
+`checkpoints`: with `load_path` the run resumes from the newest
+checkpoint there, and rank 0 warns that `load_path` is not used, and a
+`resume_path` inside `dir` is refused.
 
 ## Resilience interaction
 
@@ -610,6 +814,6 @@ See [Resilience § Signal handling](../resilience/index.md).
 - [Resharding](resharding.md) — what auto-resume does when the
   GPU count changes between save and load.
 - [Configuration § CheckpointConfig](../configuration/config-sections.md) —
-  `load_path`, `keep_last_n`, `dir`.
+  `load_path`, `resume_path`, `keep_last_n`, `dir`.
 - [Resilience](../resilience/index.md) — the preemption handler
   that drives the emergency save.

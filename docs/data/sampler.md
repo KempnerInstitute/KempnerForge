@@ -170,7 +170,9 @@ Called by the training loop at phase boundaries. Recomputes the
 probabilities; takes effect on the next `__iter__()` call, which draws a
 new epoch with them, or the rest of the current one when it starts inside
 it (step 8). The sampler's internal `seed + epoch` behavior is
-unchanged: weight changes don't re-seed.
+unchanged: weight changes don't re-seed. The `probabilities` property
+gives the ones the next pass draws with, which the batch record writes
+(see [Stateful dataloader § Recording what each step trained on](stateful-dataloader.md#recording-what-each-step-trained-on)).
 
 ### Resume behavior
 

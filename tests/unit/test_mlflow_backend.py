@@ -1481,7 +1481,8 @@ class TestMLflowTelemetry:
 
 
 class TestWarmStartRun:
-    """A checkpoint.load_path warm start logs to a run of its own, tagged with its source (#511).
+    """A checkpoint.load_path warm start (#511), or an exact resume of checkpoint.resume_path,
+    logs to a run of its own, tagged with its source.
 
     Real MLflow over a local file store, through the real CheckpointManager and
     restore_checkpoint; the tag names are spelled out, so the tests fail on main by behavior.
@@ -1505,9 +1506,10 @@ class TestWarmStartRun:
         return uri, store, source
 
     @staticmethod
-    def _stage2(tmp_path, uri, experiment, last_step):
-        """Launch stage 2 with ``load_path`` at stage 1's step 5 (an auto-resume once stage 2
-        has saved), log ``train/loss`` up to ``last_step`` and save there.
+    def _stage2(tmp_path, uri, experiment, last_step, setting="load_path"):
+        """Launch stage 2 with ``setting``, ``load_path`` or ``resume_path``, at stage 1's step 5
+        (an auto-resume once stage 2 has saved), log ``train/loss`` up to ``last_step`` and
+        save there.
 
         Returns the restored step, the run the backend logged to, and whether it was active.
         """
@@ -1520,7 +1522,7 @@ class TestWarmStartRun:
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
         job = JobConfig()
         job.checkpoint.dir = str(tmp_path / "stage2")
-        job.checkpoint.load_path = str(tmp_path / "stage1" / "step_5")
+        setattr(job.checkpoint, setting, str(tmp_path / "stage1" / "step_5"))
         job.metrics = _mlflow_cfg(
             mlflow_tracking_uri=uri, mlflow_experiment=experiment, mlflow_run_name="stage2"
         )
@@ -1556,6 +1558,25 @@ class TestWarmStartRun:
         assert [m.value for m in store.get_metric_history(source, "train/loss")] == [
             float(s) for s in range(1, 11)
         ]
+
+    def test_a_resume_path_start_logs_to_a_new_run_tagged_with_its_source(
+        self, real_mlflow, monkeypatch, tmp_path
+    ):
+        """An exact resume of ``checkpoint.resume_path`` is a new run as well, tagged with the
+        checkpoint and the run that saved it under ``kempnerforge.resumed_from``."""
+        monkeypatch.setenv("MLFLOW_DISABLE_TELEMETRY", "true")
+        uri, store, source = self._stage1(real_mlflow, tmp_path)
+        step, new, active = self._stage2(tmp_path, uri, "ws", last_step=7, setting="resume_path")
+        assert (step, active) == (5, True)
+        assert new and new != source
+        history = {m.step: m.value for m in store.get_metric_history(new, "train/loss")}
+        assert history == {6: 106.0, 7: 107.0}
+        tags = store.get_run(new).data.tags
+        assert tags["kempnerforge.resumed_from.source_run_id"] == source
+        assert tags["kempnerforge.resumed_from.checkpoint"] == str(
+            (tmp_path / "stage1" / "step_5").resolve()
+        )
+        assert not any(name.startswith("kempnerforge.warm_start.") for name in tags)
 
     def test_a_requeued_warm_start_continues_its_own_run(self, real_mlflow, monkeypatch, tmp_path):
         """Once stage 2 has saved, a requeue resumes stage 2's checkpoint and its new run."""

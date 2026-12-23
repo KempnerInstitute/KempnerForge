@@ -98,6 +98,21 @@ class CheckpointConfig:
     needs an async ``async_mode``, since a synchronous save has no background write. Keep
     it below ``distributed.nccl_timeout_sec``, the timeout of the agreement that follows
     each wait; above it the agreement times out first, with gloo errors instead.
+
+    ``resume_path`` names a complete checkpoint step directory, such as ``/runs/a/step_150``,
+    that a new run continues exactly, writing its own checkpoints to ``dir``: the load and its
+    checks are those of an auto-resume of that checkpoint, while the run's tracking runs are
+    its own. It is used only while ``dir`` holds no checkpoint, as ``load_path`` is; later
+    starts auto-resume the run's own checkpoints, which record the source as ``resumed_from``
+    (see ``restore_checkpoint``). It excludes ``load_path`` and ``exclude_from_loading``.
+
+    ``ignore_rank_state_mismatch`` lets an exact resume (an auto-resume, or a start from
+    ``resume_path``) go on when the world size or data-parallel layout that saved the
+    checkpoint's per-rank state changed, keeping the data position where every rank's loader
+    can place it. A resume it lets through whose data position cannot carry over is refused,
+    unless ``allow_data_restart`` lets it start the data at its first sample while the model,
+    optimizer and schedule continue. Nothing else reads ``allow_data_restart``, so it needs
+    ``ignore_rank_state_mismatch``.
     """
 
     dir: str = "checkpoints"
@@ -107,10 +122,12 @@ class CheckpointConfig:
     wait_timeout_sec: float | None = None
     keep_last_n: int = 3
     load_path: str | None = None
+    resume_path: str | None = None
     export_dtype: ExportDtype = "bfloat16"
     exclude_from_loading: list[str] = field(default_factory=list)
     ignore_freeze_mismatch: bool = False
     ignore_rank_state_mismatch: bool = False
+    allow_data_restart: bool = False
     ignore_plugins_mismatch: bool = False
     ignore_extra_model_tensors: bool = False
 
@@ -140,7 +157,31 @@ class CheckpointConfig:
                     "it. Set async_mode to 'async' or 'async_with_pinned_mem', or leave "
                     "wait_timeout_sec unset."
                 )
+        if self.allow_data_restart and not self.ignore_rank_state_mismatch:
+            raise ValueError(
+                "checkpoint.allow_data_restart lets a resume that "
+                "checkpoint.ignore_rank_state_mismatch lets through start the data at its first "
+                "sample where the saved position does not carry over, and without that flag no "
+                "resume reads it. Set checkpoint.ignore_rank_state_mismatch = true as well, or "
+                "leave allow_data_restart unset."
+            )
         validate_exclude_keys(self.exclude_from_loading, "exclude_from_loading")
+        if self.resume_path and self.load_path:
+            raise ValueError(
+                f"checkpoint.resume_path = {self.resume_path!r} and checkpoint.load_path = "
+                f"{self.load_path!r} are both set, but a new run starts from one checkpoint. "
+                "Set resume_path to continue it exactly, with its step, schedule, data position "
+                "and RNG streams, or load_path to warm start from it; clear the other, on the "
+                "command line with --checkpoint.load_path= or --checkpoint.resume_path=."
+            )
+        if self.resume_path and self.exclude_from_loading:
+            raise ValueError(
+                f"checkpoint.resume_path = {self.resume_path!r} continues that checkpoint "
+                "exactly, so it loads all of it, but checkpoint.exclude_from_loading = "
+                f"{self.exclude_from_loading!r} would skip part of it. Clear "
+                "exclude_from_loading (--checkpoint.exclude_from_loading=[]), or set "
+                "checkpoint.load_path in place of resume_path for a warm start that skips it."
+            )
 
     def should_save(self, step: int) -> bool:
         """Whether to write a checkpoint at ``step``.

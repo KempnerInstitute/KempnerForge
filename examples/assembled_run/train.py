@@ -50,6 +50,7 @@ from kempnerforge.training.data_pipeline import (
 from kempnerforge.training.entry import (
     build_checkpoint_manager,
     build_model,
+    check_resume_path_nesting,
     restore_checkpoint,
 )
 from kempnerforge.training.hooks import HookRunner
@@ -66,8 +67,11 @@ def start_runtime(config: JobConfig) -> RuntimeContext:
     Calls ``setup_distributed``, the first thing ``run_training`` builds: the config is
     checked for this world size before any rank joins the process group, so a config error
     stops every rank alike, and every later phase builds on the device and mesh this returns,
-    the model's initial weights drawn from the RNGs seeded with ``train.seed``. One process
-    runs on CPU on a machine without a GPU; several processes need a GPU each.
+    the model's initial weights drawn from the RNGs seeded with ``train.seed``. With
+    ``train.global_batch_size`` set, ``train.grad_accum_steps`` is derived from the mesh's
+    data-parallel size here, before any phase reads it, and ``run_training_loop`` refuses a
+    run in which it was not. One process runs on CPU on a machine without a GPU; several
+    processes need a GPU each.
     """
     return setup_distributed(config)
 
@@ -122,11 +126,15 @@ def resume(
 ) -> tuple[CheckpointManager, int, int]:
     """The checkpoint manager, and the ``(step, tokens_seen)`` the run starts from.
 
-    Mirrors ``run_training``'s ``build_checkpoint_manager``, ``claim_dir`` and
-    ``restore_checkpoint``:
+    Mirrors ``run_training``'s ``build_checkpoint_manager``, ``check_resume_path_nesting``,
+    ``claim_dir`` and ``restore_checkpoint``:
 
     - The manager after the model and the optimizer: it holds both, and saves and loads
       their state. Every rank builds it, since it creates a gloo group over every rank.
+    - ``check_resume_path_nesting`` before ``claim_dir``: a ``checkpoint.resume_path`` and a
+      ``checkpoint.dir`` that lie inside one another are refused on every rank before the
+      claim writes to ``checkpoint.dir``, so a refused start writes nothing into the run it
+      would start from. Every rank calls it.
     - ``claim_dir`` before the restore and before any save: it makes this run the owner of
       ``checkpoint.dir``, so two live runs never overwrite, prune or resume each other's
       checkpoints. Every rank calls it.
@@ -141,6 +149,7 @@ def resume(
       calls once the loader is built.
     """
     ckpt_mgr = build_checkpoint_manager(config, runtime, model, optimizer, pipeline)
+    check_resume_path_nesting(config)
     ckpt_mgr.claim_dir()
     step, tokens_seen = restore_checkpoint(config, model, scheduler, ckpt_mgr)
     return ckpt_mgr, step, tokens_seen
@@ -207,8 +216,7 @@ def build_data(
         error = exc
     ckpt_mgr.agree(error, "Data pipeline build")
     assert data is not None
-    if data.dataloader is not None:
-        ckpt_mgr.apply_dataloader_state(data.dataloader)
+    ckpt_mgr.apply_dataloader_state(data.dataloader)
     eval_dataloader = build_eval_dataloader(config, runtime)
     phases = build_phase_state(config, data, step)
     return data, eval_dataloader, phases

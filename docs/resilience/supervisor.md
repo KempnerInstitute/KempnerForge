@@ -11,7 +11,15 @@ or loses one of its nodes, submits it again, on fewer nodes while the
 larger size waits too long in the queue. Each new job resumes from the
 newest checkpoint through [auto-resume](../checkpointing/auto-resume.md),
 and DCP loads that checkpoint on the new number of GPUs (see
-[Resharding](../checkpointing/resharding.md)).
+[Resharding](../checkpointing/resharding.md)). A run started from a
+named checkpoint with `checkpoint.resume_path` needs nothing more: every
+job gets the same arguments, the first starts from that checkpoint, and
+the later ones resume the run's own (see
+[Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
+The supervisor counts the newest checkpoint in `checkpoint.dir` toward
+`train.max_steps` only when it records that source, as a worker's start
+checks it, so another run's checkpoint left there never finishes this
+one (see the details below).
 
 The supervisor does not make a job elastic: a preemption still stops every
 rank, and the run loses the steps since its last checkpoint.
@@ -109,6 +117,17 @@ A few details:
   hour, and for three checks in a row.
 - A run whose newest checkpoint already reached `train.max_steps` submits
   nothing.
+- For a run started with `checkpoint.resume_path`, the newest checkpoint
+  in `checkpoint.dir` must record that source as `resumed_from` in its
+  `metadata.json`, the check a worker's start makes, before either
+  decision on `train.max_steps`: before the first submission, and when a
+  worker ends. One that records no source or another, or whose
+  `metadata.json` cannot be read, is another run's, which a worker would
+  refuse at startup, so the supervisor stops, not finished, submits
+  nothing, and names the checkpoint, both sources and what to change. The
+  recorded path is compared, not opened, so a run whose source has since
+  been removed still finishes. An empty `checkpoint.dir` has nothing to
+  check: the first worker starts from the source.
 
 ## Changing size
 
@@ -120,29 +139,48 @@ The supervisor refuses several node counts without it, before it submits
 anything. With it, a resume on another size keeps the step, the model,
 optimizer and scheduler state and the data position, and restarts the
 random streams from the run's seeds; a resume on the size that saved the
-checkpoint is exact, as before.
+checkpoint is exact, as before. A data position that cannot carry over to
+the new size, such as one in a checkpoint saved before the loader
+recorded its batch size, stops the worker at startup instead, naming the
+reason, unless the config also sets
+`checkpoint.allow_data_restart = true`, which starts the data again at
+its first sample; a worker that stops so stops the supervisor.
 
 Every node count must fit the run's parallel layout: nodes times GPUs per
 node must be divisible by `dp_replicate × tp × pp × cp × ep`, with
 `distributed.dp_shard` left at -1. A worker whose size does not fit fails at
 startup, which stops the supervisor.
 
-A smaller job also has a smaller data-parallel size, so each step trains
-on `train.batch_size × train.grad_accum_steps × data-parallel size`
-samples, fewer than before, while the learning-rate schedule still counts
-steps. The supervisor does not change `train.grad_accum_steps` to keep the
-global batch size.
+A smaller job also has a smaller data-parallel size. With
+`train.global_batch_size` unset, each step trains on `train.batch_size ×
+train.grad_accum_steps × data-parallel size` samples, fewer than before,
+while the learning-rate schedule still counts steps: the supervisor
+resubmits the same overrides and does not change `train.grad_accum_steps`.
+Set `train.global_batch_size` to keep the global batch through a
+step-down: each worker derives `train.grad_accum_steps` from its own
+data-parallel size, so a job on half the nodes takes twice the
+micro-steps per step and trains on the same number of samples (see
+[Validation rules § Global batch size at setup](../configuration/validation-rules.md#global-batch-size-at-setup)).
+Leave `train.grad_accum_steps` out of the config, or at 1, since a fixed
+value fits one size only. Every node count must then also give a
+data-parallel size that divides `global_batch_size` into whole micro-steps
+of `train.batch_size`: a worker whose data-parallel size does not divide
+it fails at startup, naming the operands, which stops the supervisor.
+Each resume compares its global batch with the one the checkpoint
+records, and refuses another (see
+[Auto-resume](../checkpointing/auto-resume.md#where-its-called)).
 
 ### Runs that keep their size
 
 A stream's data position resumes only on the data-parallel size that saved
 it: `data.hf_streaming = true` saves a count of batches of a split that
-depends on the data-parallel size, and with
-`checkpoint.ignore_rank_state_mismatch` the data would start over from its
-first sample on another size. The supervisor refuses several node counts
-for such a run before it submits anything; give it one. It loads the config
-and the overrides as the worker does and follows the data pipeline's choice
-of loader.
+depends on the data-parallel size, so a resume on another size stops
+even with `checkpoint.ignore_rank_state_mismatch`, and with
+`checkpoint.allow_data_restart` too the data would start over from its
+first sample. The supervisor refuses several node counts for such a run
+before it submits anything, with either setting; give it one. It loads
+the config and the overrides as the worker does and follows the data
+pipeline's choice of loader.
 
 A single dataset (`data.dataset_path`, or `data.hf_dataset_name` without
 streaming), a weighted `[[data.datasets]]` mixture and the dataset of a VLM

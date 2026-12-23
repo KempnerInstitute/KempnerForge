@@ -293,6 +293,15 @@ class JobConfig:
                 f"got {self.train.seq_len}. Use attention_backend='sdpa' for shorter sequences."
             )
 
+        if self.train.global_batch_size is not None and self.distributed.pp > 1:
+            raise ValueError(
+                f"train.global_batch_size = {self.train.global_batch_size} is not supported "
+                f"with pipeline parallelism (distributed.pp = {self.distributed.pp}): there "
+                "train.grad_accum_steps is the pipeline schedule's microbatch count, so it is "
+                "not derived from the global batch. Unset train.global_batch_size and set "
+                "train.grad_accum_steps, or set distributed.pp = 1."
+            )
+
         self._check_nan_rollbacks()
         self._check_model_type()
         self._check_moe_names()
