@@ -2617,8 +2617,9 @@
       "tests/unit/test_checkpoint_per_rank.py": {
         "classes": [
           "TestPerRankEnvelopeSchema(17)",
-          "TestEnvelopeValidatedBeforeSelection(9)",
+          "TestEnvelopeValidatedBeforeSelection(10)",
           "TestCudaCapturesWhereCudaIsAvailable(2)",
+          "TestTheCudaCheckWithAStandInGenerator(6)",
           "TestGatherMustCoverTheWorld(2)",
           "TestAFailedCaptureFailsEveryRank(6)",
           "TestFourRankSaveLoad(6)",
@@ -2628,7 +2629,7 @@
           "TestWeightsOnlyWarmStart(3)",
           "TestMidSaveInterruption(1)"
         ],
-        "count": 72
+        "count": 79
       },
       "tests/unit/test_observability.py": {
         "classes": [
