@@ -645,6 +645,61 @@ def _lineage_record(value: object) -> dict[str, Any] | None:
     return {"path": path, "step": step}
 
 
+def lineage_refusal(
+    ckpt_dir: Path,
+    expected: str,
+    checkpoint_dir: str,
+    metadata: _MetadataOutcome | None = None,
+) -> str | None:
+    """Why ``ckpt_dir`` does not continue the run that ``checkpoint.resume_path`` started, or None.
+
+    A run started with ``checkpoint.resume_path`` records the checkpoint it started from in
+    the ``metadata.json`` of every checkpoint it saves, as ``resumed_from`` (see
+    ``CheckpointManager.resumed_from``). Each later start of the run resumes its own newest
+    checkpoint, ``ckpt_dir`` in ``checkpoint_dir``, which must record ``expected``, the
+    checkpoint the setting names, links followed: one that records another source, or none,
+    continues another run, and one whose ``metadata.json`` cannot be read cannot show which.
+    The paths compare as recorded, so the source need not exist any more. ``metadata`` is a
+    read of ``ckpt_dir``'s ``metadata.json`` that the caller made (see ``_metadata_outcome``),
+    which this reads when it is None. A load refuses what this returns on every rank (see
+    ``CheckpointManager._check_resumed_from``), and the supervisor checks it before it counts
+    a run finished.
+
+    Returns:
+        The refusal, naming the checkpoint, both sources and what to change; None when the
+        checkpoint records ``expected``.
+    """
+    meta, error = _metadata_outcome(ckpt_dir) if metadata is None else metadata
+    setting = f"checkpoint.resume_path = {expected!r}"
+    new_run = f"To start a new run from {expected}, set checkpoint.dir to a new, empty directory."
+    if meta is None:
+        return (
+            f"Cannot check that {ckpt_dir} continues the run started from {setting}: "
+            f"{error}. Restore its {_METADATA_FILE} as the save wrote it, or unset "
+            f"checkpoint.resume_path to resume {ckpt_dir} without the check. {new_run}"
+        )
+    record = meta.get(_RESUMED_FROM_KEY)
+    lineage = _lineage_record(record)
+    if lineage is not None and lineage["path"] == expected:
+        return None
+    if record is None:
+        found = "records no source, so its run was not started from checkpoint.resume_path"
+        resume = "To resume that run, unset checkpoint.resume_path."
+    elif lineage is None:
+        found = f"records {_RESUMED_FROM_KEY} = {record!r}, which names no source"
+        resume = f"To resume {ckpt_dir} as it is, unset checkpoint.resume_path."
+    else:
+        found = f"continues a run started from {lineage['path']!r}"
+        resume = (
+            f"To resume that run, set checkpoint.resume_path = {lineage['path']!r}, or unset it."
+        )
+    return (
+        f"{setting}, but {ckpt_dir}, the checkpoint this run resumes from checkpoint.dir = "
+        f"{checkpoint_dir!r}, {found} ({_RESUMED_FROM_KEY} in its {_METADATA_FILE}). "
+        f"{resume} {new_run}"
+    )
+
+
 def _global_batch_text(record: Mapping[str, Any], sequences: int) -> str:
     """A global batch of ``sequences`` as the settings ``record`` gives it with, for an error."""
     requested = record.get("global_batch_size")
@@ -3716,51 +3771,16 @@ class CheckpointManager:
     ) -> None:
         """Refuse a checkpoint that does not continue the run started from ``expected``.
 
-        A run started with ``checkpoint.resume_path`` records the checkpoint it started from in
-        the ``metadata.json`` of every checkpoint it saves, as ``resumed_from`` (see
-        ``resumed_from``). Each later start of the run resumes its own newest checkpoint,
-        which must record ``expected``, the checkpoint the setting names: one that records
-        another source, or none, continues another run, and one whose ``metadata.json`` cannot
-        be read cannot show which. The paths compare as recorded, both with links followed.
-        ``metadata`` is what ``_broadcast_metadata`` returned on every rank, so every rank
-        raises or goes on together.
+        ``lineage_refusal`` says why, from ``metadata``, what ``_broadcast_metadata`` returned
+        on every rank, so every rank raises or goes on together.
 
         Raises:
             ValueError: The checkpoint records another source or none, or its record cannot
                 be read. The message names the checkpoint, both sources and what to change.
         """
-        meta, error = metadata
-        setting = f"checkpoint.resume_path = {expected!r}"
-        new_run = (
-            f"To start a new run from {expected}, set checkpoint.dir to a new, empty directory."
-        )
-        if meta is None:
-            raise ValueError(
-                f"Cannot check that {ckpt_dir} continues the run started from {setting}: "
-                f"{error}. Restore its {_METADATA_FILE} as the save wrote it, or unset "
-                f"checkpoint.resume_path to resume {ckpt_dir} without the check. {new_run}"
-            )
-        record = meta.get(_RESUMED_FROM_KEY)
-        lineage = _lineage_record(record)
-        if lineage is not None and lineage["path"] == expected:
-            return
-        if record is None:
-            found = "records no source, so its run was not started from checkpoint.resume_path"
-            resume = "To resume that run, unset checkpoint.resume_path."
-        elif lineage is None:
-            found = f"records {_RESUMED_FROM_KEY} = {record!r}, which names no source"
-            resume = f"To resume {ckpt_dir} as it is, unset checkpoint.resume_path."
-        else:
-            found = f"continues a run started from {lineage['path']!r}"
-            resume = (
-                f"To resume that run, set checkpoint.resume_path = {lineage['path']!r}, or "
-                "unset it."
-            )
-        raise ValueError(
-            f"{setting}, but {ckpt_dir}, the checkpoint this run resumes from checkpoint.dir = "
-            f"{self.config.dir!r}, {found} ({_RESUMED_FROM_KEY} in its {_METADATA_FILE}). "
-            f"{resume} {new_run}"
-        )
+        refusal = lineage_refusal(ckpt_dir, expected, str(self.config.dir), metadata)
+        if refusal is not None:
+            raise ValueError(refusal)
 
     def _carried_lineage(self, extra: Mapping[str, Any], ckpt_dir: Path) -> dict[str, Any] | None:
         """The lineage the train state of an exact resume records, for this run's saves to carry.

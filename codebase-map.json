@@ -1816,7 +1816,7 @@
             "_broadcast_metadata(ckpt_dir, read) -> (meta, error) (rank 0 shares the read _agreed_load_dir made, or reads metadata.json, and broadcasts the object or why it could not; the layout, scope, multipliers and group-layout checks all decide from one read per load)",
             "_check_plugins(metadata, ckpt_dir, expected) (every rank refuses another plugins list before any state is read, unless checkpoint.ignore_plugins_mismatch)",
             "_check_global_batch(metadata, ckpt_dir, expected) (every rank refuses, before any state is read, a checkpoint whose metadata.json global_batch differs from the run's global batch: global_batch_size when set, else batch_size x grad_accum_steps x the manager's data-parallel size; a checkpoint with no record is not compared, an unreadable or invalid one with a warning on rank 0; returns the recorded value it accepted, which load keeps as accepted_global_batch)",
-            "_check_resumed_from(metadata, ckpt_dir, expected) (every rank refuses, before any state is read, a checkpoint whose metadata.json records another resumed_from source than expected, none, or cannot be read, naming the checkpoint, both sources and what to change)",
+            "_check_resumed_from(metadata, ckpt_dir, expected) (every rank refuses, before any state is read, a checkpoint whose metadata.json records another resumed_from source than expected, none, or cannot be read: lineage_refusal's message, naming the checkpoint, both sources and what to change)",
             "_carried_lineage(extra, ckpt_dir) -> dict | None (the resumed_from record an exact resume's train state holds; one that names no source is dropped with a warning on rank 0)",
             "_check_vlm_freeze(metadata, ckpt_dir, expected) (every rank compares the recorded VLM freeze with the expectation, a function of the step taking the recorded step, from rank 0's read; refuses a mismatch unless checkpoint.ignore_freeze_mismatch; an absent or unreadable record, or one without a step, is not compared, with a rank-0 warning)",
             "_broadcast_train_state(path) -> dict (rank 0 reads train_state.pt and broadcasts the state or why it could not; rank 0 re-raises its error, every other rank raises a RuntimeError naming it)",
@@ -1879,7 +1879,8 @@
         "_params_the_save_left_out(fqns, saved_keys, layout) -> set[str] (named parameters with neither saved optimizer state nor a never-stepped record, compared by global expert names under expert parallelism)",
         "_restore_left_out(optim_state, template_groups, left_out, where) (empty state for them, in the saved group of their group's other parameters, every EP rank's experts included, or an empty saved group in its place; refuses a name the saved groups list; load() agrees on its outcome across ranks)",
         "_loader_kind(dataloader) -> str (a key of _LOADER_KIND_TEXT: none, no_state for a loader without load_state_dict such as a plain DataLoader, checked for a StatefulDataLoader or StreamingDataLoader, unchecked for any other)",
-        "_mixed_loaders(kinds) -> str | None (the ranks of each kind of loader, in the order of each kind's lowest rank, when the ranks' loaders differ in kind; None when they do not)"
+        "_mixed_loaders(kinds) -> str | None (the ranks of each kind of loader, in the order of each kind's lowest rank, when the ranks' loaders differ in kind; None when they do not)",
+        "lineage_refusal(ckpt_dir, expected, checkpoint_dir, metadata=None) -> str | None (why a checkpoint in checkpoint.dir does not continue the run checkpoint.resume_path = expected started: its metadata.json records another resumed_from source, none, or cannot be read; None when it records expected; the load's lineage check and the supervisor's both use it)"
       ],
       "tested_by": [
         "tests/unit/test_checkpoint.py::TestWeightDecayScopeOnResume",
@@ -2252,7 +2253,7 @@
       ]
     },
     "kempnerforge/resilience/supervisor.py": {
-      "purpose": "Supervisor for a preemptible partition: submits the training job, reads its state with sacct once per poll interval (600 s default, refuses under 60 s, FASRC's limit for a program that watches jobs), and resubmits it at the first node count after PREEMPTED, NODE_FAIL or BOOT_FAIL, or a COMPLETED within TIME_LIMIT_MARGIN_SEC (900 s) of its time limit (sacct's ElapsedRaw and TimelimitRaw, read in the same call), stepping down through the node counts while a job stays pending past the limit; reports the run finished when a job ends in any state with the newest checkpoint at train.max_steps; short of that it stops on a COMPLETED well before the limit or with a limit sacct gives no number for (a SIGUSR1 or NaN stop), on any other end state, or after max_restarts; every SLURM command goes through one runner",
+      "purpose": "Supervisor for a preemptible partition: submits the training job, reads its state with sacct once per poll interval (600 s default, refuses under 60 s, FASRC's limit for a program that watches jobs), and resubmits it at the first node count after PREEMPTED, NODE_FAIL or BOOT_FAIL, or a COMPLETED within TIME_LIMIT_MARGIN_SEC (900 s) of its time limit (sacct's ElapsedRaw and TimelimitRaw, read in the same call), stepping down through the node counts while a job stays pending past the limit; reports the run finished when a job ends in any state with the newest checkpoint at train.max_steps, and for a run started with checkpoint.resume_path only when that checkpoint records the source, as a worker's start checks it (lineage_refusal), stopping with neither a finish nor a submission otherwise; short of that it stops on a COMPLETED well before the limit or with a limit sacct gives no number for (a SIGUSR1 or NaN stop), on any other end state, or after max_restarts; every SLURM command goes through one runner",
       "classes": {
         "Supervisor": {
           "purpose": "Supervisor(script, config_path, overrides, nodes, max_restarts=10, pending_limit_sec=3600, poll_interval_sec=600, sbatch_args=(), job_id=None, slurm=None, clock, sleep); loads the config as the worker does; refuses nodes empty or not decreasing, a poll interval under 60 s, and several node counts for a run that cannot change size (data that resumes only on the saved data-parallel size, or checkpoint.ignore_rank_state_mismatch unset); a job given as job_id is watched first and never stepped down",
@@ -2260,7 +2261,7 @@
             "job_id"
           ],
           "methods": [
-            "run() -> SupervisorResult (submits nothing when the newest checkpoint already reached train.max_steps; a failed sbatch stops it, a failed sacct or scancel is tried again at the next check, a CANCELLED read after a step-down's failed scancel counts as that cancel, and no state for an hour and three checks in a row stops it)"
+            "run() -> SupervisorResult (submits nothing when the newest checkpoint already reached train.max_steps; before that decision and after each job ends, a run started with checkpoint.resume_path whose newest checkpoint does not record the source stops, not finished, submitting nothing; a failed sbatch stops it, a failed sacct or scancel is tried again at the next check, a CANCELLED read after a step-down's failed scancel counts as that cancel, and no state for an hour and three checks in a row stops it)"
           ]
         },
         "SupervisorResult": {
@@ -2287,7 +2288,9 @@
       "functions": [
         "run_slurm(argv) -> str (runs the command without this process's SLURM_* variables except SLURM_CONF, so the supervisor job's request does not reach the worker's srun; SlurmError on a start failure, a 300 s timeout or a nonzero exit)",
         "fixed_size_reason(config) -> str | None (why the data position resumes only on the data-parallel size that saved it, following build_data_pipeline: a data.hf_streaming stream; None for a single dataset, a [[data.datasets]] mixture (one global order since #802), a VLM run or no data)",
-        "newest_checkpoint_step(config) -> int | None (the step_N that resolve_resume_path picks in checkpoint.dir)"
+        "_newest_checkpoint(config) -> Path | None (the checkpoint resolve_resume_path picks in checkpoint.dir)",
+        "newest_checkpoint_step(config) -> int | None (the step_N that resolve_resume_path picks in checkpoint.dir)",
+        "lineage_refusal(config) -> str | None (why a worker's start would refuse the newest checkpoint in checkpoint.dir as another run's: with checkpoint.resume_path set, its metadata.json must record the source, links followed, as resumed_from (kempnerforge.checkpoint.manager.lineage_refusal); None when the setting is unset, the directory holds no checkpoint, or the checkpoint records the source; the recorded path is compared, not opened, so a removed source still passes)"
       ],
       "tested_by": [
         "tests/unit/test_supervisor.py"
@@ -2592,6 +2595,7 @@
           "TestStepDown(7)",
           "TestMaxRestarts(3)",
           "TestStops(20)",
+          "TestARunStartedFromResumePath(9)",
           "TestTimeLimit(9)",
           "TestPollingPolicy(8)",
           "TestFixedSize(12)",
@@ -2600,7 +2604,7 @@
           "TestSlurmCommands(11)",
           "TestSuperviseScript(6)"
         ],
-        "count": 93
+        "count": 102
       },
       "tests/unit/test_slurm_scripts.py": {
         "note": "Module-level pytest functions (no Test* classes): the srun scripts signal the job steps, singlenode.sh traps the batch signal and forwards it once, no NCCL_TIMEOUT, overrides arrive whole, each signaled script exports the lead its ranks get as KEMPNERFORGE_SHUTDOWN_LEAD_SEC, an srun script unless it is already set, so a lead set at submit time reaches the srun ranks but not singlenode.sh's, which keep torchrun's 30, and under each the default forced-exit timer fires before the launcher can kill the ranks",

@@ -16,6 +16,10 @@ named checkpoint with `checkpoint.resume_path` needs nothing more: every
 job gets the same arguments, the first starts from that checkpoint, and
 the later ones resume the run's own (see
 [Auto-resume § Starting a new run from a named checkpoint](../checkpointing/auto-resume.md#starting-a-new-run-from-a-named-checkpoint)).
+The supervisor counts the newest checkpoint in `checkpoint.dir` toward
+`train.max_steps` only when it records that source, as a worker's start
+checks it, so another run's checkpoint left there never finishes this
+one (see the details below).
 
 The supervisor does not make a job elastic: a preemption still stops every
 rank, and the run loses the steps since its last checkpoint.
@@ -113,6 +117,17 @@ A few details:
   hour, and for three checks in a row.
 - A run whose newest checkpoint already reached `train.max_steps` submits
   nothing.
+- For a run started with `checkpoint.resume_path`, the newest checkpoint
+  in `checkpoint.dir` must record that source as `resumed_from` in its
+  `metadata.json`, the check a worker's start makes, before either
+  decision on `train.max_steps`: before the first submission, and when a
+  worker ends. One that records no source or another, or whose
+  `metadata.json` cannot be read, is another run's, which a worker would
+  refuse at startup, so the supervisor stops, not finished, submits
+  nothing, and names the checkpoint, both sources and what to change. The
+  recorded path is compared, not opened, so a run whose source has since
+  been removed still finishes. An empty `checkpoint.dir` has nothing to
+  check: the first worker starts from the source.
 
 ## Changing size
 
