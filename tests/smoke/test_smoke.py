@@ -32,6 +32,7 @@ from pathlib import Path
 
 import pytest
 
+from tests import process_tree
 from tests.child_output import traceback_or_tail
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -57,7 +58,7 @@ def _run_torchrun(
     nproc: int,
     timeout: int = 180,
 ) -> subprocess.CompletedProcess:
-    """Launch via torchrun (single node)."""
+    """Launch via torchrun (single node); a timeout kills every process below it too."""
     env = os.environ.copy()
 
     if nproc > 1:
@@ -77,14 +78,7 @@ def _run_torchrun(
         env.setdefault("RANK", "0")
         env.setdefault("LOCAL_RANK", "0")
 
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=env,
-        cwd=str(PROJECT_ROOT),
-    )
+    return process_tree.run(cmd, timeout=timeout, env=env, cwd=str(PROJECT_ROOT))
 
 
 def _run_srun(
