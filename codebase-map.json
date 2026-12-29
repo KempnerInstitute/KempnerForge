@@ -3252,15 +3252,15 @@
       "tests/unit/test_resume_path.py": {
         "classes": [
           "TestTheSetting(5)",
-          "TestThePathIsCheckedAtStartup(22)",
+          "TestThePathIsCheckedAtStartup(24)",
           "TestAnUnsoundSource(1)",
           "TestTheNewRunIsTagged(1)",
           "TestTheManagerChecksTheLineage(10)",
           "TestAnExactResumeOnTwoRanks(1)",
           "TestAnExactResumeOnAnotherTopology(2)",
-          "TestTheNewRunThroughRunTraining(12)"
+          "TestTheNewRunThroughRunTraining(14)"
         ],
-        "count": 54
+        "count": 58
       },
       "tests/unit/test_batch_record.py": {
         "classes": [

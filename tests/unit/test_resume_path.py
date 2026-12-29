@@ -37,6 +37,7 @@ from kempnerforge.checkpoint.compare import compare_checkpoints
 from kempnerforge.checkpoint.state import PER_RANK_KEY, PER_RANK_VERSION
 from kempnerforge.config.checkpoint import CheckpointConfig, DynamicCheckpointWindow
 from kempnerforge.config.data import DataConfig
+from kempnerforge.config.distributed import DistributedConfig
 from kempnerforge.config.job import JobConfig
 from kempnerforge.config.loader import load_config
 from kempnerforge.config.model import ModelConfig
@@ -297,6 +298,30 @@ class TestThePathIsCheckedAtStartup:
         manager.save(3, tokens_seen=30)
         config.train.max_steps = 2
         entry.check_resume_path(config)
+
+    @pytest.mark.parametrize("pp", [1, 2])
+    def test_a_stage_source_is_checked_with_this_runs_pipeline_degree_before_the_claim(
+        self, tmp_path, pp
+    ):
+        """A source saved by pipeline stages before the degree was recorded, with pp0/ alone
+        there, is complete for a run without pipeline parallelism, and for a run of 2 stages
+        is refused before the claim, its pp1/ missing; either way nothing is created."""
+        step = tmp_path / "src" / "step_3"
+        (step / "pp0").mkdir(parents=True)
+        (step / "pp0" / ".metadata").write_bytes(b"")
+        (step / "train_state.pt").write_bytes(b"")
+        (step / "metadata.json").write_text(json.dumps({"step": 3}))
+        run_dir = tmp_path / "new"
+        config = JobConfig(
+            distributed=DistributedConfig(pp=pp),
+            checkpoint=CheckpointConfig(dir=str(run_dir), resume_path=str(step)),
+        )
+        if pp == 1:
+            entry.check_resume_path(config)
+        else:
+            with pytest.raises(ValueError, match="this run has 2 stages, and pp1/ is not there"):
+                entry.check_resume_path(config)
+        assert not run_dir.exists()
 
     def test_a_later_start_at_max_steps_resumes_the_runs_own_checkpoint(self, tmp_path, source):
         """The refusal is for the first start: once the new run has saved, it resumes its own
@@ -1023,6 +1048,40 @@ class TestTheNewRunThroughRunTraining:
         assert json.loads((tmp_path / "new" / ".owner").read_text())["released"] is True
         assert not list((tmp_path / "new").glob("step_*"))
         hook = _train(tmp_path, monkeypatch, "new", 6, resume_path=source, global_batch_size=2)
+        assert hook.steps == [3, 4, 5, 6]
+
+    def test_a_checkpoint_dir_of_incomplete_saves_defers_the_check_and_releases_the_claim(
+        self, tmp_path, monkeypatch
+    ):
+        """checkpoint.dir holds only a step_N whose save never completed. Before the claim
+        that may still be a checkpoint of the run's own, so the check defers; after it the
+        lookup finds no complete one, the source is checked and refused, and the start
+        releases its claim."""
+        run_dir = tmp_path / "new"
+        (run_dir / "step_1").mkdir(parents=True)
+        missing = tmp_path / "src" / "step_9"
+        entry.check_resume_path(
+            JobConfig(checkpoint=CheckpointConfig(dir=str(run_dir), resume_path=str(missing)))
+        )
+        with pytest.raises(ValueError, match="does not exist"):
+            _train(tmp_path, monkeypatch, "new", 6, resume_path=missing)
+        assert json.loads((run_dir / ".owner").read_text())["released"] is True
+
+    def test_a_dangling_latest_link_is_no_checkpoint_before_or_after_the_claim(
+        self, tmp_path, monkeypatch
+    ):
+        """checkpoint.dir holds only a latest link to a step that is gone. The check before
+        the claim takes it for a directory with no checkpoint, so a source that does not
+        exist is refused before any owner record is written; a complete source then starts
+        the run, which the lookup after the claim lets through, ignoring the link too."""
+        _train(tmp_path, monkeypatch, "src", 3)
+        run_dir = tmp_path / "new"
+        run_dir.mkdir()
+        (run_dir / "latest").symlink_to("step_5")
+        with pytest.raises(ValueError, match="does not exist"):
+            _train(tmp_path, monkeypatch, "new", 6, resume_path=tmp_path / "src" / "step_9")
+        assert not (run_dir / ".owner").exists()
+        hook = _train(tmp_path, monkeypatch, "new", 6, resume_path=tmp_path / "src" / "step_2")
         assert hook.steps == [3, 4, 5, 6]
 
     def test_its_checkpoint_compares_equal_to_the_uninterrupted_runs(self, tmp_path, monkeypatch):
