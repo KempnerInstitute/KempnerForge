@@ -33,7 +33,7 @@ from kempnerforge.distributed.parallel import (
     build_parallel_model,
     default_mp_policy,
 )
-from kempnerforge.distributed.setup import destroy_distributed, reseed_for_resumed_step
+from kempnerforge.distributed.setup import destroy_distributed
 from kempnerforge.distributed.tensor_parallel import apply_tensor_parallel
 from kempnerforge.distributed.utils import agree_across_ranks, get_dp_info
 from kempnerforge.metrics.logger import get_logger
@@ -714,8 +714,8 @@ def restore_checkpoint(
     ``checkpoint.ignore_rank_state_mismatch`` lets onto another topology does
     (``CheckpointManager.rng_state_dropped``), ends by seeding the generators anew from
     ``train.seed`` and the resumed step, with the pipeline stage added as at the run's start
-    (``reseed_for_resumed_step``), so the resumed run does not repeat the random draws the
-    run started with.
+    (``CheckpointManager.reseed_dropped_rng_state``, which the NaN rollback calls too), so
+    the resumed run does not repeat the random draws the run started with.
 
     A resume keeps the global batch of a checkpoint saved with ``train.global_batch_size``:
     one whose recorded global batch differs from this run's, in sequences, is refused
@@ -811,13 +811,7 @@ def restore_checkpoint(
         _mot_text_warm_start(vlm_cfg, model, ckpt_mgr.agree)
 
     _apply_effective_freeze(model, vlm_cfg, step)
-    if ckpt_mgr.rng_state_dropped:
-        reseed_for_resumed_step(config.train.seed, step, ckpt_mgr.pp_rank or 0)
-        if rank_zero:
-            logger.info(
-                f"The resume restored no saved RNG state, so the random streams are seeded "
-                f"anew from train.seed = {config.train.seed} and step {step}"
-            )
+    ckpt_mgr.reseed_dropped_rng_state(config.train.seed, step)
     return step, tokens_seen
 
 

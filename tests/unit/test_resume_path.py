@@ -803,7 +803,10 @@ class TestAnExactResumeOnAnotherTopology:
         """restore_checkpoint seeds the streams for the resumed step after a load that dropped
         the saved RNG state, with the manager's pipeline stage, and after no other load."""
         seeded: list = []
-        monkeypatch.setattr(entry, "reseed_for_resumed_step", lambda *args: seeded.append(args))
+        monkeypatch.setattr(
+            "kempnerforge.checkpoint.manager.reseed_for_resumed_step",
+            lambda *args: seeded.append(args),
+        )
         config, model, _, manager = _small_run(tmp_path / "new", source / "step_2", 1)
         assert restore_checkpoint(config, model, None, manager) == (2, 20)
         assert seeded == []

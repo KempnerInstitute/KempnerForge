@@ -3604,6 +3604,9 @@ class FakeResumeManager:
         self.load_kwargs = kw
         return self._ret
 
+    def reseed_dropped_rng_state(self, seed: int, step: int) -> bool:
+        return False
+
     def agree(self, error, what=""):
         if error is not None:
             raise error

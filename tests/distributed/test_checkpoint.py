@@ -902,9 +902,10 @@ class TestPerRankState:
         """A resume that ``checkpoint.ignore_rank_state_mismatch`` lets onto another
         data-parallel layout restores no saved RNG streams, so the generators hold what the
         run's start gave them, and the resumed run would draw what the first run drew from its
-        step 1. ``restore_checkpoint`` seeds them anew from ``train.seed`` and the resumed step:
-        each rank's CPU and CUDA streams at the first resumed step differ from the first run's
-        at step 1 and are the ones ``reseed_for_resumed_step`` gives.
+        step 1. ``restore_checkpoint`` seeds them anew from ``train.seed`` and the resumed step
+        at its end: right after the restore, each rank's CPU and CUDA streams differ from the
+        first run's at step 1 and are the ones ``reseed_for_resumed_step`` gives. Later draws,
+        such as the data loader's base seed, come from them.
 
         Both runs seed their generators as the run's start does (``_set_seed``) and build the
         same model, which draws its initial weights from the CPU generator. The checkpoint is

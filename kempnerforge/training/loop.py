@@ -1196,7 +1196,11 @@ def _roll_back(session: TrainingSession, step: int) -> tuple[int, int] | None:
     ``hf-to-dcp`` import, and any that a shutdown saved inside a run of NaN steps, points
     `latest` at it and moves the newer ones aside.
     The checkpoint is then loaded as an auto-resume loads it: model, optimizer, scheduler,
-    each rank's RNG streams and the data position. The data phase of its step and the rate a
+    each rank's RNG streams and the data position. A checkpoint of another topology, which
+    ``checkpoint.ignore_rank_state_mismatch`` lets the load take, as one the run resumed from
+    before it was resized, restores no saved RNG streams, so they are seeded anew from
+    ``train.seed`` and its step, as at the end of a resume
+    (``CheckpointManager.reseed_dropped_rng_state``). The data phase of its step and the rate a
     resume starts at follow, and the base rates are then multiplied by
     ``train.nan_rollback_lr_factor`` once for each rollback made since that checkpoint was
     saved, so the ``k``-th rollback runs at the factor to the power ``k`` times the run's
@@ -1246,6 +1250,7 @@ def _roll_back(session: TrainingSession, step: int) -> tuple[int, int] | None:
         plugins_expected=list(config.plugins),
         vlm_freeze_expected=vlm_freeze,
     )
+    ckpt_mgr.reseed_dropped_rng_state(config.train.seed, resumed)
     ckpt_mgr.apply_dataloader_state(session.data.dataloader)
     _reset_phases(session, resumed)
     _start_lr_schedule(session, resumed)
