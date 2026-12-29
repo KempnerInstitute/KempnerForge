@@ -367,7 +367,8 @@ After the loop exits:
 - `hook_runner.on_train_end(step, tokens_seen)`.
 - `tracker.close()` flushes WandB / TB.
 - `ckpt_mgr.release_dir()` marks the run's `.owner` record released, on a
-  clean finish.
+  clean finish. A start that fails before the loop, such as a resume the
+  restore refuses, releases it too, since it has saved nothing.
 - `destroy_distributed()` tears down the process group.
 - `shutdown_handler.finish()`, last, restores the signal handlers and
   cancels the forced-exit timer, so both cover the flush and the teardown.

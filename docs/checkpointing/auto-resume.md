@@ -406,12 +406,6 @@ and names the setting, the path and what to change:
 - On every start: a `resume_path` inside `checkpoint.dir`, the run's own
   directory, which auto-resume loads from and whose older checkpoints its
   retention removes, or a `checkpoint.dir` inside `resume_path`.
-  `run_training` checks these two with `check_resume_path_nesting` before
-  it claims `checkpoint.dir` (see
-  [One run per checkpoint directory](#one-run-per-checkpoint-directory)),
-  so a start they refuse writes nothing into the source's directory; a
-  run assembled from the training entry's pieces calls it before
-  `claim_dir` as well.
 - On the first start, a `resume_path` that is not a complete checkpoint
   step directory: one that does not exist; a run's `latest` link, which
   moves to each checkpoint that run saves (name the step directory it
@@ -436,6 +430,18 @@ and names the setting, the path and what to change:
 Rank 0 checks the path and broadcasts what it found, and the lineage
 check reads the `metadata.json` rank 0 broadcasts, so every rank refuses
 or goes on alike.
+
+`run_training` makes the checks that need no load with
+`check_resume_path`, before it claims `checkpoint.dir` (see
+[One run per checkpoint directory](#one-run-per-checkpoint-directory)):
+the nesting on every start, and the first start's while
+`checkpoint.dir` holds no `latest` link and no `step_N` directory. So a
+start they refuse writes nothing, neither into the source's directory
+nor a `checkpoint.dir` of its own. A run assembled from the training
+entry's pieces calls it before `claim_dir` as well. The checks only the
+restore can make, such as the lineage check or the global batch, come
+after the claim, and a start they refuse releases its claim, since it
+has saved nothing.
 
 **The source stays untouched.** The new run's saves, its `latest` link,
 its retention (`keep_last_n`), the sweep of temp files after it claims
@@ -595,14 +601,17 @@ Whether the owner is alive depends on where it ran:
   its host and in its pid namespace can check.
 
 A run that ends cleanly marks its record released, replacing it the
-same way with a released record; nothing removes `.owner`, so a removal
-NFS replays cannot remove a later run's record. An error marking it is
-logged, not raised. A run that crashes leaves its record, and the next
-run takes it over once the first has ended. A run that dies while it
-holds a `.takeover` file leaves that file, and the next run takes the
-file over the same way once that run has ended; while its run is alive,
-or cannot be checked, the next run stops with an error that names the
-file. Claims and releases in one process run one at a time. Scripts that
+same way with a released record, and so does a run whose start fails
+before its training loop begins, such as a resume the restore refuses,
+since it has saved nothing; nothing removes `.owner`, so a removal NFS
+replays cannot remove a later run's record. An error marking it is
+logged, not raised. A run that crashes once its loop has begun leaves
+its record, and the next run takes it over once the first has ended. A
+run that dies while it holds a `.takeover` file leaves that file, and
+the next run takes the file over the same way once that run has ended;
+while its run is alive, or cannot be checked, the next run stops with an
+error that names the file. Claims and releases in one process run one at
+a time. Scripts that
 only read checkpoints, such as `scripts/eval.py`, do not claim the
 directory.
 

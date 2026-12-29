@@ -1327,14 +1327,15 @@
     "kempnerforge/training/entry.py": {
       "purpose": "Training job orchestration — build phases, run the loop, tear down",
       "functions": [
-        "run_training(config, step_fn=None, hooks=None)",
+        "run_training(config, step_fn=None, hooks=None) (check_resume_path before claim_dir; releases the claim on checkpoint.dir when the run ends cleanly, and when its start raises before run_training_loop begins, having saved nothing; a run that raises in the loop keeps it)",
         "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
         "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (the first of: auto-resume of a checkpoint in checkpoint.dir, an exact resume of checkpoint.resume_path, a load_path warm start, a fresh start; an exact resume, either of the first two, passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected, and a load_path warm start passes none; a resume that leaves train.global_batch_size unset takes the accepted_global_batch, so its checkpoints record it; only an auto-resume restores the tracking run ids; with resume_path set it passes the source as resumed_from; rank 0 tags the MLflow run of a resume_path start or a warm start with its source through _tag_new_run)",
-        "check_resume_path_nesting(config) (a checkpoint.resume_path and a checkpoint.dir that lie inside one another refused on every rank, through _resume_source with nesting_only; run_training and examples/assembled_run call it before claim_dir, so a refused start writes nothing into the source; nothing when resume_path is unset)",
-        "_resume_source(config, own_checkpoint, num_stages, nesting_only=False) -> str | None (checkpoint.resume_path with links followed, None when unset; rank 0 checks it and broadcasts the outcome, so every rank raises the same ValueError for a path that cannot start the run, before any state is read)",
-        "_resume_source_refusal(config, source, own_checkpoint, num_stages, nesting_only=False) -> str | None (rank 0's refusal: a source inside checkpoint.dir or checkpoint.dir inside it, and with nesting_only nothing more; while checkpoint.dir holds no checkpoint, one that does not exist, a latest link, a run's directory, one is_complete_checkpoint rejects, or one without train_state.pt, or one whose metadata.json records a step at or past train.max_steps)",
+        "check_resume_path(config) (the checks of checkpoint.resume_path that need no load, on every rank before claim_dir, through _resume_source with before_claim: a source and a checkpoint.dir that lie inside one another, and while checkpoint.dir holds no latest link and no step_N directory every other refusal of _resume_source_refusal, so a refused start writes nothing, not even its own checkpoint.dir; nothing when resume_path is unset)",
+        "_resume_source(config, own_checkpoint, num_stages, before_claim=False) -> str | None (checkpoint.resume_path with links followed, None when unset; rank 0 checks it and broadcasts the outcome, so every rank raises the same ValueError for a path that cannot start the run, before any state is read)",
+        "_resume_source_refusal(config, source, own_checkpoint, num_stages, before_claim=False) -> str | None (rank 0's refusal: a source inside checkpoint.dir or checkpoint.dir inside it; with before_claim, while checkpoint.dir holds a latest link or a step_N directory (_holds_a_checkpoint), nothing more; while checkpoint.dir holds no checkpoint, one that does not exist, a latest link, a run's directory, one is_complete_checkpoint rejects, or one without train_state.pt, or one whose metadata.json records a step at or past train.max_steps)",
         "_step_dir_in(run_dir) -> Path | None (the step directory latest names in a run's directory, else its newest step_N; None for a directory that holds neither)",
+        "_holds_a_checkpoint(run_dir) -> bool (a directory with a latest link or a step_N directory, complete or not)",
         "_tag_new_run(config, extra, source, setting) (rank 0, for a new run started from checkpoint source: setting 'load_path', a warm start, or 'resume_path'; logs the saved tracking runs it does not continue and, with MLflow on, adds kempnerforge.warm_start.* or kempnerforge.resumed_from.* tags naming the checkpoint and the MLflow run that saved it to metrics.mlflow_tags, a configured tag winning)",
         "_trainable_for_the_run(model, config) (trainable_for_the_run for a VLM with a freeze schedule, else a context that changes nothing)",
         "_apply_effective_freeze(model, vlm_cfg, step) (vlm.freeze and every FreezeStage up to step, at a fresh start and on a resume)",
@@ -1835,7 +1836,7 @@
             "apply_dataloader_state(dataloader) (whenever a position is pending, the ranks first share what their loaders can do with it, in _position_refusals' gather, before any rank takes or drops it: loaders that differ across ranks are refused on every rank, keeping the position pending, or after a warm start or with checkpoint.allow_data_restart start the data on every rank; a loader without load_state_dict, such as a plain DataLoader, starts the data at its first sample with a warning, and a carried position into it, or into another loader that does not check positions, is refused on every rank naming checkpoint.allow_data_restart; then every rank checks the position and the ranks share their verdicts before any rank applies it; a position some rank cannot place raises DataPositionError on every rank on a resume, a carried position included, naming checkpoint.allow_data_restart, and starts the data fresh on every rank, with a warning, on a warm start or on a carried position with checkpoint.allow_data_restart; once every rank goes on to apply it, the ranks agree that each load_state_dict succeeded, so one that fails on a single rank raises on every rank)",
             "_position_refusals(dataloader, kind, state, *, refusal_raises) -> (refusals, kinds, world) (each rank's loader kind and, for a loader that checks positions, its check_state verdict, gathered on every rank on the gloo group whenever a position is pending; a check that fails another way raises on every rank; if the gather itself fails, a rank whose check failed, or refused where refusal_raises (a resume, not a warm start or a carried position), still raises that error, with that failure in a note; after a warm start or on a carried position, a rank whose check refused logs why as a warning in its own log (every_rank), then raises that failure)",
             "claim_dir() (rank 0 claims <dir>/.owner through claim_checkpoint_dir, then removes the temp files of saves killed mid-write (_remove_stale_temp_files); every rank agrees on the outcome)",
-            "release_dir() (marks the <dir>/.owner record this rank's claim_dir wrote released, at a clean exit)",
+            "release_dir() (marks the <dir>/.owner record this rank's claim_dir wrote released, at a clean exit and after a start that failed before the training loop)",
             "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts every param group on its schedule and warns when a restored rate differs, and with a scheduler that does not set its rates as LambdaLR does keeps a restored optimizer's rate)",
             "restored_extra (property: the extra keys the last load restored)",
             "resumed_step (property: the step of the train state the last load restored on an exact resume, None before a load and after any other, the load that starts a run from checkpoint.resume_path included, since that checkpoint is another run's; every load first drops it; run_training_loop does not save step 0 again when it is 0)",
@@ -3245,15 +3246,15 @@
       "tests/unit/test_resume_path.py": {
         "classes": [
           "TestTheSetting(5)",
-          "TestThePathIsCheckedAtStartup(13)",
+          "TestThePathIsCheckedAtStartup(22)",
           "TestAnUnsoundSource(1)",
           "TestTheNewRunIsTagged(1)",
           "TestTheManagerChecksTheLineage(10)",
           "TestAnExactResumeOnTwoRanks(1)",
           "TestAnExactResumeOnAnotherTopology(1)",
-          "TestTheNewRunThroughRunTraining(8)"
+          "TestTheNewRunThroughRunTraining(12)"
         ],
-        "count": 40
+        "count": 53
       },
       "tests/unit/test_batch_record.py": {
         "classes": [

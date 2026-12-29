@@ -106,11 +106,13 @@ code; the names after it are the core pieces it orders.
    and the optimizer has to hold those.
 7. **The checkpoint manager after the model and the optimizer, and `claim_dir`
    before the restore and any save** (`resume`; `build_checkpoint_manager`,
-   `check_resume_path_nesting`, `CheckpointManager.claim_dir`). The manager
-   holds both, and saves and loads their state; the claim keeps two live runs
-   out of one `checkpoint.dir`. Before the claim, a `checkpoint.resume_path` and
-   a `checkpoint.dir` that lie inside one another are refused, so a refused
-   start writes nothing into the run it would start from.
+   `check_resume_path`, `CheckpointManager.claim_dir`). The manager holds
+   both, and saves and loads their state; the claim keeps two live runs out of
+   one `checkpoint.dir`. Before the claim, a `checkpoint.resume_path` that
+   cannot start the run is refused, as far as the paths tell without a load,
+   so a refused start writes nothing: not into the run it would start from,
+   and not a `checkpoint.dir` of its own. A restore that raises after the
+   claim releases it, since the run has saved nothing.
 8. **The restore after the model, the optimizer and the scheduler** (`resume`;
    `restore_checkpoint`). It restores their state and the RNGs', refuses a
    checkpoint that does not fit the built model before reading any of its
@@ -155,9 +157,10 @@ code; the names after it are the core pieces it orders.
     backends are rank-local. Releasing `checkpoint.dir`, destroying the process
     group and retiring the shutdown handler run only once the loop has
     returned: destroying the process group while an exception unwinds would
-    meet ranks still inside a collective. A run that raised leaves its claim,
-    which the next run takes over once it has ended, and its handler armed, so
-    the forced-exit timer still bounds its exit.
+    meet ranks still inside a collective. A run that raised in its loop leaves
+    its claim, which the next run takes over once it has ended, and its handler
+    armed, so the forced-exit timer still bounds its exit. One that raised
+    before its loop began has saved nothing, so its claim is released.
 
 ## What it leaves out
 

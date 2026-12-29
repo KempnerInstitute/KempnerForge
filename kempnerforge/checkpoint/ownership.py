@@ -1,9 +1,10 @@
 """One training run per checkpoint directory.
 
 Before a training run resumes or saves, rank 0 records the run in ``<checkpoint.dir>/.owner``,
-and it marks the record released when the run ends cleanly. Two live runs in one directory
-would overwrite each other's checkpoints, prune them and resume from them, so a run is
-refused a directory that another run still owns.
+and it marks the record released when the run ends cleanly, or when its start fails before it
+trains, having saved nothing. Two live runs in one directory would overwrite each other's
+checkpoints, prune them and resume from them, so a run is refused a directory that another
+run still owns.
 """
 
 from __future__ import annotations

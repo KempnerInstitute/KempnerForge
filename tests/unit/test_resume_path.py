@@ -261,6 +261,42 @@ class TestThePathIsCheckedAtStartup:
         assert reads == []
         assert not optimizer.state
 
+    @pytest.mark.parametrize("case", sorted(REFUSALS))
+    def test_check_resume_path_refuses_it_before_the_claim_and_creates_nothing(
+        self, tmp_path, source, case
+    ):
+        """The check run_training makes before it claims checkpoint.dir refuses each path with
+        the same message, and creates no checkpoint.dir."""
+        make, reason, remedy = REFUSALS[case]
+        named, run_dir = make(tmp_path, source)
+        paths = {"source": source, "resolved": source.resolve()}
+        existed = run_dir.exists()
+        config = JobConfig(checkpoint=CheckpointConfig(dir=str(run_dir), resume_path=str(named)))
+        with pytest.raises(ValueError) as refused:
+            entry.check_resume_path(config)
+        message = str(refused.value)
+        assert reason.format(**paths) in message, message
+        assert remedy.format(**paths) in message, message
+        assert run_dir.exists() == existed
+
+    def test_check_resume_path_leaves_a_run_with_a_checkpoint_to_the_restore(
+        self, tmp_path, source
+    ):
+        """A source at max_steps is refused before the claim while checkpoint.dir holds no
+        checkpoint, also once a refused start left the directory; once the run has saved, it
+        resumes its own checkpoint, which only the lookup after the claim finds, so the check
+        before the claim lets the start through."""
+        config, model, _, manager = _small_run(tmp_path / "new", source / "step_2", 1)
+        config.train.max_steps = 2
+        (tmp_path / "new").mkdir()
+        with pytest.raises(ValueError, match="holds step 2, and train.max_steps = 2"):
+            entry.check_resume_path(config)
+        config.train.max_steps = 3
+        assert restore_checkpoint(config, model, None, manager) == (2, 20)
+        manager.save(3, tokens_seen=30)
+        config.train.max_steps = 2
+        entry.check_resume_path(config)
+
     def test_a_later_start_at_max_steps_resumes_the_runs_own_checkpoint(self, tmp_path, source):
         """The refusal is for the first start: once the new run has saved, it resumes its own
         checkpoint as any run does, whatever the source's step."""
@@ -299,11 +335,11 @@ class TestThePathIsCheckedAtStartup:
         )
         error = f"PermissionError: [Errno 13] Permission denied: '{NAMED}'"
         with pytest.raises(PermissionError, match="Permission denied"):
-            entry.check_resume_path_nesting(config)
+            entry.check_resume_path(config)
         assert sent == [{"source": None, "refusal": None, "error": error}]
         rank = 1
         with pytest.raises(RuntimeError) as raised:
-            entry.check_resume_path_nesting(config)
+            entry.check_resume_path(config)
         assert str(raised.value) == f"Rank 0 could not check checkpoint.resume_path: {error}"
 
 
@@ -779,6 +815,7 @@ def _train(
     keep_last_n: int = 0,
     new_run_id: str = "RUN",
     window: DynamicCheckpointWindow | None = None,
+    global_batch_size: int | None = None,
 ) -> _Run:
     """``run_training`` on one CPU process in ``tmp_path/run``, saving every step, and, inside
     ``window``, the steps it saves."""
@@ -790,6 +827,7 @@ def _train(
             max_steps=max_steps,
             compile_model=False,
             compute_precision="fp32",
+            global_batch_size=global_batch_size,
         ),
         data=DataConfig(dataset_path=str(_tokens(tmp_path)), num_workers=0, pin_memory=False),
         checkpoint=CheckpointConfig(
@@ -926,6 +964,36 @@ class TestTheNewRunThroughRunTraining:
         with pytest.raises(ValueError, match="inside"):
             _train(tmp_path, monkeypatch, run, 6, resume_path=tmp_path / "src" / "step_2")
         assert _snapshot(tmp_path / "src") == before
+
+    @pytest.mark.parametrize("case", ["missing", "latest-link", "at-max-steps"])
+    def test_a_first_start_refused_before_the_claim_creates_no_checkpoint_dir(
+        self, tmp_path, monkeypatch, case
+    ):
+        """A path that cannot start the run is refused before the claim, so the refused start
+        leaves no checkpoint.dir and no owner record behind."""
+        _train(tmp_path, monkeypatch, "src", 3)
+        named = {
+            "missing": tmp_path / "src" / "step_9",
+            "latest-link": tmp_path / "src" / "latest",
+            "at-max-steps": tmp_path / "src" / "step_2",
+        }[case]
+        max_steps = 2 if case == "at-max-steps" else 6
+        with pytest.raises(ValueError, match="checkpoint.resume_path"):
+            _train(tmp_path, monkeypatch, "new", max_steps, resume_path=named)
+        assert not (tmp_path / "new").exists()
+
+    def test_a_start_the_load_refuses_releases_its_claim(self, tmp_path, monkeypatch):
+        """Another global batch is refused in the load, after the claim. The start saved
+        nothing, so it marks its owner record released, and a start with the source's global
+        batch then trains in the same checkpoint.dir."""
+        _train(tmp_path, monkeypatch, "src", 3, global_batch_size=2)
+        source = tmp_path / "src" / "step_2"
+        with pytest.raises(ValueError, match="was saved with a global batch of 2 sequences"):
+            _train(tmp_path, monkeypatch, "new", 6, resume_path=source, global_batch_size=4)
+        assert json.loads((tmp_path / "new" / ".owner").read_text())["released"] is True
+        assert not list((tmp_path / "new").glob("step_*"))
+        hook = _train(tmp_path, monkeypatch, "new", 6, resume_path=source, global_batch_size=2)
+        assert hook.steps == [3, 4, 5, 6]
 
     def test_its_checkpoint_compares_equal_to_the_uninterrupted_runs(self, tmp_path, monkeypatch):
         """A new run from step 2 saves at step 4 what a run that trained steps 1 to 4 saves. Its

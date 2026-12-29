@@ -374,29 +374,40 @@ def _step_dir_in(run_dir: Path) -> Path | None:
     return max(steps, key=lambda d: int(d.name.removeprefix("step_")), default=None)
 
 
+def _holds_a_checkpoint(run_dir: Path) -> bool:
+    """Whether ``run_dir`` is a directory with a ``latest`` link or a ``step_N`` directory, as a
+    run's checkpoint directory is once it has saved, whether or not the save completed."""
+    return run_dir.is_dir() and _step_dir_in(run_dir) is not None
+
+
 def _resume_source_refusal(
     config: JobConfig,
     source: Path,
     own_checkpoint: Path | None,
     num_stages: int | None,
-    nesting_only: bool = False,
+    before_claim: bool = False,
 ) -> str | None:
     """Why ``checkpoint.resume_path``, ``source`` with links followed, cannot start this run.
 
     None when it can. Run on rank 0 alone, before any state is read. The source and
     ``checkpoint.dir`` must not lie inside one another: retention and the ``latest`` link of
     this run act on ``checkpoint.dir`` alone, which then holds nothing of the source, and a
-    checkpoint already in ``checkpoint.dir`` is this run's own, which auto-resume loads. With
-    ``nesting_only`` that is all it checks, as ``check_resume_path_nesting`` does before the run
-    claims ``checkpoint.dir``. When ``checkpoint.dir`` holds a checkpoint (``own_checkpoint``)
-    the run resumes that one, and the load checks that it records ``source`` (see
-    ``CheckpointManager.load``'s ``resumed_from``). Otherwise ``source`` must be a complete
-    save, by the rule of ``is_complete_checkpoint``, with the ``train_state.pt`` an exact
-    resume restores, named by its own step directory: not by a run's ``latest`` link, which
-    moves to each new checkpoint of that run, nor by the run's directory. Its step, as its
-    ``metadata.json`` records it, must be below ``train.max_steps``: a run that starts at or
-    past it trains no step and saves no checkpoint. A step the file does not record is not
-    compared.
+    checkpoint already in ``checkpoint.dir`` is this run's own, which auto-resume loads. When
+    ``checkpoint.dir`` holds a checkpoint (``own_checkpoint``) the run resumes that one, and the
+    load checks that it records ``source`` (see ``CheckpointManager.load``'s
+    ``resumed_from``). Otherwise ``source`` must be a complete save, by the rule of
+    ``is_complete_checkpoint``, with the ``train_state.pt`` an exact resume restores, named by
+    its own step directory: not by a run's ``latest`` link, which moves to each new checkpoint
+    of that run, nor by the run's directory. Its step, as its ``metadata.json`` records it, must
+    be below ``train.max_steps``: a run that starts at or past it trains no step and saves no
+    checkpoint. A step the file does not record is not compared.
+
+    ``before_claim`` is for ``check_resume_path``, before the run claims ``checkpoint.dir`` and
+    looks up the checkpoint it resumes. It makes the checks past the nesting only while
+    ``checkpoint.dir`` holds no ``latest`` link and no ``step_N`` directory
+    (``_holds_a_checkpoint``), as on the run's first start; once it holds one, which of them
+    the run resumes, if any, is for that lookup to tell, and ``restore_checkpoint`` checks the
+    source after the claim.
     """
     ckpt = config.checkpoint
     named = str(ckpt.resume_path)
@@ -415,7 +426,7 @@ def _resume_source_refusal(
             f"checkpoints into the one it starts from. Set checkpoint.dir to a new, empty "
             f"directory outside {source}."
         )
-    if own_checkpoint is not None or nesting_only:
+    if own_checkpoint is not None or (before_claim and _holds_a_checkpoint(run_dir)):
         return None
     if not source.exists():
         return (
@@ -462,12 +473,12 @@ def _resume_source(
     config: JobConfig,
     own_checkpoint: Path | None,
     num_stages: int | None,
-    nesting_only: bool = False,
+    before_claim: bool = False,
 ) -> str | None:
     """The checkpoint ``checkpoint.resume_path`` names, links followed, as rank 0 checked it.
 
     None when the setting is unset. Only rank 0 looks at the filesystem (see
-    ``_resume_source_refusal``, which ``nesting_only`` is passed to) and broadcasts what it
+    ``_resume_source_refusal``, which ``before_claim`` is passed to) and broadcasts what it
     found, so every rank goes on with the same path or raises the same error, before any state
     is read.
 
@@ -485,7 +496,7 @@ def _resume_source(
         try:
             source = Path(str(config.checkpoint.resume_path)).resolve()
             refusal = _resume_source_refusal(
-                config, source, own_checkpoint, num_stages, nesting_only
+                config, source, own_checkpoint, num_stages, before_claim
             )
             outcome = [{"source": str(source), "refusal": refusal, "error": None}]
         except Exception as e:
@@ -502,24 +513,30 @@ def _resume_source(
     return outcome[0]["source"]
 
 
-def check_resume_path_nesting(config: JobConfig) -> None:
-    """Refuse, on every rank, a ``checkpoint.resume_path`` and a ``checkpoint.dir`` that lie
-    inside one another.
+def check_resume_path(config: JobConfig) -> None:
+    """Refuse, on every rank, a ``checkpoint.resume_path`` that cannot start this run, as far
+    as the paths tell before the run claims ``checkpoint.dir``.
 
     Call it before ``CheckpointManager.claim_dir``, which creates ``checkpoint.dir``, writes its
     owner record and removes the temp files of killed saves there, so a start this refuses
-    writes nothing into the run it would start from. ``restore_checkpoint`` makes the same
-    check, with the others on the path. Rank 0 looks at the paths, links followed, and
-    broadcasts what it found (see ``_resume_source``), so every rank raises the same error.
-    Does nothing when ``checkpoint.resume_path`` is unset.
+    writes nothing: not into the run it would start from, and not a ``checkpoint.dir`` of its
+    own. A source and a ``checkpoint.dir`` that lie inside one another are refused on every
+    start. While ``checkpoint.dir`` holds no ``latest`` link and no ``step_N`` directory, as on
+    the run's first start, so are a source that does not exist, a run's ``latest`` link or its
+    directory, an incomplete save, one without ``train_state.pt``, and one at or past
+    ``train.max_steps`` (see ``_resume_source_refusal``). ``restore_checkpoint`` makes every
+    check again after the claim, with the ones only the load can make. Rank 0 looks at the
+    paths, links followed, and broadcasts what it found (see ``_resume_source``), so every rank
+    raises the same error. Does nothing when ``checkpoint.resume_path`` is unset.
 
     Raises:
-        ValueError: On every rank, when either lies inside the other, naming both and what
-            to change.
-        Exception: On rank 0, what resolving the paths raised; every other rank raises
+        ValueError: On every rank, the refusal of a path that cannot start this run, naming the
+            setting, the path and what to change.
+        Exception: On rank 0, what checking the paths raised; every other rank raises
             ``RuntimeError`` naming it.
     """
-    _resume_source(config, None, None, nesting_only=True)
+    num_stages = config.distributed.pp if config.distributed.pp > 1 else None
+    _resume_source(config, None, num_stages, before_claim=True)
 
 
 def _unused_load_path_message(config: JobConfig, resume_path: Path) -> str:
@@ -673,12 +690,13 @@ def restore_checkpoint(
     topology the per-rank state was saved on (unless ``checkpoint.ignore_rank_state_mismatch``),
     the global batch, and the model, optimizer, scheduler and train state. Rank 0 first checks
     the path (see ``_resume_source_refusal``), and every rank refuses one that cannot start the
-    run before any state is read; ``run_training`` refuses a source and a ``checkpoint.dir``
-    that lie inside one another earlier, before it claims ``checkpoint.dir``
-    (``check_resume_path_nesting``). The new run's checkpoints record the source and its step as
-    ``resumed_from`` (``CheckpointManager.resumed_from``), and while ``resume_path`` stays set,
-    each later start refuses a checkpoint in ``checkpoint.dir`` that records another source or
-    none (see ``CheckpointManager.load``'s ``resumed_from``). Nothing writes to the source.
+    run before any state is read; ``run_training`` makes the checks that need no load earlier,
+    before it claims ``checkpoint.dir`` (``check_resume_path``), and releases the claim when a
+    check here or in the load refuses the start. The new run's checkpoints record the source
+    and its step as ``resumed_from`` (``CheckpointManager.resumed_from``), and while
+    ``resume_path`` stays set, each later start refuses a checkpoint in ``checkpoint.dir`` that
+    records another source or none (see ``CheckpointManager.load``'s ``resumed_from``).
+    Nothing writes to the source.
 
     Only an auto-resume restores the metrics run ids. A ``resume_path`` start and a
     ``load_path`` warm start are new runs: each enabled tracking backend opens a run of its own
@@ -809,10 +827,17 @@ def run_training(
     run on every rank, the others with an error naming it. A custom
     ``step_fn`` must run its forward and loss under ``session.autocast()``, which
     casts fp32 master weights to the compute dtype when no FSDP2 wrap does (one
-    GPU, a pp-only mesh). A ``checkpoint.resume_path`` and a ``checkpoint.dir``
-    that lie inside one another are refused on every rank before the run claims
-    ``checkpoint.dir`` (``check_resume_path_nesting``), so a refused start writes
-    nothing into the run it would start from.
+    GPU, a pp-only mesh). A ``checkpoint.resume_path`` that cannot start the run
+    is refused on every rank before the run claims ``checkpoint.dir``, as far as
+    the paths tell without a load (``check_resume_path``), so such a start writes
+    nothing.
+
+    The run owns ``checkpoint.dir`` from the claim on and releases it when it
+    ends cleanly (``CheckpointManager.release_dir``). A start that raises before
+    the training loop begins, as on a refusal only the restore can make, such as
+    another global batch, releases it as well, since it has saved nothing; a run
+    that raises once its loop has begun keeps it, and the next run takes it over
+    once this one has ended.
 
     The shutdown handler stays registered, and its forced-exit timer armed,
     until the process group is destroyed, so a second signal cannot cut the
@@ -831,6 +856,7 @@ def run_training(
         timeout_sec=timeout_sec, sigterm_timeout_sec=sigterm_timeout_sec
     )
     finished = False
+    looping = False
     try:
         shutdown_handler.register()
         nan_detector = NaNDetector(
@@ -856,7 +882,7 @@ def run_training(
         scheduler = build_scheduler(optimizer, config.scheduler, max_steps=config.train.max_steps)
 
         ckpt_mgr = build_checkpoint_manager(config, runtime, model, optimizer, pipeline)
-        check_resume_path_nesting(config)
+        check_resume_path(config)
         ckpt_mgr.claim_dir()
         step, tokens_seen = restore_checkpoint(config, model, scheduler, ckpt_mgr)
 
@@ -901,6 +927,7 @@ def run_training(
             nan_rollbacks=ckpt_mgr.restored_extra.get("nan_rollbacks", 0),
         )
 
+        looping = True
         run_training_loop(session, step=step, tokens_seen=tokens_seen)
         finished = True
     finally:
@@ -914,3 +941,5 @@ def run_training(
             finally:
                 destroy_distributed()
                 shutdown_handler.finish()
+        elif ckpt_mgr is not None and not looping:
+            ckpt_mgr.release_dir()

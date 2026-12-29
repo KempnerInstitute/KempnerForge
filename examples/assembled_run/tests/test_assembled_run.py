@@ -322,6 +322,40 @@ def test_a_resume_path_nested_with_checkpoint_dir_is_refused_before_the_claim(
     assert (source / ".owner").read_bytes() == owner
 
 
+def test_a_resume_path_that_does_not_exist_is_refused_before_the_claim(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """The refused start creates no ``checkpoint.dir``."""
+    run_dir = tmp_path / "run"
+    missing = tmp_path / "source" / "step_9"
+    with pytest.raises(ValueError, match="does not exist"):
+        _train(example, monkeypatch, tokens, run_dir, args=[f"--checkpoint.resume_path={missing}"])
+    assert not run_dir.exists()
+
+
+def test_a_start_the_restore_refuses_releases_its_claim(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """Another global batch is refused in the load, after the claim. The start saved nothing,
+    so ``resume`` marks its owner record released."""
+    source = tmp_path / "source"
+    _train(
+        example, monkeypatch, tokens, source, stop_at=STOP_AT, args=["--train.global_batch_size=4"]
+    )
+    step = source / f"step_{STOP_AT}"
+    run_dir = tmp_path / "run"
+    with pytest.raises(ValueError, match="was saved with a global batch of 4 sequences"):
+        _train(
+            example,
+            monkeypatch,
+            tokens,
+            run_dir,
+            args=[f"--checkpoint.resume_path={step}", "--train.global_batch_size=8"],
+        )
+    assert json.loads((run_dir / ".owner").read_text())["released"] is True
+    assert not list(run_dir.glob("step_*"))
+
+
 @dataclass
 class Startup:
     """The rank agreements on the data build and the data positions applied, in order.

@@ -1833,7 +1833,8 @@ class TestRunTraining:
         self, monkeypatch
     ):
         """A run owns checkpoint.dir from before it resumes until it ends cleanly; a run that
-        raises keeps the claim, which a later run takes over once this one has ended (#353)."""
+        raises in its loop keeps the claim, which a later run takes over once this one has
+        ended (#353)."""
         import kempnerforge.training.entry as entry
         from kempnerforge.training.entry import run_training
         from kempnerforge.training.loop import StepResult
@@ -1857,6 +1858,43 @@ class TestRunTraining:
             step_fn=lambda _s, _i: StepResult(loss=1.0, grad_norm=0.5),
         )
         assert events == ["claim", "restore", "release", "destroy"]
+
+    @pytest.mark.parametrize("where", ["restore", "data_position"])
+    def test_a_start_that_fails_before_the_loop_releases_the_claim(self, monkeypatch, where):
+        """The restore refuses the checkpoint, or the loader its data position, before the loop
+        begins: the run has saved nothing, so no save of it can still be writing to
+        checkpoint.dir, and it releases the claim. The process group and the shutdown handler
+        are left as on any failure."""
+        import kempnerforge.training.entry as entry
+        from kempnerforge.data.dataloader import DataPositionError
+        from kempnerforge.training.entry import run_training
+        from kempnerforge.training.loop import StepResult
+
+        ckpt = _stub_entry(monkeypatch, TinyTextModel())
+        handler = FakeShutdownHandler()
+        monkeypatch.setattr(entry, "ShutdownHandler", lambda **_kw: handler)
+        events = ckpt.ownership
+        monkeypatch.setattr(entry, "destroy_distributed", lambda: events.append("destroy"))
+
+        def restore(*_a, **_k):
+            events.append("restore")
+            if where == "restore":
+                raise ValueError("the checkpoint was saved with another global batch")
+            return 0, 0
+
+        def apply_dataloader_state(_loader) -> None:
+            raise DataPositionError("the saved data position cannot be resumed")
+
+        monkeypatch.setattr(entry, "restore_checkpoint", restore)
+        if where == "data_position":
+            monkeypatch.setattr(ckpt, "apply_dataloader_state", apply_dataloader_state)
+        with pytest.raises(ValueError, match="another global batch|cannot be resumed"):
+            run_training(
+                make_config(max_steps=2),
+                step_fn=lambda _s, _i: StepResult(loss=1.0, grad_norm=0.5),
+            )
+        assert events == ["claim", "restore", "release"]
+        assert not handler.finished
 
     def test_the_teardown_runs_when_releasing_the_checkpoint_dir_fails(self, monkeypatch):
         """The process group is destroyed and the handler retired even so (#353)."""
