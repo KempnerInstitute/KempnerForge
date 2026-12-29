@@ -132,13 +132,29 @@ topology nor the global batch.
 
 The data order does not depend on the RNG streams, so after a change of
 GPU count the run reads the same sequences, in the same steps, as it
-would have without the move, to the end of that epoch; only the split of
-each step's sequences across ranks and micro-steps changes. How many
-samples the end of an epoch leaves unread depends on the data-parallel
-size and `batch_size` (see
-[Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)),
-so a run that goes on into the next epoch can read other sequences in
-each step from there on. See
+would have without the move, up to the last step that ends inside the
+epoch; only the split of each step's sequences across ranks and
+micro-steps changes. An epoch ends at a micro-batch, not at an optimizer
+step: the samples too few for one more batch on every rank are left
+unread, so how many there are depends on the data-parallel size and
+`batch_size` (see
+[Stateful dataloader § Resuming on another data-parallel size](../data/stateful-dataloader.md#resuming-on-another-data-parallel-size)).
+When the move changes that number, the step that runs into the next
+epoch takes another mix of the two epochs' samples than it would have
+without the move, and every later step trains other samples, since the
+next epoch's order starts at another point of a step. When the move
+leaves that number as it was, the steps match on into the next epoch.
+
+For example, with an epoch of 1,010 samples, 64 sequences per step and
+`batch_size = 8`, 4 GPUs (`grad_accum_steps = 2`) leave 18 samples of
+epoch 0 unread and 2 GPUs (`grad_accum_steps = 4`) leave 2. A run moved
+from 4 to 2 GPUs after step 10 trains the same samples as a run that
+stays on 4 GPUs through step 15. Its step 16 then takes 48 samples of
+epoch 0 and 16 of epoch 1, against 32 and 32, and each later step
+differs from the 4-GPU run's in 16 of its 64 samples. With an epoch of
+1,000 samples both leave 8 unread, and every step matches.
+
+See
 [Resharding § Scaling a run to a different world size](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)
 for the full rules, including checkpoints saved by older versions.
 
