@@ -3593,6 +3593,8 @@ class FakeResumeManager:
         self.load_kwargs: dict = {}
         self.peeked: list = []
         self.accepted_global_batch: int | None = None
+        self.rng_state_dropped = False
+        self.pp_rank: int | None = None
 
     def peek_saved_step(self, path=None):
         self.peeked.append(path)

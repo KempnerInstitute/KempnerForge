@@ -1220,6 +1220,7 @@ class TestFourRankSaveLoad:
             assert (step, tokens) == (7, 448)
             assert mgr._pending_dataloader_state == {"cursor": 100 + r, "prefetch_depth": 1 + r}
             assert _draw() == expected[r], f"rank {r} did not restore its own RNG streams"
+            assert not mgr.rng_state_dropped
 
     def test_rng_only_entries_restore_rng_and_no_loader_state(self, tmp_path, monkeypatch):
         """Without a stateful loader every entry is rng-only: each rank restores its
@@ -1387,6 +1388,7 @@ class TestLegacyAndTopology:
             assert mgr._pending_dataloader_state == {"epoch": 2, "batches_yielded": 50}
             assert mgr._pending_dataloader_carried
             assert _draw() == fresh, f"rank {r} restored rank 0's RNG under the flag"
+            assert mgr.rng_state_dropped
             assert "The checkpoint holds no per-rank state" in caplog.text
             assert "resumes it as if they did" in caplog.text
             assert "Kept: rank 0's data position" in caplog.text
@@ -1521,6 +1523,27 @@ class TestLegacyAndTopology:
         assert mgr._pending_dataloader_state == {"cursor": 100, "prefetch_depth": 1}
         assert mgr._pending_dataloader_carried
         assert _draw() == untouched, "RNG must stay untouched on a changed topology"
+        assert mgr.rng_state_dropped
+
+    def test_a_later_load_that_restores_the_rng_state_says_it_dropped_none(
+        self, tmp_path, monkeypatch
+    ):
+        """Each load starts the report again: after a load on a changed topology dropped the
+        saved RNG state, a load on the saved topology restores this rank's streams and
+        reports none dropped, so restore_checkpoint does not seed them again."""
+        payloads, expected = _mk_payloads(seed_base=1000, cursor_base=100)
+        _save_four_rank_ckpt(tmp_path, monkeypatch, payloads, step=7)
+        mgr = _mock_mgr(tmp_path, monkeypatch, ignore_rank_state_mismatch=True)
+        assert not mgr.rng_state_dropped
+        mgr._rank = 1
+        mgr._world_size = 2
+        mgr.load(path=str(Path(tmp_path) / "step_7"), exact_resume=True)
+        assert mgr.rng_state_dropped
+        mgr._world_size = WORLD
+        _seed_all(555)
+        mgr.load(path=str(Path(tmp_path) / "step_7"), exact_resume=True)
+        assert not mgr.rng_state_dropped
+        assert _draw() == expected[1]
 
     def test_the_kept_position_warning_does_not_ask_for_the_flag(
         self, tmp_path, monkeypatch, caplog
@@ -1573,6 +1596,7 @@ class TestLegacyAndTopology:
         assert mgr._pending_dataloader_state is None
         assert not mgr._pending_dataloader_carried
         assert _draw() == untouched, "RNG must stay untouched on a changed topology"
+        assert mgr.rng_state_dropped
         assert "world_size=2. The checkpoint holds no data position. Dropped:" in caplog.text
 
     @pytest.mark.parametrize(("defect", "reason"), _UNSOUND, ids=[d for d, _ in _UNSOUND])

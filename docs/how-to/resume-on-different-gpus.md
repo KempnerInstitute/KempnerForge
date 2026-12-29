@@ -128,7 +128,7 @@ topology nor the global batch.
 | `step`, `tokens_seen` | continue | continue |
 | Model, optimizer, scheduler | continue | continue, resharded by DCP onto the new topology |
 | Data position | each rank continues its own | continues at the next unread sample of the epoch's global order for a map-style dataset; a streamed dataset (`data.hf_streaming`) cannot continue, so the resume stops, unless `checkpoint.allow_data_restart = true` restarts its data, with a warning |
-| RNG streams | each rank restores its own | restart from the run's seeds |
+| RNG streams | each rank restores its own | seeded anew from `train.seed` and the resumed step, so they do not repeat the streams the run started with |
 
 The data order does not depend on the RNG streams, so after a change of
 GPU count the run reads the same sequences, in the same steps, as it

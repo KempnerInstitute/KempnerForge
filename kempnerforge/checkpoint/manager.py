@@ -24,11 +24,13 @@ is not: a rank's RNG streams, and a loader cursor kept per rank, are valid
 only on the world size and data-parallel layout that saved them, so an exact
 resume under a changed topology raises on every rank. Setting
 ``checkpoint.ignore_rank_state_mismatch`` resumes it anyway: step, model,
-optimizer and scheduler resume onto the new topology and the random streams
-restart fresh, while the saved data position carries over where every rank's
-loader can place it on the new layout. Where one cannot, every rank refuses
-the resume, unless ``checkpoint.allow_data_restart`` lets every rank start
-the data at its first sample. That position is the one the saved rank 0
+optimizer and scheduler resume onto the new topology, no rank restores saved
+RNG state (``rng_state_dropped``), so the training entry seeds the random
+streams anew from ``train.seed`` and the resumed step, and the saved data
+position carries over where every rank's loader can place it on the new
+layout. Where one cannot, every rank refuses the resume, unless
+``checkpoint.allow_data_restart`` lets every rank start the data at its first
+sample. That position is the one the saved rank 0
 reached, which a ``StatefulDataLoader`` counts across all data-parallel ranks,
 or for a stream on the saved data-parallel size the one each data-parallel
 rank saved for its own part. The flag covers that change alone: an envelope
@@ -1880,6 +1882,7 @@ class CheckpointManager:
         self._accepted_global_batch: int | None = None
         self._resumed_from: dict[str, Any] | None = None
         self._loaded_checkpoint: Path | None = None
+        self._rng_state_dropped = False
         self._pending_finalize: tuple[int, Path] | None = None
         self._inflight_dir: Path | None = None
         self._tracking_source: TrackingSource | None = None
@@ -2749,19 +2752,22 @@ class CheckpointManager:
         which ``apply_dataloader_state`` resumes on every rank where the loaders
         can place it on this layout. Where one cannot, every rank refuses the
         resume, unless ``checkpoint.allow_data_restart`` lets every rank start
-        the data at its first sample. No RNG state is restored, so the random
-        streams restart from this run's seeds. Whether a position is kept depends
-        only on the broadcast envelope and the configured layout, so every rank
-        keeps it or none does.
+        the data at its first sample. No RNG state is restored, which
+        ``rng_state_dropped`` reports, so ``restore_checkpoint`` seeds the random
+        streams anew from ``train.seed`` and the resumed step. Whether a position is
+        kept depends only on the broadcast envelope and the configured layout, so
+        every rank keeps it or none does.
         """
+        self._rng_state_dropped = True
         reason = error.mismatch
         position = saved_data_position(envelope, self._dp_info)
         if position is None:
             logger.warning(
                 f"Resuming on a changed topology because checkpoint.ignore_rank_state_mismatch="
                 f"true: {reason}. The checkpoint holds no data position. Dropped: every "
-                f"rank's saved RNG state, so the random streams restart from this run's "
-                f"seeds. Model, optimizer, scheduler and step resume."
+                f"rank's saved RNG state, so the random streams are seeded anew from "
+                f"train.seed and the resumed step (restore_checkpoint). Model, optimizer, "
+                f"scheduler and step resume."
             )
             return view, False
         view["dataloader"] = position
@@ -2770,8 +2776,9 @@ class CheckpointManager:
             f"true: {reason}. Kept: the saved data position, which every rank resumes from "
             f"where the loaders can place it on this layout, a stream on the saved "
             f"data-parallel size from the position its own data-parallel rank saved. Dropped: "
-            f"every rank's saved RNG state, so the random streams restart from this run's "
-            f"seeds. Model, optimizer, scheduler and step resume."
+            f"every rank's saved RNG state, so the random streams are seeded anew from "
+            f"train.seed and the resumed step (restore_checkpoint). Model, optimizer, "
+            f"scheduler and step resume."
         )
         return view, True
 
@@ -2786,9 +2793,12 @@ class CheckpointManager:
         position, which ``apply_dataloader_state`` resumes on every rank where
         the loader can place it on this layout and refuses where it cannot,
         unless ``checkpoint.allow_data_restart`` restarts the data, and drops
-        rank 0's RNG state, so the random streams restart from this run's
-        seeds. Reads only the broadcast train state, so every rank resumes alike.
+        rank 0's RNG state, which ``rng_state_dropped`` reports, so
+        ``restore_checkpoint`` seeds the random streams anew from ``train.seed`` and
+        the resumed step. Reads only the broadcast train state, so every rank resumes
+        alike.
         """
+        self._rng_state_dropped = True
         view = {k: v for k, v in train_state.items() if k != "rng"}
         carried = "dataloader" in view
         kept = (
@@ -2801,7 +2811,8 @@ class CheckpointManager:
             f"The checkpoint holds no per-rank state, so whether the world size or "
             f"data-parallel layout changed is unknown, and checkpoint."
             f"ignore_rank_state_mismatch=true resumes it as if they did. {kept}Dropped: "
-            f"rank 0's saved RNG state, so the random streams restart from this run's seeds."
+            f"rank 0's saved RNG state, so the random streams are seeded anew from train.seed "
+            f"and the resumed step (restore_checkpoint)."
         )
         return view, carried
 
@@ -3107,9 +3118,11 @@ class CheckpointManager:
                 ``checkpoint.ignore_rank_state_mismatch`` is set: a changed
                 topology, or a checkpoint with no per-rank state, then keeps
                 the saved data position where the loader can place it and
-                restarts the random streams. Where no loader can place it, the
-                resume stops, unless ``checkpoint.allow_data_restart`` starts the
-                data at its first sample (see ``apply_dataloader_state``). An
+                restores no RNG state (``rng_state_dropped``), so
+                ``restore_checkpoint`` seeds the random streams anew. Where no
+                loader can place it, the resume stops, unless
+                ``checkpoint.allow_data_restart`` starts the data at its first
+                sample (see ``apply_dataloader_state``). An
                 envelope that is malformed, incomplete or of a newer schema
                 version is refused with the flag or without. Every
                 rank must pass the same value. Such a load that restores a train
@@ -3235,6 +3248,7 @@ class CheckpointManager:
         self._accepted_global_batch = None
         self._resumed_from = None
         self._loaded_checkpoint = None
+        self._rng_state_dropped = False
         self._pending_dataloader_state = None
         self._pending_dataloader_warm_start = False
         self._pending_dataloader_carried = False
@@ -4045,6 +4059,25 @@ class CheckpointManager:
         broadcasts. ``run_training_loop`` does not save step 0 again when it is 0.
         """
         return self._resumed_step
+
+    @property
+    def rng_state_dropped(self) -> bool:
+        """Whether the last ``load()`` restored no saved RNG state on an exact resume.
+
+        True after one that ``checkpoint.ignore_rank_state_mismatch`` let onto a changed
+        topology (``_resume_past_mismatch``), or past a checkpoint with no per-rank state
+        (``_resume_without_rank_state``): the generators then hold whatever this process left
+        in them, and ``restore_checkpoint`` seeds them anew from ``train.seed`` and the
+        resumed step (``reseed_for_resumed_step``). False before a load and after any other.
+        Every rank reads the same value, since every rank decides from the broadcast train
+        state.
+        """
+        return self._rng_state_dropped
+
+    @property
+    def pp_rank(self) -> int | None:
+        """This rank's pipeline stage, None without pipeline parallelism."""
+        return self._pp_rank
 
     @property
     def has_pending_dataloader_state(self) -> bool:

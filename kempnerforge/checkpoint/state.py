@@ -63,7 +63,7 @@ _MISMATCH_HINT = (
     "optimizer, scheduler and step continue, the saved data position carries "
     "over where the loader can place it on this layout (otherwise the resume "
     "stops, unless checkpoint.allow_data_restart=true restarts the data), and "
-    "the random streams restart fresh"
+    "the random streams are seeded anew from train.seed and the resumed step"
 )
 
 _GROUP_MODULES_KEY = "scheduler_group_modules"

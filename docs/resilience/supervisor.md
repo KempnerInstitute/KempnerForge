@@ -137,12 +137,12 @@ a checkpoint saved on another world size unless the config sets
 [Resharding § Scaling a run to a different world size](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)).
 The supervisor refuses several node counts without it, before it submits
 anything. With it, a resume on another size keeps the step, the model,
-optimizer and scheduler state and the data position, and restarts the
-random streams from the run's seeds; a resume on the size that saved the
-checkpoint is exact, as before. A data position that cannot carry over to
-the new size, such as one in a checkpoint saved before the loader
-recorded its batch size, stops the worker at startup instead, naming the
-reason, unless the config also sets
+optimizer and scheduler state and the data position, and seeds the
+random streams anew from the run's seed and the resumed step; a resume on
+the size that saved the checkpoint is exact, as before. A data position
+that cannot carry over to the new size, such as one in a checkpoint saved
+before the loader recorded its batch size, stops the worker at startup
+instead, naming the reason, unless the config also sets
 `checkpoint.allow_data_restart = true`, which starts the data again at
 its first sample; a worker that stops so stops the supervisor.
 

@@ -436,8 +436,8 @@ class Supervisor:
                 f"Several node counts ({nodes}) need checkpoint.ignore_rank_state_mismatch = "
                 f"true: a job on another number of nodes resumes on another world size, which "
                 f"auto-resume refuses without it. With it, such a resume keeps the step, model, "
-                f"optimizer, scheduler and data position, and restarts the random streams from "
-                f"the run's seeds."
+                f"optimizer, scheduler and data position, and seeds the random streams anew from "
+                f"the run's seed and the resumed step."
             )
         self.script = script
         self.nodes = nodes

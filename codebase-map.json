@@ -1330,7 +1330,7 @@
         "run_training(config, step_fn=None, hooks=None) (check_resume_path before claim_dir; releases the claim on checkpoint.dir when the run ends cleanly, and when its start raises before run_training_loop begins, having saved nothing; a run that raises in the loop keeps it)",
         "build_model(config, runtime, loss_fn) -> tuple[Module, PipelineBundle | None] (under PP the stage is compiled in place, so the schedule still holds the FSDP2 module)",
         "build_checkpoint_manager(config, runtime, model, optimizer, pipeline) -> CheckpointManager",
-        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (the first of: auto-resume of a checkpoint in checkpoint.dir, an exact resume of checkpoint.resume_path, a load_path warm start, a fresh start; an exact resume, either of the first two, passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected, and a load_path warm start passes none; a resume that leaves train.global_batch_size unset takes the accepted_global_batch, so its checkpoints record it; only an auto-resume restores the tracking run ids; with resume_path set it passes the source as resumed_from; rank 0 tags the MLflow run of a resume_path start or a warm start with its source through _tag_new_run)",
+        "restore_checkpoint(config, model, scheduler, ckpt_mgr) -> tuple[int, int] (the first of: auto-resume of a checkpoint in checkpoint.dir, an exact resume of checkpoint.resume_path, a load_path warm start, a fresh start; an exact resume, either of the first two, passes the run's global_batch_size, batch_size and grad_accum_steps as global_batch_expected, and a load_path warm start passes none; a resume that leaves train.global_batch_size unset takes the accepted_global_batch, so its checkpoints record it; only an auto-resume restores the tracking run ids; with resume_path set it passes the source as resumed_from; rank 0 tags the MLflow run of a resume_path start or a warm start with its source through _tag_new_run; after a load that dropped the saved RNG state (rng_state_dropped) it ends by seeding the generators anew from train.seed and the resumed step through reseed_for_resumed_step, with the manager's pp_rank)",
         "check_resume_path(config) (the checks of checkpoint.resume_path that need no load, on every rank before claim_dir, through _resume_source with before_claim: a source and a checkpoint.dir that lie inside one another, and while checkpoint.dir holds no latest link and no step_N directory every other refusal of _resume_source_refusal, so a refused start writes nothing, not even its own checkpoint.dir; nothing when resume_path is unset)",
         "_resume_source(config, own_checkpoint, num_stages, before_claim=False) -> str | None (checkpoint.resume_path with links followed, None when unset; rank 0 checks it and broadcasts the outcome, so every rank raises the same ValueError for a path that cannot start the run, before any state is read)",
         "_resume_source_refusal(config, source, own_checkpoint, num_stages, before_claim=False) -> str | None (rank 0's refusal: a source inside checkpoint.dir or checkpoint.dir inside it; with before_claim, while checkpoint.dir holds a latest link or a step_N directory (_holds_a_checkpoint), nothing more; while checkpoint.dir holds no checkpoint, one that does not exist, a latest link, a run's directory, one is_complete_checkpoint rejects, or one without train_state.pt, or one whose metadata.json records a step at or past train.max_steps)",
@@ -1596,6 +1596,8 @@
         "_detect_ib_interface() -> str | None",
         "_set_nccl_env()",
         "_set_seed(seed, pp_rank)",
+        "_resumed_seed(seed, step) -> int (the first 4 bytes of the SHA-256 of seed and step, shifted right by one: fixed across processes and below 2**31, so a pipeline stage added stays below NumPy's 2**32 bound)",
+        "reseed_for_resumed_step(seed, step, pp_rank=0) (_set_seed(_resumed_seed(seed, step), pp_rank): seeds the four generators for a resume that restored no saved RNG state, so it does not repeat the streams the run started with)",
         "_timeout_options(timeout) -> ProcessGroupNCCL.Options"
       ],
       "tested_by": [
@@ -1813,8 +1815,8 @@
             "loaded_checkpoint (property: the directory the last load restored state from, rank 0's resolution after an exact resume's fallback, the same on every rank; None before a load and after one that found no checkpoint or raised; the batch record's resume line names it)",
             "_per_rank_view(train_state, ckpt_dir) -> (view, carried) (on an exact resume, this rank's own envelope entry over the single-copy keys; a changed topology refuses unless ignore_rank_state_mismatch, a malformed, incomplete or newer-version envelope, a torch_cuda capture any rank's CUDA generator refuses included, refuses on every rank flag or not, before the topology is compared, naming ckpt_dir and the load_path warm start, and a checkpoint with no envelope restores rank 0's copy unless that flag is set)",
             "_gather_rank_checks(envelope) -> (layout | None, cuda_problems) (one gather on the gloo group of every rank's (dp_rank, dp_size) and its cuda_rng_problem verdict on the envelope's torch_cuda captures, which select_rank_state reads alike on every rank)",
-            "_resume_past_mismatch(view, envelope, error) -> (view, carried) (with ignore_rank_state_mismatch, on a RankStateMismatchError, which only a sound envelope raises: keeps the saved data position, rank 0's or for a stream on the saved data-parallel size its own data-parallel rank's; never restores RNG)",
-            "_resume_without_rank_state(train_state) -> (view, carried) (with ignore_rank_state_mismatch, a checkpoint with no per-rank state resumes as if the topology changed: rank 0's data position kept, its RNG dropped)",
+            "_resume_past_mismatch(view, envelope, error) -> (view, carried) (with ignore_rank_state_mismatch, on a RankStateMismatchError, which only a sound envelope raises: keeps the saved data position, rank 0's or for a stream on the saved data-parallel size its own data-parallel rank's; never restores RNG, and sets rng_state_dropped)",
+            "_resume_without_rank_state(train_state) -> (view, carried) (with ignore_rank_state_mismatch, a checkpoint with no per-rank state resumes as if the topology changed: rank 0's data position kept, its RNG dropped, and rng_state_dropped set)",
             "_read_saved_keys(dcp_dir) -> (keys, restored_on_any_rank) (this rank's DCP keys; with a scope or multipliers an all-reduce on the gloo group tells every rank whether any rank's index holds optimizer state)",
             "_optimizer_saved_on_any_rank(error, holds) -> bool (that all-reduce: a rank whose read failed re-raises its error, the others raise naming it; if the all-reduce itself fails, a rank whose read failed still raises its error, with that failure in a note)",
             "_agreed_dcp_keys(dcp_dir) -> dict (this rank's DCP keys, read under one all-reduce on the gloo group, so a rank whose read fails raises on every rank; the derived-buffer read of a load without optimizer state)",
@@ -1840,6 +1842,8 @@
             "restored_optimizer (property: whether the last load restored this rank's optimizer state; the loop starts every param group on its schedule and warns when a restored rate differs, and with a scheduler that does not set its rates as LambdaLR does keeps a restored optimizer's rate)",
             "restored_extra (property: the extra keys the last load restored)",
             "resumed_step (property: the step of the train state the last load restored on an exact resume, None before a load and after any other, the load that starts a run from checkpoint.resume_path included, since that checkpoint is another run's; every load first drops it; run_training_loop does not save step 0 again when it is 0)",
+            "rng_state_dropped (property: whether the last load restored no saved RNG state on an exact resume, as _resume_past_mismatch and _resume_without_rank_state do; every load first clears it; restore_checkpoint then seeds the generators through reseed_for_resumed_step)",
+            "pp_rank (property: this rank's pipeline stage, None without pipeline parallelism)",
             "has_pending_dataloader_state (property: whether the last load kept a data position that apply_dataloader_state has not taken, since each load first drops one an earlier load kept; run_training_loop raises while it is and the session has a loader)",
             "_resolve_load_path(path)",
             "_agreed_load_dir(path, fall_back) -> (Path | None, SavedLayout | None, rank 0's metadata read | None) (every load: rank 0 resolves the checkpoint, on an exact resume that reads shards takes the newest complete step_N beside it when that one is not complete, reads its metadata.json once for the whole load and its saved layout, and broadcasts the directory and the layout or its error)",
@@ -2624,13 +2628,13 @@
           "TestGatherMustCoverTheWorld(2)",
           "TestAFailedCaptureFailsEveryRank(6)",
           "TestFourRankSaveLoad(6)",
-          "TestLegacyAndTopology(12)",
+          "TestLegacyAndTopology(13)",
           "TestDataParallelLayout(12)",
           "TestLoadsThatAreNotAResume(2)",
           "TestWeightsOnlyWarmStart(3)",
           "TestMidSaveInterruption(1)"
         ],
-        "count": 79
+        "count": 80
       },
       "tests/unit/test_observability.py": {
         "classes": [
@@ -3188,8 +3192,8 @@
         "count": 4
       },
       "tests/unit/test_distributed_seed.py": {
-        "note": "Module-level pytest functions: _set_seed seeds python/numpy/torch.cpu/torch.cuda; varies with pp_rank; consistent across dp ranks through init_distributed, with no rank argument; a single process seeded as stage 0, also in a child that sees no GPU with set_device not stubbed; several processes without CUDA refused before any setup; covers checkpoint surface",
-        "count": 7
+        "note": "Module-level pytest functions: _set_seed seeds python/numpy/torch.cpu/torch.cuda; varies with pp_rank; _resumed_seed fixed by seed and step (pinned values), below 2**31, distinct across steps; reseed_for_resumed_step seeds the four generators as _set_seed does from the resumed seed with the stage added, not as the start does; consistent across dp ranks through init_distributed, with no rank argument; a single process seeded as stage 0, also in a child that sees no GPU with set_device not stubbed; several processes without CUDA refused before any setup; covers checkpoint surface",
+        "count": 9
       },
       "tests/unit/test_data_position.py": {
         "note": "Module-level pytest functions (no Test* classes): the data position across data-parallel and batch size changes, the in-step clamp, mixture and legacy refusals, seed and dataset-length warnings, load_path warm starts through restore_checkpoint and load(dataloader=...), gloo CheckpointManager resume on another world size; a load that restores no position (weights only, a step without train_state.pt, a train state without one) after one that kept a position leaves none pending, and a loader applied after it starts at its first sample; a resume through run_training_loop and a real CheckpointManager: without apply_dataloader_state it raises before its hooks and its first step, with it the data continues, and a run without a loader starts with the position pending; gloo CheckpointManager auto-resume (exact_resume) saved on 4 ranks: on 2 ranks with ignore_rank_state_mismatch at the exact global position with fresh RNG, refused on every rank without it, a mixture continuing its global order at the exact position, and the saved layout restoring each rank's own state; check_state's verdicts; a gather of the checks that fails: on 2 gloo ranks with rank 0 late past the group timeout, rank 1's failed or refused check raised as its own error with the gather's failure in a note, and in one process after a resume, a warm start and a carried position (ignore_rank_state_mismatch on a changed world size) without and with allow_data_restart: a failed check kept after each, a refusal kept on the resume and the carried position without allow_data_restart, and after the other two a refusal logged as a warning that the rank-0 log filter passes on rank 1, then the gather's failure raised; gloo auto-resume with ignore_rank_state_mismatch of a 4-rank checkpoint whose envelope lacks a rank, holds a non-dict loader state or claims a newer version, on the 4 ranks that saved it and on 2: every rank refuses together with one message naming the checkpoint, the defect and the load_path warm start, before any rank loads a position or restores RNG; and of a position saved on 1 rank that cannot carry over to 2 (saved before the batch size was recorded, a mixture's per-rank order, a stream's in a map-style run): every rank refuses together naming allow_data_restart, and with it every rank starts the data at its first sample with a warning; gloo auto-resume of a 2-rank and a 4-rank checkpoint whose rank 1 saved a Python RNG state of None: refused on every rank together as malformed per-rank state, on the ranks that saved it and on another world size with ignore_rank_state_mismatch, before any rank loads a position or restores RNG; and on 2 gloo ranks, a restore of rank 1's loader position, by a StatefulDataLoader or by a loader that takes it without checking it, or of its RNG streams, that fails after every check has passed raises on every rank, rank 1's own error and on rank 0 one naming rank 1; a position carried onto a changed topology into a plain DataLoader, which has no load_state_dict: refused naming allow_data_restart with the position kept pending, and with it the data starts at its first sample with a warning; on the saved topology and after a warm start the plain DataLoader starts the data with a warning; and on 2 gloo ranks a StatefulDataLoader on rank 0 and a plain DataLoader or no loader on rank 1 refuse the position together, with one message naming each rank's loader, rather than rank 0 waiting alone in the check of the position, also when rank 0 hands load its loader and rank 1 none: an auto-resume refuses on both with the position kept pending, and a warm start starts the data on both with a warning; and a loader that takes a position without checking it and refuses it as it takes it: after a warm start the data starts at its first sample with a warning, and a resume stops",
@@ -3251,10 +3255,10 @@
           "TestTheNewRunIsTagged(1)",
           "TestTheManagerChecksTheLineage(10)",
           "TestAnExactResumeOnTwoRanks(1)",
-          "TestAnExactResumeOnAnotherTopology(1)",
+          "TestAnExactResumeOnAnotherTopology(2)",
           "TestTheNewRunThroughRunTraining(12)"
         ],
-        "count": 53
+        "count": 54
       },
       "tests/unit/test_batch_record.py": {
         "classes": [

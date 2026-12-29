@@ -164,8 +164,9 @@ A changed world size or data-parallel layout raises
 `RankStateMismatchError`, the one refusal that
 `checkpoint.ignore_rank_state_mismatch = true` lets a resume go past.
 Model, optimizer, scheduler and step still resume, no rank restores
-saved RNG state, so the random streams restart fresh, and a warning
-names what was kept and what was dropped. Every rank keeps the data
+saved RNG state, so the training entry seeds the random streams anew
+from `train.seed` and the resumed step (`restore_checkpoint`), and a
+warning names what was kept and what was dropped. Every rank keeps the data
 position the saved rank 0 reached, `per_rank["ranks"][0]["dataloader"]`.
 With a `DistributedSampler` that position counts the samples all
 data-parallel ranks consumed, so it means the same on every rank. A
@@ -200,7 +201,8 @@ Compatibility:
   changed, so with `checkpoint.ignore_rank_state_mismatch = true` an
   auto-resume treats it as changed: rank 0's data position carries over
   where the loader can place it, and is refused where it cannot unless
-  `checkpoint.allow_data_restart = true`, and the RNG streams restart.
+  `checkpoint.allow_data_restart = true`, and the RNG streams are seeded
+  anew from `train.seed` and the resumed step.
 - **New checkpoint, old reader**: the single-copy keys (rank 0's)
   are still written beside the envelope, so pre-envelope readers
   keep loading. Their documented limitation is unchanged: they

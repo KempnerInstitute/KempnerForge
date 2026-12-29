@@ -274,7 +274,7 @@ the mismatch, what was kept and what was dropped:
 | `step`, `tokens_seen` | continue |
 | Model, optimizer, scheduler | continue, resharded by DCP onto the new topology |
 | Dataloader position | continues where it carries over (below), from the saved rank 0's position, or for a stream on the saved data-parallel size from each data-parallel rank's own; otherwise every rank refuses the resume, unless `checkpoint.allow_data_restart` restarts the data from the first sample on every rank, with a warning |
-| RNG streams | restart from the run's seeds |
+| RNG streams | seeded anew from `train.seed` and the resumed step, so they do not repeat the streams the run started with |
 
 The flag covers a changed topology of sound per-rank state, nothing
 else. Per-rank state that is malformed, such as an RNG capture that its
@@ -352,7 +352,8 @@ flag every rank applies rank 0's data position and RNG streams, and a
 position that cannot carry over stops the resume with a
 `DataPositionError`; with the flag the resume goes on as if the topology
 changed, even on the topology that saved it, with rank 0's data
-position by the rules above and fresh RNG streams.
+position by the rules above and RNG streams seeded anew from
+`train.seed` and the resumed step.
 
 Resharding model and optimizer state never needs the flag; it is
 untouched by the per-rank state. Nor do the loads that are not an
@@ -381,9 +382,11 @@ calls `dcp.load`, and DCP reshards the 16-way sharded state into
 and scheduler intact, and the data continues from the same sample:
 the saved position counts the samples of the epoch's order that the
 16 ranks consumed, and each of the 64 ranks resumes at its first
-sample past that count. The RNG streams restart from the run's seeds,
-since each of the 16 ranks saved streams of its own. A weighted
-mixture continues the same way, in its epoch's global order. With a
+sample past that count. Each of the 16 ranks saved RNG streams of its
+own, which no rank of 64 can continue, so the streams are seeded anew
+from `train.seed` and step 5000, and do not repeat the ones the run
+started with at step 0. A weighted mixture continues the same way, in
+its epoch's global order. With a
 streamed dataset, a checkpoint saved before the loader recorded its
 batch size, or a mixture checkpoint saved before mixtures used one
 global order, the resume stops, naming the reason, unless

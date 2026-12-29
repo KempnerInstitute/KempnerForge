@@ -283,7 +283,8 @@ auto-resume onto a different topology anyway, set
 `checkpoint.ignore_rank_state_mismatch`: the data position then carries
 over where the loader can place it on the new layout, the resume stops
 where it cannot unless `checkpoint.allow_data_restart` restarts the
-data, and the RNG streams restart. See
+data, and the RNG streams are seeded anew from `train.seed` and the
+resumed step. See
 [Scaling a run to a different world size](resharding.md#scaling-a-run-to-a-different-world-size).
 
 A run that sets `train.global_batch_size` records it in each checkpoint's

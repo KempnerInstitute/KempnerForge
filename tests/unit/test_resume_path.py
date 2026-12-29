@@ -43,6 +43,7 @@ from kempnerforge.config.model import ModelConfig
 from kempnerforge.config.optimizer import OptimizerConfig
 from kempnerforge.config.training import TrainConfig
 from kempnerforge.distributed.parallel import build_parallel_model
+from kempnerforge.distributed.setup import _set_seed, reseed_for_resumed_step
 from kempnerforge.training.data_pipeline import PhaseState, build_data_pipeline
 from kempnerforge.training.entry import build_checkpoint_manager, restore_checkpoint
 from kempnerforge.training.hooks import HookRunner, StepContext, TrainingHook
@@ -748,6 +749,7 @@ def _resize(rank: int, world: int, port: int, root: str) -> None:
             )
             before = _weights(model)
             record = _restored(config, model, manager)
+            record |= {"draws": _draws(), "seed": config.train.seed}
             after = _weights(model)
             record["untouched"] = all(torch.equal(after[k], v) for k, v in before.items())
             record |= {"weights": after, "lineage": manager.resumed_from}
@@ -760,7 +762,9 @@ class TestAnExactResumeOnAnotherTopology:
     def test_four_ranks_need_the_flag_and_the_global_batch_the_source_saved(self, tmp_path):
         """A source saved on 2 ranks starts a run on 4 only with
         ``checkpoint.ignore_rank_state_mismatch``, as an auto-resume does, with its 8 sequences
-        a step derived as 1 micro-step; 16 sequences are refused before any weight changes."""
+        a step derived as 1 micro-step; 16 sequences are refused before any weight changes. No
+        rank of 4 restores RNG streams the 2 saved, so every rank's are seeded anew from
+        train.seed and step 3, not as the run started."""
         _tokens(tmp_path)
         spawn(_resize, 4, str(tmp_path))
 
@@ -775,16 +779,39 @@ class TestAnExactResumeOnAnotherTopology:
             assert "set checkpoint.ignore_rank_state_mismatch=true" in outcome["refused"]
         saved = torch.load(tmp_path / "saved.pt", weights_only=False)
         lineage = {"path": str((tmp_path / "src" / "step_3").resolve()), "step": 3}
-        for outcome in outcomes("grown"):
+        grown = outcomes("grown")
+        reseed_for_resumed_step(grown[0]["seed"], 3)
+        reseeded = _draws()
+        _set_seed(grown[0]["seed"])
+        started = _draws()
+        for outcome in grown:
             assert outcome["returned"] == (3, TOKENS)
             assert outcome["grad_accum_steps"] == 1
             assert outcome["lineage"] == lineage
             for name, weight in saved.items():
                 assert torch.equal(outcome["weights"][name], weight), name
+            assert _same_draws(outcome["draws"], reseeded)
+            assert not _same_draws(outcome["draws"], started)
         for outcome in outcomes("changed"):
             assert outcome["untouched"]
             assert "was saved with a global batch of 8 sequences" in outcome["refused"]
             assert "but this run's is 16 sequences" in outcome["refused"]
+
+    def test_the_streams_are_seeded_anew_on_this_pipeline_stage_after_a_dropped_state(
+        self, tmp_path, source, monkeypatch
+    ):
+        """restore_checkpoint seeds the streams for the resumed step after a load that dropped
+        the saved RNG state, with the manager's pipeline stage, and after no other load."""
+        seeded: list = []
+        monkeypatch.setattr(entry, "reseed_for_resumed_step", lambda *args: seeded.append(args))
+        config, model, _, manager = _small_run(tmp_path / "new", source / "step_2", 1)
+        assert restore_checkpoint(config, model, None, manager) == (2, 20)
+        assert seeded == []
+        monkeypatch.setattr(type(manager), "rng_state_dropped", property(lambda _self: True))
+        monkeypatch.setattr(type(manager), "pp_rank", property(lambda _self: 1))
+        config, model, _, manager = _small_run(tmp_path / "other", source / "step_2", 1)
+        assert restore_checkpoint(config, model, None, manager) == (2, 20)
+        assert seeded == [(config.train.seed, 2, 1)]
 
 
 class _Run(TrainingHook):
