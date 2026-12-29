@@ -1376,6 +1376,19 @@ class _FailingLoad(_Recording):
         raise RuntimeError("rank 1 could not reopen its data files")
 
 
+class _TakesAnyPosition:
+    """A loader that takes a saved position without checking it first, as a custom
+    ``data_fn``'s may; with ``fails`` its ``load_state_dict`` fails, as on data files moved
+    away."""
+
+    def __init__(self, fails: bool) -> None:
+        self.fails = fails
+
+    def load_state_dict(self, state: dict) -> None:
+        if self.fails:
+            raise RuntimeError("rank 1 could not reopen its data files")
+
+
 def _fail_to_set_rng(state: dict) -> None:
     raise RuntimeError("rank 1 could not set its RNG streams")
 
@@ -1384,9 +1397,11 @@ def _resume_failing_on_rank_1(
     rank: int, world: int, port: int, root: str, out: str, where: str
 ) -> None:
     """One rank of a gloo job that auto-resumes the single-dataset checkpoint on the ranks that
-    saved it, while rank 1's restore of its loader's position (``where`` is ``loader``) or of
-    its RNG streams (``rng``) fails, after every check has passed. Every rank catches what the
-    load raised, and rank 0 writes each rank's error, None where the load returned."""
+    saved it, while rank 1's restore of its loader's position (``where`` is ``loader`` for a
+    ``StatefulDataLoader``, ``unchecked_loader`` for a loader that takes a position without
+    checking it, on every rank) or of its RNG streams (``rng``) fails, after every check has
+    passed. Every rank catches what the load raised, and rank 0 writes each rank's error, None
+    where the load returned."""
     import kempnerforge.checkpoint.state as state_module
 
     with gloo_group(rank, world, port, timeout=timedelta(seconds=60)):
@@ -1394,6 +1409,8 @@ def _resume_failing_on_rank_1(
         loader = _kind_loader("single", world, rank)
         if rank == 1 and where == "loader":
             loader = _loader(_Indices(4_096), world, rank, 4, cls=_FailingLoad)
+        if where == "unchecked_loader":
+            loader = _TakesAnyPosition(fails=rank == 1)
         if rank == 1 and where == "rng":
             state_module.set_rng_state = _fail_to_set_rng
         error = None
@@ -1411,9 +1428,14 @@ def _resume_failing_on_rank_1(
     ("where", "what", "own"),
     [
         ("loader", "Restoring the data position", "rank 1 could not reopen its data files"),
+        (
+            "unchecked_loader",
+            "Restoring the data position",
+            "rank 1 could not reopen its data files",
+        ),
         ("rng", "Restoring the train state", "rank 1 could not set its RNG streams"),
     ],
-    ids=["loader", "rng"],
+    ids=["loader", "unchecked_loader", "rng"],
 )
 def test_a_restore_that_fails_on_one_rank_raises_on_every_rank(
     two_rank_checkpoints, tmp_path, where, what, own
@@ -1422,7 +1444,9 @@ def test_a_restore_that_fails_on_one_rank_raises_on_every_rank(
 
     The ranks agree on the restore: rank 1 raises its own error, and rank 0 raises one that
     names rank 1, rather than going on to its next collective, where it would wait for rank
-    1 until the process group's timeout.
+    1 until the process group's timeout. A loader that takes a position without checking it
+    first, as a custom ``data_fn``'s may, is restored on a path of its own, which agrees the
+    same way.
     """
     root, _ = two_rank_checkpoints
     out = str(tmp_path / "errors.json")
