@@ -809,7 +809,7 @@ class TestPerRankState:
         """Same world size, another data-parallel layout: every rank does the same.
 
         An exact resume refuses on all ranks. With the override every rank
-        resumes, restarts its RNG streams and keeps the saved rank 0's data
+        resumes, restores no RNG streams and keeps the saved rank 0's data
         position, which goes only to a loader that checks it fits the new
         layout: this cursor loader may hold one rank's own cursor, so with the
         override alone every rank refuses the position, and with
@@ -894,6 +894,71 @@ class TestPerRankState:
         assert step == 5
         assert plain_loader.restored == {"cursor": 100}, f"rank {rank} did not get rank 0's cursor"
         assert self._draw() == saved_draws[0], f"rank {rank} did not restore rank 0's RNG"
+        dist.barrier()
+
+    def test_a_flag_resume_on_another_layout_does_not_repeat_the_runs_first_streams(
+        self, distributed_env, shared_tmp_dir
+    ):
+        """A resume that ``checkpoint.ignore_rank_state_mismatch`` lets onto another
+        data-parallel layout restores no saved RNG streams, so the generators hold what the
+        run's start gave them, and the resumed run would draw what the first run drew from its
+        step 1. ``restore_checkpoint`` seeds them anew from ``train.seed`` and the resumed step:
+        each rank's CPU and CUDA streams at the first resumed step differ from the first run's
+        at step 1 and are the ones ``reseed_for_resumed_step`` gives.
+
+        Both runs seed their generators as the run's start does (``_set_seed``) and build the
+        same model, which draws its initial weights from the CPU generator. The checkpoint is
+        saved as dp x 2 (rank -> rank // 2) and resumed as 2 x dp (rank -> rank % half), as in
+        the test above, which needs an even world size of at least 4.
+        """
+        from kempnerforge.config.job import JobConfig
+        from kempnerforge.config.schema import OptimizerConfig
+        from kempnerforge.distributed import setup
+        from kempnerforge.training.entry import restore_checkpoint
+
+        rank = dist.get_rank()
+        world = dist.get_world_size()
+        if world % 2:
+            pytest.skip(f"needs an even world size of at least 4, got {world}")
+        half = world // 2
+        if not any((r // 2, half) != (r % half, half) for r in range(world)):
+            pytest.skip(f"needs an even world size of at least 4, got {world}")
+        seed = 42
+
+        def started_run():
+            setup._set_seed(seed)
+            model = Transformer(SMALL_CONFIG).cuda()
+            apply_fsdp2(model, distributed_env)
+            return model, build_optimizer(model, OptimizerConfig(lr=1e-3, fused=False))
+
+        model, opt = started_run()
+        first = (torch.get_rng_state(), torch.cuda.get_rng_state())
+        model(torch.randint(0, 512, (2, 32), device="cuda")).sum().backward()
+        opt.step()
+        opt.zero_grad()
+        saving = CheckpointConfig(dir=shared_tmp_dir, keep_last_n=3)
+        CheckpointManager(saving, model, opt, dp_info=(rank // 2, half)).save(
+            step=5, tokens_seen=320
+        )
+
+        model, opt = started_run()
+        config = JobConfig(
+            checkpoint=CheckpointConfig(
+                dir=shared_tmp_dir, keep_last_n=3, ignore_rank_state_mismatch=True
+            )
+        )
+        config.train.seed = seed
+        mgr = CheckpointManager(config.checkpoint, model, opt, dp_info=(rank % half, half))
+        assert restore_checkpoint(config, model, None, mgr) == (5, 320)
+        resumed = (torch.get_rng_state(), torch.cuda.get_rng_state())
+        repeated = [torch.equal(now, then) for now, then in zip(resumed, first, strict=True)]
+        assert not any(repeated), (
+            f"rank {rank}: the resumed run repeats the first run's step-1 streams (CPU, CUDA): "
+            f"{repeated}"
+        )
+        setup.reseed_for_resumed_step(seed, 5)
+        expected = (torch.get_rng_state(), torch.cuda.get_rng_state())
+        assert all(torch.equal(a, b) for a, b in zip(resumed, expected, strict=True)), rank
         dist.barrier()
 
     @staticmethod
