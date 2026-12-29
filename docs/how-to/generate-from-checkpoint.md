@@ -51,7 +51,10 @@ The script uses `argparse.parse_known_args()` — flags it recognizes
 else (e.g. `--checkpoint.load_path=...`, `--model.dim=...`) is fed to
 `load_config` as a config override, just like `scripts/train.py`.
 Positional `config` must come first; the script flags and config
-overrides can otherwise appear in any order.
+overrides can otherwise appear in any order. The script unsets
+`checkpoint.resume_path`, which names the checkpoint a training run
+starts from and which the config refuses beside `checkpoint.load_path`,
+so a training config or command that sets it generates unchanged.
 
 ### Interactive mode
 

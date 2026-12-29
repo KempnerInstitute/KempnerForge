@@ -49,6 +49,14 @@ from kempnerforge.config.registry import registry
 from kempnerforge.model.generate import generate
 from kempnerforge.training.runtime import apply_flash_attention_impl
 
+UNSET_RESUME_PATH = "--checkpoint.resume_path=None"
+"""Laid over the command line, so generation ignores ``checkpoint.resume_path``.
+
+That setting names the checkpoint a training run starts from, and the config refuses it beside
+``checkpoint.load_path``, which names the checkpoint to generate from; unset here, a training
+config that sets it generates unchanged.
+"""
+
 
 def _load_model(config, device, dtype):
     """Build model and load DCP checkpoint weights.
@@ -132,7 +140,7 @@ def main() -> None:
 
     args, config_overrides = parser.parse_known_args()
 
-    config = load_config(args.config, cli_args=config_overrides)
+    config = load_config(args.config, cli_args=[*config_overrides, UNSET_RESUME_PATH])
     if args.window_cache and config.model.sliding_window is None:
         print(
             "Error: --window_cache needs model.sliding_window; set it in the config or pass "

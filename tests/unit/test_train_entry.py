@@ -1609,8 +1609,14 @@ class TestRunTraining:
         from kempnerforge.training.entry import run_training
 
         class Restoring(FakeCheckpointManager):
+            """The manager's own apply_dataloader_state, with the report of what this one rank's
+            loader can do with the position that it makes first."""
+
+            _position_refusals = CheckpointManager._position_refusals
+
             def __init__(self) -> None:
                 super().__init__()
+                self._rank = 0
                 self._pending_dataloader_state: dict | None = {"position": 7}
                 self._pending_dataloader_warm_start = False
                 self._pending_dataloader_carried = False
@@ -1827,7 +1833,8 @@ class TestRunTraining:
         self, monkeypatch
     ):
         """A run owns checkpoint.dir from before it resumes until it ends cleanly; a run that
-        raises keeps the claim, which a later run takes over once this one has ended (#353)."""
+        raises in its loop keeps the claim, which a later run takes over once this one has
+        ended (#353)."""
         import kempnerforge.training.entry as entry
         from kempnerforge.training.entry import run_training
         from kempnerforge.training.loop import StepResult
@@ -1851,6 +1858,93 @@ class TestRunTraining:
             step_fn=lambda _s, _i: StepResult(loss=1.0, grad_norm=0.5),
         )
         assert events == ["claim", "restore", "release", "destroy"]
+
+    @pytest.mark.parametrize("where", ["restore", "data_position"])
+    def test_a_start_that_fails_before_the_loop_releases_the_claim(self, monkeypatch, where):
+        """The restore refuses the checkpoint, or the loader its data position, before the loop
+        begins: the run has saved nothing, so no save of it can still be writing to
+        checkpoint.dir, and it releases the claim. The process group and the shutdown handler
+        are left as on any failure."""
+        import kempnerforge.training.entry as entry
+        from kempnerforge.data.dataloader import DataPositionError
+        from kempnerforge.training.entry import run_training
+        from kempnerforge.training.loop import StepResult
+
+        ckpt = _stub_entry(monkeypatch, TinyTextModel())
+        handler = FakeShutdownHandler()
+        monkeypatch.setattr(entry, "ShutdownHandler", lambda **_kw: handler)
+        events = ckpt.ownership
+        monkeypatch.setattr(entry, "destroy_distributed", lambda: events.append("destroy"))
+
+        def restore(*_a, **_k):
+            events.append("restore")
+            if where == "restore":
+                raise ValueError("the checkpoint was saved with another global batch")
+            return 0, 0
+
+        def apply_dataloader_state(_loader) -> None:
+            raise DataPositionError("the saved data position cannot be resumed")
+
+        monkeypatch.setattr(entry, "restore_checkpoint", restore)
+        if where == "data_position":
+            monkeypatch.setattr(ckpt, "apply_dataloader_state", apply_dataloader_state)
+        with pytest.raises(ValueError, match="another global batch|cannot be resumed"):
+            run_training(
+                make_config(max_steps=2),
+                step_fn=lambda _s, _i: StepResult(loss=1.0, grad_norm=0.5),
+            )
+        assert events == ["claim", "restore", "release"]
+        assert not handler.finished
+
+    def test_a_failed_start_releases_the_claim_before_the_tracker_closes(self, monkeypatch):
+        """A tracker whose close raises in the teardown of a failed start cannot keep the
+        claim on checkpoint.dir: the claim is released first."""
+        import kempnerforge.training.entry as entry
+        from kempnerforge.data.dataloader import DataPositionError
+        from kempnerforge.training.entry import run_training
+        from kempnerforge.training.loop import StepResult
+
+        ckpt = _stub_entry(monkeypatch, TinyTextModel())
+        events = ckpt.ownership
+        monkeypatch.setattr(entry, "destroy_distributed", lambda: events.append("destroy"))
+
+        def apply_dataloader_state(_loader) -> None:
+            raise DataPositionError("the saved data position cannot be resumed")
+
+        def close(_tracker) -> None:
+            events.append("close")
+            raise RuntimeError("the tracker could not flush")
+
+        monkeypatch.setattr(ckpt, "apply_dataloader_state", apply_dataloader_state)
+        monkeypatch.setattr(entry.MetricsTracker, "close", close)
+        with pytest.raises(RuntimeError, match="the tracker could not flush"):
+            run_training(
+                make_config(max_steps=2),
+                step_fn=lambda _s, _i: StepResult(loss=1.0, grad_norm=0.5),
+            )
+        assert events == ["claim", "release", "close"]
+
+    def test_a_start_whose_claim_fails_after_it_holds_the_dir_releases_it(
+        self, tmp_path, monkeypatch
+    ):
+        """The real claim holds checkpoint.dir before it sweeps the temp files of killed
+        saves, so a sweep that fails the start leaves the owner record released, not to a
+        later run's takeover."""
+        import kempnerforge.checkpoint.manager as manager_module
+        from kempnerforge.training.entry import run_training
+        from kempnerforge.training.loop import StepResult
+
+        _stub_entry(monkeypatch, TinyTextModel(), real_checkpoints=True)
+
+        def sweep(_directory) -> None:
+            raise PermissionError(13, "Permission denied", "step_1.tmp")
+
+        monkeypatch.setattr(manager_module, "_remove_stale_temp_files", sweep)
+        config = make_config(max_steps=2)
+        config.checkpoint = CheckpointConfig(dir=str(tmp_path / "run"))
+        with pytest.raises(PermissionError, match="Permission denied"):
+            run_training(config, step_fn=lambda _s, _i: StepResult(loss=1.0, grad_norm=0.5))
+        assert json.loads((tmp_path / "run" / ".owner").read_text())["released"] is True
 
     def test_the_teardown_runs_when_releasing_the_checkpoint_dir_fails(self, monkeypatch):
         """The process group is destroyed and the handler retired even so (#353)."""
@@ -2402,7 +2496,8 @@ class TestWeightDecayScopeWarmStart:
         assert not optimizer.state
 
     def test_the_refusal_names_a_warm_start_that_works(self, tmp_path):
-        """The error's way out needs a ``checkpoint.dir`` with nothing to resume, and says so."""
+        """The error's way out needs ``checkpoint.resume_path`` unset, which the config refuses
+        beside ``load_path``, and a ``checkpoint.dir`` with nothing to resume, and says so."""
         from kempnerforge.training.entry import restore_checkpoint
 
         _, model, optimizer, manager = self._run(tmp_path / "saved", "exclude_norms_and_biases", 0)
@@ -2411,7 +2506,8 @@ class TestWeightDecayScopeWarmStart:
         manager.save(step=1)
 
         config, model, _, manager = self._run(tmp_path / "saved", "all", seed=1)
-        with pytest.raises(ValueError, match="a checkpoint.dir that holds no checkpoint"):
+        unset = "with checkpoint.resume_path unset, and a checkpoint.dir that holds no checkpoint"
+        with pytest.raises(ValueError, match=unset):
             restore_checkpoint(config, model, None, manager)
 
         config.checkpoint.load_path = str(tmp_path / "saved" / "step_1")
@@ -3546,6 +3642,7 @@ class FakeResumeManager:
         self._saved_step = saved_step
         self.load_kwargs: dict = {}
         self.peeked: list = []
+        self.accepted_global_batch: int | None = None
 
     def peek_saved_step(self, path=None):
         self.peeked.append(path)
@@ -3554,6 +3651,9 @@ class FakeResumeManager:
     def load(self, **kw):
         self.load_kwargs = kw
         return self._ret
+
+    def reseed_dropped_rng_state(self, seed: int, step: int) -> bool:
+        return False
 
     def agree(self, error, what=""):
         if error is not None:

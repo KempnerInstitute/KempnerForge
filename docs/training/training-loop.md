@@ -45,6 +45,11 @@ Key mechanics:
   data-parallel ranks when logged.
 - **Loss scaling** — `loss / grad_accum_steps` keeps the effective
   learning rate invariant to the accumulation factor.
+- **The accumulation factor**: `grad_accum_steps` as the config sets it,
+  or, with `train.global_batch_size` set, the value the training setup
+  derived from it for the run's data-parallel size before the loop was
+  built (see
+  [Validation rules § Global batch size at setup](../configuration/validation-rules.md#global-batch-size-at-setup)).
 - **Attention ids**: a packed batch's `doc_ids` reach the model, and so
   do its `attention_group_ids` when a collator emits them. A batch
   without group ids calls the model without that argument, as before.
@@ -145,7 +150,10 @@ every periodic tick below except the shutdown check, but the LR
 schedule advances, the freeze stages and data phases due at the new
 step are applied, and a pending shutdown writes the emergency
 checkpoint, if every rank's weights are finite, and stops the loop. The
-step that trips `rollback_recommended` runs its `on_nan_step` hooks,
+step that trips `rollback_recommended` runs its `on_nan_step` hooks
+and, with `data.batch_record`, writes its `nan_attempt` line, which gives
+the batches it took (see
+[Stateful dataloader § Recording what each step trained on](../data/stateful-dataloader.md#recording-what-each-step-trained-on)),
 then stops before any of that, or, while `train.nan_max_rollbacks`
 allows, rolls back to an earlier checkpoint, as an auto-resume would
 load it, with the learning rate cut, and goes on from its step (see
@@ -277,10 +285,11 @@ After the step body, before advancing:
 
 | Tick | Trigger | What it does |
 |------|---------|--------------|
+| Batch record | every step, with `data.batch_record` | Rank 0 appends the step's line, with the data position it started and ended at, to `batch_record.jsonl` in `checkpoint.dir` (see [Stateful dataloader § Recording what each step trained on](../data/stateful-dataloader.md#recording-what-each-step-trained-on)) |
 | NCCL health | `step % tc.nccl_health_check_interval == 0` | Small all-reduce; if it failed on any rank, every rank stops without saving and the loop raises `RuntimeError` |
 | Eval | `step % eval_config.interval == 0` | [`run_eval`](evaluation.md), `on_eval_end` hook |
 | Profiler | every step | `prof.step()` advances the schedule |
-| Checkpoint | `checkpoint.should_save(step)`: `dyn_ckpt_window` milestones inside the window, every `checkpoint.interval` steps outside it | `ckpt_mgr.save(step)`, logged as `checkpoint/save_sec`, then the `on_checkpoint_save` hook. A run that starts at step 0 inside a window that starts at 0 also saves step 0 before its first step, unless it resumed from that `step_0` (`ckpt_mgr.resumed_step == 0`): it then logs at INFO that it does not save step 0 again |
+| Checkpoint | `checkpoint.should_save(step)`: `dyn_ckpt_window` milestones inside the window, every `checkpoint.interval` steps outside it | `ckpt_mgr.save(step)`, logged as `checkpoint/save_sec`, then the `on_checkpoint_save` hook. A run that starts at step 0 inside a window that starts at 0 also saves step 0 before its first step, unless it resumed from that `step_0` (`ckpt_mgr.resumed_step == 0`): it then logs at INFO that it does not save step 0 again. A new run started from another run's `step_0` with `checkpoint.resume_path` saves it into its own `checkpoint.dir` |
 | Shutdown | SIGTERM / SIGUSR1 pending on any rank | `ckpt_mgr.save(step)` (`checkpoint/save_sec`), or `ckpt_mgr.wait()` when the checkpoint tick just saved this step (`checkpoint/wait_sec` if that save is still pending); then break |
 
 The two stop rows are votes. Each row all-reduces the ranks' own
@@ -302,8 +311,10 @@ checkpoint, so a crash from then on resumes from it rather than from
 the checkpoint before it. The check adds nothing to the vote's one
 all-reduce per step.
 
-A step skipped for a NaN / Inf loss runs only the shutdown row, through
-the same `_shutdown_if_requested` helper. The checkpoint tick does not
+A step skipped for a NaN / Inf loss runs only the batch record row, which
+marks its line `nan_skipped` (the attempt that trips the rollback or the
+stop writes a `nan_attempt` line instead, above), and the shutdown row,
+through the same `_shutdown_if_requested` helper. The checkpoint tick does not
 save a skipped step, so its shutdown writes its own emergency checkpoint,
 but only after an all-reduced check that every rank's parameters are
 finite: if a bad update has left NaN in them, it logs an ERROR and saves
@@ -338,7 +349,9 @@ in order, then hands a `TrainingSession` to `run_training_loop`:
 2. `setup_distributed(config)` — `JobConfig.validate(world_size)`, then
    the activation of `model.flash_attention_impl` when it is set (see
    [Model § Flash-attention implementations](../architecture/model.md#flash-attention-implementations)),
-   `dist.init_process_group`, `DeviceMesh` and seeded RNG; returns a
+   `dist.init_process_group`, `DeviceMesh` and seeded RNG, then, with
+   `train.global_batch_size` set, `train.grad_accum_steps` derived from
+   the mesh's data-parallel size (`resolve_global_batch`); returns a
    `RuntimeContext`. Several processes need a GPU each. One process gets
    no process group or mesh, and runs on CPU where there is no GPU.
 3. `build_loss_fn(tc)` — loss registry lookup with optional z-loss wrap

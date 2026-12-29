@@ -1370,7 +1370,7 @@ class TestResumePathResolution:
 
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert errors, "no ERROR record for a resume that found nothing durable"
-        assert "starting from step 0" in errors[0].getMessage()
+        assert "else from step 0" in errors[0].getMessage()
 
     def test_an_empty_dir_does_not_report_an_error(self, tmp_path, caplog, monkeypatch):
         """Nothing to resume from is ordinary; only unusable checkpoints are not."""
@@ -1446,7 +1446,8 @@ class TestResumePathResolution:
         assert result.name == "step_10"
 
     def test_none_when_every_save_lacks_its_train_state(self, tmp_path, caplog, monkeypatch):
-        """The first save of a run cut short: start from step 0, and say so at ERROR."""
+        """The first save of a run cut short: start from step 0, or from the checkpoint
+        checkpoint.resume_path or checkpoint.load_path names, and say so at ERROR."""
         import logging
 
         self._let_caplog_see_kempnerforge(monkeypatch)
@@ -1457,7 +1458,10 @@ class TestResumePathResolution:
 
         errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
         assert errors, "no ERROR record for a resume that found no complete save"
-        assert "none holds a complete save; starting from step 0" in errors[0]
+        assert (
+            "none holds a complete save; starting from checkpoint.resume_path or "
+            "checkpoint.load_path if one is set, else from step 0" in errors[0]
+        ), errors[0]
 
     @pytest.mark.parametrize("lost", ["train_state.pt", "metadata.json"])
     def test_latest_that_lost_a_file_gives_way_to_a_complete_step(

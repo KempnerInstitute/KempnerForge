@@ -17,6 +17,7 @@ The cases run ``run_training`` in one process with the real checkpoint manager;
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import logging
@@ -45,6 +46,7 @@ from kempnerforge.config.data import DataConfig, TrainingPhase
 from kempnerforge.config.vlm import DEFAULT_MODULE_PATTERNS, FreezeSpec
 from kempnerforge.data.dataloader import StatefulDataLoader
 from kempnerforge.data.sampler import DistributedSampler
+from kempnerforge.distributed.setup import reseed_for_resumed_step
 from kempnerforge.metrics.tracker import MetricsTracker
 from kempnerforge.resilience.elastic import resolve_resume_path
 from kempnerforge.training.data_pipeline import DataPipeline
@@ -177,6 +179,7 @@ def _train(
     dyn_ckpt_window: DynamicCheckpointWindow | None = None,
     scheduler: Any = None,
     phases: Iterable[TrainingPhase] = (),
+    ignore_rank_state_mismatch: bool = False,
     **train: Any,
 ) -> _Run:
     """``run_training`` of a seeded ``DropoutModel`` under AdamW on a decaying schedule, or on
@@ -196,6 +199,7 @@ def _train(
         keep_last_n=keep_last_n,
         async_mode=async_mode,
         dyn_ckpt_window=dyn_ckpt_window,
+        ignore_rank_state_mismatch=ignore_rank_state_mismatch,
     )
     if phases:
         config.data = DataConfig(phases=list(phases))
@@ -829,6 +833,65 @@ class TestRollBack:
         assert "1 can be rolled back to, fewer than train.nan_rollback_depth = 2" in warnings[0]
         assert "It skipped 1 saved inside a run of NaN steps and 0 without" in warnings[0]
         assert "so keep keep_last_n above the depth" in warnings[0]
+
+
+def _as_saved_on_two_ranks(step_dir: Path) -> None:
+    """Rewrite the per-rank state of ``step_dir`` as two ranks would have saved it: rank 1 a
+    copy of rank 0's entry, and each rank its own data-parallel coordinates."""
+    path = step_dir / "train_state.pt"
+    state = torch.load(path, weights_only=False)
+    envelope = state["per_rank"]
+    envelope["world_size"] = 2
+    envelope["ranks"][1] = copy.deepcopy(envelope["ranks"][0])
+    if envelope["data_parallel"] is not None:
+        envelope["data_parallel"] = {0: (0, 2), 1: (1, 2)}
+    torch.save(state, path)
+
+
+class TestARollbackOntoAnotherTopology:
+    @pytest.mark.parametrize("topology", ["resized", "saved"])
+    def test_a_rollback_that_drops_the_saved_rng_state_seeds_the_streams_anew(
+        self, tmp_path, monkeypatch, caplog, topology
+    ):
+        """A run resumes step 2 and rolls back to it after two NaN steps, before it saves
+        again. Saved by two ranks and resumed by one with
+        ``checkpoint.ignore_rank_state_mismatch``, step 2 restores no RNG streams, at the start
+        or in the rollback: each time the streams are seeded anew from ``train.seed`` and
+        step 2, as ``_set_seed(_resumed_seed(seed, 2), 0)`` seeds them, and not left where the
+        NaN steps' dropout took them. Saved by the run's own topology, step 2 restores its
+        saved streams both times, and nothing seeds them again."""
+        _train(monkeypatch, caplog, tmp_path, max_steps=2)
+        if topology == "resized":
+            _as_saved_on_two_ranks(tmp_path / "step_2")
+        seeded: list = []
+        reseed = CheckpointManager.reseed_dropped_rng_state
+
+        def recorded(manager: CheckpointManager, seed: int, step: int) -> bool:
+            done = reseed(manager, seed, step)
+            seeded.append((step, done, torch.random.get_rng_state()))
+            return done
+
+        monkeypatch.setattr(CheckpointManager, "reseed_dropped_rng_state", recorded)
+        run = _train(
+            monkeypatch,
+            caplog,
+            tmp_path,
+            max_steps=5,
+            interval=100,
+            nan_visits={2: 1, 3: 1},
+            nan_max_rollbacks=1,
+            ignore_rank_state_mismatch=True,
+        )
+        assert [event["to_step"] for event in run.events()] == [2]
+        assert run.end is not None and run.end[0] == 5
+        if topology == "resized":
+            reseed_for_resumed_step(make_config(max_steps=5).train.seed, 2)
+            streams = torch.random.get_rng_state()
+        else:
+            streams = _saved(tmp_path, 2, "per_rank")["ranks"][0]["rng"]["torch_cpu"]
+        assert [(step, done) for step, done, _ in seeded] == [(2, topology == "resized")] * 2
+        for _, _, state in seeded:
+            assert torch.equal(state, streams)
 
 
 def _manager(root: Path) -> CheckpointManager:

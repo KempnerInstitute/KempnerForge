@@ -81,12 +81,24 @@ class TrainConfig:
     ``shutdown_timeout_sec`` bounds a rank's shutdown with a forced exit; ``0`` disables it,
     and left unset a ``SIGTERM``'s fits the launch script's signal lead (see
     ``kempnerforge.resilience.signal_handler.resolve_shutdown_timeouts``).
+
+    ``global_batch_size`` is the number of sequences each optimizer step trains on, over all
+    data-parallel ranks. Unset, the default, ``grad_accum_steps`` is used as set and the global
+    batch is ``batch_size * grad_accum_steps`` times the data-parallel size. Set, it must be a
+    positive multiple of ``batch_size``, and once the device mesh exists the training setup
+    derives ``grad_accum_steps`` from it, as ``global_batch_size / (data-parallel size *
+    batch_size)``, which must be a whole number (see
+    ``kempnerforge.training.runtime.resolve_global_batch``), so a run resumed on another
+    data-parallel size keeps its global batch. ``grad_accum_steps`` left at its default of 1
+    takes the derived value; any other value must equal it. ``JobConfig`` refuses it under
+    pipeline parallelism, where ``grad_accum_steps`` is the schedule's microbatch count.
     """
 
     batch_size: int = 8
     seq_len: int = 2048
     max_steps: int = 100000
     grad_accum_steps: int = 1
+    global_batch_size: int | None = None
     grad_clip_norm: float = 1.0
     seed: int = 42
     data_seed: int | None = None
@@ -117,6 +129,8 @@ class TrainConfig:
             raise ValueError("max_steps must be positive")
         if self.grad_accum_steps <= 0:
             raise ValueError("grad_accum_steps must be positive")
+        if self.global_batch_size is not None:
+            self._check_global_batch_size(self.global_batch_size)
         if self.grad_clip_norm <= 0:
             raise ValueError("grad_clip_norm must be positive")
         self._check_compute_precision()
@@ -172,6 +186,35 @@ class TrainConfig:
             raise ValueError(
                 "shutdown_timeout_sec must be a finite number of seconds >= 0, where 0 disables "
                 f"the forced exit, or unset (got {self.shutdown_timeout_sec!r})"
+            )
+
+    def _check_global_batch_size(self, global_batch_size: int) -> None:
+        """Refuse a ``global_batch_size`` that no data-parallel size can resolve.
+
+        Every data-parallel rank runs whole micro-batches of ``batch_size`` sequences, so the
+        global batch is a multiple of ``batch_size`` at any data-parallel size. The rest of
+        the division, by the data-parallel size, waits for the device mesh (see
+        ``kempnerforge.training.runtime.resolve_grad_accum_steps``).
+
+        Raises:
+            ValueError: It is not positive, or not a multiple of ``batch_size``, naming both
+                and the nearest multiples.
+        """
+        if global_batch_size <= 0:
+            raise ValueError(
+                "train.global_batch_size must be a positive number of sequences, or unset "
+                f"(got {global_batch_size!r})"
+            )
+        if global_batch_size % self.batch_size:
+            lower = global_batch_size // self.batch_size * self.batch_size
+            nearest = [m for m in (lower, lower + self.batch_size) if m > 0]
+            raise ValueError(
+                f"train.global_batch_size ({global_batch_size}) must be a multiple of "
+                f"train.batch_size ({self.batch_size}): every data-parallel rank runs whole "
+                f"micro-batches of {self.batch_size} sequences, so no data-parallel size gives "
+                "a whole number of micro-batches. Set train.global_batch_size to a multiple of "
+                f"{self.batch_size}, such as {' or '.join(map(str, nearest))}, or change "
+                "train.batch_size to a divisor of it."
             )
 
     def _check_compute_precision(self) -> None:

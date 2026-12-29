@@ -448,8 +448,8 @@ for detecting this proactively.
 `latest`, the resolver skips every `step_N` whose save did not complete
 (no DCP `.metadata`, optimizer state without `train_state.pt`, or
 `train_state.pt` without `metadata.json`), and when none completed it
-starts from step 0, or from `checkpoint.load_path` if one is set, with
-an ERROR. See
+starts from `checkpoint.resume_path` or `checkpoint.load_path` if one is
+set, else from step 0, with an ERROR. See
 [Auto-resume](../checkpointing/auto-resume.md) for the resolution order.
 
 ## See also

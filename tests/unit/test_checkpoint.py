@@ -6554,6 +6554,10 @@ class TestWeightDecayScopeOnResume:
             manager.load()
         assert "was saved with" not in str(caught.value)
         assert 'exclude_from_loading=["optimizer"]' in str(caught.value)
+        assert (
+            "with checkpoint.resume_path unset, and a checkpoint.dir that holds no checkpoint"
+            in str(caught.value)
+        )
         for b, p in zip(before, model.parameters(), strict=True):
             assert torch.equal(b, p), "a refused load changed the model"
         assert not any(o.state for o in manager.checkpointed_optimizers)

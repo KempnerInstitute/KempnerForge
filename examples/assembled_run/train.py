@@ -50,6 +50,7 @@ from kempnerforge.training.data_pipeline import (
 from kempnerforge.training.entry import (
     build_checkpoint_manager,
     build_model,
+    check_resume_path,
     restore_checkpoint,
 )
 from kempnerforge.training.hooks import HookRunner
@@ -66,8 +67,11 @@ def start_runtime(config: JobConfig) -> RuntimeContext:
     Calls ``setup_distributed``, the first thing ``run_training`` builds: the config is
     checked for this world size before any rank joins the process group, so a config error
     stops every rank alike, and every later phase builds on the device and mesh this returns,
-    the model's initial weights drawn from the RNGs seeded with ``train.seed``. One process
-    runs on CPU on a machine without a GPU; several processes need a GPU each.
+    the model's initial weights drawn from the RNGs seeded with ``train.seed``. With
+    ``train.global_batch_size`` set, ``train.grad_accum_steps`` is derived from the mesh's
+    data-parallel size here, before any phase reads it, and ``run_training_loop`` refuses a
+    run in which it was not. One process runs on CPU on a machine without a GPU; several
+    processes need a GPU each.
     """
     return setup_distributed(config)
 
@@ -122,27 +126,40 @@ def resume(
 ) -> tuple[CheckpointManager, int, int]:
     """The checkpoint manager, and the ``(step, tokens_seen)`` the run starts from.
 
-    Mirrors ``run_training``'s ``build_checkpoint_manager``, ``claim_dir`` and
-    ``restore_checkpoint``:
+    Mirrors ``run_training``'s ``build_checkpoint_manager``, ``check_resume_path``,
+    ``claim_dir`` and ``restore_checkpoint``:
 
     - The manager after the model and the optimizer: it holds both, and saves and loads
       their state. Every rank builds it, since it creates a gloo group over every rank.
+    - ``check_resume_path`` before ``claim_dir``: a ``checkpoint.resume_path`` that cannot
+      start the run is refused on every rank, as far as the paths tell without a load, before
+      the claim creates and writes to ``checkpoint.dir``, so a refused start writes nothing.
+      Every rank calls it.
     - ``claim_dir`` before the restore and before any save: it makes this run the owner of
       ``checkpoint.dir``, so two live runs never overwrite, prune or resume each other's
-      checkpoints. Every rank calls it.
+      checkpoints. Every rank calls it. A claim that raises after rank 0 holds it, as when
+      the sweep of killed saves' temp files or the ranks' agreement fails, releases it, as
+      a restore that raises does.
     - ``restore_checkpoint`` after the scheduler, whose state it restores along with the
       model's, the optimizer's and the RNGs', and after the model is built in full: the load
       compares the checkpoint's tensors with the model's and refuses one that does not fit,
       before it reads any of them. It returns the step the loop starts from (0 when there is
       nothing to resume), and an auto-resume writes the tracking run ids the checkpoint
-      saved into ``config.metrics``.
+      saved into ``config.metrics``. A restore that raises, as on a refusal only the load can
+      make, such as another global batch, releases the claim, since the run has saved
+      nothing.
     - The loader does not exist yet, so the load cannot hand the saved data position to it.
       The manager keeps the position until ``apply_dataloader_state``, which ``build_data``
       calls once the loader is built.
     """
     ckpt_mgr = build_checkpoint_manager(config, runtime, model, optimizer, pipeline)
-    ckpt_mgr.claim_dir()
-    step, tokens_seen = restore_checkpoint(config, model, scheduler, ckpt_mgr)
+    check_resume_path(config)
+    try:
+        ckpt_mgr.claim_dir()
+        step, tokens_seen = restore_checkpoint(config, model, scheduler, ckpt_mgr)
+    except BaseException:
+        ckpt_mgr.release_dir()
+        raise
     return ckpt_mgr, step, tokens_seen
 
 
@@ -207,8 +224,7 @@ def build_data(
         error = exc
     ckpt_mgr.agree(error, "Data pipeline build")
     assert data is not None
-    if data.dataloader is not None:
-        ckpt_mgr.apply_dataloader_state(data.dataloader)
+    ckpt_mgr.apply_dataloader_state(data.dataloader)
     eval_dataloader = build_eval_dataloader(config, runtime)
     phases = build_phase_state(config, data, step)
     return data, eval_dataloader, phases
@@ -244,9 +260,12 @@ def train(config: JobConfig, hooks: HookRunner | None = None) -> tuple[int, int]
     ``release_dir`` marks the claim on ``checkpoint.dir`` released, ``destroy_distributed``
     destroys the process group, and ``finish`` retires the shutdown handler. Destroying the
     process group is a cooperative teardown that waits on pending work, so while an
-    exception unwinds it would meet ranks still inside a collective. A run that raised
-    leaves its claim, which the next run takes over once this process has ended, and leaves
-    its handler armed, so the forced-exit timer still bounds its exit.
+    exception unwinds it would meet ranks still inside a collective. A run that raised in its
+    loop leaves its claim, which the next run takes over once this process has ended, and
+    leaves its handler armed, so the forced-exit timer still bounds its exit. One that raised
+    before its loop began has saved nothing, so its claim is released, in ``resume`` when the
+    claim or the restore raised, and otherwise first in ``finally``, before the tracker
+    closes.
     """
     if config.is_vlm:
         raise ValueError(
@@ -263,6 +282,7 @@ def train(config: JobConfig, hooks: HookRunner | None = None) -> tuple[int, int]
         timeout_sec=timeout_sec, sigterm_timeout_sec=sigterm_timeout_sec
     )
     finished = False
+    looping = False
     try:
         shutdown_handler.register()
         nan_detector = NaNDetector(
@@ -301,10 +321,13 @@ def train(config: JobConfig, hooks: HookRunner | None = None) -> tuple[int, int]
             autocast_dtype=amp_dtype,
             documents_seen=ckpt_mgr.restored_extra.get("documents_seen"),
         )
+        looping = True
         ended = run_training_loop(session, step=step, tokens_seen=tokens_seen)
         finished = True
         return ended
     finally:
+        if not finished and not looping and ckpt_mgr is not None:
+            ckpt_mgr.release_dir()
         if tracker is not None:
             tracker.close()
         if finished:

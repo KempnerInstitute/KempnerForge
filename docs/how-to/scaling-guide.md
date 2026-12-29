@@ -150,9 +150,10 @@ GPU count. Smaller wastes compute; larger runs the OOM gauntlet.
 
 ## Batch-size scaling
 
-The training config's `batch_size × grad_accum_steps × world_size ×
-seq_len == global tokens per step`. Two knobs to raise global batch
-when scaling:
+The training config's `batch_size × grad_accum_steps × data-parallel size ×
+seq_len == global tokens per step`, where the data-parallel size is
+`dp_replicate × dp_shard`, the world size divided by `tp × pp × ep`. Two
+knobs to raise global batch when scaling:
 
 1. **`batch_size`** (micro-batch per rank). Hard-capped by activation
    memory — raising it eventually OOMs.
@@ -161,6 +162,16 @@ when scaling:
    `grad_accum_steps`. `maybe_no_sync` skips the DP all-reduce on
    all but the last micro-batch, so communication cost scales with
    optimizer steps, not micro-batches.
+
+To hold the global batch fixed while the GPU count changes, as across
+the runs of a sweep or a resume on fewer nodes, set
+`train.global_batch_size` (in sequences) instead of `grad_accum_steps`:
+the training setup derives `grad_accum_steps = global_batch_size /
+(data-parallel size × batch_size)` for each run, and refuses a
+data-parallel size that does not divide it into whole micro-steps (see
+[Validation rules § Global batch size at setup](../configuration/validation-rules.md#global-batch-size-at-setup)).
+[Resume on another GPU count or GPU model](resume-on-different-gpus.md)
+walks through a resume that changes the GPU count this way.
 
 Concrete example: `moe_24gpu.toml` uses `grad_accum=32` to saturate
 throughput on a 24-GPU run where the per-rank batch size is bounded

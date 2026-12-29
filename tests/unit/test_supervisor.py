@@ -67,13 +67,20 @@ class FakeClock:
         self.now += seconds
 
 
-def _save(checkpoint_dir: Path, step: int) -> None:
-    """A ``step_N`` that auto-resume counts as complete, with ``latest`` pointing at it."""
+def _save(checkpoint_dir: Path, step: int, lineage: dict | None = None) -> None:
+    """A ``step_N`` that auto-resume counts as complete, with ``latest`` pointing at it.
+
+    Its ``metadata.json`` records ``lineage`` as ``resumed_from`` when one is given, as a run
+    started from ``checkpoint.resume_path`` records the checkpoint it started from.
+    """
     step_dir = checkpoint_dir / f"step_{step}"
     step_dir.mkdir(parents=True, exist_ok=True)
     (step_dir / ".metadata").write_text("")
     (step_dir / "train_state.pt").write_bytes(b"")
-    (step_dir / "metadata.json").write_text(json.dumps({"step": step}))
+    meta: dict = {"step": step}
+    if lineage is not None:
+        meta["resumed_from"] = lineage
+    (step_dir / "metadata.json").write_text(json.dumps(meta))
     latest = checkpoint_dir / "latest"
     if latest.is_symlink():
         latest.unlink()
@@ -91,7 +98,8 @@ class FakeScheduler:
     before any submission. ``scancel`` turns a job ``CANCELLED``, unless ``refuse_cancel`` says
     how many cancels to refuse first; ``lose_cancel_reply`` says how many cancels take effect
     but report an error, as when the reply is lost. A state of ``""`` prints nothing, as
-    ``sacct`` does for a job its accounting has no record of.
+    ``sacct`` does for a job its accounting has no record of. A checkpoint a job saves records
+    ``lineage`` as its ``resumed_from``, when one is given.
     """
 
     def __init__(
@@ -101,8 +109,10 @@ class FakeScheduler:
         existing=None,
         refuse_cancel: int = 0,
         lose_cancel_reply: int = 0,
+        lineage: dict | None = None,
     ):
         self._scripts = [list(job) for job in jobs]
+        self._lineage = lineage
         self._checkpoint_dir = checkpoint_dir
         self._jobs: dict[str, list] = {k: list(v) for k, v in (existing or {}).items()}
         self._submitted = 0
@@ -125,7 +135,7 @@ class FakeScheduler:
             fields = entry if isinstance(entry, tuple) else (entry,)
             state, step, elapsed, limit = (*fields, None, None, None)[:4]
             if step is not None:
-                _save(self._checkpoint_dir, step)
+                _save(self._checkpoint_dir, step, self._lineage)
             exit_code = "1:0" if state == "FAILED" else "0:0"
             elapsed = 600 if elapsed is None else elapsed
             limit = LIMIT_MIN if limit is None else limit
@@ -163,15 +173,18 @@ def _supervise(
     refuse_cancel: int = 0,
     lose_cancel_reply: int = 0,
     resizable: bool | None = None,
+    lineage: dict | None = None,
     **kwargs,
 ) -> tuple[Supervisor, FakeScheduler, FakeClock]:
     """A supervisor of a 100-step run checkpointed under ``tmp_path``, on a fake scheduler.
 
     A run given several node counts sets ``checkpoint.ignore_rank_state_mismatch`` unless
-    ``resizable`` is False.
+    ``resizable`` is False. The jobs' checkpoints record ``lineage`` (see ``FakeScheduler``).
     """
     clock = FakeClock()
-    scheduler = FakeScheduler(jobs, tmp_path / "ckpt", existing, refuse_cancel, lose_cancel_reply)
+    scheduler = FakeScheduler(
+        jobs, tmp_path / "ckpt", existing, refuse_cancel, lose_cancel_reply, lineage
+    )
     resize = [RESIZE] if (len(nodes) > 1 if resizable is None else resizable) else []
     supervisor = Supervisor(
         SCRIPT,
@@ -487,6 +500,104 @@ class TestStops:
 
         supervisor._slurm.state = flaky
         assert supervisor.run().finished
+
+
+def _source(tmp_path: Path) -> tuple[Path, list[str], dict]:
+    """Step 5 of another run, the override that starts this run from it with
+    ``checkpoint.resume_path``, and the lineage this run's checkpoints record for it."""
+    _save(tmp_path / "source", 5)
+    source = tmp_path / "source" / "step_5"
+    lineage = {"path": str(source.resolve()), "step": 5}
+    return source, [f"--checkpoint.resume_path={source}"], lineage
+
+
+REFUSED_AT_STARTUP = (
+    "Submitted nothing, since a worker would refuse the checkpoint in checkpoint.dir at startup: "
+)
+
+
+class TestARunStartedFromResumePath:
+    """``checkpoint.resume_path`` names source A; ``checkpoint.dir`` holds the run's own
+    checkpoints, or another run's, which a worker's start refuses."""
+
+    @pytest.mark.parametrize("source", ["kept", "removed"])
+    def test_a_completed_run_whose_checkpoint_records_its_source_is_finished(
+        self, tmp_path, source
+    ):
+        """The newest checkpoint is at train.max_steps and records the source, also once the
+        source is gone from its path, moved aside here, as a worker's start compares the
+        recorded path without reading it."""
+        named, overrides, lineage = _source(tmp_path)
+        _save(tmp_path / "ckpt", 100, lineage)
+        if source == "removed":
+            named.parent.rename(tmp_path / "moved")
+            assert not named.exists()
+        supervisor, scheduler, _ = _supervise(tmp_path, [], overrides=overrides)
+        result = supervisor.run()
+        assert result == SupervisorResult(True, result.reason, 0)
+        assert result.reason.endswith("is at step 100 of 100: finished, nothing to submit")
+        assert scheduler.calls == []
+
+    @pytest.mark.parametrize(
+        ("recorded", "found"),
+        [
+            (None, "records no source, so its run was not started from checkpoint.resume_path"),
+            (
+                {"path": "/runs/b/step_9", "step": 9},
+                "continues a run started from '/runs/b/step_9'",
+            ),
+        ],
+        ids=["missing", "conflicting"],
+    )
+    @pytest.mark.parametrize("step", [100, 50], ids=["completed", "short_of_max_steps"])
+    def test_another_runs_checkpoint_is_refused_before_any_submission(
+        self, tmp_path, recorded, found, step
+    ):
+        """An unrelated run's checkpoint in checkpoint.dir, at train.max_steps or short of it,
+        records no source or another one: the supervisor neither counts the run finished nor
+        submits a worker, which would refuse that checkpoint at startup, and says why."""
+        _, overrides, _ = _source(tmp_path)
+        _save(tmp_path / "ckpt", step, recorded)
+        supervisor, scheduler, _ = _supervise(tmp_path, [], overrides=overrides)
+        result = supervisor.run()
+        assert result == SupervisorResult(False, result.reason, 0)
+        assert result.reason.startswith(REFUSED_AT_STARTUP)
+        assert found in result.reason
+        assert f"step_{step}" in result.reason
+        assert scheduler.calls == []
+
+    def test_a_worker_whose_checkpoints_record_the_source_finishes_the_run(self, tmp_path):
+        """checkpoint.dir starts empty, so the first job starts from the source, and the
+        checkpoint it saves at train.max_steps records it."""
+        _, overrides, lineage = _source(tmp_path)
+        supervisor, scheduler, _ = _supervise(
+            tmp_path, [["RUNNING", ("COMPLETED", 100)]], overrides=overrides, lineage=lineage
+        )
+        result = supervisor.run()
+        assert result == SupervisorResult(True, result.reason, 0)
+        assert "Job 100 completed and the newest checkpoint is at step 100" in result.reason
+        assert len(scheduler.commands("sbatch")) == 1
+
+    @pytest.mark.parametrize("end", ["COMPLETED", "FAILED"])
+    def test_the_check_comes_first_once_a_job_ends(self, tmp_path, end):
+        """A job the supervisor adopted ends while checkpoint.dir holds another run's checkpoint
+        at train.max_steps, which records no source: the run is not finished, and nothing is
+        submitted."""
+        _, overrides, _ = _source(tmp_path)
+        supervisor, scheduler, _ = _supervise(
+            tmp_path,
+            [],
+            existing={"555": ["RUNNING", (end, 100)]},
+            job_id="555",
+            overrides=overrides,
+        )
+        result = supervisor.run()
+        assert result == SupervisorResult(False, result.reason, 0)
+        ended = "completed" if end == "COMPLETED" else "ended FAILED (exit code 1:0)"
+        assert result.reason.startswith(f"Job 555 {ended}, but the supervisor does not count")
+        assert "a worker would refuse the checkpoint in checkpoint.dir at startup" in result.reason
+        assert "records no source" in result.reason
+        assert scheduler.commands("sbatch") == []
 
 
 class TestTimeLimit:

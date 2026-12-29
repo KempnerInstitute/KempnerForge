@@ -398,7 +398,11 @@ On a NaN-skipped step with rollbacks allowed:
    (`CheckpointManager.load` with `exact_resume`): the model, or under
    FSDP2 this rank's shards, the optimizer state, the scheduler, this
    rank's RNG streams and the data position, then the data phase of its
-   step. The NaN count and the documents seen are the checkpoint's; the
+   step. A checkpoint saved on another topology, which
+   `checkpoint.ignore_rank_state_mismatch` lets the load take, as one the
+   run resumed from before it was resized, restores no RNG streams: they
+   are seeded anew from `train.seed` and its step, as at the end of a
+   resume. The NaN count and the documents seen are the checkpoint's; the
    rollback count is not, so it only grows.
 5. **The learning rate.** Each param group starts at the rate a resume
    from that checkpoint starts at, and the scheduler's base rates, each

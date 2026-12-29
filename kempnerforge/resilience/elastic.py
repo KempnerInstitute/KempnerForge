@@ -193,9 +193,9 @@ def resolve_resume_path(
     if step_dirs:
         logger.error(
             f"Auto-resume: {len(step_dirs)} checkpoint directories under "
-            f"{base} and none holds a complete save; starting from step 0, or from "
-            f"checkpoint.load_path if one is set. Every saved step would have to be "
-            f"re-trained."
+            f"{base} and none holds a complete save; starting from checkpoint.resume_path "
+            f"or checkpoint.load_path if one is set, else from step 0. Every saved step would "
+            f"have to be re-trained."
         )
     return None
 

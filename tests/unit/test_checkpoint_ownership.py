@@ -915,6 +915,24 @@ def _manager(directory: Path) -> CheckpointManager:
 
 
 class TestManager:
+    def test_a_claim_whose_sweep_fails_is_held_so_its_start_can_release_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Rank 0 keeps its claim before it sweeps the temp files of killed saves. A sweep
+        that fails fails the claim on every rank, and the failed start's ``release_dir``
+        then marks the record released, rather than leaving it to a later run's takeover."""
+
+        def sweep(_directory: Path) -> None:
+            raise PermissionError(13, "Permission denied", "step_1.tmp")
+
+        monkeypatch.setattr(manager_module, "_remove_stale_temp_files", sweep)
+        manager = _manager(tmp_path)
+        with pytest.raises(PermissionError, match="Permission denied"):
+            manager.claim_dir()
+        assert _owner(tmp_path / OWNER_FILE).get("released") is not True
+        manager.release_dir()
+        assert _owner(tmp_path / OWNER_FILE)["released"] is True
+
     def test_rank_zero_claims_and_releases(self, tmp_path: Path) -> None:
         manager = _manager(tmp_path / "ckpt")
         manager.claim_dir()

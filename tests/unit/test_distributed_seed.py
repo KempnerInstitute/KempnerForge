@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 import torch
 
-from kempnerforge.distributed.setup import _set_seed
+from kempnerforge.distributed.setup import _resumed_seed, _set_seed, reseed_for_resumed_step
 from tests.gloo_ranks import spawn
 
 
@@ -39,6 +39,42 @@ def test_set_seed_seeds_all_four_generators():
     assert torch_cpu_a == torch_cpu_b, (
         "torch.randn() is not deterministic — torch.manual_seed broken"
     )
+
+
+def _draws() -> tuple[float, float, float]:
+    """One draw from Python's, NumPy's and torch's CPU generator."""
+    return random.random(), float(np.random.rand()), float(torch.rand(()))
+
+
+def test_a_resumed_seed_is_fixed_by_the_seed_and_the_step_and_leaves_room_for_a_stage():
+    """The seed of a resume that restored no RNG state depends on the run's seed and the
+    step alone, as the pinned values show for any process, differs from the run's seed and
+    between nearby steps and seeds, and stays below 2**31, so a pipeline stage added to it
+    stays within NumPy's 2**32 bound."""
+    assert _resumed_seed(42, 150) == 149084424
+    assert _resumed_seed(42, 3) == 1285675614
+    seeds = [_resumed_seed(42, step) for step in range(1, 500)]
+    assert all(0 <= seed < 2**31 for seed in seeds)
+    assert len(set(seeds)) == len(seeds)
+    assert 42 not in seeds
+    assert _resumed_seed(43, 150) != _resumed_seed(42, 150)
+
+
+def test_reseed_for_resumed_step_seeds_the_four_generators_from_the_resumed_seed(monkeypatch):
+    """As _set_seed seeds them from the resumed seed, with the stage added, and not as the
+    run's start seeds them; every CUDA device takes the same seed."""
+    cuda_seeds: list[int] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", cuda_seeds.append)
+    reseed_for_resumed_step(42, 150, pp_rank=1)
+    assert cuda_seeds and set(cuda_seeds) == {149084424 + 1}
+    resumed = _draws()
+    _set_seed(_resumed_seed(42, 150), pp_rank=1)
+    expected = _draws()
+    _set_seed(42, pp_rank=1)
+    started = _draws()
+    assert resumed == expected
+    assert all(a != b for a, b in zip(resumed, started, strict=True))
 
 
 def test_set_seed_varies_with_pp_rank():

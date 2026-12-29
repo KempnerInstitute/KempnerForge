@@ -191,7 +191,9 @@ minimum protocol:
    [`configs/train/7b_16gpu_adamw.toml`](https://github.com/KempnerInstitute/KempnerForge/blob/main/configs/train/7b_16gpu_adamw.toml)
    twice and only change `[optimizer]` (and `[scheduler]` for
    schedule-free). Same seed, same data, same `max_steps`, same
-   `batch_size × grad_accum_steps × world_size`.
+   global batch: `batch_size × grad_accum_steps ×` the data-parallel
+   size, or one `train.global_batch_size`, which derives
+   `grad_accum_steps` for each run's GPU count.
 2. **Use one LR per optimizer, not the same LR across optimizers.**
    The conventions are different: a 3e-4 LR for AdamW is roughly
    3e-5 for Lion and 3e-3 for Muon. Using AdamW's LR with Muon makes

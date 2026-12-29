@@ -304,6 +304,111 @@ def test_a_run_that_raises_keeps_its_claim_and_its_shutdown_handler(
     assert all(signal.getsignal(sig) != handler for sig, handler in handlers.items())
 
 
+@pytest.mark.parametrize("inside", ["dir-in-source", "source-in-dir"])
+def test_a_resume_path_nested_with_checkpoint_dir_is_refused_before_the_claim(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path, inside: str
+) -> None:
+    """A ``checkpoint.dir`` inside ``checkpoint.resume_path``, or the reverse, is refused before
+    ``claim_dir``, so the run it would start from gets no new directory and keeps the owner
+    record its own run left."""
+    source = tmp_path / "source"
+    _train(example, monkeypatch, tokens, source, stop_at=STOP_AT)
+    step = source / f"step_{STOP_AT}"
+    run_dir = step / "fork" if inside == "dir-in-source" else source
+    owner = (source / ".owner").read_bytes()
+    with pytest.raises(ValueError, match="inside"):
+        _train(example, monkeypatch, tokens, run_dir, args=[f"--checkpoint.resume_path={step}"])
+    assert not (step / "fork").exists()
+    assert (source / ".owner").read_bytes() == owner
+
+
+def test_a_resume_path_that_does_not_exist_is_refused_before_the_claim(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """The refused start creates no ``checkpoint.dir``."""
+    run_dir = tmp_path / "run"
+    missing = tmp_path / "source" / "step_9"
+    with pytest.raises(ValueError, match="does not exist"):
+        _train(example, monkeypatch, tokens, run_dir, args=[f"--checkpoint.resume_path={missing}"])
+    assert not run_dir.exists()
+
+
+def test_a_start_the_restore_refuses_releases_its_claim(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """Another global batch is refused in the load, after the claim. The start saved nothing,
+    so ``resume`` marks its owner record released."""
+    source = tmp_path / "source"
+    _train(
+        example, monkeypatch, tokens, source, stop_at=STOP_AT, args=["--train.global_batch_size=4"]
+    )
+    step = source / f"step_{STOP_AT}"
+    run_dir = tmp_path / "run"
+    with pytest.raises(ValueError, match="was saved with a global batch of 4 sequences"):
+        _train(
+            example,
+            monkeypatch,
+            tokens,
+            run_dir,
+            args=[f"--checkpoint.resume_path={step}", "--train.global_batch_size=8"],
+        )
+    assert json.loads((run_dir / ".owner").read_text())["released"] is True
+    assert not list(run_dir.glob("step_*"))
+
+
+def test_a_claim_that_fails_after_rank_0_holds_it_releases_it(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """``claim_dir`` raises after rank 0 holds the claim, here as the sweep of the temp files
+    of killed saves fails. ``train`` never gets the manager, so ``resume`` releases the
+    claim."""
+
+    def sweep(_directory: Path) -> None:
+        raise PermissionError(13, "Permission denied", "step_1.tmp")
+
+    monkeypatch.setattr("kempnerforge.checkpoint.manager._remove_stale_temp_files", sweep)
+    run_dir = tmp_path / "run"
+    with pytest.raises(PermissionError, match="Permission denied"):
+        _train(example, monkeypatch, tokens, run_dir)
+    assert json.loads((run_dir / ".owner").read_text())["released"] is True
+
+
+def test_a_start_that_fails_after_the_restore_releases_its_claim(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """A failure after the restore and before the loop, here as the tracker starts, leaves
+    nothing saved, so ``train`` marks the owner record released."""
+
+    def start_tracking(*_args: Any) -> None:
+        raise RuntimeError("the tracker could not start")
+
+    monkeypatch.setattr(example, "start_tracking", start_tracking)
+    run_dir = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="the tracker could not start"):
+        _train(example, monkeypatch, tokens, run_dir)
+    assert json.loads((run_dir / ".owner").read_text())["released"] is True
+
+
+def test_a_failed_start_releases_its_claim_before_the_tracker_closes(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """A tracker whose close raises in the teardown of a failed start cannot keep the claim:
+    ``train`` releases it first."""
+
+    def build_data(*_args: Any) -> Any:
+        raise RuntimeError("the data could not be built")
+
+    def close(_tracker: Any) -> None:
+        raise RuntimeError("the tracker could not flush")
+
+    monkeypatch.setattr(example, "build_data", build_data)
+    monkeypatch.setattr("kempnerforge.metrics.tracker.MetricsTracker.close", close)
+    run_dir = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="the tracker could not flush"):
+        _train(example, monkeypatch, tokens, run_dir)
+    assert json.loads((run_dir / ".owner").read_text())["released"] is True
+
+
 @dataclass
 class Startup:
     """The rank agreements on the data build and the data positions applied, in order.

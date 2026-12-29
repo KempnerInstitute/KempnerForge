@@ -6,6 +6,7 @@ with named parallelism dimensions based on DistributedConfig.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import random as _random
@@ -138,6 +139,32 @@ def _set_seed(seed: int, pp_rank: int = 0) -> None:
         torch.cuda.manual_seed_all(effective_seed)
     _random.seed(effective_seed)
     _np.random.seed(effective_seed)
+
+
+def _resumed_seed(seed: int, step: int) -> int:
+    """The seed of a resume at ``step`` that restored no saved RNG state, from ``seed``.
+
+    The first 4 bytes of the SHA-256 of both, shifted right by one: the same in every
+    process, and below ``2**31``, so ``_set_seed`` can add the pipeline stage and stay below
+    NumPy's ``2**32`` bound.
+    """
+    digest = hashlib.sha256(f"{seed}:{step}".encode()).digest()
+    return int.from_bytes(digest[:4], "big") >> 1
+
+
+def reseed_for_resumed_step(seed: int, step: int, pp_rank: int = 0) -> None:
+    """Seed the run's generators for a resume at ``step`` that restored no saved RNG state.
+
+    A resume on another topology drops every rank's saved RNG streams (see
+    ``CheckpointManager.rng_state_dropped``). The generators would then go on from the state
+    ``_set_seed(seed, pp_rank)`` gave them as the run started, and the resumed run would draw
+    what the first run drew from its step 1, as MoMA's Gumbel noise and the random tokens of a
+    run without data do. This seeds the four generators ``_set_seed`` seeds from
+    ``_resumed_seed(seed, step)`` instead, with the pipeline stage added as at the start, so
+    the streams differ from the ones the run started with and are the same on every
+    data-parallel and tensor-parallel rank of a stage, as they are at the start.
+    """
+    _set_seed(_resumed_seed(seed, step), pp_rank)
 
 
 def _timeout_options(timeout: timedelta) -> dist.ProcessGroupNCCL.Options:
