@@ -406,9 +406,11 @@ class BatchRecord:
         return None
 
     def _write(self, line: dict[str, Any]) -> None:
-        """Write ``line`` to the file; a write that fails ends the record."""
-        if self._file is None:
-            return
+        """Write ``line`` to the file; a write that fails ends the record.
+
+        Its callers write only after ``_loader`` found the record open, so the file is set.
+        """
+        assert self._file is not None
         try:
             self._file.write(json.dumps(line) + "\n")
         except OSError as error:
