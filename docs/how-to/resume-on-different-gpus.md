@@ -142,17 +142,21 @@ unread, so how many there are depends on the data-parallel size and
 When the move changes that number, the step that runs into the next
 epoch takes another mix of the two epochs' samples than it would have
 without the move, and every later step trains other samples, since the
-next epoch's order starts at another point of a step. When the move
-leaves that number as it was, the steps match on into the next epoch.
+next epoch's order starts at another point of a step. Each later epoch
+end adds the change in that number again, so the two runs drift further
+apart epoch by epoch. When the move leaves that number as it was, the
+steps match on into the next epochs.
 
 For example, with an epoch of 1,010 samples, 64 sequences per step and
 `batch_size = 8`, 4 GPUs (`grad_accum_steps = 2`) leave 18 samples of
 epoch 0 unread and 2 GPUs (`grad_accum_steps = 4`) leave 2. A run moved
 from 4 to 2 GPUs after step 10 trains the same samples as a run that
 stays on 4 GPUs through step 15. Its step 16 then takes 48 samples of
-epoch 0 and 16 of epoch 1, against 32 and 32, and each later step
-differs from the 4-GPU run's in 16 of its 64 samples. With an epoch of
-1,000 samples both leave 8 unread, and every step matches.
+epoch 0 and 16 of epoch 1, against 32 and 32, and each later step of
+epoch 1 differs from the 4-GPU run's in 16 of its 64 samples. Each
+later epoch end moves the runs another 16 samples apart: from step 32 on,
+32 of each step's 64 samples differ, and from step 48 on, 48. With an
+epoch of 1,000 samples both leave 8 unread, and every step matches.
 
 See
 [Resharding § Scaling a run to a different world size](../checkpointing/resharding.md#scaling-a-run-to-a-different-world-size)

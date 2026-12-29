@@ -309,7 +309,7 @@ goes unread, beside the partial batch `drop_last` drops (see
 So the epoch's end leaves a number of samples unread that depends on the
 data-parallel size and batch size, and where that number changes, every
 step from the epoch's end on trains other samples than it would have on
-the saved topology
+the saved topology, and each later epoch end moves it further off
 ([Resume on different GPUs § What carries over](../how-to/resume-on-different-gpus.md#what-carries-over)).
 Two positions carry over only on the saved data-parallel size: a
 streamed dataset (`data.hf_streaming`), and a checkpoint saved before
