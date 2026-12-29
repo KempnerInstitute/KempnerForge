@@ -356,6 +356,22 @@ def test_a_start_the_restore_refuses_releases_its_claim(
     assert not list(run_dir.glob("step_*"))
 
 
+def test_a_start_that_fails_after_the_restore_releases_its_claim(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """A failure after the restore and before the loop, here as the tracker starts, leaves
+    nothing saved, so ``train`` marks the owner record released."""
+
+    def start_tracking(*_args: Any) -> None:
+        raise RuntimeError("the tracker could not start")
+
+    monkeypatch.setattr(example, "start_tracking", start_tracking)
+    run_dir = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="the tracker could not start"):
+        _train(example, monkeypatch, tokens, run_dir)
+    assert json.loads((run_dir / ".owner").read_text())["released"] is True
+
+
 @dataclass
 class Startup:
     """The rank agreements on the data build and the data positions applied, in order.
