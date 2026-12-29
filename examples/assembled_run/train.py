@@ -262,7 +262,7 @@ def train(config: JobConfig, hooks: HookRunner | None = None) -> tuple[int, int]
     loop leaves its claim, which the next run takes over once this process has ended, and
     leaves its handler armed, so the forced-exit timer still bounds its exit. One that raised
     before its loop began has saved nothing, so its claim is released, in ``resume`` when the
-    restore raised.
+    restore raised, and otherwise first in ``finally``, before the tracker closes.
     """
     if config.is_vlm:
         raise ValueError(
@@ -323,6 +323,8 @@ def train(config: JobConfig, hooks: HookRunner | None = None) -> tuple[int, int]
         finished = True
         return ended
     finally:
+        if not finished and not looping and ckpt_mgr is not None:
+            ckpt_mgr.release_dir()
         if tracker is not None:
             tracker.close()
         if finished:
@@ -332,8 +334,6 @@ def train(config: JobConfig, hooks: HookRunner | None = None) -> tuple[int, int]
             finally:
                 destroy_distributed()
                 shutdown_handler.finish()
-        elif ckpt_mgr is not None and not looping:
-            ckpt_mgr.release_dir()
 
 
 def main() -> None:

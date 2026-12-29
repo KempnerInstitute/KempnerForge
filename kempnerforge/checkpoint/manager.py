@@ -2114,16 +2114,19 @@ class CheckpointManager:
         Rank 0 records the run in ``<dir>/.owner`` (see ``claim_checkpoint_dir``), and
         every rank raises when that fails, so two live runs never share the directory.
         Once the directory is this run's, rank 0 removes the temp files that saves killed
-        mid-write left in it (see ``_remove_stale_temp_files``). Every rank must call this.
+        mid-write left in it (see ``_remove_stale_temp_files``). Rank 0 keeps its claim as
+        soon as it holds it, before that sweep and the agreement, so a start that fails from
+        there on, the sweep included, can release it (``release_dir``). Every rank must call
+        this.
         """
         claims: list[str] = []
         error: BaseException | None = None
         if self._rank == 0:
             error = _attempt(lambda: claims.append(claim_checkpoint_dir(self.base_dir)))
             if error is None:
+                self._claim = claims[0]
                 error = _attempt(_remove_stale_temp_files, self.base_dir)
         self.agree(error, "Checkpoint directory claim")
-        self._claim = claims[0] if claims else None
 
     def release_dir(self) -> None:
         """Mark released the ``<dir>/.owner`` record that this rank's ``claim_dir`` wrote."""

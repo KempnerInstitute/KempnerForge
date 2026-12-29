@@ -372,6 +372,26 @@ def test_a_start_that_fails_after_the_restore_releases_its_claim(
     assert json.loads((run_dir / ".owner").read_text())["released"] is True
 
 
+def test_a_failed_start_releases_its_claim_before_the_tracker_closes(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """A tracker whose close raises in the teardown of a failed start cannot keep the claim:
+    ``train`` releases it first."""
+
+    def build_data(*_args: Any) -> Any:
+        raise RuntimeError("the data could not be built")
+
+    def close(_tracker: Any) -> None:
+        raise RuntimeError("the tracker could not flush")
+
+    monkeypatch.setattr(example, "build_data", build_data)
+    monkeypatch.setattr("kempnerforge.metrics.tracker.MetricsTracker.close", close)
+    run_dir = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="the tracker could not flush"):
+        _train(example, monkeypatch, tokens, run_dir)
+    assert json.loads((run_dir / ".owner").read_text())["released"] is True
+
+
 @dataclass
 class Startup:
     """The rank agreements on the data build and the data positions applied, in order.

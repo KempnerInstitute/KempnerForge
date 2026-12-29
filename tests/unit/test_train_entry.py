@@ -1896,6 +1896,56 @@ class TestRunTraining:
         assert events == ["claim", "restore", "release"]
         assert not handler.finished
 
+    def test_a_failed_start_releases_the_claim_before_the_tracker_closes(self, monkeypatch):
+        """A tracker whose close raises in the teardown of a failed start cannot keep the
+        claim on checkpoint.dir: the claim is released first."""
+        import kempnerforge.training.entry as entry
+        from kempnerforge.data.dataloader import DataPositionError
+        from kempnerforge.training.entry import run_training
+        from kempnerforge.training.loop import StepResult
+
+        ckpt = _stub_entry(monkeypatch, TinyTextModel())
+        events = ckpt.ownership
+        monkeypatch.setattr(entry, "destroy_distributed", lambda: events.append("destroy"))
+
+        def apply_dataloader_state(_loader) -> None:
+            raise DataPositionError("the saved data position cannot be resumed")
+
+        def close(_tracker) -> None:
+            events.append("close")
+            raise RuntimeError("the tracker could not flush")
+
+        monkeypatch.setattr(ckpt, "apply_dataloader_state", apply_dataloader_state)
+        monkeypatch.setattr(entry.MetricsTracker, "close", close)
+        with pytest.raises(RuntimeError, match="the tracker could not flush"):
+            run_training(
+                make_config(max_steps=2),
+                step_fn=lambda _s, _i: StepResult(loss=1.0, grad_norm=0.5),
+            )
+        assert events == ["claim", "release", "close"]
+
+    def test_a_start_whose_claim_fails_after_it_holds_the_dir_releases_it(
+        self, tmp_path, monkeypatch
+    ):
+        """The real claim holds checkpoint.dir before it sweeps the temp files of killed
+        saves, so a sweep that fails the start leaves the owner record released, not to a
+        later run's takeover."""
+        import kempnerforge.checkpoint.manager as manager_module
+        from kempnerforge.training.entry import run_training
+        from kempnerforge.training.loop import StepResult
+
+        _stub_entry(monkeypatch, TinyTextModel(), real_checkpoints=True)
+
+        def sweep(_directory) -> None:
+            raise PermissionError(13, "Permission denied", "step_1.tmp")
+
+        monkeypatch.setattr(manager_module, "_remove_stale_temp_files", sweep)
+        config = make_config(max_steps=2)
+        config.checkpoint = CheckpointConfig(dir=str(tmp_path / "run"))
+        with pytest.raises(PermissionError, match="Permission denied"):
+            run_training(config, step_fn=lambda _s, _i: StepResult(loss=1.0, grad_norm=0.5))
+        assert json.loads((tmp_path / "run" / ".owner").read_text())["released"] is True
+
     def test_the_teardown_runs_when_releasing_the_checkpoint_dir_fails(self, monkeypatch):
         """The process group is destroyed and the handler retired even so (#353)."""
         import kempnerforge.training.entry as entry
@@ -3593,8 +3643,6 @@ class FakeResumeManager:
         self.load_kwargs: dict = {}
         self.peeked: list = []
         self.accepted_global_batch: int | None = None
-        self.rng_state_dropped = False
-        self.pp_rank: int | None = None
 
     def peek_saved_step(self, path=None):
         self.peeked.append(path)

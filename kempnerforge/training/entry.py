@@ -843,7 +843,8 @@ def run_training(
     The run owns ``checkpoint.dir`` from the claim on and releases it when it
     ends cleanly (``CheckpointManager.release_dir``). A start that raises before
     the training loop begins, as on a refusal only the restore can make, such as
-    another global batch, releases it as well, since it has saved nothing; a run
+    another global batch, releases it as well, since it has saved nothing, and
+    before the tracker closes, so a close that raises cannot keep it; a run
     that raises once its loop has begun keeps it, and the next run takes it over
     once this one has ended.
 
@@ -940,6 +941,8 @@ def run_training(
         finished = True
     finally:
         use_dynamic_flex_shapes(False)
+        if not finished and not looping and ckpt_mgr is not None:
+            ckpt_mgr.release_dir()
         if tracker is not None:
             tracker.close()
         if finished:
@@ -949,5 +952,3 @@ def run_training(
             finally:
                 destroy_distributed()
                 shutdown_handler.finish()
-        elif ckpt_mgr is not None and not looping:
-            ckpt_mgr.release_dir()
