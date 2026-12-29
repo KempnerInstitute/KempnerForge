@@ -111,8 +111,9 @@ code; the names after it are the core pieces it orders.
    one `checkpoint.dir`. Before the claim, a `checkpoint.resume_path` that
    cannot start the run is refused, as far as the paths tell without a load,
    so a refused start writes nothing: not into the run it would start from,
-   and not a `checkpoint.dir` of its own. A restore that raises after the
-   claim releases it, since the run has saved nothing.
+   and not a `checkpoint.dir` of its own. A claim that raises after rank 0
+   holds it, or a restore that raises after the claim, releases it, since
+   the run has saved nothing.
 8. **The restore after the model, the optimizer and the scheduler** (`resume`;
    `restore_checkpoint`). It restores their state and the RNGs', refuses a
    checkpoint that does not fit the built model before reading any of its

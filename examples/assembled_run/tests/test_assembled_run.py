@@ -356,6 +356,23 @@ def test_a_start_the_restore_refuses_releases_its_claim(
     assert not list(run_dir.glob("step_*"))
 
 
+def test_a_claim_that_fails_after_rank_0_holds_it_releases_it(
+    example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
+) -> None:
+    """``claim_dir`` raises after rank 0 holds the claim, here as the sweep of the temp files
+    of killed saves fails. ``train`` never gets the manager, so ``resume`` releases the
+    claim."""
+
+    def sweep(_directory: Path) -> None:
+        raise PermissionError(13, "Permission denied", "step_1.tmp")
+
+    monkeypatch.setattr("kempnerforge.checkpoint.manager._remove_stale_temp_files", sweep)
+    run_dir = tmp_path / "run"
+    with pytest.raises(PermissionError, match="Permission denied"):
+        _train(example, monkeypatch, tokens, run_dir)
+    assert json.loads((run_dir / ".owner").read_text())["released"] is True
+
+
 def test_a_start_that_fails_after_the_restore_releases_its_claim(
     example: Any, monkeypatch: pytest.MonkeyPatch, tokens: Path, tmp_path: Path
 ) -> None:

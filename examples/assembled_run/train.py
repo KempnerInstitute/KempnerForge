@@ -137,7 +137,9 @@ def resume(
       Every rank calls it.
     - ``claim_dir`` before the restore and before any save: it makes this run the owner of
       ``checkpoint.dir``, so two live runs never overwrite, prune or resume each other's
-      checkpoints. Every rank calls it.
+      checkpoints. Every rank calls it. A claim that raises after rank 0 holds it, as when
+      the sweep of killed saves' temp files or the ranks' agreement fails, releases it, as
+      a restore that raises does.
     - ``restore_checkpoint`` after the scheduler, whose state it restores along with the
       model's, the optimizer's and the RNGs', and after the model is built in full: the load
       compares the checkpoint's tensors with the model's and refuses one that does not fit,
@@ -152,8 +154,8 @@ def resume(
     """
     ckpt_mgr = build_checkpoint_manager(config, runtime, model, optimizer, pipeline)
     check_resume_path(config)
-    ckpt_mgr.claim_dir()
     try:
+        ckpt_mgr.claim_dir()
         step, tokens_seen = restore_checkpoint(config, model, scheduler, ckpt_mgr)
     except BaseException:
         ckpt_mgr.release_dir()
@@ -262,7 +264,8 @@ def train(config: JobConfig, hooks: HookRunner | None = None) -> tuple[int, int]
     loop leaves its claim, which the next run takes over once this process has ended, and
     leaves its handler armed, so the forced-exit timer still bounds its exit. One that raised
     before its loop began has saved nothing, so its claim is released, in ``resume`` when the
-    restore raised, and otherwise first in ``finally``, before the tracker closes.
+    claim or the restore raised, and otherwise first in ``finally``, before the tracker
+    closes.
     """
     if config.is_vlm:
         raise ValueError(
