@@ -505,12 +505,21 @@ def _assert_resume_markers(output: str, expected_resume_step: int) -> None:
     assert "Restored RNG states" in output, (
         f"missing RNG restore marker:\n{traceback_or_tail(output, 3000)}"
     )
-    assert f"Resumed from step {expected_resume_step}" in output, (
+    assert re.search(rf"Resumed from step {expected_resume_step}\b", output), (
         f"did not resume at step {expected_resume_step}:\n{traceback_or_tail(output, 3000)}"
     )
-    assert f"skip_batches={expected_resume_step}" in output, (
-        f"dataloader skip_batches not restored to {expected_resume_step}:\n"
-        f"{traceback_or_tail(output, 3000)}"
+    # Both FSDP smoke runs use the whole world for data parallelism and
+    # resume within the first epoch. The loader reports global samples.
+    launch = re.search(
+        rf"Starting training: step={expected_resume_step}, max_steps=\d+, "
+        r"batch_size=(\d+), grad_accum=(\d+), world_size=(\d+)",
+        output,
+    )
+    assert launch, f"missing resumed training settings:\n{traceback_or_tail(output, 3000)}"
+    batch_size, grad_accum, world_size = map(int, launch.groups())
+    position = expected_resume_step * batch_size * grad_accum * world_size
+    assert re.search(rf"Resumed DataLoader: epoch=0, position={position}\b", output), (
+        f"expected dataloader at epoch=0, position={position}:\n{traceback_or_tail(output, 3000)}"
     )
     assert "Applied stashed dataloader state" in output, (
         f"stashed dataloader state not applied:\n{traceback_or_tail(output, 3000)}"
